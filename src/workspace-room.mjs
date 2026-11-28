@@ -31,13 +31,24 @@ function assertWithinRoot(targetPath, rootDir) {
   }
 }
 
+const WIN_RESERVED_SEGMENT_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 function normalizeClaimPath(raw) {
-  let s = String(raw || '').trim().replaceAll('\\', '/');
-  s = s.replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!s || s.includes('\0') || s.startsWith('/') || /^[a-zA-Z]:/.test(s) || s.split('/').includes('..')) {
+  let s = String(raw || '').trim().replaceAll('\\', '/').replace(/\/+/g, '/');
+  s = s.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+  if (!s || s.includes('\0') || s.startsWith('/') || /^[a-zA-Z]:/.test(s)) {
     throw new Error(`Invalid room claim path "${raw}"`);
   }
-  return s;
+  const parts = s.split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Invalid room claim path "${raw}"`);
+    }
+    if (process.platform === 'win32' && (/[. ]$/.test(seg) || WIN_RESERVED_SEGMENT_RE.test(seg))) {
+      throw new Error(`Invalid Windows room path segment "${seg}" in "${raw}"`);
+    }
+  }
+  return parts.join('/');
 }
 
 const CASE_FOLD_ROOM_PATHS = process.platform === 'win32' || process.platform === 'darwin';
