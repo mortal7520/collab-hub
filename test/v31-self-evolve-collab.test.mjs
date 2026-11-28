@@ -356,7 +356,7 @@ test('v3.1 shared room: stageInboxFile guards + case-aware claims & promote gate
     assert.ok(reClaim.lease_expires_at >= claim.lease_expires_at);
 
     // Case-awareness: Windows/macOS fold case for room paths, Linux is case-sensitive.
-    stageInboxFile(hub.db, { roomId, agent: 'claude', relPath: 'docs/readme.md', content: '# Docs\n' });
+    claimRoomPath(hub.db, { roomId, pathGlob: 'docs/readme.md', ownerAgent: 'claude' });
     const caseClaim = () => claimRoomPath(hub.db, { roomId, pathGlob: 'DOCS/README.md', ownerAgent: 'muse' });
     if (CASE_FOLD_ROOM_PATHS) {
       assert.throws(caseClaim, /CLAIM_CONFLICT/, 'case-folded hosts must treat DOCS/README.md as docs/readme.md');
