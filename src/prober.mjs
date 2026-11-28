@@ -299,6 +299,14 @@ export function planDispatch(db, {
   const classification = useCapabilityRouting
     ? classifyTaskIntent({ prompt, title, role, taskCategory, complexity })
     : null;
+  const calibrationMap = new Map();
+  if (classification) {
+    try {
+      for (const r of db.prepare('SELECT member, delta FROM agent_skill_calibration WHERE category = ? AND attempts >= 2').all(classification.category)) {
+        calibrationMap.set(r.member, Math.max(-12, Math.min(12, Number(r.delta || 0))));
+      }
+    } catch { /* calibration table optional */ }
+  }
 
   const eligible = [];
   const skipped = [];
@@ -359,7 +367,12 @@ export function planDispatch(db, {
     if (budgetCheck.action === 'downgrade') score -= 25;
 
     const capInfo = classification
-      ? scoreAgentForTask(m, { category: classification.category, complexity: classification.complexity, strategy })
+      ? scoreAgentForTask(m, {
+        category: classification.category,
+        complexity: classification.complexity,
+        strategy,
+        calibrationDelta: calibrationMap.get(m.member) || 0,
+      })
       : getAgentCapabilityProfile(m);
     if (classification && Number.isFinite(capInfo.delta)) {
       score += capInfo.delta;

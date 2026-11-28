@@ -183,6 +183,8 @@ const state = {
   selfCheckedAt: null,
   selfPreview: null,
   selfBusy: '',
+  evolution: null,
+  evolveItems: [],
   selfAnim: null,
   selfDemo: null,
   palette: { items: [], index: 0 },
@@ -1106,6 +1108,10 @@ function applyOverviewData(data) {
   state.notes = data.notes || [];
   state.toolkit = data.toolkit || {};
   state.selfImprove = data.self_improve || null;
+  if (data.evolution) {
+    state.evolution = data.evolution;
+    state.evolveItems = Array.isArray(data.evolution.top_items) ? data.evolution.top_items : state.evolveItems;
+  }
   renderMail(data.mail_hub);
   setLastUpdated(data.generated_at);
   studios?.renderOverviewBento(data);
@@ -1135,6 +1141,8 @@ function applyDemoFixture(fixture) {
   state.notes = enriched.notes || [];
   state.toolkit = enriched.toolkit || {};
   state.selfImprove = enriched.self_improve || null;
+  state.evolution = enriched.evolution || demoEvolutionWorld();
+  state.evolveItems = state.evolution.top_items || [];
   renderMail(enriched.mail_hub);
   studios?.renderOverviewBento(enriched);
   studios?.renderMergeQueue();
@@ -2824,6 +2832,187 @@ function renderSelfPanel() {
   renderSelfLessons();
   renderSelfRuns();
   renderSelfPreview();
+  renderEvolutionPanel();
+}
+
+function demoEvolutionWorld() {
+  if (state.evolutionDemo) return state.evolutionDemo;
+  const now = new Date().toISOString();
+  state.evolutionDemo = {
+    counts: { open: 1, tuned: 1, in_progress: 0, ready_to_merge: 0, applied: 1, dismissed: 0 },
+    open_total: 1,
+    applied_total: 2,
+    calibrated_pairs: 4,
+    calibrations: [
+      { member: 'codex', category: 'security_audit', attempts: 12, completed: 12, failed: 0, delta: 8 },
+      { member: 'agy', category: 'frontend_ui', attempts: 10, completed: 9, failed: 1, delta: 5 },
+      { member: 'dsh', category: 'linux_ops', attempts: 9, completed: 9, failed: 0, delta: 6 },
+      { member: 'muse', category: 'research', attempts: 7, completed: 6, failed: 1, delta: 3 },
+    ],
+    top_items: [
+      {
+        item_id: 'imp_demo_1',
+        source: 'telemetry_analyzer',
+        category: 'workflow_gap',
+        severity: 'high',
+        component: 'dashboard',
+        titleKey: 'evolve.demo.item1.title',
+        fixKey: 'evolve.demo.item1.fix',
+        occurrences: 3,
+        status: 'applied',
+        updated_at: now,
+      },
+      {
+        item_id: 'imp_demo_2',
+        source: 'manual',
+        category: 'reliability',
+        severity: 'medium',
+        component: 'consensus',
+        titleKey: 'evolve.demo.item2.title',
+        fixKey: 'evolve.demo.item2.fix',
+        occurrences: 2,
+        status: 'open',
+        updated_at: now,
+      },
+    ],
+  };
+  return state.evolutionDemo;
+}
+
+function renderEvolutionPanel() {
+  const studio = $('#evolveStudio');
+  if (!studio) return;
+  const ev = state.evolution || (state.demo ? demoEvolutionWorld() : null);
+  const items = (state.evolveItems && state.evolveItems.length) ? state.evolveItems : (ev?.top_items || []);
+  const cals = ev?.calibrations || [];
+  setSelfText('#evolveStatOpen', String(ev?.open_total ?? items.filter((i) => ['open', 'in_progress', 'ready_to_merge'].includes(i.status)).length));
+  setSelfText('#evolveStatApplied', String(ev?.applied_total ?? items.filter((i) => ['applied', 'tuned'].includes(i.status)).length));
+  setSelfText('#evolveStatCal', String(ev?.calibrated_pairs ?? cals.length));
+  setSelfText('#evolveItemCount', String(items.length));
+  setSelfText('#evolveCalCount', String(cals.length));
+
+  const listBox = $('#evolveItemsList');
+  if (listBox) {
+    listBox.innerHTML = items.length ? items.map((it) => {
+      const title = it.titleKey ? t(it.titleKey) : (it.title || '');
+      const fix = it.fixKey ? t(it.fixKey) : (it.proposed_fix || '');
+      const stLabel = t(`evolve.status.${it.status || 'open'}`);
+      const canResolve = !['applied', 'dismissed'].includes(it.status);
+      return `
+        <article class="evolve-item" data-evolve-id="${esc(it.item_id)}">
+          <div class="evolve-item-top">
+            <span class="sev-pill">${esc(t(`self.sev.${it.severity === 'critical' ? 'high' : (it.severity || 'medium')}`))}</span>
+            <span class="evolve-status ${esc(it.status || 'open')}">${esc(stLabel)}</span>
+            <span class="find-cat">${esc(it.category || '')}</span>
+            <span class="meta">${esc(t('evolve.occ', { n: Number(it.occurrences || 1) }))}</span>
+          </div>
+          <div class="evolve-item-title">${esc(title)}</div>
+          ${fix ? `<p class="find-detail">${esc(fix)}</p>` : ''}
+          <div class="evolve-item-meta">
+            <code>${esc(it.component || '*')}</code>
+            <span>${esc(it.source || 'manual')}</span>
+            ${canResolve ? `
+              <div class="evolve-item-actions">
+                <button type="button" class="btn ghost xs" data-evolve-resolve="${esc(it.item_id)}" data-evolve-next="applied">${esc(t('evolve.btnApplyItem'))}</button>
+                <button type="button" class="btn ghost xs" data-evolve-resolve="${esc(it.item_id)}" data-evolve-next="dismissed">${esc(t('evolve.btnDismiss'))}</button>
+              </div>` : ''}
+          </div>
+        </article>`;
+    }).join('') : `<div class="self-empty">${esc(t('evolve.itemsEmpty'))}</div>`;
+  }
+
+  const calBox = $('#evolveCalList');
+  if (calBox) {
+    calBox.innerHTML = cals.length ? cals.map((c) => {
+      const d = Number(c.delta || 0);
+      const cls = d > 0 ? 'pos' : (d < 0 ? 'neg' : 'zero');
+      const sign = d > 0 ? `+${d}` : String(d);
+      return `
+        <div class="evolve-cal-row">
+          <div><strong>${esc(c.member)}</strong> · <code>${esc(c.category)}</code> <span class="meta">(${Number(c.completed || 0)}/${Number(c.attempts || 0)})</span></div>
+          <span class="evolve-delta ${cls}">${esc(sign)}</span>
+        </div>`;
+    }).join('') : `<div class="self-empty">${esc(t('evolve.calEmpty'))}</div>`;
+  }
+}
+
+async function loadEvolution() {
+  if (state.demo) {
+    state.evolution = demoEvolutionWorld();
+    state.evolveItems = state.evolution.top_items || [];
+    renderEvolutionPanel();
+    return;
+  }
+  try {
+    const res = await apiGet('/api/system/evolve?limit=30');
+    state.evolution = res.summary || null;
+    state.evolveItems = Array.isArray(res.items) ? res.items : (res.summary?.top_items || []);
+    renderEvolutionPanel();
+  } catch { /* non-fatal */ }
+}
+
+async function analyzeAndCalibrateEvolution() {
+  if (state.demo) {
+    const w = demoEvolutionWorld();
+    w.calibrated_pairs = Math.max(w.calibrated_pairs, 4);
+    renderEvolutionPanel();
+    toast(t('evolve.toastAnalyzed', { cal: w.calibrated_pairs, items: w.open_total }), 'success');
+    return;
+  }
+  try {
+    const res = await apiPost('/api/system/evolve', { action: 'analyze_and_tune' });
+    state.evolution = res.summary || null;
+    state.evolveItems = Array.isArray(res.items) ? res.items : (res.summary?.top_items || []);
+    renderEvolutionPanel();
+    toast(t('evolve.toastAnalyzed', { cal: res.tuned?.calibrated_pairs ?? 0, items: res.summary?.open_total ?? 0 }), 'success');
+  } catch (err) {
+    toast(t('evolve.toastAnalyzeFail', { error: err.message }), 'error');
+  }
+}
+
+async function recordEvolutionShortcoming(event) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  const title = String($('#evTitle')?.value || '').trim();
+  const category = String($('#evCategory')?.value || 'reliability').trim();
+  const severity = String($('#evSeverity')?.value || 'medium').trim();
+  const proposed_fix = String($('#evFix')?.value || '').trim();
+  if (!title) { toast(t('evolve.toastTitleReq'), 'warn'); return; }
+  if (state.demo) {
+    const w = demoEvolutionWorld();
+    w.top_items.unshift({ item_id: `imp_demo_${Date.now()}`, source: 'manual', category, severity, component: 'ui', title, proposed_fix, occurrences: 1, status: 'open' });
+    w.open_total += 1;
+    $('#evolveForm')?.reset();
+    renderEvolutionPanel();
+    toast(t('evolve.toastRecorded'), 'success');
+    return;
+  }
+  try {
+    await apiPost('/api/system/evolve', { action: 'record', title, category, severity, proposed_fix });
+    $('#evolveForm')?.reset();
+    await loadEvolution();
+    toast(t('evolve.toastRecorded'), 'success');
+  } catch (err) {
+    toast(t('evolve.toastRecordFail', { error: err.message }), 'error');
+  }
+}
+
+async function resolveEvolutionItemUi(itemId, status) {
+  if (!itemId) return;
+  if (state.demo) {
+    const w = demoEvolutionWorld();
+    const hit = w.top_items.find((i) => i.item_id === itemId);
+    if (hit) hit.status = status;
+    renderEvolutionPanel();
+    toast(t('evolve.toastResolved', { status: t(`evolve.status.${status}`) }), 'success');
+    return;
+  }
+  try {
+    await apiPost('/api/system/evolve', { action: 'resolve', item_id: itemId, status });
+    await loadEvolution();
+    toast(t('evolve.toastResolved', { status: t(`evolve.status.${status}`) }), 'success');
+  } catch (err) {
+    toast(t('evolve.toastResolveFail', { error: err.message }), 'error');
+  }
 }
 
 function renderSelfPreview() {
@@ -3084,6 +3273,7 @@ async function loadSelfCheck({ quiet = false } = {}) {
   try {
     const data = await apiGet('/api/system/self-check');
     applySelfCheck(data);
+    loadEvolution();
   } catch (err) {
     if (!quiet) toast(t('self.toastCheckFail', { error: err.message }), 'error');
     else renderSelfPanel();
@@ -4316,11 +4506,18 @@ function bindStaticEvents() {
   $('#btnViewTable')?.addEventListener('click', () => setTaskView('table'));
   $('#btnViewKanban')?.addEventListener('click', () => setTaskView('kanban'));
 
-  /* v1.4 self-improve console */
+  /* v1.4 self-improve + v3.1 self-evolution console */
   $('#btnSelfCheck')?.addEventListener('click', () => runSelfCheck());
   $('#btnSelfDry')?.addEventListener('click', () => previewSelfHeal());
   $('#btnSelfApply')?.addEventListener('click', () => applySelfHeal());
   $('#lessonForm')?.addEventListener('submit', (event) => saveSelfLesson(event));
+  $('#btnEvolveAnalyze')?.addEventListener('click', () => analyzeAndCalibrateEvolution());
+  $('#evolveForm')?.addEventListener('submit', (event) => recordEvolutionShortcoming(event));
+  $('#evolveItemsList')?.addEventListener('click', (event) => {
+    const btn = event.target.closest?.('[data-evolve-resolve]');
+    if (!btn) return;
+    resolveEvolutionItemUi(btn.getAttribute('data-evolve-resolve'), btn.getAttribute('data-evolve-next') || 'applied');
+  });
 
   $('#btnAddDagStep')?.addEventListener('click', addDagStep);
   $('#btnRunDag')?.addEventListener('click', runDag);

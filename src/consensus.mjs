@@ -6,13 +6,24 @@
  */
 import { randomUUID } from 'node:crypto';
 import { WORKSPACE_ROOT } from './config.mjs';
-import { logEvent } from './db.mjs';
-import { dispatchBackgroundTask } from './executors.mjs';
+import { getMemberStatuses, logEvent } from './db.mjs';
+import { dispatchBackgroundTask, pollBatchTasks } from './executors.mjs';
 import { writeMemoryNote } from './memory.mjs';
+import { getAgent } from './registry.mjs';
+import { recordImprovementItem } from './self-evolution.mjs';
 import { appendRoomLog } from './workspace-room.mjs';
 
 const VALID_STANCES = new Set(['approve', 'reject', 'modify', 'abstain']);
-const BACKGROUND_CAPABLE = new Set(['dsh', 'muse']);
+const BACKGROUND_DRIVERS = new Set(['dsh-baton', 'muse-tailnet', 'generic-cli', 'openai-http']);
+
+function parseConsensusJson(raw, fallback = []) {
+  try {
+    const v = JSON.parse(raw || '[]');
+    return Array.isArray(v) ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function parseRoundRow(r) {
   if (!r) return null;
@@ -29,10 +40,79 @@ function parseRoundRow(r) {
     members,
     votes,
     verdict,
+    dispatched: parseConsensusJson(r.dispatched_json, []),
+    synced_task_ids: parseConsensusJson(r.synced_task_ids_json, []),
     status: r.status,
     created_at: r.created_at,
     updated_at: r.updated_at,
   };
+}
+
+/**
+ * Extract a structured consensus vote JSON object from a completed agent's reply text
+ * (supporting fenced ```json blocks or balanced JSON objects containing `"stance"`).
+ * Never fabricates a vote from ambiguous prose.
+ */
+export function extractVoteFromText(text) {
+  const src = String(text || '');
+  if (!src.trim()) return null;
+
+  const tryParse = (candidate) => {
+    try {
+      const obj = JSON.parse(candidate);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+      const st = String(obj.stance || '').trim().toLowerCase();
+      if (!VALID_STANCES.has(st)) return null;
+      return {
+        stance: st,
+        confidence: Math.max(0.1, Math.min(1, Number(obj.confidence) || 0.85)),
+        rationale: String(obj.rationale || '').slice(0, 600),
+        blockers: Array.isArray(obj.blockers) ? obj.blockers.map((b) => String(b).slice(0, 200)).filter(Boolean) : [],
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Prefer fenced ```json ... ``` blocks (take the last valid vote block if multiple exist)
+  const fencedMatches = [...src.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParse(fencedMatches[i][1].trim());
+    if (parsed) return parsed;
+  }
+
+  // 2. Fallback: scan balanced `{...}` spans containing `"stance"`
+  const candidates = [];
+  for (let i = 0; i < src.length; i += 1) {
+    if (src[i] !== '{') continue;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let j = i; j < src.length && j - i < 8000; j += 1) {
+      const ch = src[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          const slice = src.slice(i, j + 1);
+          if (/"stance"\s*:/i.test(slice)) candidates.push(slice);
+          break;
+        }
+      }
+    }
+  }
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParse(candidates[i]);
+    if (parsed) return parsed;
+  }
+  return null;
 }
 
 export function computeVerdict(votes = [], expectedMembersCount = 0) {
@@ -111,31 +191,137 @@ export async function createConsensusRound(db, {
   `).run(id, roomId || null, cleanTopic, JSON.stringify(memberList), now, now);
 
   const dispatched = [];
-  if (autoDispatch === true) {
-    for (const m of memberList) {
-      if (!BACKGROUND_CAPABLE.has(m)) continue;
+  const desktopVoters = [];
+  const statuses = new Map(getMemberStatuses(db).map((s) => [s.member, s]));
+  const votePrompt = `Evaluate consensus topic [${id}]: ${cleanTopic}\nRespond with JSON stance ("approve"|"reject"|"modify"|"abstain"), confidence (0-1), rationale, and blockers[].`;
+
+  for (const m of memberList) {
+    const agent = getAgent(db, m);
+    const st = statuses.get(m);
+    const isCliDualReady = agent?.driver === 'claude-dual' && st?.channel === 'claude-cli' && !st?.cli_in_cooldown && !['offline', 'dormant', 'cooldown'].includes(st?.state);
+    const isBgDriver = Boolean(agent && agent.enabled && (BACKGROUND_DRIVERS.has(agent.driver) || isCliDualReady));
+
+    if (isBgDriver && autoDispatch === true) {
+      if (['offline', 'dormant', 'cooldown', 'unconfigured'].includes(st?.state)) {
+        dispatched.push({ member: m, skipped_reason: `state_${st.state}` });
+        continue;
+      }
       try {
         const res = await dispatchBackgroundTask(db, {
+          taskId: `${id}_${m}`.slice(0, 60),
           batchId: id,
           member: m,
           role: 'reviewer',
           projectDir: projectDir || WORKSPACE_ROOT,
           title: `Consensus ${id}: ${cleanTopic.slice(0, 48)}`,
-          prompt: `Evaluate consensus topic [${id}]: ${cleanTopic}\nRespond with JSON stance ("approve"|"reject"|"modify"|"abstain"), confidence (0-1), rationale, and blockers[].`,
+          prompt: votePrompt,
           asyncRun: true,
         }, dispatchDeps);
-        dispatched.push({ member: m, task_id: res.task_id });
+        dispatched.push({ member: m, task_id: res.task_id, driver: agent.driver });
       } catch (err) {
         dispatched.push({ member: m, skipped_reason: String(err.message || err).slice(0, 120) });
       }
+    } else if (agent && (agent.driver === 'desktop-native' || (agent.driver === 'claude-dual' && !isCliDualReady))) {
+      desktopVoters.push({
+        member: m,
+        channel: st?.channel || 'desktop-native',
+        state: st?.state || 'unknown',
+        sessions: st?.sessions || [],
+        suggested_prompt: votePrompt,
+        record_handoff_args: {
+          batch_id: id,
+          member: m,
+          role: 'reviewer',
+          project_dir: projectDir || WORKSPACE_ROOT,
+          title: `Consensus ${id}: ${cleanTopic.slice(0, 48)}`,
+        },
+      });
     }
   }
 
-  logEvent(db, { eventType: 'consensus.created', actor: 'collab-hub', payload: { round_id: id, room_id: roomId || null, members: memberList, dispatched } });
+  if (dispatched.length > 0) {
+    db.prepare('UPDATE consensus_rounds SET dispatched_json = ?, updated_at = ? WHERE round_id = ?')
+      .run(JSON.stringify(dispatched), new Date().toISOString(), id);
+  }
+
+  logEvent(db, { eventType: 'consensus.created', actor: 'collab-hub', payload: { round_id: id, room_id: roomId || null, members: memberList, dispatched, desktop_voters: desktopVoters.length } });
   return {
     round: parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(id)),
     dispatched,
+    desktop_voters: desktopVoters,
   };
+}
+
+function ingestCompletedTaskVotesSync(db, roundRow) {
+  const syncedSet = new Set(parseConsensusJson(roundRow.synced_task_ids_json, []));
+  const members = parseConsensusJson(roundRow.members_json, []);
+  const allowedMembers = members.length > 0 ? new Set(members) : null;
+  const rows = db.prepare("SELECT task_id, member, state, result_text FROM tasks WHERE batch_id = ? ORDER BY updated_at ASC").all(roundRow.round_id);
+  const ingested = [];
+  const pendingTasks = [];
+  for (const t of rows) {
+    if (!['completed', 'failed', 'cancelled', 'rerouted'].includes(t.state)) {
+      pendingTasks.push({ task_id: t.task_id, member: t.member, state: t.state });
+      continue;
+    }
+    if (t.state !== 'completed' || !t.result_text || syncedSet.has(t.task_id)) continue;
+    if (allowedMembers && !allowedMembers.has(t.member)) continue;
+    const parsed = extractVoteFromText(t.result_text);
+    if (!parsed) continue;
+    syncedSet.add(t.task_id);
+    db.prepare('UPDATE consensus_rounds SET synced_task_ids_json = ?, updated_at = ? WHERE round_id = ?')
+      .run(JSON.stringify([...syncedSet]), new Date().toISOString(), roundRow.round_id);
+    recordConsensusVote(db, {
+      roundId: roundRow.round_id,
+      member: t.member,
+      stance: parsed.stance,
+      confidence: parsed.confidence,
+      rationale: parsed.rationale,
+      blockers: parsed.blockers,
+    });
+    ingested.push({ task_id: t.task_id, member: t.member, stance: parsed.stance, confidence: parsed.confidence });
+  }
+  return { ingested_votes: ingested, pending_tasks: pendingTasks };
+}
+
+/**
+ * Poll (optional) and ingest completed task votes (`batch_id = round_id`) back into `consensus_rounds`.
+ */
+export async function syncConsensusVotesFromTasks(db, roundId, {
+  poll = false, waitSec = 0, autoSynthesize = false,
+} = {}, dispatchDeps = {}) {
+  const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
+  if (!row) throw new Error(`Consensus round not found: ${roundId}`);
+  if (poll) {
+    const active = db.prepare("SELECT task_id FROM tasks WHERE batch_id = ? AND state NOT IN ('completed','failed','cancelled','rerouted') AND channel != 'desktop-native' LIMIT 1").get(row.round_id);
+    if (active) {
+      await pollBatchTasks(db, { batchId: row.round_id, waitSec: Math.max(0, Math.min(45, Number(waitSec) || 0)) }, dispatchDeps).catch(() => null);
+    }
+  }
+  const freshRow = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(row.round_id);
+  const { ingested_votes, pending_tasks } = ingestCompletedTaskVotesSync(db, freshRow);
+  let round = parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(row.round_id));
+
+  if (autoSynthesize && round.status !== 'synthesized') {
+    const voted = new Set(round.votes.map((v) => v.member));
+    const allVoted = round.members.length > 0 && round.members.every((m) => voted.has(m));
+    if (allVoted) {
+      round = synthesizeConsensus(db, round.round_id);
+    }
+  }
+  return { round, ingested_votes, pending_tasks };
+}
+
+export function syncAllOpenConsensusRounds(db) {
+  const openRows = db.prepare("SELECT * FROM consensus_rounds WHERE status = 'open' ORDER BY updated_at DESC LIMIT 20").all();
+  let totalIngested = 0;
+  const rounds = [];
+  for (const r of openRows) {
+    const res = ingestCompletedTaskVotesSync(db, r);
+    totalIngested += res.ingested_votes.length;
+    if (res.ingested_votes.length > 0) rounds.push({ round_id: r.round_id, ingested: res.ingested_votes.length });
+  }
+  return { checked: openRows.length, ingested_votes: totalIngested, rounds };
 }
 
 export function recordConsensusVote(db, {
@@ -155,6 +341,9 @@ export function recordConsensusVote(db, {
     const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
     if (!row) throw new Error(`Consensus round not found: ${roundId}`);
     const parsed = parseRoundRow(row);
+    if (parsed.members.length > 0 && !parsed.members.includes(safeMember)) {
+      throw new Error(`Member "${safeMember}" is not a participant in consensus round ${row.round_id}`);
+    }
     const nextVotes = parsed.votes.filter((v) => v.member !== safeMember);
     nextVotes.push({
       member: safeMember,
@@ -184,8 +373,10 @@ export function recordConsensusVote(db, {
 }
 
 export function synthesizeConsensus(db, roundId) {
-  const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
-  if (!row) throw new Error(`Consensus round not found: ${roundId}`);
+  const initialRow = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
+  if (!initialRow) throw new Error(`Consensus round not found: ${roundId}`);
+  ingestCompletedTaskVotesSync(db, initialRow);
+  const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(initialRow.round_id);
   const parsed = parseRoundRow(row);
   const verdict = computeVerdict(parsed.votes, parsed.members.length);
   const now = new Date().toISOString();
@@ -223,6 +414,24 @@ export function synthesizeConsensus(db, roundId) {
         message: `[${row.round_id}] Verdict=${verdict.decision} (${verdict.counts.approve} approve / ${verdict.counts.modify} modify / ${verdict.counts.reject} reject)`,
       });
     } catch { /* room optional */ }
+  }
+
+  if (Array.isArray(verdict.hard_blockers) && verdict.hard_blockers.length > 0) {
+    for (const b of verdict.hard_blockers.slice(0, 5)) {
+      try {
+        recordImprovementItem(db, {
+          source: 'consensus_blocker',
+          category: 'architecture',
+          severity: 'high',
+          project: row.room_id || '*',
+          component: b.member || 'consensus',
+          title: `Consensus blocker [${row.round_id}]: ${b.blocker.slice(0, 120)}`,
+          evidenceSummary: `Topic: ${row.topic} | Decision: ${verdict.decision}`,
+          rootCause: `Raised as hard blocker by ${b.member} during consensus round ${row.round_id}`,
+          proposedFix: `Address blocker "${b.blocker}" and re-verify before release.`,
+        });
+      } catch { /* best-effort capture */ }
+    }
   }
 
   logEvent(db, { eventType: 'consensus.synthesized', actor: 'collab-hub', payload: { round_id: row.round_id, decision: verdict.decision } });

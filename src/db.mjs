@@ -70,7 +70,7 @@ function ensureColumn(db, table, column, definition) {
   }
 }
 
-const SCHEMA_VERSION = 300;
+const SCHEMA_VERSION = 310;
 
 function initSchema(db) {
   db.exec('BEGIN IMMEDIATE;');
@@ -388,9 +388,46 @@ function initSchema(db) {
       last_seen_at TEXT NOT NULL,
       first_seen_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS improvement_items (
+      item_id TEXT PRIMARY KEY,
+      fingerprint TEXT NOT NULL UNIQUE,
+      source TEXT NOT NULL,
+      category TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'medium',
+      project TEXT NOT NULL DEFAULT '*',
+      component TEXT NOT NULL DEFAULT '*',
+      title TEXT NOT NULL,
+      evidence_summary TEXT,
+      root_cause TEXT,
+      proposed_fix TEXT,
+      occurrences INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'open',
+      linked_lesson_id INTEGER,
+      linked_worktree_id TEXT,
+      linked_task_id TEXT,
+      before_metric_json TEXT,
+      after_metric_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_improvement_status ON improvement_items(status, severity, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS agent_skill_calibration (
+      member TEXT NOT NULL,
+      category TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      delta INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (member, category)
+    );
   `);
 
   // Safe forward-compatible migrations for existing hub.db
+  ensureColumn(db, 'consensus_rounds', 'dispatched_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'consensus_rounds', 'synced_task_ids_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'tasks', 'mail_message_id', 'TEXT');
   ensureColumn(db, 'tasks', 'dispatch_token', 'TEXT');
   ensureColumn(db, 'tasks', 'attempted_at', 'TEXT');
@@ -441,6 +478,19 @@ function initSchema(db) {
   // Seed dynamic agents table + built-in prompt recipes
   ensureAgentsTable(db);
   ensureRecipesTable(db);
+
+  // Drop unused empty legacy prototype tables if they exist with 0 rows
+  if (currentVersion < 310) {
+    for (const legacyTable of ['approval_requests', 'blackboard_entries']) {
+      try {
+        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(legacyTable);
+        if (exists) {
+          const rowCount = Number(db.prepare(`SELECT COUNT(*) AS c FROM "${legacyTable}"`).get()?.c || 0);
+          if (rowCount === 0) db.exec(`DROP TABLE "${legacyTable}";`);
+        }
+      } catch { /* ignore if locked */ }
+    }
+  }
 
   if (currentVersion < SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
@@ -586,25 +636,36 @@ export function upsertMemberStatus(db, {
 }) {
   assertValidAgentId(member);
   if (!isRegisteredAgent(db, member)) throw new Error(`Unknown or disabled agent: ${member}`);
-  const existing = db.prepare('SELECT * FROM member_status WHERE member = ?').get(member);
   const now = new Date().toISOString();
-  const nextCooldownUntil = cooldownUntil === undefined ? (existing?.cooldown_until ?? null) : cooldownUntil;
-  const nextCooldownReason = cooldownReason === undefined ? (existing?.cooldown_reason ?? null) : cooldownReason;
-  const nextCooldownChannel = cooldownChannel === undefined ? (existing?.cooldown_channel ?? null) : cooldownChannel;
-  const nextSessions = sessions === undefined ? (existing?.sessions_json ?? '[]') : JSON.stringify(sessions);
+  const hasCdUntil = cooldownUntil !== undefined ? 1 : 0;
+  const hasCdReason = cooldownReason !== undefined ? 1 : 0;
+  const hasCdChan = cooldownChannel !== undefined ? 1 : 0;
+  const hasSessions = sessions !== undefined ? 1 : 0;
   db.prepare(`
     INSERT INTO member_status (member, channel, state, cooldown_until, cooldown_reason, cooldown_channel, sessions_json, detail, checked_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(member) DO UPDATE SET
       channel = excluded.channel,
-      state = excluded.state,
-      cooldown_until = excluded.cooldown_until,
-      cooldown_reason = excluded.cooldown_reason,
-      cooldown_channel = excluded.cooldown_channel,
-      sessions_json = excluded.sessions_json,
+      state = CASE
+        WHEN ? = 0 AND member_status.state = 'cooldown'
+          AND member_status.cooldown_until IS NOT NULL AND member_status.cooldown_until > excluded.checked_at
+          AND (member_status.cooldown_channel IS NULL OR member_status.cooldown_channel = excluded.channel)
+        THEN 'cooldown' ELSE excluded.state END,
+      cooldown_until = CASE WHEN ? = 1 THEN excluded.cooldown_until ELSE member_status.cooldown_until END,
+      cooldown_reason = CASE WHEN ? = 1 THEN excluded.cooldown_reason ELSE member_status.cooldown_reason END,
+      cooldown_channel = CASE WHEN ? = 1 THEN excluded.cooldown_channel ELSE member_status.cooldown_channel END,
+      sessions_json = CASE WHEN ? = 1 THEN excluded.sessions_json ELSE member_status.sessions_json END,
       detail = excluded.detail,
       checked_at = excluded.checked_at
-  `).run(member, channel, state, nextCooldownUntil, nextCooldownReason, nextCooldownChannel, nextSessions, detail ?? '', now);
+  `).run(
+    member, channel, state,
+    hasCdUntil ? cooldownUntil : null,
+    hasCdReason ? cooldownReason : null,
+    hasCdChan ? cooldownChannel : null,
+    hasSessions ? JSON.stringify(sessions) : '[]',
+    detail ?? '', now,
+    hasCdUntil, hasCdUntil, hasCdReason, hasCdChan, hasSessions,
+  );
 }
 
 export function setMemberCooldown(db, member, seconds, reason, channel = null) {

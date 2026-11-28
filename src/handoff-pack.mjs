@@ -13,7 +13,7 @@ import { WORKSPACE_ROOT, WORKTREE_DIR, resolveProjectDir } from './config.mjs';
 import { parseTaskRow } from './db.mjs';
 import { listMemoryNotes } from './memory.mjs';
 import { listIncidentLessons } from './self-improve.mjs';
-import { getRoomStatus } from './workspace-room.mjs';
+import { findRoomForProjectDir, getRoomStatus } from './workspace-room.mjs';
 
 function safeGit(cwd, args) {
   try {
@@ -60,8 +60,9 @@ export function buildHandoffPack(db, {
   const lessons = listIncidentLessons(db, { member: targetMember || null, activeOnly: true }).slice(0, 8);
 
   let room = null;
-  if (roomId) {
-    try { room = getRoomStatus(db, roomId); } catch { room = null; }
+  const effectiveRoomId = roomId || findRoomForProjectDir(db, dir)?.room_id || null;
+  if (effectiveRoomId) {
+    try { room = getRoomStatus(db, effectiveRoomId); } catch { room = null; }
   }
 
   const lines = [
@@ -87,6 +88,9 @@ export function buildHandoffPack(db, {
         ? room.active_claims.map((c) => `- CLAIM \`${c.path_glob}\` owned by \`${c.owner_agent}\` until ${c.lease_expires_at}`)
         : ['- No active exclusive claims']),
       ...room.logs.slice(0, 8).map((l) => `- LOG ${l.created_at} [${l.actor}] ${l.message}`),
+      ...(room.inbox_files?.length
+        ? ['', '## Staged Room Inbox Deliverables', ...room.inbox_files.slice(0, 15).map((f) => `- \`inbox/${f.agent}/${f.rel_path}\``)]
+        : []),
     ] : []),
     ...(lessons.length ? ['', '## Active Runtime Guardrails', ...lessons.map((l) => `- [${l.member}] ${l.guardrail}`)] : []),
     ...(memories.length ? ['', '## Key Project Memory Notes', ...memories.map((m) => `- **${m.title}** (\`${m.slug}\`): ${String(m.body || '').replace(/\s+/g, ' ').slice(0, 220)}`)] : []),

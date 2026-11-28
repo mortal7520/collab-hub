@@ -536,10 +536,16 @@ export function applySelfHeal(db, {
     } else if (f.id === 'db_retention_wal') {
       if (doApply) {
         const pr = pruneRetentionTables(db, { maxEvents: 10000, maxLogs: 20000, maxDeletePerCall: 500 });
-        try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch {}
-        actionsTaken.push({ action: 'prune_and_checkpoint_wal', count: pr.pruned_events + pr.pruned_logs, detail: `Pruned ${pr.pruned_events} events / ${pr.pruned_logs} logs (cap 500/call) and ran WAL PASSIVE checkpoint` });
+        let ckMode = 'TRUNCATE';
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          ckMode = 'PASSIVE';
+          try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); } catch {}
+        }
+        actionsTaken.push({ action: 'prune_and_checkpoint_wal', count: pr.pruned_events + pr.pruned_logs + 1, detail: `Pruned ${pr.pruned_events} events / ${pr.pruned_logs} logs (cap 500/call) and ran WAL ${ckMode} checkpoint` });
       } else {
-        actionsTaken.push({ action: 'prune_and_checkpoint_wal', count: 1, detail: '[dry-run] Would prune expired events/logs (cap 500/call) and run WAL PASSIVE checkpoint' });
+        actionsTaken.push({ action: 'prune_and_checkpoint_wal', count: 1, detail: '[dry-run] Would prune expired events/logs (cap 500/call) and run WAL TRUNCATE checkpoint' });
       }
     }
   }

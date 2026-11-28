@@ -33,6 +33,7 @@ import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
+import { getEvolutionSummary } from './self-evolution.mjs';
 import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 import {
@@ -560,6 +561,19 @@ function buildDemoOverview() {
       active_lessons: 2,
       last_heal_at: at(30),
     },
+    evolution: {
+      counts: { open: 2, tuned: 1, in_progress: 1, ready_to_merge: 0, applied: 2, dismissed: 0 },
+      open_total: 3,
+      applied_total: 3,
+      calibrated_pairs: 4,
+      calibrations: [
+        { member: 'codex', category: 'security_audit', attempts: 12, completed: 12, failed: 0, delta: 8 },
+        { member: 'agy', category: 'frontend_ui', attempts: 10, completed: 9, failed: 1, delta: 5 },
+        { member: 'dsh', category: 'linux_ops', attempts: 9, completed: 9, failed: 0, delta: 6 },
+        { member: 'muse', category: 'research', attempts: 7, completed: 6, failed: 1, delta: 3 },
+      ],
+      top_items: [],
+    },
     mcp_hub_summary: {
       servers_count: 4,
       registered_count: 3,
@@ -689,14 +703,15 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
     }
   };
 
-  const startDbSseTail = () => {
+  const startDbRelay = () => {
     if (dbTailTimer) return;
+    let lastTickMs = 0;
     dbTailTimer = setInterval(() => {
-      if (sseClients.size === 0) {
-        clearInterval(dbTailTimer);
-        dbTailTimer = null;
-        return;
-      }
+      const nowMs = Date.now();
+      // Poll rapidly (500ms) when live SSE clients are attached; otherwise poll every 2000ms for cross-process webhooks & event triggers
+      const intervalMs = sseClients.size > 0 ? 450 : 2000;
+      if (nowMs - lastTickMs < intervalMs) return;
+      lastTickMs = nowMs;
       try {
         const newEvents = db.prepare('SELECT * FROM events WHERE id > ? ORDER BY id ASC LIMIT 200').all(lastEventId);
         for (const ev of newEvents) {
@@ -704,36 +719,44 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           if (localEventIds.delete(ev.id)) continue;
           let payload = null;
           try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
-          broadcastSse({
+          hubBus.emit('hub-event', {
             id: ev.id,
+            event_type: ev.event_type,
             type: ev.event_type,
             task_id: ev.task_id,
             actor: ev.actor,
             payload,
             created_at: ev.created_at,
             at: ev.created_at,
-          }, `e${lastEventId}-l${lastLogId}`);
+            remote_replayed: true,
+          });
         }
-        const newLogs = db.prepare('SELECT * FROM task_logs WHERE id > ? ORDER BY id ASC LIMIT 200').all(lastLogId);
-        for (const lg of newLogs) {
-          lastLogId = Math.max(lastLogId, lg.id);
-          if (localLogIds.delete(lg.id)) continue;
-          broadcastSse({
-            log_id: lg.id,
-            type: 'task.log',
-            task_id: lg.task_id,
-            stream: lg.stream,
-            text: lg.text,
-            at: lg.created_at,
-          }, `e${lastEventId}-l${lastLogId}`);
+        if (sseClients.size > 0) {
+          const newLogs = db.prepare('SELECT * FROM task_logs WHERE id > ? ORDER BY id ASC LIMIT 200').all(lastLogId);
+          for (const lg of newLogs) {
+            lastLogId = Math.max(lastLogId, lg.id);
+            if (localLogIds.delete(lg.id)) continue;
+            broadcastSse({
+              log_id: lg.id,
+              type: 'task.log',
+              task_id: lg.task_id,
+              stream: lg.stream,
+              text: lg.text,
+              at: lg.created_at,
+            }, `e${lastEventId}-l${lastLogId}`);
+          }
+        } else {
+          const maxLog = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
+          if (maxLog > lastLogId) lastLogId = maxLog;
         }
       } catch { /* best-effort */ }
-    }, 400);
+    }, 450);
     dbTailTimer.unref();
   };
+  startDbRelay();
 
   const onHubEvent = (evt) => {
-    if (evt.id) {
+    if (!evt.remote_replayed && evt.id) {
       rememberLocalId(localEventIds, evt.id);
     }
     if (evt.log_id) {
@@ -945,7 +968,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         hb.unref();
         try { res.write('retry: 3000\n\n'); } catch {}
         sseClients.set(res, { hb });
-        startDbSseTail();
+        startDbRelay();
         req.on('close', () => { clearInterval(hb); sseClients.delete(res); });
         return;
       }
@@ -1096,6 +1119,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         const metrics = buildMetrics(members, tasks, worktrees, notesCount, cassStats);
         const telemetry = computeAgentTelemetry(db, { days: 30 });
         const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot });
+        const evolution = getEvolutionSummary(db);
         const mcpHubSummary = getCachedMcpSummary();
         const mergeQueue = listMergeQueue(db);
         const openComments = Number(db.prepare("SELECT COUNT(*) AS c FROM worktree_comments WHERE status = 'open'").get()?.c || 0);
@@ -1108,6 +1132,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           telemetry,
           live_usage: liveUsage,
           self_improve: selfImprove,
+          evolution,
           mcp_hub_summary: mcpHubSummary,
           merge_queue: mergeQueue,
           worktree_comments_open: openComments,

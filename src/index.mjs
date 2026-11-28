@@ -19,19 +19,33 @@ export { dispatchBackgroundTask, pollBackgroundTask, cancelTask, getTaskLogs } f
 export {
   createCollabRoom, listCollabRooms, getRoomStatus, appendRoomLog,
   claimRoomPath, renewRoomClaim, releaseRoomClaim, promoteInboxFile,
+  stageInboxFile, findRoomForProjectDir, tryLogProjectRoom,
 } from './workspace-room.mjs';
 export { putArtifact, getArtifact, listArtifacts, deleteArtifact, pruneExpiredArtifacts } from './artifacts.mjs';
 export { buildHandoffPack } from './handoff-pack.mjs';
-export { computeVerdict, createConsensusRound, recordConsensusVote, synthesizeConsensus, listConsensusRounds } from './consensus.mjs';
+export {
+  computeVerdict, createConsensusRound, recordConsensusVote, synthesizeConsensus,
+  listConsensusRounds, extractVoteFromText, syncConsensusVotesFromTasks, syncAllOpenConsensusRounds,
+} from './consensus.mjs';
 export { setBudgetPolicy, listBudgetPolicies, deleteBudgetPolicy, evaluateBudget } from './budget.mjs';
-export { saveTrigger, listTriggers, deleteTrigger, runTriggerNow, startTriggerScheduler } from './triggers.mjs';
+export { saveTrigger, listTriggers, deleteTrigger, runTriggerNow, fireEventTriggers, startTriggerScheduler } from './triggers.mjs';
 export { VALID_WEBHOOK_FORMATS, saveWebhook, listWebhooks, deleteWebhook, deliverWebhook, formatWebhookPayload, startWebhookDispatcher } from './webhooks.mjs';
 export { getLiveAgentUsage, getLiveAgentUsageAsync, recordMcpClientActivity, estimateCostUsd } from './live-usage.mjs';
 export { planAutostart, getAutostartStatus, installAutostart, removeAutostart } from './autostart.mjs';
-export { TASK_CATEGORIES, classifyTaskIntent, getAgentCapabilityProfile, scoreAgentForTask, buildCapabilityMatrix } from './router.mjs';
+export {
+  TASK_CATEGORIES, SPECIALTY_LANES, classifyTaskIntent, getAgentCapabilityProfile,
+  scoreAgentForTask, buildCapabilityMatrix, buildFirstPrinciplesBrief,
+  selectAdversarialReviewer, decomposeFirstPrinciplesSquad,
+} from './router.mjs';
 export { getIdeExtensionTargets, planPluginInstall, installNativePlugins } from './plugin-installer.mjs';
 export { planSetup, applySetup } from './setup.mjs';
 export { applySelfHeal, diagnoseSystem, reconcileStaleTasks } from './self-improve.mjs';
+export {
+  recordImprovementItem, listImprovementItems, resolveImprovementItem,
+  computeAndSaveSkillCalibration, getSkillCalibrationMap, analyzeEvolutionOpportunities,
+  applyEvolutionTuning, dispatchUpgradeTask, verifyUpgradeTask,
+  markUpgradesAppliedForWorktree, getEvolutionSummary,
+} from './self-evolution.mjs';
 
 export async function createCollabHub({
   dbPath,

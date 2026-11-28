@@ -755,6 +755,82 @@
               <div class="self-empty" data-i18n="self.runsEmpty">No self-heal runs recorded yet.</div>
             </div>
           </section>
+
+          <section class="evolve-studio" id="evolveStudio" aria-labelledby="evolveTitle">
+            <div class="self-head">
+              <div>
+                <h3 id="evolveTitle" data-i18n="evolve.title">Self-Evolution &amp; Strength-Routed Upgrade Backlog</h3>
+                <p class="evolve-sub" data-i18n="evolve.sub">Auto-captures MCP/task errors, calibrates per-category router weights from outcomes, and ships verified worktree upgrades.</p>
+              </div>
+              <div class="self-actions">
+                <button type="button" class="btn primary sm" id="btnEvolveAnalyze" data-i18n="evolve.btnAnalyze">Analyze &amp; Calibrate Router</button>
+              </div>
+            </div>
+
+            <div class="evolve-kpis">
+              <div class="self-stat"><span class="self-stat-label" data-i18n="evolve.statOpen">Open Shortcomings</span><span class="self-stat-value" id="evolveStatOpen">0</span></div>
+              <div class="self-stat"><span class="self-stat-label" data-i18n="evolve.statApplied">Tuned &amp; Applied</span><span class="self-stat-value" id="evolveStatApplied">0</span></div>
+              <div class="self-stat"><span class="self-stat-label" data-i18n="evolve.statCalibrated">Calibrated Routes</span><span class="self-stat-value" id="evolveStatCal">0</span></div>
+            </div>
+
+            <div class="evolve-lanes" aria-label="Specialty strength lanes">
+              <span class="evolve-lanes-label" data-i18n="evolve.lanesTitle">Strength Lanes</span>
+              <span class="lane-chip backend" data-i18n="evolve.lane.backend">Backend · Codex</span>
+              <span class="lane-chip aesthetics" data-i18n="evolve.lane.aesthetics">Aesthetics · Claude + AGY</span>
+              <span class="lane-chip grunt" data-i18n="evolve.lane.grunt">Grunt &amp; Ops · AGY-hy + DSH</span>
+              <span class="lane-chip critique" data-i18n="evolve.lane.critique">Critique &amp; Research · Muse</span>
+            </div>
+
+            <div class="self-columns">
+              <section class="self-col" aria-labelledby="evolveItemsTitle">
+                <div class="self-col-head">
+                  <h3 id="evolveItemsTitle" data-i18n="evolve.itemsTitle">Recorded Shortcomings &amp; Upgrades</h3>
+                  <span class="pill" id="evolveItemCount">0</span>
+                </div>
+                <form class="lesson-form evolve-form" id="evolveForm" autocomplete="off" novalidate>
+                  <div class="lesson-form-row">
+                    <label class="field xs grow"><span data-i18n="evolve.fTitle">Shortcoming / Error</span><input type="text" id="evTitle" name="title" placeholder="Describe recurring friction or bug" data-i18n-ph="evolve.fTitlePh" /></label>
+                    <label class="field xs"><span data-i18n="evolve.fCategory">Category</span>
+                      <select id="evCategory" name="category">
+                        <option value="reliability">reliability</option>
+                        <option value="routing">routing</option>
+                        <option value="tool_ux">tool_ux</option>
+                        <option value="workflow_gap">workflow_gap</option>
+                        <option value="security">security</option>
+                        <option value="testing">testing</option>
+                        <option value="performance">performance</option>
+                      </select>
+                    </label>
+                    <label class="field xs"><span data-i18n="evolve.fSeverity">Severity</span>
+                      <select id="evSeverity" name="severity">
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="critical">critical</option>
+                        <option value="low">low</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="lesson-form-actions">
+                    <input class="evolve-fix-input" type="text" id="evFix" name="proposed_fix" placeholder="Proposed fix or upgrade plan" data-i18n-ph="evolve.fFixPh" aria-label="Proposed fix" />
+                    <button type="submit" class="btn ghost sm" id="btnEvolveRecord" data-i18n="evolve.btnRecord">+ Log Shortcoming</button>
+                  </div>
+                </form>
+                <div class="evolve-list" id="evolveItemsList">
+                  <div class="self-empty" data-i18n="evolve.itemsEmpty">No shortcomings recorded yet.</div>
+                </div>
+              </section>
+
+              <section class="self-col" aria-labelledby="evolveCalTitle">
+                <div class="self-col-head">
+                  <h3 id="evolveCalTitle" data-i18n="evolve.calTitle">Empirical Router Calibration</h3>
+                  <span class="pill" id="evolveCalCount">0</span>
+                </div>
+                <div class="evolve-cal-list" id="evolveCalList">
+                  <div class="self-empty" data-i18n="evolve.calEmpty">Complete >= 2 tasks in a category to calibrate routing weights.</div>
+                </div>
+              </section>
+            </div>
+          </section>
         </section>
 
         <div class="grid-2">

@@ -13,6 +13,8 @@ import fs from 'node:fs';
 import { assertValidGitRef, assertValidTaskId } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
+import { recordImprovementItem } from './self-evolution.mjs';
+import { tryLogProjectRoom } from './workspace-room.mjs';
 import { mergeWorktree, reviewWorktree } from './worktree.mjs';
 
 const VALID_SIDES = new Set(['new', 'old', 'file']);
@@ -362,7 +364,20 @@ export function validateMergeQueue(db) {
           : `Collides with preceding queued branch(es) on ${check.conflict_files.join(', ') || 'overlapping edits'}`;
         const upd = db.prepare("UPDATE merge_queue SET head_sha = ?, status = 'conflict', check_summary = ?, conflict_files_json = ?, updated_at = ? WHERE task_id = ? AND status = ? AND updated_at = ?")
           .run(currentHead, summary, JSON.stringify(check.conflict_files), now, item.task_id, item.status, item.updated_at);
-        if (upd.changes) results.push({ task_id: item.task_id, status: 'conflict', summary, conflict_files: check.conflict_files });
+        if (upd.changes) {
+          results.push({ task_id: item.task_id, status: 'conflict', summary, conflict_files: check.conflict_files });
+          try {
+            recordImprovementItem(db, {
+              source: 'merge_conflict',
+              category: 'merge_conflict',
+              severity: 'medium',
+              component: item.branch_name,
+              title: `Merge queue conflict on ${item.task_id} (${check.conflict_files.slice(0, 3).join(', ') || 'overlap'})`,
+              evidenceSummary: summary,
+              proposedFix: 'Acquire non-overlapping room path claims before parallel worktree edits.',
+            });
+          } catch {}
+        }
       }
     }
   }
@@ -456,6 +471,11 @@ export function processMergeQueue(db, {
     actor: 'collab-hub',
     payload: { merged: merged.length, failed: failed.length },
   });
+  for (const m of merged) {
+    if (m?.result?.repo_dir) {
+      tryLogProjectRoom(db, m.result.repo_dir, { actor: 'collab-hub', kind: 'merge_queue', message: `Queue merged \`${m.task_id}\` (\`${m.branch_name}\`)` });
+    }
+  }
 
   return {
     mode: 'applied',

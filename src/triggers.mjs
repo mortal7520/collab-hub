@@ -7,8 +7,12 @@
 import { randomUUID } from 'node:crypto';
 import { pruneExpiredArtifacts } from './artifacts.mjs';
 import { WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
+import { syncAllOpenConsensusRounds } from './consensus.mjs';
 import { logEvent } from './db.mjs';
 import { createHotBackup } from './doctor.mjs';
+import { hubBus } from './event-bus.mjs';
+import { validateMergeQueue } from './merge-queue.mjs';
+import { analyzeEvolutionOpportunities } from './self-evolution.mjs';
 import { applySelfHeal, diagnoseSystem } from './self-improve.mjs';
 import { buildSkillsRulesSnapshot } from './skills-hub.mjs';
 import { reconcileStaleClaimsInAllRooms } from './workspace-room.mjs';
@@ -20,7 +24,12 @@ export const ALLOWED_TRIGGER_ACTIONS = new Set([
   'skills_drift_check',
   'prune_artifacts',
   'reconcile_stale_claims',
+  'validate_merge_queue',
+  'sync_open_consensus',
+  'evolve_analyze',
 ]);
+
+const IN_FLIGHT_TRIGGERS = new Set();
 
 function parseTriggerRow(r) {
   if (!r) return null;
@@ -60,7 +69,11 @@ export function saveTrigger(db, {
   if (!ALLOWED_TRIGGER_ACTIONS.has(safeAction)) {
     throw new Error(`Disallowed trigger action "${safeAction}". Allowed: ${[...ALLOWED_TRIGGER_ACTIONS].join(', ')}`);
   }
-  const safeKind = kind === 'manual' ? 'manual' : 'interval';
+  const safeKind = kind === 'manual' ? 'manual' : (kind === 'event' ? 'event' : 'interval');
+  const cleanMatch = eventMatch ? String(eventMatch).trim().slice(0, 64) : null;
+  if (safeKind === 'event' && !cleanMatch) {
+    throw new Error('event_match pattern is required for event triggers (e.g. "task.failed" or "worktree.*")');
+  }
   const safeInterval = safeKind === 'interval' ? Math.max(60, Math.min(86400, Math.round(Number(intervalSec) || 900))) : null;
   const id = triggerId
     ? String(triggerId).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48)
@@ -79,7 +92,7 @@ export function saveTrigger(db, {
       config_json = excluded.config_json,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at
-  `).run(id, safeName, safeKind, safeAction, safeInterval, eventMatch ? String(eventMatch).slice(0, 64) : null, JSON.stringify(config || {}), enabled ? 1 : 0, now, now);
+  `).run(id, safeName, safeKind, safeAction, safeInterval, cleanMatch, JSON.stringify(config || {}), enabled ? 1 : 0, now, now);
 
   logEvent(db, { eventType: 'trigger.saved', actor: 'collab-hub', payload: { trigger_id: id, action: safeAction, kind: safeKind } });
   return parseTriggerRow(db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(id));
@@ -105,6 +118,10 @@ export function runTriggerNow(db, triggerId, deps = {}) {
   if (!ALLOWED_TRIGGER_ACTIONS.has(row.action)) {
     throw new Error(`Refused unsafe trigger action: ${row.action}`);
   }
+  if (IN_FLIGHT_TRIGGERS.has(row.trigger_id)) {
+    return { skipped: true, reason: 'in_flight', trigger: parseTriggerRow(row), status: 'skipped', summary: 'Skipped re-entrant execution' };
+  }
+  IN_FLIGHT_TRIGGERS.add(row.trigger_id);
   const worktreeDir = deps.worktreeDir || WORKTREE_DIR;
   const workspaceRoot = deps.workspaceRoot || WORKSPACE_ROOT;
   const now = new Date().toISOString();
@@ -113,44 +130,99 @@ export function runTriggerNow(db, triggerId, deps = {}) {
   let detail = {};
 
   try {
-    if (row.action === 'self_check') {
-      const res = diagnoseSystem(db, { worktreeDir });
-      summary = `Health ${res.health_score}/100 (${res.findings.length} findings)`;
-      detail = { health_score: res.health_score, findings: res.findings.length };
-    } else if (row.action === 'self_heal_preview') {
-      const res = applySelfHeal(db, { apply: false, worktreeDir });
-      summary = res.summary;
-      detail = { before_score: res.before_score, actions: res.actions_taken.length };
-    } else if (row.action === 'hot_backup') {
-      const res = createHotBackup(db, deps.backupDir ? { backupDir: deps.backupDir } : {});
-      summary = `Backup OK (${res.size_bytes} bytes)`;
-      detail = { backup_path: res.backup_path, size_bytes: res.size_bytes };
-    } else if (row.action === 'skills_drift_check') {
-      const snap = buildSkillsRulesSnapshot({ projectDir: workspaceRoot, workspaceRoot });
-      summary = `${snap.summary.skills_total} skills · ${snap.summary.skill_drift_count} skill drift · ${snap.summary.rules_drifted} rule drift`;
-      detail = snap.summary;
-    } else if (row.action === 'prune_artifacts') {
-      const res = pruneExpiredArtifacts(db);
-      summary = `Pruned ${res.pruned} expired artifact(s)`;
-      detail = res;
-    } else if (row.action === 'reconcile_stale_claims') {
-      const res = reconcileStaleClaimsInAllRooms(db);
-      summary = `Expired ${res.expired} stale room claim(s) across ${res.rooms_updated} room(s)`;
-      detail = res;
+    try {
+      if (row.action === 'self_check') {
+        const res = diagnoseSystem(db, { worktreeDir });
+        summary = `Health ${res.health_score}/100 (${res.findings.length} findings)`;
+        detail = { health_score: res.health_score, findings: res.findings.length };
+      } else if (row.action === 'self_heal_preview') {
+        const res = applySelfHeal(db, { apply: false, worktreeDir });
+        summary = res.summary;
+        detail = { before_score: res.before_score, actions: res.actions_taken.length };
+      } else if (row.action === 'hot_backup') {
+        const res = createHotBackup(db, deps.backupDir ? { backupDir: deps.backupDir } : {});
+        summary = `Backup OK (${res.size_bytes} bytes)`;
+        detail = { backup_path: res.backup_path, size_bytes: res.size_bytes };
+      } else if (row.action === 'skills_drift_check') {
+        const snap = buildSkillsRulesSnapshot({ projectDir: workspaceRoot, workspaceRoot });
+        summary = `${snap.summary.skills_total} skills · ${snap.summary.skill_drift_count} skill drift · ${snap.summary.rules_drifted} rule drift`;
+        detail = snap.summary;
+      } else if (row.action === 'prune_artifacts') {
+        const res = pruneExpiredArtifacts(db);
+        summary = `Pruned ${res.pruned} expired artifact(s)`;
+        detail = res;
+      } else if (row.action === 'reconcile_stale_claims') {
+        const res = reconcileStaleClaimsInAllRooms(db);
+        summary = `Expired ${res.expired} stale room claim(s) across ${res.rooms_updated} room(s)`;
+        detail = res;
+      } else if (row.action === 'validate_merge_queue') {
+        const res = validateMergeQueue(db);
+        const ready = res.results.filter((r) => r.status === 'ready').length;
+        const conflict = res.results.filter((r) => r.status === 'conflict').length;
+        summary = `Validated ${res.results.length} queued worktree(s): ${ready} ready, ${conflict} conflict`;
+        detail = { total: res.results.length, ready, conflict };
+      } else if (row.action === 'sync_open_consensus') {
+        const res = syncAllOpenConsensusRounds(db);
+        summary = `Checked ${res.checked} open consensus round(s), ingested ${res.ingested_votes} vote(s)`;
+        detail = res;
+      } else if (row.action === 'evolve_analyze') {
+        // Synchronous heuristic summary + async background scan avoided to keep runTriggerNow deterministic
+        const res = { note: 'Queued evolution analysis', ts: now };
+        Promise.resolve().then(() => analyzeEvolutionOpportunities(db, { projectDir: workspaceRoot })).catch(() => {});
+        summary = 'Triggered evolution telemetry analysis';
+        detail = res;
+      }
+    } catch (err) {
+      status = 'error';
+      summary = String(err.message || err).slice(0, 200);
     }
-  } catch (err) {
-    status = 'error';
-    summary = String(err.message || err).slice(0, 200);
+
+    db.prepare(`
+      UPDATE automation_triggers
+      SET last_run_at = ?, last_status = ?, last_summary = ?, run_count = run_count + 1, updated_at = ?
+      WHERE trigger_id = ?
+    `).run(now, status, summary, now, row.trigger_id);
+
+    logEvent(db, { eventType: 'trigger.executed', actor: 'collab-hub', payload: { trigger_id: row.trigger_id, action: row.action, status, summary } });
+    return { trigger: parseTriggerRow(db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(row.trigger_id)), status, summary, detail };
+  } finally {
+    IN_FLIGHT_TRIGGERS.delete(row.trigger_id);
   }
+}
 
-  db.prepare(`
-    UPDATE automation_triggers
-    SET last_run_at = ?, last_status = ?, last_summary = ?, run_count = run_count + 1, updated_at = ?
-    WHERE trigger_id = ?
-  `).run(now, status, summary, now, row.trigger_id);
+function eventMatchesTrigger(pattern, evType) {
+  if (!pattern || !evType) return false;
+  if (pattern === '*') return true;
+  return pattern.endsWith('*') ? evType.startsWith(pattern.slice(0, -1)) : evType === pattern;
+}
 
-  logEvent(db, { eventType: 'trigger.executed', actor: 'collab-hub', payload: { trigger_id: row.trigger_id, action: row.action, status, summary } });
-  return { trigger: parseTriggerRow(db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(row.trigger_id)), status, summary, detail };
+export function fireEventTriggers(db, event, deps = {}) {
+  if (!event) return [];
+  const evType = String(event.event_type || event.type || '');
+  if (!evType || evType.startsWith('trigger.') || evType.startsWith('webhook.') || evType.startsWith('system.') || evType.startsWith('evolve.')) {
+    return [];
+  }
+  const nowMs = Date.now();
+  const minCooldownMs = Math.max(1000, Number(deps.eventCooldownMs ?? 60000));
+  const fired = [];
+  for (const trg of listTriggers(db)) {
+    if (!trg.enabled || trg.kind !== 'event' || !trg.event_match) continue;
+    if (!eventMatchesTrigger(trg.event_match, evType)) continue;
+    if (IN_FLIGHT_TRIGGERS.has(trg.trigger_id)) continue;
+    const claimIso = new Date(nowMs).toISOString();
+    const cutoffIso = new Date(nowMs - minCooldownMs).toISOString();
+    const claimRes = db.prepare(`
+      UPDATE automation_triggers
+      SET last_run_at = ?, updated_at = ?
+      WHERE trigger_id = ? AND enabled = 1 AND kind = 'event'
+        AND (last_run_at IS NULL OR last_run_at <= ?)
+    `).run(claimIso, claimIso, trg.trigger_id, cutoffIso);
+    if (!claimRes.changes) continue;
+    try {
+      fired.push(runTriggerNow(db, trg.trigger_id, deps));
+    } catch { /* best-effort */ }
+  }
+  return fired;
 }
 
 export function startTriggerScheduler(db, deps = {}) {
@@ -167,5 +239,14 @@ export function startTriggerScheduler(db, deps = {}) {
     }
   }, tickMs);
   timer.unref();
-  return { stop() { clearInterval(timer); } };
+  const onHubEvent = (evt) => {
+    try { fireEventTriggers(db, evt, deps); } catch {}
+  };
+  hubBus.on('hub-event', onHubEvent);
+  return {
+    stop() {
+      clearInterval(timer);
+      hubBus.off('hub-event', onHubEvent);
+    },
+  };
 }

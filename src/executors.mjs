@@ -17,6 +17,8 @@ import {
 import { postMailUpdate, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
 import { planDispatch } from './prober.mjs';
 import { getAgent } from './registry.mjs';
+import { recordImprovementItem } from './self-evolution.mjs';
+import { findRoomForProjectDir, claimRoomPath, releaseRoomClaim, tryLogProjectRoom } from './workspace-room.mjs';
 
 export { callBatonTool, canonicalGoJson, sha256Hex, uuidv5Url };
 const TERMINAL_STATES = new Set(['completed', 'failed', 'rerouted', 'cancelled']);
@@ -35,6 +37,14 @@ const ACTIVE_RUNS = new Map();
 const TASK_LOGS = new Map();
 let cancelWatcherTimer = null;
 let cancelWatcherDb = null;
+
+function releaseTaskRoomClaims(db, taskRow) {
+  const claims = taskRow?.meta?.room_claims;
+  if (!Array.isArray(claims) || !claims.length) return;
+  for (const prev of claims) {
+    try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+  }
+}
 
 function trackBackgroundPromise(promise) {
   ACTIVE_DISPATCHES.add(promise);
@@ -368,7 +378,23 @@ export async function dispatchBackgroundTask(db, {
   const payloadHash = sha256Hex(JSON.stringify({ member, role, cwd: resolvedDir.windows, prompt: effectivePrompt }));
   const dispatchToken = randomUUID();
   const metaObj = {};
-  if (routedFrom) metaObj.routed_from = routedFrom;
+  if (routedFrom) {
+    metaObj.routed_from = routedFrom;
+    if (routedFrom !== 'auto') {
+      try {
+        recordImprovementItem(db, {
+          source: 'routing_friction',
+          category: 'routing',
+          severity: 'low',
+          project: path.basename(String(resolvedDir.windows || '')) || '*',
+          component: routedFrom,
+          title: `Auto-fallback rerouted away from ${routedFrom} to ${member}`,
+          evidenceSummary: `Task ${safeTaskId} (${role}) rerouted on ${resolvedDir.windows}`,
+          proposedFix: 'Inspect primary agent health/cooldowns or update routing calibration.',
+        });
+      } catch { /* best-effort */ }
+    }
+  }
   if (appliedLessonIds.length > 0) metaObj.applied_lesson_ids = appliedLessonIds;
   const initialMeta = Object.keys(metaObj).length ? JSON.stringify(metaObj) : null;
 
@@ -400,8 +426,9 @@ export async function dispatchBackgroundTask(db, {
     throw err;
   }
 
-  // Optional advisory file reservation via mcp-agent-mail AFTER atomic claim so duplicate requests cannot double-reserve
+  // Optional advisory file reservation via mcp-agent-mail + Living Shared Room lease AFTER atomic claim
   let leaseInfo = null;
+  let acquiredRoomClaims = [];
   if (Array.isArray(reservePaths) && reservePaths.length > 0) {
     try {
       const reserveFn = deps.reserveMailPaths || reserveMailPaths;
@@ -415,7 +442,36 @@ export async function dispatchBackgroundTask(db, {
         db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ?').run(safeTaskId, dispatchToken);
         throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(leaseInfo.conflicts)}`);
       }
+      const room = findRoomForProjectDir(db, resolvedDir.windows);
+      if (room) {
+        for (const p of reservePaths) {
+          const clean = String(p || '').trim();
+          if (!clean || clean.startsWith('worktree:')) continue;
+          try {
+            const clm = claimRoomPath(db, {
+              roomId: room.room_id,
+              pathGlob: clean,
+              ownerAgent: member,
+              ttlMinutes: 45,
+              notes: `Task ${safeTaskId}`,
+            });
+            acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member });
+          } catch (roomErr) {
+            if (!allowLeaseConflict) {
+              for (const prev of acquiredRoomClaims) {
+                try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+              }
+              if (leaseInfo?.synced) {
+                try { await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }); } catch {}
+              }
+              db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ?').run(safeTaskId, dispatchToken);
+              throw roomErr;
+            }
+          }
+        }
+      }
       metaObj.mail_lease = leaseInfo;
+      if (acquiredRoomClaims.length > 0) metaObj.room_claims = acquiredRoomClaims;
       db.prepare('UPDATE tasks SET meta_json = ?, updated_at = ? WHERE task_id = ? AND dispatch_token = ? AND state = ?')
         .run(JSON.stringify(metaObj), new Date().toISOString(), safeTaskId, dispatchToken, 'dispatching');
     } catch (leaseErr) {
@@ -434,10 +490,18 @@ export async function dispatchBackgroundTask(db, {
     if (leaseInfo?.synced && Array.isArray(reservePaths) && reservePaths.length > 0) {
       try { await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }); } catch {}
     }
+    for (const prev of acquiredRoomClaims) {
+      try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+    }
     return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   }
 
   logEvent(db, { taskId: safeTaskId, eventType: 'task.dispatching', actor: member, payload: { role, channel, projectDir: resolvedDir.windows, dispatchToken, dependsOn: depList } });
+  tryLogProjectRoom(db, resolvedDir.windows, {
+    actor: member,
+    kind: 'dispatch',
+    message: `Dispatched \`${safeTaskId}\` (${role}/${channel}): ${String(title || '').slice(0, 80)}`,
+  });
 
   const executeRemoteOrLocal = async () => {
   try {
@@ -614,6 +678,7 @@ export async function dispatchBackgroundTask(db, {
           });
           if (changed && updated?.state === 'completed') {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'generic-cli' } });
+            tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
           }
           return updated;
         } catch (err) {
@@ -638,11 +703,27 @@ export async function dispatchBackgroundTask(db, {
             error_message: msg,
             completed_at: new Date().toISOString(),
           });
-          if (changed) logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
+          if (changed) {
+            logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
+            try {
+              recordImprovementItem(db, {
+                source: 'task_failure',
+                category: 'reliability',
+                severity: 'medium',
+                project: path.basename(String(resolvedDir.windows || '')) || '*',
+                component: `${member}/${channel}`,
+                title: `Task failed (${code}) on ${member}`,
+                evidenceSummary: `${safeTaskId}: ${msg.slice(0, 220)}`,
+              });
+            } catch {}
+          }
           return fTask;
         } finally {
           if (leaseInfo?.synced) {
             await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }).catch(() => {});
+          }
+          for (const prev of acquiredRoomClaims) {
+            try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
           }
         }
       };
@@ -683,6 +764,7 @@ export async function dispatchBackgroundTask(db, {
           });
           if (changed && updated?.state === 'completed') {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'openai-http', model: out.model } });
+            tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
           }
           return updated;
         } catch (err) {
@@ -711,11 +793,27 @@ export async function dispatchBackgroundTask(db, {
             error_message: msg,
             completed_at: new Date().toISOString(),
           });
-          if (changed) logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
+          if (changed) {
+            logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
+            try {
+              recordImprovementItem(db, {
+                source: 'task_failure',
+                category: 'reliability',
+                severity: 'medium',
+                project: path.basename(String(resolvedDir.windows || '')) || '*',
+                component: `${member}/${channel}`,
+                title: `Task failed (${code}) on ${member}`,
+                evidenceSummary: `${safeTaskId}: ${msg.slice(0, 220)}`,
+              });
+            } catch {}
+          }
           return fTask;
         } finally {
           if (leaseInfo?.synced) {
             await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }).catch(() => {});
+          }
+          for (const prev of acquiredRoomClaims) {
+            try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
           }
         }
       };
@@ -748,6 +846,20 @@ export async function dispatchBackgroundTask(db, {
       error_message: msg,
     });
     logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
+    for (const prev of acquiredRoomClaims) {
+      try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+    }
+    try {
+      recordImprovementItem(db, {
+        source: 'task_failure',
+        category: 'reliability',
+        severity: isUncertain ? 'high' : 'medium',
+        project: path.basename(String(resolvedDir.windows || '')) || '*',
+        component: `${member}/${channel}`,
+        title: `Task ${isUncertain ? 'uncertain' : 'failed'} (${code}) on ${member}`,
+        evidenceSummary: `${safeTaskId}: ${msg.slice(0, 220)}`,
+      });
+    } catch {}
     return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   }
   };
@@ -911,6 +1023,8 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
 
   if (changed) {
     appendTaskLog(safeTaskId, 'system', `[cancelled] ${reason}`, db);
+    releaseTaskRoomClaims(db, existing);
+    tryLogProjectRoom(db, existing.project_dir, { actor: 'coordinator', kind: 'cancelled', message: `Cancelled \`${safeTaskId}\`` });
     logEvent(db, {
       taskId: safeTaskId,
       eventType: 'task.cancelled',
@@ -1018,6 +1132,10 @@ export async function pollBackgroundTask(db, taskId, { waitSec = 15 } = {}, deps
     const { task: updated, changed } = updateTaskCas(db, safeTaskId, patch);
     if (changed && updated.state !== row.state) {
       logEvent(db, { taskId: safeTaskId, eventType: `task.${updated.state}`, actor: 'dsh', payload: { runId: row.external_id } });
+      if (TERMINAL_STATES.has(updated.state)) {
+        releaseTaskRoomClaims(db, row);
+        tryLogProjectRoom(db, row.project_dir, { actor: 'dsh', kind: updated.state, message: `Task \`${safeTaskId}\` ${updated.state}` });
+      }
     }
     return updated;
   }
@@ -1120,6 +1238,8 @@ export async function pollBackgroundTask(db, taskId, { waitSec = 15 } = {}, deps
                 completed_at: new Date().toISOString(),
               });
               logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: 'muse', payload: { requestId: expectedReqId, generation: gen } });
+              releaseTaskRoomClaims(db, row);
+              tryLogProjectRoom(db, row.project_dir, { actor: 'muse', kind: 'completed', message: `Task \`${safeTaskId}\` completed (gen ${gen})` });
               return updated;
             }
           }
@@ -1353,6 +1473,7 @@ export function recordNativeHandoff(db, {
       errorCode, errorMessage, now, now, state === 'completed' ? now : null,
     );
     logEvent(db, { taskId: safeTaskId, eventType: `native.${state}`, actor: member, payload: { requestId, sessionId } });
+    tryLogProjectRoom(db, resolved.windows, { actor: member, kind: `native.${state}`, message: `Native handoff \`${safeTaskId}\` (${state}): ${String(title || '').slice(0, 80)}` });
   } else {
     // Prevent hijacking background tasks (dsh/muse/claude-cli) or cross-member mutation
     if (existing.channel !== 'desktop-native' || existing.member !== member) {
@@ -1377,6 +1498,7 @@ export function recordNativeHandoff(db, {
     }
     updateTask(db, safeTaskId, patch);
     logEvent(db, { taskId: safeTaskId, eventType: `native.${state}`, actor: member, payload: { requestId: requestId || existing.external_id } });
+    tryLogProjectRoom(db, existing.project_dir, { actor: member, kind: `native.${state}`, message: `Native handoff \`${safeTaskId}\` updated to ${state}` });
   }
 
   return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));

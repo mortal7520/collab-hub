@@ -8,3 +8,7 @@ node_modules/
 .DS_Store
 .collab-hub.local.json
 integrations.json
+/COLLAB-ROOM.md
+/CLAIMS.md
+/ROOM-LOG.md
+/inbox/

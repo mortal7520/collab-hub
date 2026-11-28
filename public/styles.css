@@ -1186,6 +1186,34 @@ button.palette-item.active:hover { background: var(--accent-soft); }
 .self-run-actions { margin-top: 3px; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .self-run-time { margin-left: auto; font-size: 11px; color: var(--faint); }
 
+/* ---------- v3.1 self-evolution studio ---------- */
+.evolve-studio { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); display: grid; gap: 12px; }
+.evolve-sub { margin: 3px 0 0; font-size: 12px; color: var(--muted); }
+.evolve-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.evolve-lanes { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); }
+.evolve-lanes-label { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin-right: 4px; }
+.lane-chip { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); }
+.lane-chip.backend { border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); background: var(--accent-soft); }
+.lane-chip.aesthetics { border-color: color-mix(in srgb, var(--cyan) 45%, transparent); color: var(--cyan); background: color-mix(in srgb, var(--cyan) 10%, transparent); }
+.lane-chip.grunt { border-color: color-mix(in srgb, var(--green) 45%, transparent); color: var(--green); background: var(--green-soft); }
+.lane-chip.critique { border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent); }
+.evolve-fix-input { flex: 1 1 200px; min-width: 0; padding: 6px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); font-size: 12px; }
+.evolve-list, .evolve-cal-list { display: grid; align-content: start; gap: 8px; max-height: 360px; overflow: auto; }
+.evolve-item { min-width: 0; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); display: grid; gap: 5px; }
+.evolve-item-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.evolve-item-title { font-size: 12.5px; font-weight: 600; color: var(--text-strong); }
+.evolve-item-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--muted); }
+.evolve-item-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.evolve-status { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; border: 1px solid var(--border-strong); color: var(--muted); }
+.evolve-status.open { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+.evolve-status.tuned, .evolve-status.applied { color: var(--green); border-color: var(--green); background: var(--green-soft); }
+.evolve-status.in_progress, .evolve-status.ready_to_merge { color: var(--cyan); border-color: var(--cyan); }
+.evolve-cal-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); font-size: 12px; }
+.evolve-delta { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-weight: 700; font-size: 11.5px; padding: 2px 7px; border-radius: 6px; }
+.evolve-delta.pos { color: var(--green); background: var(--green-soft); }
+.evolve-delta.neg { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+.evolve-delta.zero { color: var(--muted); background: var(--panel); }
+
 /* ---------- responsive ---------- */
 @media (max-width: 1080px) {
   .self-columns { grid-template-columns: 1fr; }

@@ -7,7 +7,7 @@ import {
 } from './db.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
-import { createConsensusRound, listConsensusRounds, recordConsensusVote, synthesizeConsensus } from './consensus.mjs';
+import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import {
   cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, reconcileTask, recordNativeHandoff,
@@ -29,6 +29,11 @@ import { runPlaybook } from './playbooks.mjs';
 import { planDispatch, probeAllMembers } from './prober.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { listAgents, registerAgent, removeAgent } from './registry.mjs';
+import { decomposeFirstPrinciplesSquad, selectAdversarialReviewer, buildFirstPrinciplesBrief } from './router.mjs';
+import {
+  analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
+  getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
+} from './self-evolution.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
@@ -42,7 +47,7 @@ import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './trigg
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
 import {
   appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim,
+  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from './workspace-room.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
@@ -140,6 +145,8 @@ export const TOOLS = Object.freeze([
         require_local_files: { type: 'boolean' },
         require_linux: { type: 'boolean' },
         require_background_auto: { type: 'boolean' },
+        decompose_squad: { type: 'boolean', description: 'When true, also return 4-lane First-Principles squad assignment & adversarial reviewer.' },
+        adversarial_against: { type: 'string', description: 'Author member id to select an independent cross-family adversarial reviewer against.' },
       },
     },
   },
@@ -485,12 +492,12 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_playbook_run',
-    description: 'Run a practical one-click multi-agent workflow playbook: "code-review-squad", "research-and-pack", "adversarial-debate" (2-agent advocate vs red-team + synthesizer), or "multi-agent-build" (isolated worktree + lease + implementer).',
+    description: 'Run a practical one-click multi-agent workflow playbook: "team-sprint" (Room + Handoff Artifact + 4-lane strength squad + Consensus), "code-review-squad", "research-and-pack", "adversarial-debate", or "multi-agent-build".',
     inputSchema: {
       type: 'object',
       required: ['playbook', 'project_dir'],
       properties: {
-        playbook: { type: 'string', enum: ['code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build'] },
+        playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build'] },
         project_dir: { type: 'string' },
         goal: { type: 'string' },
         members: { type: 'array', items: { type: 'string' } },
@@ -499,6 +506,8 @@ export const TOOLS = Object.freeze([
         ast_lang: { type: 'string' },
         doc_path: { type: 'string' },
         session_query: { type: 'string' },
+        init_room: { type: 'boolean' },
+        open_consensus: { type: 'boolean' },
       },
     },
   },
@@ -762,14 +771,16 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_room',
-    description: 'Living Shared Collaboration Room engine: create shared dual-layer rooms (SQLite + CLAIMS.md/ROOM-LOG.md), acquire/renew/release atomic path leases with TTL & overlap detection, append logs, promote inbox/<agent>/ drafts safely, and list/inspect rooms.',
+    description: 'Living Shared Collaboration Room engine: create/attach rooms (SQLite + CLAIMS.md/ROOM-LOG.md), acquire/renew/release atomic path leases with TTL & overlap detection, append logs, stage & promote inbox/<agent>/ drafts safely, and list/inspect rooms.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['create', 'list', 'status', 'log', 'claim', 'renew', 'release', 'reconcile_stale', 'promote'] },
+        action: { type: 'string', enum: ['create', 'list', 'status', 'log', 'claim', 'renew', 'release', 'reconcile_stale', 'stage', 'promote'] },
         room_id: { type: 'string' },
         name: { type: 'string' },
+        project_dir: { type: 'string' },
+        write_agent_pointers: { type: 'boolean' },
         goal: { type: 'string' },
         agents: { type: 'array', items: { type: 'string' } },
         create_git_repo: { type: 'boolean' },
@@ -787,6 +798,8 @@ export const TOOLS = Object.freeze([
         agent: { type: 'string' },
         rel_path: { type: 'string' },
         dest_rel_path: { type: 'string' },
+        content: { type: 'string' },
+        overwrite: { type: 'boolean' },
       },
     },
   },
@@ -806,18 +819,20 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_consensus',
-    description: 'Multi-Agent Consensus & Arbitration engine: open voting rounds across heterogeneous agents (optionally auto-dispatching DSH/Muse), submit stance/confidence/hard-blocker votes, synthesize final weighted verdict into SQLite + Memory + Room Log, and list rounds.',
+    description: 'Multi-Agent Consensus & Arbitration engine: open voting rounds across heterogeneous agents (auto-dispatching background agents + preparing desktop voter briefs), submit votes, auto-sync task replies into votes, synthesize weighted verdicts into SQLite + Memory + Room Log, and list rounds.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['create', 'vote', 'synthesize', 'list'] },
+        action: { type: 'string', enum: ['create', 'vote', 'sync', 'synthesize', 'list'] },
         round_id: { type: 'string' },
         room_id: { type: 'string' },
         topic: { type: 'string' },
         members: { type: 'array', items: { type: 'string' } },
         project_dir: { type: 'string' },
         auto_dispatch: { type: 'boolean' },
+        wait_sec: { type: 'number', minimum: 0, maximum: 45 },
+        auto_synthesize: { type: 'boolean' },
         member: { type: 'string' },
         stance: { type: 'string', enum: ['approve', 'reject', 'modify', 'abstain'] },
         confidence: { type: 'number', minimum: 0.1, maximum: 1 },
@@ -871,7 +886,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_triggers',
-    description: 'Safe local automation triggers (strict allowlist: self_check | self_heal_preview | hot_backup | skills_drift_check | prune_artifacts | reconcile_stale_claims; 60s min cooldown): save, list, delete, or run immediately.',
+    description: 'Safe local automation triggers (interval, event, or manual; strict allowlist: self_check | self_heal_preview | hot_backup | skills_drift_check | prune_artifacts | reconcile_stale_claims | validate_merge_queue | sync_open_consensus | evolve_analyze; 60s min cooldown).',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -879,8 +894,9 @@ export const TOOLS = Object.freeze([
         action: { type: 'string', enum: ['save', 'list', 'delete', 'run'] },
         trigger_id: { type: 'string' },
         name: { type: 'string' },
-        kind: { type: 'string', enum: ['interval', 'manual'] },
-        trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims'] },
+        kind: { type: 'string', enum: ['interval', 'event', 'manual'] },
+        event_match: { type: 'string', description: 'Event pattern for kind="event", e.g. "task.completed" or "worktree.*".' },
+        trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze'] },
         interval_sec: { type: 'integer', minimum: 60, maximum: 86400 },
         enabled: { type: 'boolean' },
       },
@@ -916,22 +932,55 @@ export const TOOLS = Object.freeze([
       },
     },
   },
+  {
+    name: 'collab_evolve',
+    description: 'Autonomous Self-Evolution & Upgrade Engine: record shortcomings/errors, analyze telemetry bottlenecks, apply empirical router calibration & guardrails, dispatch isolated worktree self-upgrades, verify upgrades into Merge Queue, and resolve items.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve'] },
+        item_id: { type: 'string' },
+        source: { type: 'string' },
+        category: { type: 'string' },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+        project: { type: 'string' },
+        component: { type: 'string' },
+        title: { type: 'string' },
+        evidence_summary: { type: 'string' },
+        root_cause: { type: 'string' },
+        proposed_fix: { type: 'string' },
+        status: { type: 'string', enum: ['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed'] },
+        note: { type: 'string' },
+        project_dir: { type: 'string' },
+        member: { type: 'string' },
+        preset: { type: 'string' },
+        enqueue: { type: 'boolean' },
+        sync_beads: { type: 'boolean' },
+        days: { type: 'integer', minimum: 1, maximum: 365 },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+    },
+  },
 ]);
 
 export const MCP_PROFILES = Object.freeze({
   core: [
     'collab_cockpit', 'collab_roster', 'collab_plan', 'collab_dispatch',
-    'collab_poll', 'collab_cancel', 'collab_tasks', 'collab_room',
-    'collab_handoff_pack', 'collab_worktree_create', 'collab_worktree_verify',
-    'collab_worktree_merge', 'collab_usage',
+    'collab_poll', 'collab_poll_batch', 'collab_record_handoff', 'collab_cancel',
+    'collab_tasks', 'collab_room', 'collab_handoff_pack', 'collab_worktree_create',
+    'collab_worktree_review', 'collab_worktree_verify', 'collab_worktree_merge', 'collab_usage',
   ],
   cockpit: [
-    'collab_cockpit', 'collab_cockpit_state', 'collab_roster', 'collab_plan',
-    'collab_dispatch', 'collab_poll', 'collab_cancel', 'collab_tasks',
-    'collab_room', 'collab_handoff_pack', 'collab_consensus', 'collab_artifacts',
-    'collab_budget', 'collab_triggers', 'collab_webhooks', 'collab_usage',
-    'collab_mcp_hub', 'collab_mcp_find_tools', 'collab_skills_hub',
-    'collab_merge_queue', 'collab_worktree_create', 'collab_self_check', 'collab_self_heal',
+    'collab_cockpit', 'collab_roster', 'collab_plan', 'collab_dispatch',
+    'collab_poll', 'collab_poll_batch', 'collab_record_handoff', 'collab_cancel',
+    'collab_tasks', 'collab_room', 'collab_handoff_pack', 'collab_worktree_create',
+    'collab_worktree_review', 'collab_worktree_verify', 'collab_worktree_merge', 'collab_usage',
+    'collab_cockpit_state', 'collab_consensus', 'collab_artifacts', 'collab_budget',
+    'collab_triggers', 'collab_webhooks', 'collab_mcp_hub', 'collab_mcp_find_tools',
+    'collab_mcp_call_tool', 'collab_skills_hub', 'collab_worktree_comments', 'collab_merge_queue',
+    'collab_playbook_run', 'collab_workflow_run', 'collab_self_check', 'collab_self_heal',
+    'collab_evolve',
   ],
   full: null,
 });
@@ -968,6 +1017,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
   const consensus = listConsensusRounds(db, { limit: 12 });
   const webhooks = listWebhooks(db);
   const live_usage = getLiveAgentUsage(db, { includeLocalScan: true });
+  const evolution = getEvolutionSummary(db);
   return {
     version: APP_VERSION,
     initial_tab: tab || 'radar',
@@ -982,6 +1032,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
     mcp_hub_summary: getMcpHubSummary(db),
     skills_hub,
     self_improve,
+    evolution,
     rooms,
     artifacts,
     budget_summary,
@@ -1010,8 +1061,8 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         mail_ui_url: `${MAIL_BASE_URL}/mail`,
       };
     }
-    case 'collab_plan':
-      return planDispatch(db, {
+    case 'collab_plan': {
+      const plan = planDispatch(db, {
         role: args.role,
         prefer: args.prefer,
         exclude: args.exclude,
@@ -1023,6 +1074,20 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         requireLinux: Boolean(args.require_linux),
         requireBackgroundAuto: Boolean(args.require_background_auto),
       });
+      if (args.adversarial_against) {
+        plan.adversarial_reviewer = selectAdversarialReviewer(plan.candidates, { authorMember: args.adversarial_against });
+        plan.first_principles_brief = buildFirstPrinciplesBrief({
+          goal: args.prompt || '',
+          role: 'reviewer',
+          category: plan.task_classification?.category || 'security_audit',
+          adversarialAgainst: args.adversarial_against,
+        });
+      }
+      if (args.decompose_squad) {
+        plan.squad = decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal: args.prompt || '' });
+      }
+      return plan;
+    }
     case 'collab_agent_register':
       return registerAgent(db, {
         agentId: args.agent_id,
@@ -1179,6 +1244,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         members: args.members || null, include: args.include || null,
         astPattern: args.ast_pattern || null, astLang: args.ast_lang || null,
         docPath: args.doc_path || null, sessionQuery: args.session_query || null,
+        initRoom: args.init_room !== false, openConsensus: args.open_consensus !== false,
       });
     case 'collab_agent_discover':
       return discoverLocalAgents(db);
@@ -1317,11 +1383,22 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         return createCollabRoom(db, {
           name: args.name,
           goal: args.goal || '',
+          projectDir: args.project_dir || null,
+          writeAgentPointers: args.write_agent_pointers !== false,
           agents: args.agents,
           createGitRepo: args.create_git_repo !== false,
           autoRegisterClis: args.auto_register_clis || [],
           launchApps: args.launch_apps || [],
           confirmed: args.confirmed === true,
+        });
+      }
+      if (act === 'stage') {
+        return stageInboxFile(db, {
+          roomId: args.room_id || args.name || args.project_dir,
+          agent: args.agent || args.owner_agent,
+          relPath: args.rel_path,
+          content: args.content,
+          overwrite: args.overwrite !== false,
         });
       }
       if (act === 'log') {
@@ -1383,6 +1460,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
             blockers: args.blockers || [],
           }),
         };
+      }
+      if (act === 'sync') {
+        return syncConsensusVotesFromTasks(db, args.round_id, {
+          poll: Boolean(args.wait_sec !== undefined),
+          waitSec: args.wait_sec ?? 0,
+          autoSynthesize: Boolean(args.auto_synthesize),
+        });
       }
       if (act === 'synthesize') return { round: synthesizeConsensus(db, args.round_id) };
       throw new Error(`Unsupported collab_consensus action: ${act}`);
@@ -1446,6 +1530,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
             kind: args.kind || 'interval',
             action: args.trigger_action || args.operation,
             intervalSec: args.interval_sec ?? 900,
+            eventMatch: args.event_match || null,
             enabled: args.enabled !== false,
           }),
         };
@@ -1483,6 +1568,31 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     case 'collab_usage': {
       const snap = getLiveAgentUsage(db, { includeLocalScan: args.include_local_scan !== false });
       return args.action === 'summary' ? { scanned_at: snap.scanned_at, totals: snap.totals, privacy_note: snap.privacy_note } : snap;
+    }
+    case 'collab_evolve': {
+      const act = args.action;
+      if (act === 'list') return { items: listImprovementItems(db, { status: args.status || null, category: args.category || null, limit: args.limit ?? 50 }), summary: getEvolutionSummary(db) };
+      if (act === 'record') {
+        return {
+          item: recordImprovementItem(db, {
+            source: args.source || 'manual',
+            category: args.category || 'reliability',
+            severity: args.severity || 'medium',
+            project: args.project || '*',
+            component: args.component || '*',
+            title: args.title,
+            evidenceSummary: args.evidence_summary || '',
+            rootCause: args.root_cause || '',
+            proposedFix: args.proposed_fix || '',
+          }),
+        };
+      }
+      if (act === 'analyze') return analyzeEvolutionOpportunities(db, { syncBeads: Boolean(args.sync_beads), projectDir: args.project_dir || WORKSPACE_ROOT });
+      if (act === 'apply_tuning') return applyEvolutionTuning(db, { days: args.days ?? 30 });
+      if (act === 'dispatch_upgrade') return dispatchUpgradeTask(db, { itemId: args.item_id, projectDir: args.project_dir || WORKSPACE_ROOT, member: args.member || null });
+      if (act === 'verify_upgrade') return verifyUpgradeTask(db, { itemId: args.item_id, preset: args.preset || 'auto', enqueue: args.enqueue !== false });
+      if (act === 'resolve') return { item: resolveImprovementItem(db, { itemId: args.item_id, status: args.status || 'applied', note: args.note || '' }) };
+      throw new Error(`Unsupported collab_evolve action: ${act}`);
     }
     default:
       throw new Error(`Unknown collab-hub tool: ${name}`);
@@ -1635,6 +1745,19 @@ export async function handleMcpJsonRpcMessage(db, msg, {
       } catch (toolErr) {
         if (ac.signal.aborted || cancelledIds.delete(reqKey)) return null;
         const errMsg = String(toolErr.message || toolErr);
+        if (params?.name && params.name !== 'collab_evolve') {
+          try {
+            recordImprovementItem(db, {
+              source: 'mcp_tool_error',
+              category: 'tool_ux',
+              severity: 'medium',
+              component: String(params.name).slice(0, 64),
+              title: `MCP tool ${params.name} failed`,
+              evidenceSummary: errMsg.slice(0, 220),
+              proposedFix: `Check prerequisites and schema arguments before calling ${params.name}.`,
+            });
+          } catch {}
+        }
         recordMcpClientActivity(db, {
           clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
           clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),

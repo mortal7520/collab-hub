@@ -94,17 +94,63 @@ export function evaluateBudget(db, { member = null, projectDir = null } = {}) {
   const cutoffIso = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const tele = computeAgentTelemetry(db, { days: 1 });
   const globalCalls = Number(db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE created_at >= ?').get(cutoffIso)?.c || 0);
-  const globalTokens = Object.values(tele.agents || {}).reduce((s, a) => s + Number(a.total_tokens ?? a.tokens_total ?? 0), 0);
+
+  // Sum exact reported usage + metadata token estimates from 24h tasks & active MCP client telemetry
+  const recentTasks = db.prepare('SELECT member, project_dir, prompt, result_text, evidence_json FROM tasks WHERE created_at >= ?').all(cutoffIso);
+  const tokensByAgent = new Map();
+  let globalTokens = 0;
+  for (const [mKey, aStats] of Object.entries(tele.agents || {})) {
+    const t = Number(aStats.total_tokens ?? aStats.tokens_total ?? 0);
+    if (t > 0) {
+      tokensByAgent.set(mKey, t);
+      globalTokens += t;
+    }
+  }
+  for (const t of recentTasks) {
+    let hasExact = false;
+    if (t.evidence_json) {
+      try {
+        const ev = JSON.parse(t.evidence_json);
+        const u = ev?.usage || ev?.token_usage || ev;
+        const tt = Number(u?.total_tokens || ((Number(u?.prompt_tokens || u?.input_tokens || 0)) + (Number(u?.completion_tokens || u?.output_tokens || 0))) || 0);
+        if (Number.isFinite(tt) && tt > 0) hasExact = true;
+      } catch {}
+    }
+    if (!hasExact) {
+      const est = Math.round(((t.prompt ? String(t.prompt).length : 0) + (t.result_text ? String(t.result_text).length : 0)) / 4);
+      if (est > 0) {
+        globalTokens += est;
+        tokensByAgent.set(t.member, (tokensByAgent.get(t.member) || 0) + est);
+      }
+    }
+  }
+  try {
+    const clientMap = (cid) => {
+      if (cid === 'antigravity') return 'agy';
+      if (cid === 'claude-code' || cid === 'claude-desktop') return 'claude';
+      return cid;
+    };
+    for (const c of db.prepare('SELECT client_id, est_mcp_tokens FROM client_usage_telemetry WHERE last_seen_at >= ?').all(cutoffIso)) {
+      const tok = Math.max(0, Number(c.est_mcp_tokens || 0));
+      if (tok > 0) {
+        globalTokens += tok;
+        const m = clientMap(c.client_id);
+        tokensByAgent.set(m, (tokensByAgent.get(m) || 0) + tok);
+      }
+    }
+  } catch { /* client_usage_telemetry optional */ }
+
   const agentCalls = member ? Number(db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE member = ? AND created_at >= ?').get(member, cutoffIso)?.c || 0) : 0;
-  const agentTokens = member ? Number(tele.agents?.[member]?.total_tokens ?? tele.agents?.[member]?.tokens_total ?? 0) : 0;
+  const agentTokens = member ? (tokensByAgent.get(member) || 0) : 0;
   const normProj = projectDir ? normalizeCmp(projectDir) : null;
-  const projRows = normProj ? db.prepare('SELECT project_dir, evidence_json FROM tasks WHERE created_at >= ?').all(cutoffIso) : [];
+  const projRows = normProj ? recentTasks : [];
   let projCalls = 0;
   let projTokens = 0;
   if (normProj) {
     for (const r of projRows) {
       if (normalizeCmp(r.project_dir) !== normProj) continue;
       projCalls += 1;
+      let exact = 0;
       if (r.evidence_json) {
         try {
           const ev = JSON.parse(r.evidence_json);
@@ -112,9 +158,12 @@ export function evaluateBudget(db, { member = null, projectDir = null } = {}) {
           const pt = Number(u?.prompt_tokens || u?.input_tokens || 0);
           const ct = Number(u?.completion_tokens || u?.output_tokens || 0);
           const tt = Number(u?.total_tokens || (pt + ct) || 0);
-          if (Number.isFinite(tt) && tt > 0) projTokens += tt;
+          if (Number.isFinite(tt) && tt > 0) exact = tt;
         } catch {}
       }
+      projTokens += exact > 0
+        ? exact
+        : Math.round(((r.prompt ? String(r.prompt).length : 0) + (r.result_text ? String(r.result_text).length : 0)) / 4);
     }
   }
 

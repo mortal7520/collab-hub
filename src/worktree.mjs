@@ -5,6 +5,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
 import { isProcessAlive, isRegisteredAgent, logEvent } from './db.mjs';
+import { markUpgradesAppliedForWorktree } from './self-evolution.mjs';
+import { tryLogProjectRoom } from './workspace-room.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -223,6 +225,7 @@ export function createWorktree(db, {
   `).run(safeTask, topLevel, wtPath, wslPath, branchName, safeMember, currentBranch, now, now);
 
   logEvent(db, { taskId: safeTask, eventType: 'worktree.created', actor: safeMember, payload: { wtPath, branchName, baseRef: currentBranch, syncedFiles } });
+  tryLogProjectRoom(db, topLevel, { actor: safeMember, kind: 'worktree', message: `Created worktree \`${safeTask}\` on branch \`${branchName}\`` });
   return { ...db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(safeTask), synced_files: syncedFiles };
 }
 
@@ -369,6 +372,8 @@ export function mergeWorktree(db, { taskId, confirmed = false, cleanup = true, r
     const now = new Date().toISOString();
     db.prepare(`UPDATE worktrees SET state = 'merged', updated_at = ? WHERE task_id = ?`).run(now, safeTask);
     logEvent(db, { taskId: safeTask, eventType: 'worktree.merged', actor: row.member, payload: { branch: branchName, head_sha: wtHead } });
+    tryLogProjectRoom(db, row.repo_dir, { actor: row.member, kind: 'merge', message: `Merged worktree \`${safeTask}\` (\`${branchName}\` @ ${wtHead.slice(0, 10)})` });
+    const appliedUpgrades = markUpgradesAppliedForWorktree(db, safeTask, { repoDir: row.repo_dir });
 
     let cleaned = false;
     let cleanupWarning = null;
@@ -377,7 +382,7 @@ export function mergeWorktree(db, { taskId, confirmed = false, cleanup = true, r
       cleaned = cleanRes.cleaned;
       cleanupWarning = cleanRes.branch_warning || null;
     }
-    return { merged: true, cleaned, cleanup_warning: cleanupWarning, branch_name: branchName, repo_dir: row.repo_dir, merge_output: mergeOutput };
+    return { merged: true, cleaned, cleanup_warning: cleanupWarning, branch_name: branchName, repo_dir: row.repo_dir, merge_output: mergeOutput, applied_upgrades: appliedUpgrades.map((u) => u.item_id) };
   });
 }
 

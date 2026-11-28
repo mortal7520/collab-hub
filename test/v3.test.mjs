@@ -191,13 +191,23 @@ test('v3.0: Real-Time Cross-Agent Usage Engine (MCP telemetry + local JSONL scan
   }
 });
 
-test('v3.0: MCP Profiles (13/23/53), Streamable HTTP /mcp security, and SDK createCollabHub', async () => {
-  assert.equal(TOOLS.length, 53);
-  assert.equal(getToolsForProfile('core').length, 13);
-  assert.equal(getToolsForProfile('cockpit').length, 23);
-  assert.equal(getToolsForProfile('full').length, 53);
+test('v3.0: MCP Profiles (16/33/54), Streamable HTTP /mcp security, and SDK createCollabHub', async () => {
+  assert.equal(TOOLS.length, 54);
+  assert.equal(getToolsForProfile('core').length, 16);
+  assert.equal(getToolsForProfile('cockpit').length, 33);
+  assert.equal(getToolsForProfile('full').length, 54);
   assert.equal(getToolsForProfile('full', ['collab_roster', 'collab_usage']).length, 2);
-  assert.equal(MCP_PROFILES.core.length, 13);
+  assert.equal(MCP_PROFILES.core.length, 16);
+  assert.equal(MCP_PROFILES.cockpit.length, 33);
+  const coreSet = new Set(MCP_PROFILES.core);
+  const cockpitSet = new Set(MCP_PROFILES.cockpit);
+  const fullSet = new Set(TOOLS.map((t) => t.name));
+  for (const name of coreSet) assert.ok(cockpitSet.has(name), `core tool ${name} must be in cockpit`);
+  for (const name of cockpitSet) assert.ok(fullSet.has(name), `cockpit tool ${name} must be in full`);
+  assert.ok(coreSet.has('collab_worktree_review'));
+  assert.ok(coreSet.has('collab_record_handoff'));
+  assert.ok(cockpitSet.has('collab_mcp_call_tool'));
+  assert.ok(cockpitSet.has('collab_evolve'));
 
   const tmp = makeTempDir('ch-http-mcp-');
   const dbPath = path.join(tmp.dir, 'hub.db');
@@ -245,7 +255,7 @@ test('v3.0: MCP Profiles (13/23/53), Streamable HTTP /mcp security, and SDK crea
       body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} }),
     });
     const listData = await listRes.json();
-    assert.equal(listData.result.tools.length, 13);
+    assert.equal(listData.result.tools.length, 16);
 
     const usageRes = await fetch(`${hub.url}/api/usage/live?local=0`);
     assert.equal(usageRes.status, 200);
@@ -598,12 +608,12 @@ test('v3.0 chat-adjacent embedding: inline chat-strip MCP App, GET /api/route/re
     new vm.Script(m[1]);
     assert.ok(html.includes('ui/update-model-context'));
 
-    // 2. collab_plan & collab_usage carry inline chat-strip resourceUri while keeping 53/23/13 profile counts
+    // 2. collab_plan & collab_usage carry inline chat-strip resourceUri while keeping 54/33/16 profile counts
     const planTool = TOOLS.find((t) => t.name === 'collab_plan');
     const usageTool = TOOLS.find((t) => t.name === 'collab_usage');
     assert.equal(planTool._meta.ui.resourceUri, 'ui://collab-hub/chat-strip.html');
     assert.equal(usageTool._meta.ui.resourceUri, 'ui://collab-hub/chat-strip.html');
-    assert.equal(TOOLS.length, 53);
+    assert.equal(TOOLS.length, 54);
 
     // 3. Read-only GET /api/route/recommend & /chat-strip preview endpoints
     upsertMemberStatus(hub.db, { member: 'codex', channel: 'desktop-native', state: 'online', detail: 'Active' });

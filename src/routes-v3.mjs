@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { deleteArtifact, getArtifact, listArtifacts, putArtifact } from './artifacts.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
 import { APP_VERSION } from './config.mjs';
-import { createConsensusRound, listConsensusRounds, recordConsensusVote, synthesizeConsensus } from './consensus.mjs';
+import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import { handleMcpJsonRpcMessage } from './mcp-server.mjs';
 import { getAutostartStatus, installAutostart } from './autostart.mjs';
@@ -14,14 +14,18 @@ import { getMemberStatuses } from './db.mjs';
 import { getLiveAgentUsage, getLiveAgentUsageAsync } from './live-usage.mjs';
 import { installNativePlugins, planPluginInstall } from './plugin-installer.mjs';
 import { planDispatch } from './prober.mjs';
-import { TASK_CATEGORIES, buildCapabilityMatrix } from './router.mjs';
+import { TASK_CATEGORIES, buildCapabilityMatrix, decomposeFirstPrinciplesSquad } from './router.mjs';
+import {
+  analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
+  getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
+} from './self-evolution.mjs';
 import { reconcileStaleTasks } from './self-improve.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 import { ALLOWED_TRIGGER_ACTIONS, deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './triggers.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
 import {
   appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim,
+  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from './workspace-room.mjs';
 
 const HTTP_MCP_SESSIONS = new Map();
@@ -202,11 +206,26 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       sendJson(res, 200, await createCollabRoom(db, {
         name: parsed.name,
         goal: parsed.goal || '',
+        projectDir: parsed.project_dir || null,
+        writeAgentPointers: parsed.write_agent_pointers !== false,
         agents: parsed.agents,
         createGitRepo: parsed.create_git_repo !== false,
         autoRegisterClis: parsed.auto_register_clis || [],
         launchApps: parsed.launch_apps || [],
         confirmed: parsed.confirmed === true,
+      }));
+    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+    return true;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/rooms/stage') {
+    const parsed = await readBoundedJson(req);
+    try {
+      sendJson(res, 200, stageInboxFile(db, {
+        roomId: parsed.room_id || parsed.name || parsed.project_dir,
+        agent: parsed.agent || parsed.owner_agent,
+        relPath: parsed.rel_path,
+        content: parsed.content,
+        overwrite: parsed.overwrite !== false,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
     return true;
@@ -387,6 +406,17 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
     return true;
   }
+  if (req.method === 'POST' && url.pathname === '/api/consensus/sync') {
+    const parsed = await readBoundedJson(req);
+    try {
+      sendJson(res, 200, await syncConsensusVotesFromTasks(db, parsed.round_id, {
+        poll: Boolean(parsed.poll),
+        waitSec: parsed.wait_sec ?? 0,
+        autoSynthesize: Boolean(parsed.auto_synthesize),
+      }));
+    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+    return true;
+  }
   if (req.method === 'POST' && url.pathname === '/api/consensus/synthesize') {
     const parsed = await readBoundedJson(req);
     try { sendJson(res, 200, { round: synthesizeConsensus(db, parsed.round_id) }); }
@@ -446,6 +476,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
           kind: parsed.kind || 'interval',
           action: parsed.action || parsed.trigger_action,
           intervalSec: parsed.interval_sec ?? 900,
+          eventMatch: parsed.event_match || null,
           enabled: parsed.enabled !== false,
         }),
       });
@@ -583,6 +614,66 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
         force: parsed.force === true,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+    return true;
+  }
+
+  // ---- v3.1 Self-Evolution & Strength-Routed Squad ----
+  if (req.method === 'GET' && url.pathname === '/api/system/evolve') {
+    const status = url.searchParams.get('status') || null;
+    const category = url.searchParams.get('category') || null;
+    const limit = Number(url.searchParams.get('limit')) || 50;
+    sendJson(res, 200, {
+      summary: getEvolutionSummary(db),
+      items: listImprovementItems(db, { status, category, limit }),
+    });
+    return true;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/system/evolve') {
+    const parsed = await readBoundedJson(req);
+    const act = String(parsed.action || 'analyze').trim();
+    try {
+      if (act === 'record') {
+        sendJson(res, 200, {
+          item: recordImprovementItem(db, {
+            source: parsed.source || 'manual',
+            category: parsed.category || 'reliability',
+            severity: parsed.severity || 'medium',
+            project: parsed.project || '*',
+            component: parsed.component || '*',
+            title: parsed.title,
+            evidenceSummary: parsed.evidence_summary || '',
+            rootCause: parsed.root_cause || '',
+            proposedFix: parsed.proposed_fix || '',
+          }),
+        });
+      } else if (act === 'analyze') {
+        sendJson(res, 200, await analyzeEvolutionOpportunities(db, { syncBeads: Boolean(parsed.sync_beads), projectDir: parsed.project_dir || undefined }));
+      } else if (act === 'apply_tuning') {
+        sendJson(res, 200, applyEvolutionTuning(db, { days: parsed.days ?? 30 }));
+      } else if (act === 'analyze_and_tune') {
+        const analyzed = await analyzeEvolutionOpportunities(db, { syncBeads: Boolean(parsed.sync_beads), projectDir: parsed.project_dir || undefined });
+        const tuned = applyEvolutionTuning(db, { days: parsed.days ?? 30 });
+        sendJson(res, 200, { analyzed, tuned, summary: getEvolutionSummary(db), items: listImprovementItems(db, { limit: 50 }) });
+      } else if (act === 'dispatch_upgrade') {
+        sendJson(res, 200, await dispatchUpgradeTask(db, { itemId: parsed.item_id, projectDir: parsed.project_dir || undefined, member: parsed.member || null }));
+      } else if (act === 'verify_upgrade') {
+        sendJson(res, 200, await verifyUpgradeTask(db, { itemId: parsed.item_id, preset: parsed.preset || 'auto', enqueue: parsed.enqueue !== false }));
+      } else if (act === 'resolve') {
+        sendJson(res, 200, { item: resolveImprovementItem(db, { itemId: parsed.item_id, status: parsed.status || 'applied', note: parsed.note || '' }) });
+      } else {
+        sendJson(res, 400, { error: `Unsupported evolve action: ${act}` });
+      }
+    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+    return true;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/route/squad') {
+    const goal = url.searchParams.get('goal') || url.searchParams.get('prompt') || '';
+    sendJson(res, 200, decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal }));
+    return true;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/route/squad') {
+    const parsed = await readBoundedJson(req);
+    sendJson(res, 200, decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal: parsed.goal || parsed.prompt || '' }));
     return true;
   }
 

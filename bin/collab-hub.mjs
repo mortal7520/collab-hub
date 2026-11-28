@@ -8,12 +8,12 @@ import {
   APP_ROOT, APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, ensureRuntimeDirs,
 } from '../src/config.mjs';
 import { createDashboardServer, startReadOnlyAutoPoller } from '../src/dashboard.mjs';
-import { openHubDb, openHubDbReadOnly, parseTaskRow, pruneRetentionTables } from '../src/db.mjs';
+import { getMemberStatuses, openHubDb, openHubDbReadOnly, parseTaskRow, pruneRetentionTables } from '../src/db.mjs';
 import { discoverLocalAgents } from '../src/discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from '../src/doctor.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from '../src/artifacts.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from '../src/budget.mjs';
-import { createConsensusRound, listConsensusRounds, recordConsensusVote, synthesizeConsensus } from '../src/consensus.mjs';
+import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from '../src/consensus.mjs';
 import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, sweepOrphanTasks } from '../src/executors.mjs';
 import { buildHandoffPack } from '../src/handoff-pack.mjs';
 import { runHudCli } from '../src/hud.mjs';
@@ -27,6 +27,11 @@ import { enqueueMergeQueue, listMergeQueue, processMergeQueue, validateMergeQueu
 import { runPlaybook } from '../src/playbooks.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from '../src/recipes.mjs';
 import { listAgents, registerAgent, removeAgent } from '../src/registry.mjs';
+import { decomposeFirstPrinciplesSquad } from '../src/router.mjs';
+import {
+  analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
+  listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
+} from '../src/self-evolution.mjs';
 import { applySelfHeal, diagnoseSystem, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson } from '../src/self-improve.mjs';
 import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from '../src/skills-hub.mjs';
 import { computeAgentTelemetry } from '../src/telemetry.mjs';
@@ -41,7 +46,7 @@ import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, sav
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from '../src/workflows.mjs';
 import {
   appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim,
+  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from '../src/workspace-room.mjs';
 import { verifyWorktree } from '../src/worktree.mjs';
 
@@ -356,6 +361,8 @@ if (cmd === 'mcp') {
         console.log(JSON.stringify(await createCollabRoom(db, {
           name: positionals[1] || flag('name'),
           goal: flag('goal', ''),
+          projectDir: flag('dir') || null,
+          writeAgentPointers: flags['no-pointers'] !== true,
           agents: flag('agents') ? String(flag('agents')).split(',').map((s) => s.trim()).filter(Boolean) : ['agy', 'codex', 'claude', 'dsh', 'muse'],
           createGitRepo: flags['no-git'] !== true,
           autoRegisterClis: flag('cli') ? String(flag('cli')).split(',').map((s) => s.trim()).filter(Boolean) : [],
@@ -389,6 +396,14 @@ if (cmd === 'mcp') {
         console.log(JSON.stringify({
           entry: appendRoomLog(db, { roomId: flag('room') || positionals[1], actor: flag('actor', 'cli'), kind: flag('kind', 'note'), message: flag('message') || positionals.slice(2).join(' ') }),
         }, null, 2));
+      } else if (sub === 'stage') {
+        console.log(JSON.stringify(stageInboxFile(db, {
+          roomId: flag('room') || positionals[1],
+          agent: flag('agent') || positionals[2],
+          relPath: flag('file') || positionals[3],
+          content: flag('content') || (flag('src-file') ? fs.readFileSync(flag('src-file'), 'utf8') : ''),
+          overwrite: flags['no-overwrite'] !== true,
+        }), null, 2));
       } else if (sub === 'promote') {
         console.log(JSON.stringify(promoteInboxFile(db, {
           roomId: flag('room') || positionals[1],
@@ -400,7 +415,7 @@ if (cmd === 'mcp') {
       } else if (sub === 'reconcile-stale') {
         console.log(JSON.stringify(reconcileStaleClaimsInAllRooms(db), null, 2));
       } else {
-        throw new Error(`Unknown room subcommand "${sub}". Use: create | list | status | claim | renew | release | log | promote | reconcile-stale`);
+        throw new Error(`Unknown room subcommand "${sub}". Use: create | list | status | claim | renew | release | log | stage | promote | reconcile-stale`);
       }
     } else if (cmd === 'handoff') {
       console.log(JSON.stringify(buildHandoffPack(db, {
@@ -414,8 +429,9 @@ if (cmd === 'mcp') {
       if (sub === 'list') console.log(JSON.stringify({ rounds: listConsensusRounds(db, { roomId: flag('room') || null }) }, null, 2));
       else if (sub === 'create') console.log(JSON.stringify(await createConsensusRound(db, { roomId: flag('room') || null, topic: flag('topic') || positionals.slice(1).join(' '), autoDispatch: Boolean(flags.dispatch) }), null, 2));
       else if (sub === 'vote') console.log(JSON.stringify({ round: recordConsensusVote(db, { roundId: flag('round') || positionals[1], member: flag('member'), stance: flag('stance'), confidence: Number(flag('confidence', '0.85')), rationale: flag('rationale', '') }) }, null, 2));
+      else if (sub === 'sync') console.log(JSON.stringify(await syncConsensusVotesFromTasks(db, flag('round') || positionals[1], { poll: Boolean(flags.poll), waitSec: Number(flag('wait', '0')), autoSynthesize: Boolean(flags['auto-synthesize']) }), null, 2));
       else if (sub === 'synthesize') console.log(JSON.stringify({ round: synthesizeConsensus(db, flag('round') || positionals[1]) }, null, 2));
-      else throw new Error(`Unknown consensus subcommand "${sub}". Use: list | create | vote | synthesize`);
+      else throw new Error(`Unknown consensus subcommand "${sub}". Use: list | create | vote | sync | synthesize`);
     } else if (cmd === 'artifacts') {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ artifacts: listArtifacts(db, { roomId: flag('room') || null }) }, null, 2));
@@ -434,7 +450,7 @@ if (cmd === 'mcp') {
     } else if (cmd === 'triggers') {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ triggers: listTriggers(db) }, null, 2));
-      else if (sub === 'save') console.log(JSON.stringify({ trigger: saveTrigger(db, { name: flag('name') || positionals[1], kind: flag('kind', 'interval'), action: flag('action'), intervalSec: Number(flag('interval', '900')) }) }, null, 2));
+      else if (sub === 'save') console.log(JSON.stringify({ trigger: saveTrigger(db, { name: flag('name') || positionals[1], kind: flag('kind', 'interval'), action: flag('action'), intervalSec: Number(flag('interval', '900')), eventMatch: flag('event') || null }) }, null, 2));
       else if (sub === 'run') console.log(JSON.stringify(runTriggerNow(db, positionals[1] || flag('id')), null, 2));
       else if (sub === 'delete') console.log(JSON.stringify(deleteTrigger(db, positionals[1] || flag('id')), null, 2));
       else throw new Error(`Unknown triggers subcommand "${sub}". Use: list | save | run | delete`);
@@ -552,7 +568,7 @@ if (cmd === 'mcp') {
         includeOllama: flags.ollama !== false,
       }), null, 2));
     } else if (cmd === 'plan') {
-      console.log(JSON.stringify(planDispatch(db, {
+      const planOut = planDispatch(db, {
         role: flag('role', 'researcher'),
         prompt: flag('prompt', positionals.join(' ')),
         title: flag('title', ''),
@@ -560,7 +576,42 @@ if (cmd === 'mcp') {
         complexity: flag('complexity'),
         strategy: flag('strategy', 'balanced'),
         requireBackgroundAuto: flags.bg === true,
-      }), null, 2));
+      });
+      if (flags.squad === true) {
+        planOut.squad = decomposeFirstPrinciplesSquad(getMemberStatuses(db), {
+          goal: flag('prompt') || positionals.join(' ') || '',
+        });
+      }
+      console.log(JSON.stringify(planOut, null, 2));
+    } else if (cmd === 'evolve') {
+      const sub = positionals[0] || 'list';
+      if (sub === 'list') {
+        console.log(JSON.stringify(listImprovementItems(db, { status: flag('status') || null, category: flag('category') || null, limit: Number(flag('limit', '50')) }), null, 2));
+      } else if (sub === 'record') {
+        console.log(JSON.stringify(recordImprovementItem(db, {
+          source: flag('source', 'manual'),
+          category: flag('category', 'reliability'),
+          severity: flag('severity', 'medium'),
+          project: flag('project', '*'),
+          component: flag('component', '*'),
+          title: flag('title') || positionals.slice(1).join(' '),
+          evidenceSummary: flag('evidence', ''),
+          rootCause: flag('root-cause', ''),
+          proposedFix: flag('fix', ''),
+        }), null, 2));
+      } else if (sub === 'analyze') {
+        console.log(JSON.stringify(await analyzeEvolutionOpportunities(db, { syncBeads: Boolean(flags.beads), projectDir: flag('dir') || WORKSPACE_ROOT }), null, 2));
+      } else if (sub === 'tune') {
+        console.log(JSON.stringify(applyEvolutionTuning(db, { days: Number(flag('days', '30')) }), null, 2));
+      } else if (sub === 'upgrade') {
+        console.log(JSON.stringify(await dispatchUpgradeTask(db, { itemId: flag('id') || positionals[1], projectDir: flag('dir') || WORKSPACE_ROOT, member: flag('member') || null, waitSec: Number(flag('wait', '0')) }), null, 2));
+      } else if (sub === 'verify') {
+        console.log(JSON.stringify(await verifyUpgradeTask(db, { itemId: flag('id') || positionals[1], preset: flag('preset', 'auto'), enqueue: flags['no-enqueue'] !== true }), null, 2));
+      } else if (sub === 'resolve') {
+        console.log(JSON.stringify(resolveImprovementItem(db, { itemId: flag('id') || positionals[1], status: flag('status', 'applied'), note: flag('note', '') }), null, 2));
+      } else {
+        throw new Error(`Unknown evolve subcommand "${sub}". Use: list | record | analyze | tune | upgrade | verify | resolve`);
+      }
     } else if (cmd === 'install-plugins') {
       const ides = flag('ides') ? String(flag('ides')).split(',').map((s) => s.trim()).filter(Boolean) : null;
       console.log(JSON.stringify(installNativePlugins({ confirmed: flags.confirm === true, ides }), null, 2));
@@ -588,21 +639,23 @@ if (cmd === 'mcp') {
         '  usage [--no-scan]                            Real-time cross-agent usage, token burn rate & est. USD cost',
         '  tui [--demo --fps 8]                         Launch 24-bit TrueColor animated Terminal Cockpit (Codex/Claude/DSH)',
         '  hud [--format statusline|card|json --watch]  Sub-100ms live StatusLine & Cyber-HUD (Claude Code / tmux / WSL)',
-        '  room create|list|status|claim|renew|release|log|promote|reconcile-stale  Living shared room lifecycle',
+        '  room create|list|status|claim|renew|release|log|stage|promote|reconcile-stale  Living shared room lifecycle',
         '  handoff [--dir D --room R --save]            Generate sanitized Context Handoff Pack',
-        '  consensus list|create|vote|synthesize        Multi-agent arbitration & consensus verdict',
+        '  consensus list|create|vote|sync|synthesize   Multi-agent arbitration & consensus verdict',
         '  artifacts list|get|put|delete|prune          Shared redacted Artifact Vault',
         '  budget list|evaluate|set|delete              Token & call budget guardrails',
-        '  triggers list|save|run|delete                Safe allowlisted periodic triggers',
+        '  triggers list|save|run|delete [--event E]    Safe allowlisted periodic & event triggers',
         '  webhooks list|save|delete|test               Signed outbound webhooks (Slack/Discord/Feishu/DingTalk/Telegram)',
+        '  evolve list|record|analyze|tune|upgrade|verify|resolve  Self-evolution backlog, tuning & upgrade loop',
         '  reconcile-stale [--confirm --resolution R]   Batch-archive aged non-terminal tasks',
         '  start [--port 5290]                          Start Web Workbench, SSE & Streamable HTTP /mcp server',
-        '  mcp [--profile core|cockpit|full --tools ..] Start 53-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
+        '  mcp [--profile core|cockpit|full --tools ..] Start 54-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
         '  mcp-hub snapshot|import|probe|find-tools|sync  All-Agent MCP Hub (14 clients) & Meta-MCP tool discovery',
         '  skills-hub snapshot|sync-skill|sync-rule     Cross-Agent Skills & Rules sync hub',
         '  merge-queue list|enqueue|validate|process    Speculative Git Merge Queue',
         '  init                                         Initialize runtime directories & SQLite ledger',
         '  probe | roster                               Live-probe all agents + Mail Hub + toolkit',
+        '  plan [--prompt P --squad]                    Preview intent routing & optional first-principles squad',
         '  doctor [--backup]                            8-point system health check (+ optional VACUUM INTO backup)',
         '  backup                                       Create safe hot SQLite snapshot',
         '  metrics [--days 30]                          Per-agent success rate, latency & token telemetry',

@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { WORKSPACE_ROOT } from './config.mjs';
+import { WORKSPACE_ROOT, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { writeMemoryNote } from './memory.mjs';
@@ -40,9 +40,16 @@ function normalizeClaimPath(raw) {
   return s;
 }
 
+const CASE_FOLD_ROOM_PATHS = process.platform === 'win32' || process.platform === 'darwin';
+
+function canonicalRoomPath(raw) {
+  const norm = normalizeClaimPath(raw);
+  return CASE_FOLD_ROOM_PATHS ? norm.toLowerCase() : norm;
+}
+
 function claimsOverlap(aRaw, bRaw) {
-  const a = normalizeClaimPath(aRaw).replace(/\/\*+$/, '');
-  const b = normalizeClaimPath(bRaw).replace(/\/\*+$/, '');
+  const a = canonicalRoomPath(aRaw).replace(/\/\*+$/, '');
+  const b = canonicalRoomPath(bRaw).replace(/\/\*+$/, '');
   if (!a || !b) return true;
   if (a === '*' || b === '*') return true;
   if (a === b) return true;
@@ -200,10 +207,50 @@ function launchDetachedApp(executable, args, cwd) {
   });
 }
 
+export function findRoomForProjectDir(db, projectDir) {
+  if (!db || !projectDir) return null;
+  try {
+    const raw = String(projectDir).trim();
+    if (!raw) return null;
+    const norm = (p) => {
+      try {
+        const s = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+        return process.platform === 'win32' ? s.toLowerCase().replaceAll('\\', '/') : s;
+      } catch {
+        return String(p).toLowerCase().replaceAll('\\', '/');
+      }
+    };
+    const target = norm(raw);
+    const rooms = db.prepare('SELECT * FROM collab_rooms').all();
+    for (const r of rooms) {
+      if (norm(r.room_dir) === target) return r;
+    }
+    const wt = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?').get(String(raw).toLowerCase().replaceAll('\\', '/'));
+    if (wt?.repo_dir) {
+      const repoNorm = norm(wt.repo_dir);
+      for (const r of rooms) {
+        if (norm(r.room_dir) === repoNorm) return r;
+      }
+    }
+  } catch { /* best-effort */ }
+  return null;
+}
+
+export function tryLogProjectRoom(db, projectDir, { actor = 'collab-hub', kind = 'note', message } = {}) {
+  try {
+    const room = findRoomForProjectDir(db, projectDir);
+    if (!room || !message) return null;
+    return appendRoomLog(db, { roomId: room.room_id, actor, kind, message });
+  } catch {
+    return null;
+  }
+}
+
 function resolveRoomRow(db, roomIdOrName) {
   const key = String(roomIdOrName || '').trim();
   if (!key) throw new Error('room_id or room name is required');
-  const row = db.prepare('SELECT * FROM collab_rooms WHERE room_id = ? OR name = ?').get(key, key);
+  const row = db.prepare('SELECT * FROM collab_rooms WHERE room_id = ? OR name = ?').get(key, key)
+    || findRoomForProjectDir(db, key);
   if (!row) throw new Error(`Collab room not found: ${key}`);
   return row;
 }
@@ -216,6 +263,8 @@ function resolveRoomRow(db, roomIdOrName) {
 export async function createCollabRoom(db, {
   name,
   goal = '',
+  projectDir = null,
+  writeAgentPointers = true,
   agents = ['agy', 'codex', 'claude', 'dsh', 'muse'],
   createGitRepo = true,
   autoRegisterClis = [],
@@ -233,15 +282,29 @@ export async function createCollabRoom(db, {
     throw new Error(`Workspace root does not exist: ${resolvedRoot}`);
   }
   const rootAbs = fs.realpathSync(resolvedRoot);
-  const roomDir = path.resolve(rootAbs, cleanName);
-  assertWithinRoot(roomDir, rootAbs);
+  let roomDir;
+  if (projectDir && String(projectDir).trim()) {
+    const resolvedProj = resolveProjectDir(String(projectDir).trim(), { requireSubdir: false, workspaceRoot: rootAbs });
+    roomDir = path.resolve(resolvedProj.windows);
+    const relProj = path.relative(rootAbs, roomDir);
+    if (relProj.startsWith('..') || path.isAbsolute(relProj)) {
+      throw new Error(`Security rule: project_dir must stay inside allowed workspace root (${rootAbs})`);
+    }
+  } else {
+    roomDir = path.resolve(rootAbs, cleanName);
+    assertWithinRoot(roomDir, rootAbs);
+  }
 
   if (fs.existsSync(roomDir)) {
     const lst = fs.lstatSync(roomDir);
     if (lst.isSymbolicLink() || !lst.isDirectory()) {
       throw new Error('Security rule: room path must be a regular directory (symlinks/junctions are forbidden).');
     }
-    assertWithinRoot(fs.realpathSync(roomDir), rootAbs);
+    const realExisting = fs.realpathSync(roomDir);
+    const relReal = path.relative(rootAbs, realExisting);
+    if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
+      throw new Error(`Path must stay strictly inside allowed root (${rootAbs})`);
+    }
   }
 
   const discovery = await discoverLocalAgents(db, discoverDeps);
@@ -267,7 +330,9 @@ export async function createCollabRoom(db, {
     return { id, name: found.name, found: true, executable: found.path, args };
   });
 
-  const targetFiles = ['COLLAB-ROOM.md', 'AGENTS.md', 'CLAUDE.md', 'CLAIMS.md', 'ROOM-LOG.md'];
+  const targetFiles = writeAgentPointers === false
+    ? ['COLLAB-ROOM.md', 'CLAIMS.md', 'ROOM-LOG.md']
+    : ['COLLAB-ROOM.md', 'AGENTS.md', 'CLAUDE.md', 'CLAIMS.md', 'ROOM-LOG.md'];
   const filesPlan = targetFiles.map((file) => ({
     file,
     action: fs.existsSync(path.join(roomDir, file)) ? 'skip_exists' : 'write',
@@ -293,15 +358,20 @@ export async function createCollabRoom(db, {
 
   fs.mkdirSync(roomDir, { recursive: true });
   const realRoomDir = fs.realpathSync(roomDir);
-  assertWithinRoot(realRoomDir, rootAbs);
+  const relFinal = path.relative(rootAbs, realRoomDir);
+  if (relFinal.startsWith('..') || path.isAbsolute(relFinal)) {
+    throw new Error(`Path must stay strictly inside allowed root (${rootAbs})`);
+  }
 
   const createdAt = new Date().toISOString();
   const roomId = `room_${cleanName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
   const charter = buildCharterMarkdown({ name: cleanName, goal, roomDir: realRoomDir, agents, createdAt });
   const fileContents = new Map([
     ['COLLAB-ROOM.md', charter],
-    ['AGENTS.md', buildAgentsPointerMarkdown({ name: cleanName })],
-    ['CLAUDE.md', buildClaudePointerMarkdown()],
+    ...(writeAgentPointers === false ? [] : [
+      ['AGENTS.md', buildAgentsPointerMarkdown({ name: cleanName })],
+      ['CLAUDE.md', buildClaudePointerMarkdown()],
+    ]),
     ['CLAIMS.md', renderClaimsMarkdown(db, { room_id: roomId, name: cleanName })],
     ['ROOM-LOG.md', buildInitialRoomLogMarkdown({ name: cleanName, goal, createdAt })],
   ]);
@@ -512,7 +582,8 @@ export function claimRoomPath(db, {
         throw new Error(`CLAIM_CONFLICT: "${cleanPath}" overlaps active lease on "${c.path_glob}" held by "${c.owner_agent}" until ${c.lease_expires_at}.`);
       }
     }
-    const mine = actives.find((c) => c.owner_agent === cleanOwner && normalizeClaimPath(c.path_glob) === cleanPath);
+    const targetKey = canonicalRoomPath(cleanPath);
+    const mine = actives.find((c) => c.owner_agent === cleanOwner && canonicalRoomPath(c.path_glob) === targetKey);
     if (mine) {
       claimId = mine.claim_id;
       db.prepare('UPDATE room_claims SET lease_expires_at = ?, notes = ?, updated_at = ? WHERE claim_id = ?')
@@ -565,8 +636,11 @@ export function releaseRoomClaim(db, { claimId = null, roomId = null, pathGlob =
     row = db.prepare('SELECT * FROM room_claims WHERE claim_id = ?').get(String(claimId));
   } else if (roomId && pathGlob) {
     const room = resolveRoomRow(db, roomId);
-    const cleanPath = normalizeClaimPath(pathGlob);
-    row = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND path_glob = ? AND status = 'active'").get(room.room_id, cleanPath);
+    const cleanKey = canonicalRoomPath(pathGlob);
+    const actives = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active'").all(room.room_id);
+    row = actives.find((c) => c.owner_agent === cleanOwner && canonicalRoomPath(c.path_glob) === cleanKey)
+      || actives.find((c) => canonicalRoomPath(c.path_glob) === cleanKey)
+      || null;
   }
   if (!row) throw new Error('Matching active room claim not found');
   if (row.owner_agent !== cleanOwner) {
@@ -646,7 +720,12 @@ export function promoteInboxFile(db, {
     throw new Error(`Security rule: inline secret detected in inbox/${cleanAgent}/${srcRel}; refusing promotion.`);
   }
 
-  if (dstRel === '.git' || dstRel.startsWith('.git/') || dstRel === 'inbox' || dstRel.startsWith('inbox/')) {
+  const dstLower = dstRel.toLowerCase();
+  if (
+    dstLower === '.git' || dstLower.startsWith('.git/')
+    || dstLower === 'inbox' || dstLower.startsWith('inbox/')
+    || ['collab-room.md', 'claims.md', 'room-log.md'].includes(dstLower)
+  ) {
     throw new Error(`Security rule: disallowed promote destination "${dstRel}"`);
   }
   const dstAbs = assertNoSymlinkSegments(dstRel, realDir);
@@ -712,6 +791,86 @@ export function promoteInboxFile(db, {
     room_id: room.room_id,
     source: `inbox/${cleanAgent}/${srcRel}`,
     destination: dstRel,
+    bytes: buf.length,
+  };
+}
+
+const MAX_STAGE_BYTES = 256 * 1024;
+
+/**
+ * Stage a deliverable file into `inbox/<agent>/<relPath>` inside a Shared Room with strict
+ * path-jail, non-symlink checks, 256 KB cap, and inline-secret blocking (enabling Cloud/HTTP
+ * agents to stage deliverables over MCP before confirmed promotion).
+ */
+export function stageInboxFile(db, {
+  roomId,
+  agent,
+  relPath,
+  content,
+  overwrite = true,
+} = {}) {
+  const room = resolveRoomRow(db, roomId);
+  const cleanAgent = String(agent || '').trim();
+  if (!SAFE_AGENT_RE.test(cleanAgent)) throw new Error(`Invalid agent "${agent}"`);
+  if (typeof content !== 'string') throw new Error('content string is required to stage an inbox file');
+  const buf = Buffer.from(content, 'utf8');
+  if (buf.length > MAX_STAGE_BYTES) {
+    throw new Error(`Staged content exceeds ${MAX_STAGE_BYTES} byte limit`);
+  }
+  if (bufferHasInlineSecret(buf)) {
+    throw new Error(`Security rule: inline secret detected while staging inbox/${cleanAgent}/${relPath}; refusing write.`);
+  }
+
+  const realDir = safeRoomRealDir(room.room_dir);
+  if (!realDir) throw new Error(`Room directory missing on disk: ${room.room_dir}`);
+  const inboxRoot = path.join(realDir, 'inbox');
+  if (fs.existsSync(inboxRoot) && fs.lstatSync(inboxRoot).isSymbolicLink()) {
+    throw new Error('Security rule: room inbox root must not be a symlink');
+  }
+  fs.mkdirSync(inboxRoot, { recursive: true });
+  const inboxAgentRoot = path.join(inboxRoot, cleanAgent);
+  if (fs.existsSync(inboxAgentRoot) && fs.lstatSync(inboxAgentRoot).isSymbolicLink()) {
+    throw new Error(`Security rule: inbox/${cleanAgent} must not be a symlink`);
+  }
+  fs.mkdirSync(inboxAgentRoot, { recursive: true });
+  const realAgentRoot = fs.realpathSync(inboxAgentRoot);
+  assertWithinRoot(realAgentRoot, realDir);
+
+  const srcRel = normalizeClaimPath(relPath);
+  const dstAbs = assertNoSymlinkSegments(srcRel, realAgentRoot);
+  assertWithinRoot(dstAbs, realAgentRoot);
+  if (fs.existsSync(dstAbs)) {
+    if (fs.lstatSync(dstAbs).isSymbolicLink()) {
+      throw new Error(`Security rule: destination inbox/${cleanAgent}/${srcRel} is a symlink`);
+    }
+    if (!overwrite) {
+      throw new Error(`Staged inbox file already exists: inbox/${cleanAgent}/${srcRel}`);
+    }
+  }
+
+  fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+  assertWithinRoot(fs.realpathSync(path.dirname(dstAbs)), realAgentRoot);
+  const tmp = path.join(path.dirname(dstAbs), `.stage.tmp.${process.pid}.${Date.now()}`);
+  try {
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, dstAbs);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+
+  appendRoomLog(db, {
+    roomId: room.room_id,
+    actor: cleanAgent,
+    kind: 'stage',
+    message: `Staged \`inbox/${cleanAgent}/${srcRel}\` (${buf.length} bytes)`,
+  });
+
+  return {
+    ok: true,
+    room_id: room.room_id,
+    agent: cleanAgent,
+    staged_path: `inbox/${cleanAgent}/${srcRel}`,
     bytes: buf.length,
   };
 }
