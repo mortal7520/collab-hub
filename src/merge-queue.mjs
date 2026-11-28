@@ -197,15 +197,15 @@ export function listMergeQueue(db) {
   }));
 }
 
-export function enqueueMergeQueue(db, { taskId, priority = 100, verifyPreset = 'auto' }) {
+export function enqueueMergeQueue(db, { taskId, priority = 100, verifyPreset = 'auto', requireUpgradeItemId = null }) {
   const safeTask = assertValidTaskId(taskId, 'task_id');
   const wt = db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(safeTask);
   if (!wt) throw new Error(`Worktree not found for task_id=${safeTask}`);
   if (wt.state !== 'active') throw new Error(`Worktree ${safeTask} is state=${wt.state}, expected active`);
   if (!fs.existsSync(wt.worktree_path)) throw new Error(`Worktree directory missing: ${wt.worktree_path}`);
 
-  const existing = db.prepare('SELECT status FROM merge_queue WHERE task_id = ?').get(safeTask);
-  if (existing?.status === 'validating') {
+  const preExisting = db.prepare('SELECT status FROM merge_queue WHERE task_id = ?').get(safeTask);
+  if (preExisting?.status === 'validating') {
     throw new Error(`MERGE_IN_FLIGHT: cannot re-enqueue task "${safeTask}" while merge is actively validating.`);
   }
 
@@ -215,23 +215,41 @@ export function enqueueMergeQueue(db, { taskId, priority = 100, verifyPreset = '
   const prio = Math.max(1, Math.min(999, Number(priority) || 100));
   const now = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO merge_queue (task_id, repo_dir, branch_name, head_sha, base_ref, priority, status, verify_preset, check_summary, conflict_files_json, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, NULL, '[]', ?, ?)
-    ON CONFLICT(task_id) DO UPDATE SET
-      head_sha = excluded.head_sha,
-      priority = excluded.priority,
-      status = 'queued',
-      verify_preset = excluded.verify_preset,
-      check_summary = NULL,
-      conflict_files_json = '[]',
-      updated_at = excluded.updated_at
-    WHERE merge_queue.status != 'validating'
-  `).run(safeTask, wt.repo_dir, wt.branch_name, headSha, wt.base_ref, prio, String(verifyPreset || 'auto'), now, now);
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (requireUpgradeItemId) {
+      const imp = db.prepare('SELECT status, linked_worktree_id FROM improvement_items WHERE item_id = ?').get(String(requireUpgradeItemId));
+      if (!imp || imp.linked_worktree_id !== safeTask || ['applied', 'dismissed'].includes(imp.status)) {
+        db.exec('COMMIT;');
+        return { skipped_stale_upgrade: true, task_id: safeTask };
+      }
+    }
+    const existing = db.prepare('SELECT status FROM merge_queue WHERE task_id = ?').get(safeTask);
+    if (existing?.status === 'validating') {
+      throw new Error(`MERGE_IN_FLIGHT: cannot re-enqueue task "${safeTask}" while merge is actively validating.`);
+    }
+    db.prepare(`
+      INSERT INTO merge_queue (task_id, repo_dir, branch_name, head_sha, base_ref, priority, status, verify_preset, check_summary, conflict_files_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, NULL, '[]', ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        head_sha = excluded.head_sha,
+        priority = excluded.priority,
+        status = 'queued',
+        verify_preset = excluded.verify_preset,
+        check_summary = NULL,
+        conflict_files_json = '[]',
+        updated_at = excluded.updated_at
+      WHERE merge_queue.status != 'validating'
+    `).run(safeTask, wt.repo_dir, wt.branch_name, headSha, wt.base_ref, prio, String(verifyPreset || 'auto'), now, now);
 
-  const after = db.prepare('SELECT status FROM merge_queue WHERE task_id = ?').get(safeTask);
-  if (after?.status === 'validating') {
-    throw new Error(`MERGE_IN_FLIGHT: task "${safeTask}" entered validating state concurrently.`);
+    const after = db.prepare('SELECT status FROM merge_queue WHERE task_id = ?').get(safeTask);
+    if (after?.status === 'validating') {
+      throw new Error(`MERGE_IN_FLIGHT: task "${safeTask}" entered validating state concurrently.`);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
   }
 
   const item = listMergeQueue(db).find((q) => q.task_id === safeTask);

@@ -177,9 +177,12 @@ export async function createConsensusRound(db, {
 } = {}, dispatchDeps = {}) {
   const cleanTopic = String(topic || '').trim().slice(0, 400);
   if (!cleanTopic) throw new Error('Consensus topic is required');
-  const memberList = Array.isArray(members) && members.length > 0
+  const memberList = Array.isArray(members)
     ? [...new Set(members.map((m) => String(m).trim()).filter(Boolean))].slice(0, 12)
     : ['agy', 'codex', 'claude', 'dsh', 'muse'];
+  if (memberList.length === 0) {
+    throw new Error('Consensus round requires at least one valid member');
+  }
   const id = roundId
     ? String(roundId).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48)
     : `con_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
@@ -255,7 +258,8 @@ export async function createConsensusRound(db, {
 function ingestCompletedTaskVotesSync(db, roundRow) {
   const syncedSet = new Set(parseConsensusJson(roundRow.synced_task_ids_json, []));
   const members = parseConsensusJson(roundRow.members_json, []);
-  const allowedMembers = members.length > 0 ? new Set(members) : null;
+  if (members.length === 0) return { ingested_votes: [], pending_tasks: [] };
+  const allowedMembers = new Set(members);
   const rows = db.prepare("SELECT task_id, member, state, result_text FROM tasks WHERE batch_id = ? ORDER BY updated_at ASC").all(roundRow.round_id);
   const ingested = [];
   const pendingTasks = [];
@@ -265,21 +269,22 @@ function ingestCompletedTaskVotesSync(db, roundRow) {
       continue;
     }
     if (t.state !== 'completed' || !t.result_text || syncedSet.has(t.task_id)) continue;
-    if (allowedMembers && !allowedMembers.has(t.member)) continue;
+    if (!allowedMembers.has(t.member)) continue;
     const parsed = extractVoteFromText(t.result_text);
     if (!parsed) continue;
-    syncedSet.add(t.task_id);
-    db.prepare('UPDATE consensus_rounds SET synced_task_ids_json = ?, updated_at = ? WHERE round_id = ?')
-      .run(JSON.stringify([...syncedSet]), new Date().toISOString(), roundRow.round_id);
-    recordConsensusVote(db, {
+    const voteRes = recordConsensusVote(db, {
       roundId: roundRow.round_id,
       member: t.member,
       stance: parsed.stance,
       confidence: parsed.confidence,
       rationale: parsed.rationale,
       blockers: parsed.blockers,
+      syncTaskId: t.task_id,
     });
-    ingested.push({ task_id: t.task_id, member: t.member, stance: parsed.stance, confidence: parsed.confidence });
+    syncedSet.add(t.task_id);
+    if (!voteRes?.already_synced) {
+      ingested.push({ task_id: t.task_id, member: t.member, stance: parsed.stance, confidence: parsed.confidence });
+    }
   }
   return { ingested_votes: ingested, pending_tasks: pendingTasks };
 }
@@ -325,7 +330,7 @@ export function syncAllOpenConsensusRounds(db) {
 }
 
 export function recordConsensusVote(db, {
-  roundId, member, stance, confidence = 0.85, rationale = '', blockers = [],
+  roundId, member, stance, confidence = 0.85, rationale = '', blockers = [], syncTaskId = null,
 } = {}) {
   const safeMember = String(member || '').trim();
   if (!safeMember) throw new Error('member is required');
@@ -336,56 +341,78 @@ export function recordConsensusVote(db, {
 
   let savedRoundId = null;
   let verdict = null;
+  let alreadySynced = false;
   db.exec('BEGIN IMMEDIATE;');
   try {
     const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
     if (!row) throw new Error(`Consensus round not found: ${roundId}`);
     const parsed = parseRoundRow(row);
-    if (parsed.members.length > 0 && !parsed.members.includes(safeMember)) {
+    if (parsed.members.length === 0 || !parsed.members.includes(safeMember)) {
       throw new Error(`Member "${safeMember}" is not a participant in consensus round ${row.round_id}`);
     }
-    const nextVotes = parsed.votes.filter((v) => v.member !== safeMember);
-    nextVotes.push({
-      member: safeMember,
-      stance: safeStance,
-      confidence: Math.max(0.1, Math.min(1, Number(confidence) || 0.85)),
-      rationale: String(rationale || '').slice(0, 600),
-      blockers: Array.isArray(blockers) ? blockers.map((b) => String(b).slice(0, 200)).filter(Boolean) : [],
-      voted_at: new Date().toISOString(),
-    });
-    verdict = computeVerdict(nextVotes, parsed.members.length);
-    const now = new Date().toISOString();
+    if (syncTaskId && parsed.synced_task_ids.includes(String(syncTaskId))) {
+      savedRoundId = row.round_id;
+      alreadySynced = true;
+      db.exec('COMMIT;');
+    } else {
+      const nextVotes = parsed.votes.filter((v) => v.member !== safeMember);
+      nextVotes.push({
+        member: safeMember,
+        stance: safeStance,
+        confidence: Math.max(0.1, Math.min(1, Number(confidence) || 0.85)),
+        rationale: String(rationale || '').slice(0, 600),
+        blockers: Array.isArray(blockers) ? blockers.map((b) => String(b).slice(0, 200)).filter(Boolean) : [],
+        voted_at: new Date().toISOString(),
+      });
+      verdict = computeVerdict(nextVotes, parsed.members.length);
+      const now = new Date().toISOString();
+      const nextSynced = syncTaskId
+        ? [...new Set([...parsed.synced_task_ids, String(syncTaskId)])]
+        : parsed.synced_task_ids;
 
-    db.prepare(`
-      UPDATE consensus_rounds
-      SET votes_json = ?, verdict_json = ?, updated_at = ?
-      WHERE round_id = ?
-    `).run(JSON.stringify(nextVotes), JSON.stringify(verdict), now, row.round_id);
-    savedRoundId = row.round_id;
-    db.exec('COMMIT;');
+      db.prepare(`
+        UPDATE consensus_rounds
+        SET votes_json = ?, verdict_json = ?, synced_task_ids_json = ?, updated_at = ?
+        WHERE round_id = ?
+      `).run(JSON.stringify(nextVotes), JSON.stringify(verdict), JSON.stringify(nextSynced), now, row.round_id);
+      savedRoundId = row.round_id;
+      db.exec('COMMIT;');
+    }
   } catch (err) {
     try { db.exec('ROLLBACK;'); } catch {}
     throw err;
   }
 
-  logEvent(db, { eventType: 'consensus.voted', actor: safeMember, payload: { round_id: savedRoundId, stance: safeStance, decision: verdict.decision } });
-  return parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(savedRoundId));
+  if (!alreadySynced) {
+    logEvent(db, { eventType: 'consensus.voted', actor: safeMember, payload: { round_id: savedRoundId, stance: safeStance, decision: verdict.decision } });
+  }
+  const latest = parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(savedRoundId));
+  return alreadySynced ? { ...latest, already_synced: true } : latest;
 }
 
 export function synthesizeConsensus(db, roundId) {
   const initialRow = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
   if (!initialRow) throw new Error(`Consensus round not found: ${roundId}`);
   ingestCompletedTaskVotesSync(db, initialRow);
-  const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(initialRow.round_id);
-  const parsed = parseRoundRow(row);
-  const verdict = computeVerdict(parsed.votes, parsed.members.length);
-  const now = new Date().toISOString();
 
-  db.prepare(`
-    UPDATE consensus_rounds
-    SET verdict_json = ?, status = 'synthesized', updated_at = ?
-    WHERE round_id = ?
-  `).run(JSON.stringify(verdict), now, row.round_id);
+  let row = null;
+  let verdict = null;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(initialRow.round_id);
+    const parsed = parseRoundRow(row);
+    verdict = computeVerdict(parsed.votes, parsed.members.length);
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE consensus_rounds
+      SET verdict_json = ?, status = 'synthesized', updated_at = ?
+      WHERE round_id = ?
+    `).run(JSON.stringify(verdict), now, row.round_id);
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    throw err;
+  }
 
   const md = [
     `Consensus Verdict [${row.round_id}]: **${verdict.decision}** (agreement=${verdict.agreement_ratio}, votes=${verdict.total_votes})`,

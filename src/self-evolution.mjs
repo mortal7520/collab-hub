@@ -606,13 +606,23 @@ export async function verifyUpgradeTask(db, {
 
   let mergeValidation = null;
   let nextStatus = verify.passed ? 'ready_to_merge' : 'in_progress';
+  let staleRace = false;
   if (verify.passed && enqueue) {
     try {
-      enqueueMergeQueue(db, { taskId: expectedWt, priority: 50, verifyPreset: preset });
-      const val = validateMergeQueue(db);
-      mergeValidation = val.results.find((r) => r.task_id === expectedWt) || null;
-      if (mergeValidation && mergeValidation.status === 'conflict') {
-        nextStatus = 'in_progress';
+      const queued = enqueueMergeQueue(db, {
+        taskId: expectedWt,
+        priority: 50,
+        verifyPreset: preset,
+        requireUpgradeItemId: item.item_id,
+      });
+      if (queued?.skipped_stale_upgrade) {
+        staleRace = true;
+      } else {
+        const val = validateMergeQueue(db);
+        mergeValidation = val.results.find((r) => r.task_id === expectedWt) || null;
+        if (mergeValidation && mergeValidation.status === 'conflict') {
+          nextStatus = 'in_progress';
+        }
       }
     } catch (err) {
       mergeValidation = { status: 'error', summary: String(err.message || err) };
@@ -628,18 +638,20 @@ export async function verifyUpgradeTask(db, {
     verified_at: new Date().toISOString(),
   };
 
-  const upd = db.prepare(`
-    UPDATE improvement_items
-    SET status = ?, after_metric_json = ?, updated_at = ?
-    WHERE item_id = ? AND linked_worktree_id = ? AND status NOT IN ('applied', 'dismissed')
-  `).run(nextStatus, JSON.stringify(afterMetric), new Date().toISOString(), item.item_id, expectedWt);
+  if (!staleRace) {
+    const upd = db.prepare(`
+      UPDATE improvement_items
+      SET status = ?, after_metric_json = ?, updated_at = ?
+      WHERE item_id = ? AND linked_worktree_id = ? AND status NOT IN ('applied', 'dismissed')
+    `).run(nextStatus, JSON.stringify(afterMetric), new Date().toISOString(), item.item_id, expectedWt);
 
-  if (upd.changes > 0) {
-    logEvent(db, {
-      eventType: verify.passed ? 'evolve.verified' : 'evolve.verify_failed',
-      actor: 'collab-hub',
-      payload: { item_id: item.item_id, worktree_id: expectedWt, passed: verify.passed, status: nextStatus },
-    });
+    if (upd.changes > 0) {
+      logEvent(db, {
+        eventType: verify.passed ? 'evolve.verified' : 'evolve.verify_failed',
+        actor: 'collab-hub',
+        payload: { item_id: item.item_id, worktree_id: expectedWt, passed: verify.passed, status: nextStatus },
+      });
+    }
   }
 
   return {
