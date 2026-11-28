@@ -608,28 +608,24 @@ export async function verifyUpgradeTask(db, {
   let nextStatus = verify.passed ? 'ready_to_merge' : 'in_progress';
   let staleRace = false;
   if (verify.passed && enqueue) {
-    const pre = db.prepare("SELECT status, linked_worktree_id FROM improvement_items WHERE item_id = ?").get(item.item_id);
-    if (!pre || pre.linked_worktree_id !== expectedWt || ['applied', 'dismissed'].includes(pre.status)) {
-      staleRace = true;
-    } else {
-      try {
-        const queued = enqueueMergeQueue(db, { taskId: expectedWt, priority: 50, verifyPreset: preset });
-        const post = db.prepare("SELECT status, linked_worktree_id FROM improvement_items WHERE item_id = ?").get(item.item_id);
-        if (!post || post.linked_worktree_id !== expectedWt || ['applied', 'dismissed'].includes(post.status)) {
-          staleRace = true;
-          if (queued?.created) {
-            try { db.prepare("DELETE FROM merge_queue WHERE queue_id = ? AND status != 'validating'").run(queued.queue_id); } catch {}
-          }
-        } else {
-          const val = validateMergeQueue(db);
-          mergeValidation = val.results.find((r) => r.task_id === expectedWt) || null;
-          if (mergeValidation && mergeValidation.status === 'conflict') {
-            nextStatus = 'in_progress';
-          }
+    try {
+      const queued = enqueueMergeQueue(db, {
+        taskId: expectedWt,
+        priority: 50,
+        verifyPreset: preset,
+        requireUpgradeItemId: item.item_id,
+      });
+      if (queued?.skipped_stale_upgrade) {
+        staleRace = true;
+      } else {
+        const val = validateMergeQueue(db);
+        mergeValidation = val.results.find((r) => r.task_id === expectedWt) || null;
+        if (mergeValidation && mergeValidation.status === 'conflict') {
+          nextStatus = 'in_progress';
         }
-      } catch (err) {
-        mergeValidation = { status: 'error', summary: String(err.message || err) };
       }
+    } catch (err) {
+      mergeValidation = { status: 'error', summary: String(err.message || err) };
     }
   }
 

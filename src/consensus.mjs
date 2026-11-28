@@ -272,7 +272,7 @@ function ingestCompletedTaskVotesSync(db, roundRow) {
     if (!allowedMembers.has(t.member)) continue;
     const parsed = extractVoteFromText(t.result_text);
     if (!parsed) continue;
-    recordConsensusVote(db, {
+    const voteRes = recordConsensusVote(db, {
       roundId: roundRow.round_id,
       member: t.member,
       stance: parsed.stance,
@@ -282,7 +282,9 @@ function ingestCompletedTaskVotesSync(db, roundRow) {
       syncTaskId: t.task_id,
     });
     syncedSet.add(t.task_id);
-    ingested.push({ task_id: t.task_id, member: t.member, stance: parsed.stance, confidence: parsed.confidence });
+    if (!voteRes?.already_synced) {
+      ingested.push({ task_id: t.task_id, member: t.member, stance: parsed.stance, confidence: parsed.confidence });
+    }
   }
   return { ingested_votes: ingested, pending_tasks: pendingTasks };
 }
@@ -339,6 +341,7 @@ export function recordConsensusVote(db, {
 
   let savedRoundId = null;
   let verdict = null;
+  let alreadySynced = false;
   db.exec('BEGIN IMMEDIATE;');
   try {
     const row = db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(String(roundId || ''));
@@ -347,35 +350,44 @@ export function recordConsensusVote(db, {
     if (parsed.members.length === 0 || !parsed.members.includes(safeMember)) {
       throw new Error(`Member "${safeMember}" is not a participant in consensus round ${row.round_id}`);
     }
-    const nextVotes = parsed.votes.filter((v) => v.member !== safeMember);
-    nextVotes.push({
-      member: safeMember,
-      stance: safeStance,
-      confidence: Math.max(0.1, Math.min(1, Number(confidence) || 0.85)),
-      rationale: String(rationale || '').slice(0, 600),
-      blockers: Array.isArray(blockers) ? blockers.map((b) => String(b).slice(0, 200)).filter(Boolean) : [],
-      voted_at: new Date().toISOString(),
-    });
-    verdict = computeVerdict(nextVotes, parsed.members.length);
-    const now = new Date().toISOString();
-    const nextSynced = syncTaskId
-      ? [...new Set([...parsed.synced_task_ids, String(syncTaskId)])]
-      : parsed.synced_task_ids;
+    if (syncTaskId && parsed.synced_task_ids.includes(String(syncTaskId))) {
+      savedRoundId = row.round_id;
+      alreadySynced = true;
+      db.exec('COMMIT;');
+    } else {
+      const nextVotes = parsed.votes.filter((v) => v.member !== safeMember);
+      nextVotes.push({
+        member: safeMember,
+        stance: safeStance,
+        confidence: Math.max(0.1, Math.min(1, Number(confidence) || 0.85)),
+        rationale: String(rationale || '').slice(0, 600),
+        blockers: Array.isArray(blockers) ? blockers.map((b) => String(b).slice(0, 200)).filter(Boolean) : [],
+        voted_at: new Date().toISOString(),
+      });
+      verdict = computeVerdict(nextVotes, parsed.members.length);
+      const now = new Date().toISOString();
+      const nextSynced = syncTaskId
+        ? [...new Set([...parsed.synced_task_ids, String(syncTaskId)])]
+        : parsed.synced_task_ids;
 
-    db.prepare(`
-      UPDATE consensus_rounds
-      SET votes_json = ?, verdict_json = ?, synced_task_ids_json = ?, updated_at = ?
-      WHERE round_id = ?
-    `).run(JSON.stringify(nextVotes), JSON.stringify(verdict), JSON.stringify(nextSynced), now, row.round_id);
-    savedRoundId = row.round_id;
-    db.exec('COMMIT;');
+      db.prepare(`
+        UPDATE consensus_rounds
+        SET votes_json = ?, verdict_json = ?, synced_task_ids_json = ?, updated_at = ?
+        WHERE round_id = ?
+      `).run(JSON.stringify(nextVotes), JSON.stringify(verdict), JSON.stringify(nextSynced), now, row.round_id);
+      savedRoundId = row.round_id;
+      db.exec('COMMIT;');
+    }
   } catch (err) {
     try { db.exec('ROLLBACK;'); } catch {}
     throw err;
   }
 
-  logEvent(db, { eventType: 'consensus.voted', actor: safeMember, payload: { round_id: savedRoundId, stance: safeStance, decision: verdict.decision } });
-  return parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(savedRoundId));
+  if (!alreadySynced) {
+    logEvent(db, { eventType: 'consensus.voted', actor: safeMember, payload: { round_id: savedRoundId, stance: safeStance, decision: verdict.decision } });
+  }
+  const latest = parseRoundRow(db.prepare('SELECT * FROM consensus_rounds WHERE round_id = ?').get(savedRoundId));
+  return alreadySynced ? { ...latest, already_synced: true } : latest;
 }
 
 export function synthesizeConsensus(db, roundId) {
