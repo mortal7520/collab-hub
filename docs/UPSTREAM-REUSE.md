@@ -2,6 +2,12 @@
 
 CollabHub adheres to a strict **zero-npm-runtime-dependency** core (`node >= 22.13.0` built-ins only) while standing on the shoulders of verified, maintained open-source projects. Every reused design or ported core algorithm is recorded below with its exact upstream repository, commit SHA / version, license, and local adaptation rationale.
 
+## Autonomous Self-Evolution, Strength-Routed Squad & Closed-Loop Hardening (`v3.1.0`)
+
+| CollabHub Module | Upstream Inspiration | License | What Was Adapted & Why |
+| :--- | :--- | :--- | :--- |
+| [`src/self-evolution.mjs`](../src/self-evolution.mjs) | **[noahshinn/reflexion](https://github.com/noahshinn/reflexion)** · **[SWE-agent/SWE-agent](https://github.com/SWE-agent/SWE-agent)** | MIT / MIT | Adapted Reflexion's verbal error/friction reflection (`improvement_items` SHA-256 dedupe + secret redaction + empirical Bayesian `agent_skill_calibration`) and SWE-agent's verified isolated worktree repair cycle (`dispatch_upgrade` -> `verify_upgrade` + speculative merge preflight -> `applied` on confirmed merge). |
+
 ## Model-Strength Routing, Live Telemetry & Always-On Distribution (`v3.0.0`)
 
 | CollabHub Module | Upstream Inspiration | License | What Was Adapted & Why |

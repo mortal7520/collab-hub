@@ -1,5 +1,27 @@
 # Changelog
 
+## v3.1.0 (2026-11-28)
+
+**Autonomous Self-Evolution Engine (`collab_evolve` #54), 4-Lane Domain-Strength Routing with First-Principles Decomposition & Cross-Model Adversarial Review (`team-sprint`), Closed-Loop Multi-Agent Execution & 3-Round Red-Team Concurrency Hardening — built, tested (`58/58`), and adversarially verified by `Codex Desktop` (`01a21e03`, 3 audit rounds -> `approve`), `WSL DSH` (`hrun-mx01pcoc-70252c`, worktree `wt_ev_mx01pblw_cd3443` / `72ce195`), `AGY-hy` (`flash` subagent), and `AGY`.**
+
+### New Capabilities (`SCHEMA_VERSION = 310`, `54` MCP Tools across `core=16` / `cockpit=33` / `full=54`)
+- **Self-Evolution & Upgrade Engine (`src/self-evolution.mjs`, `collab_evolve`, `/api/system/evolve`)**:
+  - Automatically captures recurring MCP client errors, task failures, routing friction, consensus hard blockers, and merge conflicts into deduplicated, secret-redacted `improvement_items`.
+  - Computes empirical Bayesian per-`(member, category)` outcome deltas (`agent_skill_calibration`) feeding back into `scoreAgentForTask` & `planDispatch`, extracts active `incident_lessons`, and drives `dispatch_upgrade` -> `verify_upgrade` (with atomic pre/post queue eligibility guard) -> automatic `applied` transition upon confirmed `collab_merge_queue` landing.
+  - Added bilingual **Self-Evolution & Strength-Routed Upgrade Backlog** studio (`#evolveStudio` + `/?demo=1` fixture parity) in the Web Workbench and `evolution` snapshot fields in `/api/overview` & Cockpit.
+- **4-Lane Strength Routing, First-Principles Decomposition & Cross-Model Adversarial Review (`src/router.mjs`, `src/playbooks.mjs`, by Codex Desktop)**:
+  - Added `SPECIALTY_LANES` (`backend_core -> codex`, `aesthetics_ui -> claude/agy`, `grunt_ops -> dsh/agy-hy`, `research_critique -> muse`), `agy-hy-fast-worker` preset, `buildFirstPrinciplesBrief`, `selectAdversarialReviewer` (penalizing same-family self-review with `+12` cross-family preference), `decomposeFirstPrinciplesSquad`, and the hybrid `team-sprint` playbook uniting background drivers + `desktop_handoff_packets`.
+- **Closed-Loop Rooms, Consensus Sync, Cross-Process Event Relay & WAL Auto-Heal**:
+  - `workspace-room.mjs` supports `projectDir` attachment (`writeAgentPointers: false`), `stageInboxFile` (`realpath` jail, symlink ban, 256 KB cap, secret scan), `assertWithinRootOrSelf` (discovered & fixed by WSL DSH in `wt_ev_mx01pblw_cd3443`), Windows/macOS case-folded `canonicalRoomPath`, and `WIN_RESERVED_SEGMENT_RE` guards.
+  - `consensus.mjs` adds dynamic driver dispatch, `desktop_voters`, `syncConsensusVotesFromTasks` JSON vote parsing, atomic `syncTaskId` idempotency inside `BEGIN IMMEDIATE`, non-empty participant roster enforcement, and transactional verdict synthesis; `triggers.mjs` adds `kind: 'event'` with `IN_FLIGHT_TRIGGERS` & atomic SQLite cooldown claims; `dashboard.mjs` runs an always-on `startDbRelay` tailing CLI/stdio events; `self-improve.mjs` runs `PRAGMA wal_checkpoint(TRUNCATE)`.
+  - Fixed MCP profile gaps (`core=16` includes `collab_worktree_review` & `collab_record_handoff`; `cockpit=33` includes `collab_mcp_call_tool` & full worktree flow), upgraded `budget.mjs` 24h MCP+task token estimation, and dropped legacy empty tables (`approval_requests`, `blackboard_entries`).
+
+## v3.0.0 (2026-11-27)
+
+**Always-On Cross-Client Telemetry, Capability & Model-Strength Smart Router, 14-Client Discovery/Sync, Streamable HTTP `/mcp`, Native IDE / Browser / Dock Plugins & Outbound Webhooks (`53` MCP Tools, `SCHEMA_VERSION = 300`).**
+- Added **Live Usage & Cost Engine** (`src/live-usage.mjs`, `collab_usage` #52, `/api/usage/live`), **SSRF- & HMAC-Guarded Outbound Webhooks** (`src/webhooks.mjs`, `collab_webhooks` #53, 6 payload formats), **Streamable HTTP `/mcp`** (`src/routes-v3.mjs`) with loopback `Origin`/session binding and `--profile core|cockpit|full`.
+- Added **14-Client Config Sync & Setup Wizard** (`src/setup.mjs`), **Sticky Native IDE Extension** (`extensions/collab-hub-vscode/` with `@collabhub` chat participant), **Web AI MV3 Browser Companion** (`extensions/collab-hub-browser/`), **Pinned Floating Dock & PWA** (`?mode=dock`), **Terminal Split & StatusLine HUD** (`extensions/terminal-hud/`), and **Guided Autostart** (`src/autostart.mjs`).
+
 ## v2.2.0 (2026-11-27)
 
 **Full-Loop Autonomous Multi-Agent Collaboration OS (`51 MCP tools`), Living Shared Rooms, 6-Tab SEP-1865 Cockpit, Interactive Command TUI v2 & 5-Agent Red-Team Hardening — built & adversarially audited concurrently by `AGY` + `WSL DSH` (`02bb489`) + `Cloud Muse` (`v22_muse_protocol`) + `Codex Desktop` (`01a21e03`) + `Claude Desktop` (`d4296042`).**

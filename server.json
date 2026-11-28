@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.mortal7520/collab-hub",
   "title": "CollabHub — Multi-Agent Mission Control & Live Usage HUD",
-  "description": "Zero-dependency local-first multi-agent coordinator: 53 MCP tools across 3 profiles (core/cockpit/full), Streamable HTTP /mcp, Sticky IDE/Desktop/CLI native plugins, Real-Time Cross-Agent Usage & Cost Ledger (14 clients), Capability & Model-Strength Smart Router, Skills Sync, Git Worktree Merge Queue, Living Shared Rooms, Consensus, Budgets & Outbound Webhooks.",
-  "version": "3.0.0",
+  "description": "Zero-dependency local-first multi-agent coordinator: 54 MCP tools across 3 profiles (core/cockpit/full), Autonomous Self-Evolution Engine (collab_evolve), 4-Lane Capability Router with First-Principles & Cross-Model Adversarial Review, Streamable HTTP /mcp, Sticky IDE/Desktop/CLI native plugins, Real-Time Usage Ledger (14 clients), Living Shared Rooms, Consensus, Budgets & Webhooks.",
+  "version": "3.1.0",
   "repository": {
     "url": "https://github.com/mortal7520/collab-hub",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "collab-hub",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "transport": {
         "type": "stdio"
       },
@@ -25,7 +25,7 @@
         {
           "type": "named",
           "name": "--profile",
-          "description": "Tool surface profile: core (13), cockpit (23), or full (53)",
+          "description": "Tool surface profile: core (16), cockpit (33), or full (54)",
           "isRequired": false,
           "default": "cockpit"
         }
