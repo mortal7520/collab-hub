@@ -31,6 +31,17 @@ function assertWithinRoot(targetPath, rootDir) {
   }
 }
 
+/**
+ * Containment check for a *destination parent directory*: the parent may legitimately be the
+ * allowed root itself (staging `inbox/<agent>/file.md` or promoting `file.md` into the room root).
+ */
+function assertWithinRootOrSelf(targetPath, rootDir) {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path must stay inside allowed root (${rootDir})`);
+  }
+}
+
 const WIN_RESERVED_SEGMENT_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 function normalizeClaimPath(raw) {
@@ -777,7 +788,7 @@ export function promoteInboxFile(db, {
     }
     assertNoSymlinkSegments(dstRel, realDir);
     fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-    assertWithinRoot(fs.realpathSync(path.dirname(dstAbs)), realDir);
+    assertWithinRootOrSelf(fs.realpathSync(path.dirname(dstAbs)), realDir);
     tmpDst = path.join(path.dirname(dstAbs), `.promote.tmp.${process.pid}.${Date.now()}`);
     fs.writeFileSync(tmpDst, buf);
     fs.renameSync(tmpDst, dstAbs);
@@ -860,7 +871,7 @@ export function stageInboxFile(db, {
   }
 
   fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-  assertWithinRoot(fs.realpathSync(path.dirname(dstAbs)), realAgentRoot);
+  assertWithinRootOrSelf(fs.realpathSync(path.dirname(dstAbs)), realAgentRoot);
   const tmp = path.join(path.dirname(dstAbs), `.stage.tmp.${process.pid}.${Date.now()}`);
   try {
     fs.writeFileSync(tmp, buf);
