@@ -136,7 +136,10 @@ function renderClaimsMarkdown(db, room) {
     LIMIT 60
   `).all(room.room_id);
   const rows = claims.length > 0
-    ? claims.map((c) => `| \`${c.path_glob.replaceAll('|', '\\|')}\` | \`${c.owner_agent}\` | ${c.lease_expires_at} | ${c.status} | ${(c.notes || '').replace(/[\r\n|]+/g, ' ').slice(0, 80)} |`)
+    ? claims.map((c) => {
+      const ownerTag = c.task_scope ? `${c.owner_agent} (${c.task_scope})` : c.owner_agent;
+      return `| \`${c.path_glob.replaceAll('|', '\\|')}\` | \`${ownerTag}\` | ${c.lease_expires_at} | ${c.status} | ${(c.notes || '').replace(/[\r\n|]+/g, ' ').slice(0, 80)} |`;
+    })
     : [`| \`ROOM-LOG.md\` | \`collab-hub\` | — | append-only | No active exclusive path claims |`];
   return [
     `# Active File & Zone Claims — ${room.name}`,
@@ -583,13 +586,23 @@ export function appendRoomLog(db, { roomId, actor = 'collab-hub', kind = 'note',
   return { id: Number(ins.lastInsertRowid), room_id: room.room_id, actor: safeActor, kind: safeKind, message: msg, created_at: now };
 }
 
+function normalizeTaskScope(raw) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw).trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 48);
+}
+
+function isSameLeaseOwner(claim, ownerAgent, scope = '') {
+  return claim.owner_agent === ownerAgent && String(claim.task_scope || '') === String(scope || '');
+}
+
 export function claimRoomPath(db, {
-  roomId, pathGlob, ownerAgent, ttlMinutes = 30, notes = '',
+  roomId, pathGlob, ownerAgent, taskScope = '', ttlMinutes = 30, notes = '',
 } = {}) {
   const room = resolveRoomRow(db, roomId);
   const cleanPath = normalizeClaimPath(pathGlob);
   const cleanOwner = String(ownerAgent || '').trim();
   if (!SAFE_AGENT_RE.test(cleanOwner)) throw new Error(`Invalid owner_agent "${ownerAgent}"`);
+  const cleanScope = normalizeTaskScope(taskScope);
   const ttl = Math.max(1, Math.min(24 * 60, Number(ttlMinutes) || 30));
   const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + ttl * 60000).toISOString();
@@ -600,12 +613,13 @@ export function claimRoomPath(db, {
     expireStaleClaimsTx(db, room.room_id, now);
     const actives = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active'").all(room.room_id);
     for (const c of actives) {
-      if (c.owner_agent !== cleanOwner && claimsOverlap(c.path_glob, cleanPath)) {
-        throw new Error(`CLAIM_CONFLICT: "${cleanPath}" overlaps active lease on "${c.path_glob}" held by "${c.owner_agent}" until ${c.lease_expires_at}.`);
+      if (!isSameLeaseOwner(c, cleanOwner, cleanScope) && claimsOverlap(c.path_glob, cleanPath)) {
+        const holder = c.task_scope ? `${c.owner_agent}#${c.task_scope}` : c.owner_agent;
+        throw new Error(`CLAIM_CONFLICT: "${cleanPath}" overlaps active lease on "${c.path_glob}" held by "${holder}" until ${c.lease_expires_at}.`);
       }
     }
     const targetKey = canonicalRoomPath(cleanPath);
-    const mine = actives.find((c) => c.owner_agent === cleanOwner && canonicalRoomPath(c.path_glob) === targetKey);
+    const mine = actives.find((c) => isSameLeaseOwner(c, cleanOwner, cleanScope) && canonicalRoomPath(c.path_glob) === targetKey);
     if (mine) {
       claimId = mine.claim_id;
       db.prepare('UPDATE room_claims SET lease_expires_at = ?, notes = ?, updated_at = ? WHERE claim_id = ?')
@@ -613,9 +627,9 @@ export function claimRoomPath(db, {
     } else {
       claimId = `clm_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
       db.prepare(`
-        INSERT INTO room_claims (claim_id, room_id, path_glob, owner_agent, lease_expires_at, status, notes, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
-      `).run(claimId, room.room_id, cleanPath, cleanOwner, expiresAt, String(notes || '').slice(0, 200), now, now);
+        INSERT INTO room_claims (claim_id, room_id, path_glob, owner_agent, task_scope, lease_expires_at, status, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+      `).run(claimId, room.room_id, cleanPath, cleanOwner, cleanScope, expiresAt, String(notes || '').slice(0, 200), now, now);
     }
     db.prepare('UPDATE collab_rooms SET updated_at = ? WHERE room_id = ?').run(now, room.room_id);
     db.exec('COMMIT;');
@@ -625,20 +639,26 @@ export function claimRoomPath(db, {
   }
 
   syncClaimsMarkdownFile(db, room);
-  appendRoomLog(db, { roomId: room.room_id, actor: cleanOwner, kind: 'claim', message: `Claimed \`${cleanPath}\` for ${ttl}m (until ${expiresAt})` });
+  const scopeNote = cleanScope ? ` [${cleanScope}]` : '';
+  appendRoomLog(db, { roomId: room.room_id, actor: cleanOwner, kind: 'claim', message: `Claimed \`${cleanPath}\`${scopeNote} for ${ttl}m (until ${expiresAt})` });
   return db.prepare('SELECT * FROM room_claims WHERE claim_id = ?').get(claimId);
 }
 
-export function renewRoomClaim(db, { claimId, ownerAgent, ttlMinutes = 30 } = {}) {
+export function renewRoomClaim(db, { claimId, ownerAgent, taskScope = null, ttlMinutes = 30 } = {}) {
   const cleanOwner = String(ownerAgent || '').trim();
   if (!SAFE_AGENT_RE.test(cleanOwner)) {
     throw new Error('owner_agent is required to renew a room claim');
   }
+  const hasScope = taskScope !== null && taskScope !== undefined;
+  const cleanScope = hasScope ? normalizeTaskScope(taskScope) : null;
   const now = new Date().toISOString();
   const row = db.prepare('SELECT * FROM room_claims WHERE claim_id = ?').get(String(claimId || ''));
   if (!row) throw new Error(`Claim not found: ${claimId}`);
   if (row.status !== 'active') throw new Error(`Cannot renew non-active claim (${row.status})`);
-  if (row.owner_agent !== cleanOwner) throw new Error(`CLAIM_CONFLICT: Only owner "${row.owner_agent}" may renew claim ${claimId}`);
+  if (row.owner_agent !== cleanOwner || (hasScope && String(row.task_scope || '') !== cleanScope)) {
+    const holder = row.task_scope ? `${row.owner_agent}#${row.task_scope}` : row.owner_agent;
+    throw new Error(`CLAIM_CONFLICT: Only owner "${holder}" may renew claim ${claimId}`);
+  }
   const room = resolveRoomRow(db, row.room_id);
   const ttl = Math.max(1, Math.min(24 * 60, Number(ttlMinutes) || 30));
   const expiresAt = new Date(Date.now() + ttl * 60000).toISOString();
@@ -647,11 +667,13 @@ export function renewRoomClaim(db, { claimId, ownerAgent, ttlMinutes = 30 } = {}
   return db.prepare('SELECT * FROM room_claims WHERE claim_id = ?').get(row.claim_id);
 }
 
-export function releaseRoomClaim(db, { claimId = null, roomId = null, pathGlob = null, ownerAgent } = {}) {
+export function releaseRoomClaim(db, { claimId = null, roomId = null, pathGlob = null, ownerAgent, taskScope = null } = {}) {
   const cleanOwner = String(ownerAgent || '').trim();
   if (!SAFE_AGENT_RE.test(cleanOwner)) {
     throw new Error('owner_agent is required to release a room claim');
   }
+  const hasScope = taskScope !== null && taskScope !== undefined;
+  const cleanScope = hasScope ? normalizeTaskScope(taskScope) : null;
   const now = new Date().toISOString();
   let row = null;
   if (claimId) {
@@ -660,18 +682,26 @@ export function releaseRoomClaim(db, { claimId = null, roomId = null, pathGlob =
     const room = resolveRoomRow(db, roomId);
     const cleanKey = canonicalRoomPath(pathGlob);
     const actives = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active'").all(room.room_id);
-    row = actives.find((c) => c.owner_agent === cleanOwner && canonicalRoomPath(c.path_glob) === cleanKey)
-      || actives.find((c) => canonicalRoomPath(c.path_glob) === cleanKey)
-      || null;
+    if (hasScope) {
+      row = actives.find((c) => isSameLeaseOwner(c, cleanOwner, cleanScope) && canonicalRoomPath(c.path_glob) === cleanKey)
+        || actives.find((c) => canonicalRoomPath(c.path_glob) === cleanKey)
+        || null;
+    } else {
+      row = actives.find((c) => c.owner_agent === cleanOwner && canonicalRoomPath(c.path_glob) === cleanKey)
+        || actives.find((c) => canonicalRoomPath(c.path_glob) === cleanKey)
+        || null;
+    }
   }
   if (!row) throw new Error('Matching active room claim not found');
-  if (row.owner_agent !== cleanOwner) {
-    throw new Error(`CLAIM_CONFLICT: claim ${row.claim_id} is owned by "${row.owner_agent}", not "${cleanOwner}"`);
+  if (row.owner_agent !== cleanOwner || (hasScope && String(row.task_scope || '') !== cleanScope)) {
+    const holder = row.task_scope ? `${row.owner_agent}#${row.task_scope}` : row.owner_agent;
+    throw new Error(`CLAIM_CONFLICT: claim ${row.claim_id} is owned by "${holder}", not "${hasScope && cleanScope ? `${cleanOwner}#${cleanScope}` : cleanOwner}"`);
   }
   const room = resolveRoomRow(db, row.room_id);
   db.prepare("UPDATE room_claims SET status = 'released', updated_at = ? WHERE claim_id = ?").run(now, row.claim_id);
   syncClaimsMarkdownFile(db, room);
-  appendRoomLog(db, { roomId: room.room_id, actor: row.owner_agent, kind: 'release', message: `Released \`${row.path_glob}\`` });
+  const scopeNote = row.task_scope ? ` [${row.task_scope}]` : '';
+  appendRoomLog(db, { roomId: room.room_id, actor: row.owner_agent, kind: 'release', message: `Released \`${row.path_glob}\`${scopeNote}` });
   return db.prepare('SELECT * FROM room_claims WHERE claim_id = ?').get(row.claim_id);
 }
 
@@ -708,11 +738,12 @@ function assertNoSymlinkSegments(relPath, baseRealDir) {
  * holds `BEGIN IMMEDIATE` across active lease check + atomic write/rename, and requires `confirmed === true`.
  */
 export function promoteInboxFile(db, {
-  roomId, agent, relPath, destRelPath = null, confirmed = false,
+  roomId, agent, relPath, destRelPath = null, taskScope = '', confirmed = false,
 } = {}) {
   const room = resolveRoomRow(db, roomId);
   const cleanAgent = String(agent || '').trim();
   if (!SAFE_AGENT_RE.test(cleanAgent)) throw new Error(`Invalid agent "${agent}"`);
+  const cleanScope = normalizeTaskScope(taskScope);
   const realDir = safeRoomRealDir(room.room_dir);
   if (!realDir) throw new Error(`Room directory missing on disk: ${room.room_dir}`);
 
@@ -760,8 +791,9 @@ export function promoteInboxFile(db, {
     expireStaleClaimsTx(db, room.room_id);
     const actives = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active'").all(room.room_id);
     for (const c of actives) {
-      if (c.owner_agent !== cleanAgent && claimsOverlap(c.path_glob, dstRel)) {
-        throw new Error(`CLAIM_CONFLICT: "${dstRel}" is claimed by "${c.owner_agent}" until ${c.lease_expires_at}.`);
+      if (!isSameLeaseOwner(c, cleanAgent, cleanScope) && claimsOverlap(c.path_glob, dstRel)) {
+        const holder = c.task_scope ? `${c.owner_agent}#${c.task_scope}` : c.owner_agent;
+        throw new Error(`CLAIM_CONFLICT: "${dstRel}" is claimed by "${holder}" until ${c.lease_expires_at}.`);
       }
     }
     return {
@@ -782,8 +814,9 @@ export function promoteInboxFile(db, {
     expireStaleClaimsTx(db, room.room_id);
     const actives = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active'").all(room.room_id);
     for (const c of actives) {
-      if (c.owner_agent !== cleanAgent && claimsOverlap(c.path_glob, dstRel)) {
-        throw new Error(`CLAIM_CONFLICT: "${dstRel}" is claimed by "${c.owner_agent}" until ${c.lease_expires_at}.`);
+      if (!isSameLeaseOwner(c, cleanAgent, cleanScope) && claimsOverlap(c.path_glob, dstRel)) {
+        const holder = c.task_scope ? `${c.owner_agent}#${c.task_scope}` : c.owner_agent;
+        throw new Error(`CLAIM_CONFLICT: "${dstRel}" is claimed by "${holder}" until ${c.lease_expires_at}.`);
       }
     }
     assertNoSymlinkSegments(dstRel, realDir);

@@ -42,7 +42,13 @@ function releaseTaskRoomClaims(db, taskRow) {
   const claims = taskRow?.meta?.room_claims;
   if (!Array.isArray(claims) || !claims.length) return;
   for (const prev of claims) {
-    try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+    try {
+      releaseRoomClaim(db, {
+        claimId: prev.claim_id,
+        ownerAgent: prev.owner_agent,
+        taskScope: prev.task_scope ?? null,
+      });
+    } catch {}
   }
 }
 
@@ -443,6 +449,7 @@ export async function dispatchBackgroundTask(db, {
         throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(leaseInfo.conflicts)}`);
       }
       const room = findRoomForProjectDir(db, resolvedDir.windows);
+      const claimScope = batchId || safeTaskId;
       if (room) {
         for (const p of reservePaths) {
           const clean = String(p || '').trim();
@@ -452,14 +459,15 @@ export async function dispatchBackgroundTask(db, {
               roomId: room.room_id,
               pathGlob: clean,
               ownerAgent: member,
+              taskScope: claimScope,
               ttlMinutes: 45,
               notes: `Task ${safeTaskId}`,
             });
-            acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member });
+            acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member, task_scope: clm.task_scope });
           } catch (roomErr) {
             if (!allowLeaseConflict) {
               for (const prev of acquiredRoomClaims) {
-                try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+                try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent, taskScope: prev.task_scope ?? null }); } catch {}
               }
               if (leaseInfo?.synced) {
                 try { await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }); } catch {}

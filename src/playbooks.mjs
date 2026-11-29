@@ -137,10 +137,11 @@ async function runTeamSprint(db, { batchId, projectDir, goal, members, initRoom,
  * Practical, high-leverage multi-agent playbooks that chain CollabHub's toolkit + dynamic agent roster.
  */
 export async function runPlaybook(db, {
-  playbook, projectDir, goal = '', members = null, include = null, astPattern = null, astLang = null, docPath = null, sessionQuery = null,
+  playbook, batchId: customBatchId = null, projectDir, goal = '', members = null, include = null, astPattern = null, astLang = null, docPath = null, sessionQuery = null,
   initRoom = true, openConsensus = true,
 }, deps = {}) {
-  const batchId = `pb_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
+  const safeCustom = customBatchId ? String(customBatchId).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48) : '';
+  const batchId = safeCustom || `pb_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
 
   if (playbook === 'team-sprint') {
     return runTeamSprint(db, { batchId, projectDir, goal, members, initRoom, openConsensus }, deps);

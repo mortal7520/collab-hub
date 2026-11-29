@@ -498,6 +498,7 @@ export const TOOLS = Object.freeze([
       required: ['playbook', 'project_dir'],
       properties: {
         playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build'] },
+        batch_id: { type: 'string', description: 'Optional isolated batch_id / consensus round_id so concurrent tasks run independently.' },
         project_dir: { type: 'string' },
         goal: { type: 'string' },
         members: { type: 'array', items: { type: 'string' } },
@@ -789,6 +790,7 @@ export const TOOLS = Object.freeze([
         confirmed: { type: 'boolean' },
         path_glob: { type: 'string' },
         owner_agent: { type: 'string' },
+        task_scope: { type: 'string', description: 'Optional task/session scope key so concurrent tasks by the same agent hold separate non-interfering leases.' },
         ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
         claim_id: { type: 'string' },
         notes: { type: 'string' },
@@ -1240,7 +1242,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       return convertDocToMd({ filePath: args.file_path, maxChars: args.max_chars || 32000 });
     case 'collab_playbook_run':
       return runPlaybook(db, {
-        playbook: args.playbook, projectDir: args.project_dir, goal: args.goal || '',
+        playbook: args.playbook, batchId: args.batch_id || null, projectDir: args.project_dir, goal: args.goal || '',
         members: args.members || null, include: args.include || null,
         astPattern: args.ast_pattern || null, astLang: args.ast_lang || null,
         docPath: args.doc_path || null, sessionQuery: args.session_query || null,
@@ -1405,13 +1407,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         return { entry: appendRoomLog(db, { roomId: args.room_id || args.name, actor: args.actor || 'collab-hub', kind: args.kind || 'note', message: args.message }) };
       }
       if (act === 'claim') {
-        return { claim: claimRoomPath(db, { roomId: args.room_id || args.name, pathGlob: args.path_glob, ownerAgent: args.owner_agent, ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' }) };
+        return { claim: claimRoomPath(db, { roomId: args.room_id || args.name, pathGlob: args.path_glob, ownerAgent: args.owner_agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' }) };
       }
       if (act === 'renew') {
-        return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || null, ttlMinutes: args.ttl_minutes ?? 30 }) };
+        return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || null, taskScope: args.task_scope ?? null, ttlMinutes: args.ttl_minutes ?? 30 }) };
       }
       if (act === 'release') {
-        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || null }) };
+        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || null, taskScope: args.task_scope ?? null }) };
       }
       if (act === 'promote') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
@@ -1420,6 +1422,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           agent: args.agent || args.owner_agent,
           relPath: args.rel_path,
           destRelPath: args.dest_rel_path || null,
+          taskScope: args.task_scope || '',
           confirmed: args.confirmed === true,
         });
       }

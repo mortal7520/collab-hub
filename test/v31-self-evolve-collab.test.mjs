@@ -24,6 +24,7 @@ import {
 import { openHubDb, upsertMemberStatus } from '../src/db.mjs';
 import { handleToolCall } from '../src/mcp-server.mjs';
 import { runPlaybook } from '../src/playbooks.mjs';
+import { planDispatch } from '../src/prober.mjs';
 import {
   SPECIALTY_LANES, TASK_CATEGORIES, classifyTaskIntent, decomposeFirstPrinciplesSquad,
   selectAdversarialReviewer,
@@ -31,7 +32,7 @@ import {
 import { verifyUpgradeTask } from '../src/self-evolution.mjs';
 import { fireEventTriggers, listTriggers, runTriggerNow, saveTrigger } from '../src/triggers.mjs';
 import {
-  claimRoomPath, createCollabRoom, promoteInboxFile, stageInboxFile,
+  claimRoomPath, createCollabRoom, promoteInboxFile, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from '../src/workspace-room.mjs';
 
 const CASE_FOLD_ROOM_PATHS = process.platform === 'win32' || process.platform === 'darwin';
@@ -550,6 +551,101 @@ test('v3.1 triggers: event-fire atomic claim, cooldown, filters & in-flight slot
     assert.match(recovered.summary, /Backup OK/);
     assert.equal(recovered.trigger.run_count, 2);
     assert.equal(recovered.trigger.last_status, 'ok');
+  } finally {
+    hub.close();
+    tmp.cleanup();
+  }
+});
+
+test('v3.1 concurrent multi-task isolation: task_scope leases, active load balancing & independent dual team-sprints', async () => {
+  const hub = makeHub();
+  const tmp = makeTempRoot('collabhub-v31-concurrent-');
+  try {
+    const { room } = await makeRoomFixture(hub.db, tmp.dir, 'v31-dual-room');
+    const roomId = room.room_id;
+
+    // 1. Two concurrent tasks run by the SAME agent (`codex`) with distinct `task_scope`
+    const c1 = claimRoomPath(hub.db, {
+      roomId, pathGlob: 'src/backend/*', ownerAgent: 'codex', taskScope: 'task_a', ttlMinutes: 30,
+    });
+    assert.equal(c1.task_scope, 'task_a');
+
+    // Overlapping path under a different task_scope raises CLAIM_CONFLICT even for the same agent!
+    assert.throws(
+      () => claimRoomPath(hub.db, { roomId, pathGlob: 'src/backend/db.mjs', ownerAgent: 'codex', taskScope: 'task_b' }),
+      /CLAIM_CONFLICT/,
+    );
+
+    // Non-overlapping path under task_b acquires an independent claim and leaves CLAIMS.md labeled per scope
+    const c2 = claimRoomPath(hub.db, {
+      roomId, pathGlob: 'src/frontend/*', ownerAgent: 'codex', taskScope: 'task_b', ttlMinutes: 30,
+    });
+    assert.notEqual(c2.claim_id, c1.claim_id);
+    assert.equal(c2.task_scope, 'task_b');
+    const claimsMd = fs.readFileSync(path.join(room.room_dir, 'CLAIMS.md'), 'utf8');
+    assert.match(claimsMd, /codex \(task_a\)/);
+    assert.match(claimsMd, /codex \(task_b\)/);
+
+    // Task B cannot renew, release, or promote into Task A's scoped lease even under the same owner_agent
+    assert.throws(() => renewRoomClaim(hub.db, { claimId: c1.claim_id, ownerAgent: 'codex', taskScope: 'task_b' }), /CLAIM_CONFLICT/);
+    assert.throws(() => releaseRoomClaim(hub.db, { claimId: c1.claim_id, ownerAgent: 'codex', taskScope: 'task_b' }), /CLAIM_CONFLICT/);
+    stageInboxFile(hub.db, { roomId, agent: 'codex', relPath: 'task_b/patch.js', content: '// task b\n' });
+    assert.throws(
+      () => promoteInboxFile(hub.db, {
+        roomId, agent: 'codex', relPath: 'task_b/patch.js', destRelPath: 'src/backend/db.mjs', taskScope: 'task_b', confirmed: true,
+      }),
+      /CLAIM_CONFLICT/,
+    );
+
+    // Releasing task_b leaves task_a lease intact; scoped promote into task_b's zone succeeds before release
+    const promoted = promoteInboxFile(hub.db, {
+      roomId, agent: 'codex', relPath: 'task_b/patch.js', destRelPath: 'src/frontend/patch.js', taskScope: 'task_b', confirmed: true,
+    });
+    assert.equal(promoted.ok, true);
+    releaseRoomClaim(hub.db, { claimId: c2.claim_id, ownerAgent: 'codex', taskScope: 'task_b' });
+    const remaining = hub.db.prepare("SELECT claim_id, task_scope FROM room_claims WHERE room_id = ? AND status = 'active'").all(roomId);
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].claim_id, c1.claim_id);
+
+    // 2. planDispatch exposes active_task_count and steers concurrent work toward idle peer
+    upsertMemberStatus(hub.db, { member: 'codex', channel: 'desktop-native', state: 'online', detail: 'codex ready' });
+    upsertMemberStatus(hub.db, { member: 'claude', channel: 'desktop-native', state: 'online', detail: 'claude ready' });
+    const beforeLoad = planDispatch(hub.db, { role: 'implementer', prompt: 'Implement backend API endpoint' });
+    assert.equal(beforeLoad.recommended.member, 'codex');
+    assert.equal(beforeLoad.recommended.active_task_count, 0);
+
+    const now = new Date().toISOString();
+    for (let i = 0; i < 3; i += 1) {
+      hub.db.prepare(`
+        INSERT INTO tasks (task_id, batch_id, project_dir, member, role, channel, title, prompt, state, created_at, updated_at)
+        VALUES (?, 'batch_busy', ?, 'codex', 'implementer', 'desktop-native', 'busy', 'busy', 'running', ?, ?)
+      `).run(`busy_codex_${i}`, tmp.dir, now, now);
+    }
+    const underLoad = planDispatch(hub.db, { role: 'implementer', prompt: 'Implement feature module' });
+    const codexCand = underLoad.candidates.find((c) => c.member === 'codex');
+    assert.equal(codexCand.active_task_count, 3);
+    assert.ok(codexCand.routing_reasons.some((r) => r.startsWith('active_load=3(')));
+
+    // 3. Running two independent team-sprint playbooks in parallel produces two isolated sets
+    upsertMemberStatus(hub.db, { member: 'dsh', channel: 'dsh-baton', state: 'online', detail: 'dsh ready' });
+    const projA = path.join(tmp.dir, 'proj-alpha');
+    const projB = path.join(tmp.dir, 'proj-beta');
+    fs.mkdirSync(projA, { recursive: true });
+    fs.mkdirSync(projB, { recursive: true });
+    const sprintDeps = {
+      workspaceRoot: tmp.dir,
+      dispatchBackgroundTask: async (_db, args) => ({ task_id: `t_${args.batchId}_${args.member}`, member: args.member, state: 'running' }),
+    };
+    const [sA, sB] = await Promise.all([
+      runPlaybook(hub.db, { playbook: 'team-sprint', batchId: 'pb_alpha_set', projectDir: projA, goal: 'Alpha backend' }, sprintDeps),
+      runPlaybook(hub.db, { playbook: 'team-sprint', batchId: 'pb_beta_set', projectDir: projB, goal: 'Beta linux test' }, sprintDeps),
+    ]);
+    assert.equal(sA.batch_id, 'pb_alpha_set');
+    assert.equal(sB.batch_id, 'pb_beta_set');
+    assert.notEqual(sA.room.room_id, sB.room.room_id);
+    assert.notEqual(sA.handoff_artifact.artifact_id, sB.handoff_artifact.artifact_id);
+    assert.equal(sA.consensus_round.round.round_id, 'pb_alpha_set');
+    assert.equal(sB.consensus_round.round.round_id, 'pb_beta_set');
   } finally {
     hub.close();
     tmp.cleanup();

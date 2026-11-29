@@ -308,6 +308,13 @@ export function planDispatch(db, {
     } catch { /* calibration table optional */ }
   }
 
+  const activeCounts = new Map();
+  try {
+    for (const r of db.prepare("SELECT member, COUNT(*) AS cnt FROM tasks WHERE state IN ('dispatching', 'running') GROUP BY member").all()) {
+      activeCounts.set(r.member, Number(r.cnt || 0));
+    }
+  } catch { /* tasks table optional */ }
+
   const eligible = [];
   const skipped = [];
 
@@ -378,7 +385,13 @@ export function planDispatch(db, {
       score += capInfo.delta;
     }
 
+    const activeCount = activeCounts.get(m.member) || 0;
+    const loadPenalty = Math.min(18, activeCount * 6);
+    if (loadPenalty > 0) score -= loadPenalty;
+
     const executionMode = (m.channel === 'desktop-native') ? 'desktop_native_bridge' : 'background_auto';
+    const reasonsList = [...(capInfo.reasons || [])];
+    if (loadPenalty > 0) reasonsList.push(`active_load=${activeCount}(-${loadPenalty})`);
     eligible.push({
       member: m.member,
       name: m.name,
@@ -387,11 +400,12 @@ export function planDispatch(db, {
       execution_mode: executionMode,
       state: m.state,
       score,
+      active_task_count: activeCount,
       capability_score: capInfo.capability_score ?? null,
       model_family: capInfo.model_family,
       model_tier: capInfo.tier,
       cost_tier: capInfo.cost_tier,
-      routing_reasons: capInfo.reasons || [],
+      routing_reasons: reasonsList,
       success_rate: tStats?.success_rate ?? null,
       circuit_state: tStats?.circuit_state ?? 'closed',
       avg_latency_ms: tStats?.avg_latency_ms ?? null,

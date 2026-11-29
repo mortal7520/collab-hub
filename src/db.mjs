@@ -282,6 +282,7 @@ function initSchema(db) {
       room_id TEXT NOT NULL,
       path_glob TEXT NOT NULL,
       owner_agent TEXT NOT NULL,
+      task_scope TEXT NOT NULL DEFAULT '',
       lease_expires_at TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'active',
       notes TEXT,
@@ -443,6 +444,7 @@ function initSchema(db) {
   ensureColumn(db, 'worktrees', 'verify_status', 'TEXT');
   ensureColumn(db, 'worktrees', 'verify_summary', 'TEXT');
   ensureColumn(db, 'workflow_plans', 'plan_sha256', 'TEXT');
+  ensureColumn(db, 'room_claims', 'task_scope', "TEXT NOT NULL DEFAULT ''");
 
   // Enable FTS5 virtual table for memory_notes (atomically rebuilt inside schema version migration)
   try {
