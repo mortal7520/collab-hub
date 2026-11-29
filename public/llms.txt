@@ -1,6 +1,6 @@
-# CollabHub v3.0.0 — LLM & Agent Index
+# CollabHub v3.1.0 — LLM & Agent Index
 
-> Local-first, zero-npm-dependency multi-agent Mission Control, Live Cross-Agent Usage & Cost Ledger, Model-Strength Smart Router, and Sticky Native Host Plugins.
+> Local-first, zero-npm-dependency multi-agent Mission Control, Autonomous Self-Evolution Engine, 4-Lane Strength Router with First-Principles & Adversarial Review, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
 
 - Homepage / Live Demo: https://mortal7520.github.io/collab-hub/
 - Standalone Cockpit Demo: https://mortal7520.github.io/collab-hub/cockpit.html
@@ -18,7 +18,8 @@
 - `npx collab-hub plan --prompt "..." --strategy balanced|quality|cost|speed` — Model-strength intelligent agent routing
 - `npx collab-hub tui` — 24-bit TrueColor animated terminal cockpit
 - `npx collab-hub hud --format statusline` — Sub-30ms terminal StatusLine HUD
-- `npx collab-hub mcp --profile core|cockpit|full` — Stdio MCP server (13 / 23 / 53 tools)
+- `npx collab-hub mcp --profile core|cockpit|full` — Stdio MCP server (16 / 33 / 54 tools)
+- `npx collab-hub evolve analyze|tune|list` — Self-evolution error mining, Bayesian skill calibration & verified worktree upgrades
 - `npx collab-hub start` — Start Web Workbench (`http://127.0.0.1:5290`), SSE & Streamable HTTP `/mcp`
 
 ## Supported 14 Market MCP Clients
@@ -27,15 +28,16 @@ antigravity, codex, claude-code, claude-desktop, cursor, windsurf, vscode, gemin
 
 ## MCP Tool Profiles
 
-- `core` (13 tools): collab_cockpit, collab_roster, collab_plan, collab_dispatch, collab_poll, collab_cancel, collab_tasks, collab_room, collab_handoff_pack, collab_worktree_create, collab_worktree_verify, collab_worktree_merge, collab_usage
-- `cockpit` (23 tools): core + collab_cockpit_state, collab_consensus, collab_artifacts, collab_budget, collab_triggers, collab_webhooks, collab_mcp_hub, collab_mcp_find_tools, collab_skills_hub, collab_merge_queue, collab_self_check, collab_self_heal
-- `full` (53 tools): All coordination, memory FTS5, toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), playbooks, DAG workflows, Mail Hub & Agent Registry tools.
+- `core` (16 tools): collab_cockpit, collab_roster, collab_plan, collab_dispatch, collab_poll, collab_cancel, collab_tasks, collab_record_handoff, collab_room, collab_handoff_pack, collab_worktree_create, collab_worktree_review, collab_worktree_verify, collab_worktree_merge, collab_usage, collab_doctor
+- `cockpit` (33 tools): core + collab_cockpit_state, collab_evolve, collab_consensus, collab_artifacts, collab_budget, collab_triggers, collab_webhooks, collab_mcp_hub, collab_mcp_find_tools, collab_mcp_call_tool, collab_skills_hub, collab_worktree_comments, collab_merge_queue, collab_self_check, collab_self_heal
+- `full` (54 tools): All coordination, self-evolution, memory FTS5, toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), `team-sprint` playbooks, DAG workflows, Mail Hub & Agent Registry tools.
 
 ## Key HTTP Endpoints (Loopback Only)
 
 - `POST/GET/DELETE /mcp?profile=core|cockpit|full` — Streamable HTTP MCP endpoint
 - `GET /api/usage/live` — Live cross-agent tokens, burn rate & cost ledger
-- `GET /api/route/matrix`, `POST /api/route/recommend` — Model-strength smart router
+- `GET /api/route/matrix`, `POST /api/route/recommend`, `POST /api/route/squad` — 4-Lane strength router & First-Principles squad decomposition
+- `GET/POST /api/system/evolve` — Self-evolution shortcomings, Bayesian calibration & verified worktree upgrades
 - `GET /api/plugins/plan`, `POST /api/plugins/install` — Cross-IDE native plugin installer
 - `GET /api/setup/plan`, `POST /api/setup/apply` — Guided multi-client onboarding wizard
 - `GET /api/autostart/status`, `POST /api/autostart/install` — Resident daemon autostart

@@ -7,7 +7,7 @@ startCommand:
         type: string
         enum: [core, cockpit, full]
         default: cockpit
-        description: "Context-budget profile: core (13 tools), cockpit (23 tools), or full (53 tools)"
+        description: "Context-budget profile: core (16 tools), cockpit (33 tools), or full (54 tools)"
       workspace:
         type: string
         description: "Workspace directory for multi-agent worktree & skills discovery"

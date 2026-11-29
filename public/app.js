@@ -2645,7 +2645,7 @@ async function loadDoctor(force = false) {
 
 async function loadHealth() {
   if (state.demo) {
-    state.health = { ok: true, version: '3.0.0', pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
+    state.health = { ok: true, version: '3.1.0', pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
     renderHealth();
     state.flags.healthLoaded = true;
     return;
