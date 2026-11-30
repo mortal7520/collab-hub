@@ -1,5 +1,5 @@
 /**
- * CollabHub v3.0 — Always-On Live Usage HUD, Real-Time Connected Agent Usage Panel & Rooms & Ops Studio
+ * CollabHub v3.2 — Always-On Live Usage HUD, Real-Time Connected Agent Usage Panel & Rooms & Ops Studio
  * Zero runtime dependencies; bilingual EN/中文; full interactive GitHub Pages static demo parity.
  */
 'use strict';
@@ -12,7 +12,7 @@ const OPS_I18N = {
     'view.rooms.sub': 'Living Shared Rooms, Consensus, Artifacts, Budgets, Triggers, Webhooks & 60s Setup',
     'bento.roomsTitle': 'Rooms, Webhooks & Setup',
     'bento.roomsSub': '{rooms} rooms · {hooks} webhooks · {clients} AI clients supported',
-    'bento.roomsBadge': 'Always-On v3.0',
+    'bento.roomsBadge': 'Always-On v3.2',
     'dock.live': 'LIVE',
     'dock.connected': 'Connected AI Agents',
     'dock.todayTok': 'Today',
@@ -53,7 +53,7 @@ const OPS_I18N = {
     'view.rooms.sub': '共享协作室租约、多端共识、产物库、预算护栏、Webhook 通知与 60 秒向导',
     'bento.roomsTitle': '协作室 · Webhook · 接入向导',
     'bento.roomsSub': '{rooms} 协作室 · {hooks} Webhooks · 原生支持 {clients} 款主流客户端',
-    'bento.roomsBadge': '常驻 v3.0',
+    'bento.roomsBadge': '常驻 v3.2',
     'dock.live': '实时常驻',
     'dock.connected': '已接入 Agent',
     'dock.todayTok': '今日用量',
@@ -210,6 +210,9 @@ export function createOpsStudioController(ctx) {
     routeResult: null,
     pluginPlan: null,
     qualityResult: null,
+    qualityDir: '',
+    qualityPreset: 'precision-obsidian',
+    qualityScaffold: null,
   };
 
   function ensureShellInjected() {
@@ -457,7 +460,7 @@ export function createOpsStudioController(ctx) {
     } else if (activeOpsTab === 'consensus') {
       body = `
         <div class="field-row" style="margin-bottom:10px">
-          <input class="input grow" id="opsConTopic" placeholder="Decision topic (e.g. Ship v3.0 HTTP /mcp default profile?)" />
+          <input class="input grow" id="opsConTopic" placeholder="Decision topic (e.g. Ship v3.2 quality gate default?)" />
           <input class="input" id="opsConMembers" value="agy,codex,claude" />
           <button type="button" class="btn primary sm" id="btnOpsConCreate">+ Start Consensus Round</button>
         </div>
@@ -640,15 +643,40 @@ collab-hub cockpit --split
               <h3>Deliverable Quality &amp; Anti-Slop Gate</h3>
               <p class="meta">Deterministic 4-dimension check across code completeness, UI craft, copy humanizer, and DESIGN.md / SPEC.md contracts.</p>
             </div>
+          </div>
+          <div class="field-row" style="margin-bottom:8px">
+            <input type="text" class="input grow" id="opsQualityDir" aria-label="Target project directory" placeholder="Optional project dir inside workspace (e.g. D:/workspace/my-app)" value="${esc(opsState.qualityDir || '')}" />
+            <select class="input" id="opsQualityPreset" aria-label="DESIGN.md preset" style="max-width:170px">
+              <option value="precision-obsidian" ${(opsState.qualityPreset || 'precision-obsidian') === 'precision-obsidian' ? 'selected' : ''}>precision-obsidian</option>
+              <option value="editorial-broadsheet" ${opsState.qualityPreset === 'editorial-broadsheet' ? 'selected' : ''}>editorial-broadsheet</option>
+              <option value="swiss-grid" ${opsState.qualityPreset === 'swiss-grid' ? 'selected' : ''}>swiss-grid</option>
+              <option value="warm-craft" ${opsState.qualityPreset === 'warm-craft' ? 'selected' : ''}>warm-craft</option>
+            </select>
             <button type="button" class="btn primary sm" id="btnOpsQualityAudit">Run Quality Audit</button>
+            <button type="button" class="btn cyan sm" id="btnOpsPreviewDesign">Preview DESIGN.md</button>
+            <button type="button" class="btn sm" id="btnOpsPreviewSpec">Preview SPEC.md</button>
           </div>
           ${opsState.qualityResult ? `
             <div class="panel-head" style="margin-bottom:4px">
               <strong>${esc(opsState.qualityResult.project || 'workspace')} | ${esc(String(opsState.qualityResult.score))}/100 (Grade ${esc(opsState.qualityResult.grade || 'A')})</strong>
               <span class="pill ${opsState.qualityResult.verdict === 'pass' ? 'ok' : 'demo'}">${esc(opsState.qualityResult.verdict)}</span>
             </div>
-            <div class="meta mono">${esc(opsState.qualityResult.summary || '')}</div>
-          ` : '<div class="meta">Click Run Quality Audit to scan workspace deliverables or scaffold DESIGN.md / SPEC.md via CLI/MCP.</div>'}
+            <div class="meta mono" style="margin-bottom:4px">${esc(opsState.qualityResult.summary || '')}</div>
+            ${opsState.qualityResult.dimensions ? `<div class="meta" style="margin-bottom:6px">
+              <span class="pill subtle">Engineering: ${esc(String(opsState.qualityResult.dimensions.engineering_completeness?.score ?? 100))}</span>
+              <span class="pill subtle">UI Anti-Slop: ${esc(String(opsState.qualityResult.dimensions.ui_anti_slop?.score ?? 100))}</span>
+              <span class="pill subtle">Copy Humanizer: ${esc(String(opsState.qualityResult.dimensions.copy_humanizer?.score ?? 100))}</span>
+            </div>` : ''}
+            ${Array.isArray(opsState.qualityResult.findings) && opsState.qualityResult.findings.length ? `<div class="list">${opsState.qualityResult.findings.slice(0, 5).map((f) => `
+              <div class="meta mono" style="padding:2px 0;border-top:1px solid var(--border)">[${esc(f.severity)}] ${esc(f.file)}:${esc(String(f.line))} (${esc(f.rule)})</div>
+            `).join('')}</div>` : ''}
+          ` : '<div class="meta">Specify a workspace subdir or leave empty for workspace scan, or preview DESIGN.md / SPEC.md templates above.</div>'}
+          ${opsState.qualityScaffold ? `
+            <details open style="margin-top:8px">
+              <summary class="meta mono">${esc(opsState.qualityScaffold.kind === 'vibe_spec' ? 'SPEC.md' : 'DESIGN.md')} Preview (${esc(opsState.qualityScaffold.preset || 'openspec')}, ${esc(String(opsState.qualityScaffold.bytes || 0))} bytes)</summary>
+              <pre class="code-box" style="margin-top:6px;max-height:200px;overflow:auto">${esc(opsState.qualityScaffold.markdown || '')}</pre>
+            </details>
+          ` : ''}
         </div>
         <div class="roster-grid">${opsState.routeMatrix.map((m) => `
           <div class="wt-card" style="padding:9px 11px">
@@ -699,7 +727,14 @@ collab-hub cockpit --split
       if (state.demo && target.closest('#roomsOpsRoot button')) {
         const btn = target.closest('button');
         const id = btn?.id || '';
-        if (id !== 'btnOpsDockNow' && id !== 'btnOpsRouteTest' && id !== 'btnOpsWorkOrder' && id !== 'btnOpsQualityAudit') {
+        if (
+          id !== 'btnOpsDockNow'
+          && id !== 'btnOpsRouteTest'
+          && id !== 'btnOpsWorkOrder'
+          && id !== 'btnOpsQualityAudit'
+          && id !== 'btnOpsPreviewDesign'
+          && id !== 'btnOpsPreviewSpec'
+        ) {
           toast('Interactive static demo preview: mutations run against your local CollabHub daemon (`collab-hub start`).');
           return;
         }
@@ -874,19 +909,57 @@ collab-hub cockpit --split
         return;
       }
       if (target.closest('#btnOpsQualityAudit')) {
+        const dir = ($('#opsQualityDir')?.value || '').trim();
+        opsState.qualityDir = dir;
         if (state.demo) {
           opsState.qualityResult = {
-            project: 'collab-hub-demo',
+            project: dir ? dir.split(/[\\/]/).filter(Boolean).pop() : 'collab-hub-demo',
             score: 96,
             grade: 'A',
             verdict: 'pass',
+            dimensions: {
+              engineering_completeness: { score: 96 },
+              ui_anti_slop: { score: 100 },
+              copy_humanizer: { score: 100 },
+            },
+            findings: [],
             summary: 'Quality pass (96/100, grade A) across 48 files: 0 critical, 0 high, 0 medium, 1 low.',
           };
           renderOpsView();
           return;
         }
         try {
-          opsState.qualityResult = await apiPost('/api/quality/audit', {});
+          opsState.qualityResult = await apiPost('/api/quality/audit', dir ? { project_dir: dir } : {});
+          renderOpsView();
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      if (target.closest('#btnOpsPreviewDesign') || target.closest('#btnOpsPreviewSpec')) {
+        const isSpec = Boolean(target.closest('#btnOpsPreviewSpec'));
+        const dir = ($('#opsQualityDir')?.value || '').trim();
+        const preset = $('#opsQualityPreset')?.value || 'precision-obsidian';
+        opsState.qualityDir = dir;
+        opsState.qualityPreset = preset;
+        if (state.demo) {
+          const demoMd = isSpec
+            ? '# SPEC.md - Demo Project Engineering Contract\n\n## 1. Goal & Non-Goals\n- Primary Goal: Deliver verifiable changes.\n- Verification: Pass quality_audit and Goldfish review.'
+            : `---\nname: "Demo Design System"\npreset: "${preset}"\n---\n\n# DESIGN.md (${preset})\n\n## Anti-Slop Bans (DO NOT)\n- DO NOT use generic purple-pink hero gradients or fake href="#" buttons.`;
+          opsState.qualityScaffold = {
+            kind: isSpec ? 'vibe_spec' : 'design_md',
+            preset: isSpec ? 'openspec' : preset,
+            bytes: demoMd.length,
+            markdown: demoMd,
+          };
+          renderOpsView();
+          return;
+        }
+        try {
+          opsState.qualityScaffold = await apiPost('/api/quality/scaffold', {
+            kind: isSpec ? 'vibe_spec' : 'design_md',
+            preset,
+            project_dir: dir || undefined,
+            write: false,
+          });
           renderOpsView();
         } catch (err) { toast(err.message); }
         return;

@@ -18352,8 +18352,16 @@ test('v3.2 Deliverable Quality & Anti-Slop Gate, DESIGN.md/SPEC.md Scaffolders, 
     assert.ok(cleanAudit.receipt_id && cleanAudit.receipt_id.startsWith('rcp_'));
     const storedReceipt = db.prepare('SELECT kind, verified FROM evidence_receipts WHERE receipt_id = ?').get(cleanAudit.receipt_id);
     assert.equal(storedReceipt?.kind, 'quality_audit');
+    assert.equal(cleanAudit.warning, null);
 
-    // 4. Worktree verifyWorktree attaches quality_gate overlay
+    const emptyFilesAudit = auditDeliverableQuality(db, { projectDir: cleanProj, workspaceRoot: cleanWs, files: [] });
+    assert.ok(typeof emptyFilesAudit.warning === 'string' && emptyFilesAudit.warning.includes('Empty file list'));
+    assert.throws(
+      () => auditDeliverableQuality(db, { projectDir: cleanProj, workspaceRoot: cleanWs, files: [123] }),
+      /files.*non-empty|non-empty.*string|relative path/i,
+    );
+
+    // 4. Worktree verifyWorktree attaches quality_gate overlay (including untracked files)
     const quiet = { cwd: cleanProj, stdio: 'ignore' };
     execFileSync('git', ['init', '-b', 'main'], quiet);
     execFileSync('git', ['add', '-A'], quiet);
@@ -18363,11 +18371,23 @@ test('v3.2 Deliverable Quality & Anti-Slop Gate, DESIGN.md/SPEC.md Scaffolders, 
     assert.equal(ver.passed, true);
     assert.ok(ver.quality_gate && typeof ver.quality_gate.score === 'number');
     assert.equal(ver.quality_gate.verdict, 'pass');
+
+    fs.mkdirSync(path.join(wt.worktree_path, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wt.worktree_path, 'src', 'slop-untracked.js'),
+      `// ${'TO'}DO: unimplemented stub\nthrow new Error('not ' + 'implemented');\ntry { a(); } catch (err) {}\ntry { b(); } catch (err) {}\n`,
+    );
+    const verUntracked = await verifyWorktree(db, { taskId: 'wt_qa_overlay', preset: 'node-test' });
+    assert.equal(verUntracked.passed, true);
+    assert.equal(verUntracked.quality_gate.verdict, 'reject');
+    assert.ok(verUntracked.quality_gate.top_findings.some((f) => f.file === 'src/slop-untracked.js'));
     cleanupWorktree(db, { taskId: 'wt_qa_overlay', force: true, deleteBranch: true });
 
-    // 5. buildSessionBrief includes full Contracts + Tip lines without mid-line truncation & 20 recipes seeded
+    // 5. buildSessionBrief includes PageRank coverage + full Contracts + Tip lines without mid-line truncation
+    scanProjectAssets(db, { projectDir: cleanProj, workspaceRoot: cleanWs });
     const brief = buildSessionBrief(db, { projectDir: cleanProj, workspaceRoot: cleanWs, client: 'antigravity' });
     assert.ok(brief.chars <= 1100);
+    assert.ok(brief.brief.includes('PageRank top of') && brief.brief.includes('explored'));
     assert.ok(brief.brief.includes('Contracts: SPEC=yes, DESIGN=yes, AGENTS=yes'));
     assert.ok(brief.brief.includes('Tip: call collab_plan(work_order=true)'));
     assert.equal(brief.brief.includes('·'), false);

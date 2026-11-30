@@ -236,13 +236,9 @@ function lineNumberAt(text, index) {
 }
 
 function findConflictMarkerLine(lines) {
-  let inConflict = false;
   for (let i = 0; i < lines.length; i += 1) {
     const ln = lines[i];
-    if (ln.startsWith('<<<<<<< ')) return i + 1;
-    if (ln.startsWith('>>>>>>> ')) return i + 1;
-    if (ln.trimEnd() === '=======' && inConflict) return i + 1;
-    if (ln.startsWith('<<<<<<< ')) inConflict = true;
+    if (ln.startsWith('<<<<<<< ') || ln.startsWith('>>>>>>> ')) return i + 1;
   }
   return 0;
 }
@@ -411,10 +407,16 @@ export function auditDeliverableQuality(db = null, {
 
   let targets = [];
   let hasTests = false;
+  const auditWarning = Array.isArray(files) && files.length === 0
+    ? 'Empty file list supplied; no files were scanned.'
+    : null;
   if (Array.isArray(files)) {
     const discovered = discoverProjectFiles(rootDir, 40);
     hasTests = discovered.hasTests;
     for (const rel of files.slice(0, capFiles)) {
+      if (typeof rel !== 'string' || !rel.trim()) {
+        throw new Error('Each item in files must be a non-empty relative path string');
+      }
       const fullPath = resolveInsideProject(rootDir, rel, { mustExist: true });
       const st = fs.statSync(fullPath);
       if (!st.isFile() || st.size > MAX_SCAN_BYTES) continue;
@@ -848,6 +850,7 @@ export function auditDeliverableQuality(db = null, {
     has_tests: hasTests,
     recent_receipts_count: recentReceiptsCount,
     receipt_id: receiptId,
+    warning: auditWarning,
     summary,
     goldfish_review_brief,
   };

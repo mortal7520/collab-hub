@@ -15,7 +15,7 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.0 — One Always-On Brain for Every AI Coding Agent" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.2 — One Always-On Brain for Every AI Coding Agent" width="100%" />
 
 </div>
 
@@ -81,7 +81,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 
 ## 1. Always-On Resident UI Inside Every Agent
 
-<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.0 Native IDE Sidebar, SEP-1865 Cockpit & Smart Router" width="100%" />
+<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.2 Native IDE Sidebar, SEP-1865 Cockpit & Smart Router" width="100%" />
 
 | Surface | Host Agents Supported | Always-On & Chat-Adjacent Behavior |
 | :--- | :--- | :--- |
@@ -92,7 +92,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **Pinned Floating Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS, Windows, Linux Desktops** | Frameless always-on-top compact dock (`collab-hub cockpit --dock --pin`) sitting cleanly beside Claude/Codex Desktop + installable PWA. |
 | **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | Sticky Live Usage Dock Bar across all 9 views, Light/Dark themes, EN/中文 toggle, `Ctrl+K` Command Palette. |
 
-<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.0 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
+<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.2 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
 
 ---
 

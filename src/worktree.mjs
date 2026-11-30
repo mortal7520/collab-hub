@@ -434,11 +434,18 @@ export async function verifyWorktree(db, { taskId, preset = 'auto', timeoutSec =
     if (!diffNames) {
       try { diffNames = gitStatus(row.worktree_path, ['diff', '--name-only', '--']).stdout; } catch { /* ignore */ }
     }
-    const existingChanged = diffNames
-      ? diffNames.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).filter((rel) => {
-          try { return fs.existsSync(path.join(row.worktree_path, rel)); } catch { return false; }
-        })
-      : [];
+    let untrackedNames = '';
+    try { untrackedNames = gitStatus(row.worktree_path, ['ls-files', '--others', '--exclude-standard']).stdout; } catch { /* ignore */ }
+    const candidateNames = new Set();
+    for (const rawBlock of [diffNames, untrackedNames]) {
+      for (const line of String(rawBlock || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed) candidateNames.add(trimmed);
+      }
+    }
+    const existingChanged = [...candidateNames].filter((rel) => {
+      try { return fs.existsSync(path.join(row.worktree_path, rel)); } catch { return false; }
+    });
     const qa = auditDeliverableQuality(db, {
       projectDir: row.worktree_path,
       files: existingChanged.length ? existingChanged : null,

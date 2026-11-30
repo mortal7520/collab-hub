@@ -15,7 +15,7 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.0 架构与旗舰功能总览" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.2 架构与旗舰功能总览" width="100%" />
 
 </div>
 
@@ -70,7 +70,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 
 ## 一、真正嵌进各大 Agent 内部的“常驻可见 UI”
 
-<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.0 原生 IDE 侧边栏 + SEP-1865 Cockpit + 智能路由" width="100%" />
+<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.2 原生 IDE 侧边栏 + SEP-1865 Cockpit + 智能路由" width="100%" />
 
 | 常驻与贴边交互形态 | 覆盖宿主 | 嵌进聊天框旁 / 对话内能力 |
 | :--- | :--- | :--- |
@@ -81,7 +81,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
 | **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 全 9 大视图顶部常驻 Live Usage & Fleet 吸顶栏、明暗 Obsidian/Alabaster 双主题、中英文切换、`Ctrl+K` 命令面板。 |
 
-<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.0 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
+<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.2 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 
 ---
 

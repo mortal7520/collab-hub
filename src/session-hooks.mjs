@@ -119,7 +119,7 @@ export function buildSessionBrief(db, {
 
   if (topRanked.length > 0) {
     const coreFiles = topRanked.map((a) => a.ref_path || a.name).filter(Boolean).join(', ');
-    lines.push(`Core Files (PageRank ${coverage.coverage_pct}% of ${coverage.total_assets} assets): ${coreFiles}`);
+    lines.push(`Core Files (PageRank top of ${coverage.total_assets} assets, explored ${coverage.coverage_pct}%): ${coreFiles}`);
   } else {
     lines.push(`Core Files: not yet indexed for ${projectName} (run collab_graph(action="scan_assets") or collab-hub bootstrap)`);
   }

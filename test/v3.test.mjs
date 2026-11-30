@@ -463,7 +463,11 @@ test('v3.0: Cross-IDE Native Resident Plugin Installer (VS Code/Cursor/Windsurf/
   try {
     fs.mkdirSync(path.join(tmp.dir, '.vscode', 'extensions'), { recursive: true });
     fs.mkdirSync(path.join(tmp.dir, '.cursor', 'extensions'), { recursive: true });
-    fs.mkdirSync(path.join(tmp.dir, '.antigravity', 'extensions'), { recursive: true });
+    const agyExtRoot = path.join(tmp.dir, '.antigravity', 'extensions');
+    fs.mkdirSync(agyExtRoot, { recursive: true });
+    fs.mkdirSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.0.0'), { recursive: true });
+    fs.mkdirSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.1.0'), { recursive: true });
+    fs.mkdirSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.0.0.bak.1700000'), { recursive: true });
 
     const targets = getIdeExtensionTargets({ homedir: tmp.dir });
     assert.equal(targets.length, 5);
@@ -482,6 +486,14 @@ test('v3.0: Cross-IDE Native Resident Plugin Installer (VS Code/Cursor/Windsurf/
       assert.ok(fs.existsSync(path.join(r.install_dir, 'extension.js')));
       assert.ok(fs.existsSync(path.join(r.install_dir, 'package.json')));
     }
+    const agyRes = applied.results.find((x) => x.id === 'antigravity');
+    assert.deepEqual([...(agyRes.pruned_old_versions || [])].sort(), [
+      'mortal7520.collab-hub-3.0.0',
+      'mortal7520.collab-hub-3.1.0',
+    ]);
+    assert.equal(fs.existsSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.0.0')), false);
+    assert.equal(fs.existsSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.1.0')), false);
+    assert.equal(fs.existsSync(path.join(agyExtRoot, 'mortal7520.collab-hub-3.0.0.bak.1700000')), true);
     const extPkg = JSON.parse(fs.readFileSync(path.resolve('extensions/collab-hub-vscode/package.json'), 'utf8'));
     assert.equal(extPkg.name, 'collab-hub');
     assert.ok(extPkg.contributes.views.collabhub.length === 1);

@@ -120,7 +120,17 @@ export function installNativePlugins({
         fs.rmSync(stageDir, { recursive: true, force: true });
         throw renameErr;
       }
-      results.push({ id: ide.id, name: ide.name, installed: true, install_dir: ide.install_dir });
+      const prunedOld = [];
+      try {
+        for (const ent of fs.readdirSync(ide.extensions_dir, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          if (/^mortal7520\.collab-hub-\d+\.\d+\.\d+$/.test(ent.name) && ent.name !== EXTENSION_FOLDER_NAME) {
+            fs.rmSync(path.join(ide.extensions_dir, ent.name), { recursive: true, force: true });
+            prunedOld.push(ent.name);
+          }
+        }
+      } catch { /* best-effort old version pruning */ }
+      results.push({ id: ide.id, name: ide.name, installed: true, install_dir: ide.install_dir, pruned_old_versions: prunedOld });
     } catch (err) {
       results.push({ id: ide.id, name: ide.name, installed: false, error: String(err.message || err) });
     }
