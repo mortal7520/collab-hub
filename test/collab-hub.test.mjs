@@ -1227,7 +1227,10 @@ test('v1.0: Real token usage telemetry aggregation + Kanban board HTML & /api/wo
     assert.equal(tele.agents.codex.prompt_tokens, 1200);
     assert.equal(tele.agents.codex.completion_tokens, 300);
 
-    const html = (await rawHttpRequest({ port, pathName: '/', headers: { Host: `127.0.0.1:${port}` } })).body;
+    const v4Res = await rawHttpRequest({ port, pathName: '/', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(v4Res.status, 200);
+    assert.match(v4Res.body, /v4-assets/);
+    const html = (await rawHttpRequest({ port, pathName: '/?legacy=1', headers: { Host: `127.0.0.1:${port}` } })).body;
     assert.match(html, /tasksKanbanWrap/);
     assert.match(html, /btnViewKanban/);
     assert.match(html, /CollabHub v3\.3/);

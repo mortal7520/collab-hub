@@ -1,8 +1,8 @@
 <div align="center">
 
-# ⚡ CollabHub v3.3
+# CollabHub v4.0
 
-**本地多 AI 编程助手协调工作台与常驻面板 —— 少废话、看图掌握进度、零 npm 第三方依赖，只靠 Node >= 22.13 内置 SQLite 本地运行。**
+**多 AI 编程助手本地可视化协作工作台 —— 看图掌握全局、不靠刷屏文字、8 项防翻车协同机制，零运行时 npm 依赖，只靠 Node >= 22.13 内置 SQLite 运行。**
 
 [![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/在线互动演示-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -11,13 +11,29 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-34d399?style=flat&logo=nodedotjs)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat)](./LICENSE)
 
-[**English**](./README.md) | 简体中文 | [**在线打开交互式 Workbench →**](https://mortal7520.github.io/collab-hub/) | [**直接体验 6 标签 Cockpit →**](https://mortal7520.github.io/collab-hub/cockpit.html)
+[**English**](./README.md) | 简体中文 | [**在线打开交互式 Workbench ->**](https://mortal7520.github.io/collab-hub/) | [**直接体验 6 标签 Cockpit ->**](https://mortal7520.github.io/collab-hub/cockpit.html)
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 架构与可视化工作台" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v4.0 架构与可视化工作台" width="100%" />
 
 </div>
+
+---
+
+## v4.0 重点升级什么？
+
+1. **10 视图现代化重构 + 5 大开源可视化引擎（已预打包进 `public/dist/`）**
+   - **审核收件箱与甘特时间轴 (`overview`)**：P0 阻塞闸门（合并审批、拒收交接、预算超限暂停、人工接管）、P1 碰撞/冷却恢复、P2 安静完工列表；内置 `@antv/infographic` 信息图解卡与 Apache `echarts` 多 Agent 并行耗时甘特图。
+   - **可拖拽 DAG 与代码星图 (`dag`, `graph`)**：用 `@xyflow/react` 拖拽缩放任务流水线并在连线直接显示交接契约通过/驳回；用 `@antv/g6` 绘制 Obsidian 风格代码依赖星图，点节点高亮影响面，工作树共享热核自动泛红预警。
+   - **用量流向、脑图与离线白板 (`analytics`, `rooms`, `mcphub`, `skills`, `worktrees`, `system`)**：`echarts` Token 桑基图与近 4 周日历热力图、MCP 工具数 `30` 个红线提醒与上下文估算、`markmap` 可折叠规范/记忆脑图、纯本地离线 `@excalidraw/excalidraw` 白板直存 Artifact Vault；全局支持 `Ctrl+K` 命令面板、`1`..`0` 数字快捷键、Obsidian 深色 / Alabaster 浅色双主题和中英文切换。
+2. **8 项多 Agent 协作防翻车后端核心 (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
+   - **中途递纸条纠偏 (`POST /api/tasks/steer`)**：不用杀进程重启，运行时直接给某个 Agent 队列注入新约束。
+   - **结构化交接契约 (`POST /api/v4/handoffs/validate`)**：上游完工交接必须写清改了什么文件、真实测试命令与退出码，未明示风险的报错交付直接驳回。
+   - **防篡改测试扫描 (`POST /api/v4/diff/tamper-check`)**：自动抓出 diff 里新增的 `test.skip`、注释断言或净删除断言，防止 Agent 靠改测试偷懒过关。
+   - **跨分支语义碰撞与端口隔离 (`GET /api/v4/worktrees/collisions`)**：即使两个分支改不同文件，只要共享同一上游核心模块也会提前预警，并记录每个分支的独占测试端口。
+   - **因果时间线回放、记忆保鲜与多端规则巡检**：一行命令巡检记忆里引用的路径是否失效、识别 `speculative` 外部来源防投毒，并比对 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` 同步偏移。
+   - **单批预算硬熔断与限流自动备胎转派 (`batch-budgets`, `deferred-resumes`)**：到 80% 提前预警、触及 Token/费用上限立刻冻结后续派单；遇到冷却先检查是否有空闲通道可无缝接手。
 
 ---
 
@@ -85,7 +101,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **通用 IDE 原生扩展** (`extensions/collab-hub-vscode/`) | **VS Code、Cursor、Windsurf、Antigravity IDE、Kiro** | 底部 StatusBar + 侧边栏/底栏（可拖入右侧 Auxiliary Bar 贴着 Chat 常驻）+ **`@collabhub`** 原生对话参与者（`/route`, `/usage`, `/roster`）+ **`Ctrl+Alt+C` 贴 Chat 分屏**与一键复制上下文。 |
 | **终端侧边分屏 HUD 与 TUI** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`)、Codex CLI、Gemini CLI、OpenCode、tmux、Zsh、PowerShell、WSL** | `<30ms` SQLite `statusLine`、`tmux` 36 列/Windows Terminal 聊天框右侧实时分屏（`collab-hub cockpit --split`）及 24-bit 终端驾驶舱。 |
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
-| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 全 9 大视图顶部常驻 Live Usage & Fleet 吸顶栏、明暗 Obsidian/Alabaster 双主题、中英文切换、`Ctrl+K` 命令面板。 |
+| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 10 视图 React 19 工作台（支持 `?legacy=1` 回退旧版）、5 大懒加载可视化引擎、`Ctrl+K` 全局命令面板、明暗双主题与中英文切换。 |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 

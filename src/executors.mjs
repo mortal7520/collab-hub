@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateBudget } from './budget.mjs';
+import { evaluateBatchBudget } from './collab-v4.mjs';
 import {
   claimApprovalForExecutionTx, createApprovalRequest, evaluateExecutionGates,
   finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
@@ -1618,7 +1619,7 @@ export async function dispatchBackgroundTask(db, {
 
   const policy = loadPolicy();
   const effectiveDir = worktreePath || projectDir;
-  const extraRoots = deps.extraRoots ?? (member === 'claude' ? policy.claudeCliAllowedRoots : [policy.allowedWorktreeRoot || WORKTREE_DIR]);
+  const extraRoots = deps.extraRoots ?? (member === 'claude' ? policy.claudeCliAllowedRoots : [deps.worktreeRoot || policy.allowedWorktreeRoot || WORKTREE_DIR]);
   const resolvedDir = resolveProjectDir(effectiveDir, {
     requireSubdir: member === 'dsh',
     workspaceRoot: deps.workspaceRoot || policy.allowedWorkspaceRoot,
@@ -2125,6 +2126,15 @@ export async function dispatchBackgroundTask(db, {
           new Error(`BUDGET_EXCEEDED: Dispatch blocked for "${member}" (status=${budgetCheck.status}, agent_calls_24h=${budgetCheck.usage?.agent_calls_24h}, global_calls_24h=${budgetCheck.usage?.global_calls_24h}).`),
           { code: 'BUDGET_EXCEEDED', budget: budgetCheck },
         );
+      }
+      if (batchId) {
+        const batchBudget = evaluateBatchBudget(db, batchId);
+        if (batchBudget?.status === 'paused_budget') {
+          throw Object.assign(
+            new Error(`BATCH_BUDGET_EXCEEDED: Dispatch blocked for batch "${batchId}" (${batchBudget.paused_reason || 'paused_budget'}).`),
+            { code: 'BATCH_BUDGET_EXCEEDED', budget: batchBudget },
+          );
+        }
       }
       db.prepare(`
         INSERT INTO tasks (task_id, batch_id, parent_task_id, depends_on_json, project_dir, member, role, channel, title, prompt, state, payload_sha256, worktree_path, branch_name, mail_message_id, meta_json, dispatch_token, attempted_at, created_at, updated_at)

@@ -404,7 +404,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/artifacts/put') {
-    const parsed = await readBoundedJson(req);
+    const parsed = await readBoundedJson(req, 320 * 1024);
     try {
       sendJson(res, 200, {
         artifact: putArtifact(db, {

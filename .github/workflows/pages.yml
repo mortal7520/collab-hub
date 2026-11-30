@@ -5,6 +5,12 @@ on:
     branches: [main]
     paths:
       - 'public/**'
+      - 'web/src/**'
+      - 'web/package.json'
+      - 'web/package-lock.json'
+      - 'web/vite.config.ts'
+      - 'web/index.html'
+      - 'web/scripts/build.mjs'
       - 'src/mcp-app-ui.mjs'
       - 'src/config.mjs'
       - 'package.json'
@@ -28,6 +34,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: Build v4 React workbench
+        run: npm --prefix web ci && npm --prefix web run build
       - name: Build static interactive demo bundle (+ Standalone Cockpit)
         run: |
           node --input-type=module -e "
@@ -49,7 +59,12 @@ jobs:
             .replaceAll('href=\"/manifest.webmanifest\"', 'href=\"./manifest.webmanifest\"')
             .replaceAll('href=\"/cockpit\"', 'href=\"./cockpit.html\"')
             .replace('</head>', '<meta http-equiv=\"Content-Security-Policy\" content=\"default-src \x27self\x27; script-src \x27self\x27; style-src \x27self\x27 \x27unsafe-inline\x27; connect-src \x27self\x27; img-src \x27self\x27 data:; object-src \x27none\x27; base-uri \x27none\x27\" />\n<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
-          fs.writeFileSync(path.join('_site', 'index.html'), html, 'utf8');
+          fs.writeFileSync(path.join('_site', 'legacy.html'), html, 'utf8');
+          if (fs.existsSync('public/dist/v4-assets')) fs.cpSync('public/dist/v4-assets', path.join('_site', 'v4-assets'), { recursive: true });
+          if (fs.existsSync('public/dist/excalidraw-assets')) fs.cpSync('public/dist/excalidraw-assets', path.join('_site', 'excalidraw-assets'), { recursive: true });
+          let v4Html = fs.readFileSync(path.join('public', 'dist', 'index.html'), 'utf8');
+          v4Html = v4Html.replace('</head>', '<meta http-equiv=\"Content-Security-Policy\" content=\"default-src \x27self\x27; script-src \x27self\x27; style-src \x27self\x27 \x27unsafe-inline\x27; connect-src \x27self\x27; img-src \x27self\x27 data: blob:; font-src \x27self\x27 data:; worker-src \x27self\x27 blob:; object-src \x27none\x27; base-uri \x27none\x27\" />\n<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
+          fs.writeFileSync(path.join('_site', 'index.html'), v4Html, 'utf8');
           let cockpitHtml = buildCockpitAppHtml().replace('</head>', '<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
           fs.writeFileSync(path.join('_site', 'cockpit.html'), cockpitHtml, 'utf8');
           fs.writeFileSync(path.join('_site', '.nojekyll'), '', 'utf8');

@@ -571,7 +571,11 @@ test('v3.2 MCP Tools, dual-graph-mission playbook, triggers, Handoff Pack & HTTP
     const studioText = await studioAsset.text();
     assert.match(studioText, /createGraphStudioController/);
 
-    const indexRes = await fetch(`${baseUrl}/`);
+    const v4RootRes = await fetch(`${baseUrl}/`);
+    assert.equal(v4RootRes.status, 200);
+    assert.match(await v4RootRes.text(), /v4-assets/);
+
+    const indexRes = await fetch(`${baseUrl}/?legacy=1`);
     assert.equal(indexRes.status, 200);
     const indexHtml = await indexRes.text();
     assert.match(indexHtml, /data-view="graph"/);

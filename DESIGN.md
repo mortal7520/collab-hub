@@ -1,23 +1,23 @@
 ---
-name: "CollabHub Design System"
+name: "CollabHub v4.0 Design System"
 preset: "linear-monochrome-obsidian"
 colors:
   background: "#09090B"
   surface: "#111114"
-  surface-elevated: "#16161A"
-  primary: "#F7F8F8"
+  surface-elevated: "#18181C"
+  primary: "#F4F4F5"
   on-primary: "#09090B"
-  secondary: "#8A8F98"
-  tertiary: "#62666D"
+  secondary: "#A1A1AA"
+  tertiary: "#71717A"
   accent: "#5E6AD2"
   status-working: "#F59E0B"
-  status-ok: "#22C55E"
+  status-ok: "#10B981"
   status-urgent: "#EF4444"
-  status-offline: "#52525B"
-  border: "rgba(255, 255, 255, 0.08)"
+  status-info: "#38BDF8"
+  border: "rgba(255, 255, 255, 0.085)"
   light-background: "#FFFFFF"
   light-surface: "#FAFAFA"
-  light-primary: "#111113"
+  light-primary: "#09090B"
 typography:
   display: "Inter"
   body: "Inter"
@@ -26,6 +26,7 @@ rounded:
   sm: "4px"
   md: "6px"
   lg: "10px"
+  xl: "12px"
 spacing:
   xs: "4px"
   sm: "8px"
@@ -34,32 +35,28 @@ spacing:
   xl: "36px"
 ---
 
-# DESIGN.md - CollabHub (Linear / Raycast Monochrome Glance System)
+# DESIGN.md - CollabHub v4.0 (Monochrome Spatial Workbench)
 
 ## Overview
 
-Neutral carbon-obsidian instrument cockpit (`#09090B -> #111114 -> #16161A`) with pure-white monochrome primary actions (`#F7F8F8` text `#09090B`), hairline borders (`rgba(255, 255, 255, 0.08)`), and a light alabaster twin (`#FFFFFF / #FAFAFA`). Semantic hues are reserved strictly for live state dots, status bars, and urgent alerts so agents and approvals stand out in under one second.
+CollabHub v4.0 pairs a neutral monochrome Obsidian dark surface (`#09090B` / `#111114` / `#18181C`) and Alabaster light twin (`#FFFFFF` / `#FAFAFA`) with lazy-loaded visual diagrams built on React 19, Vite 6, and Tailwind CSS v4. Chromatic color is reserved strictly for operational states (emerald pass/idle, amber active, red blocking gate/collision) and data encoding inside charts.
 
-## Visual Hierarchy & Glanceability
+## Visual Architecture & 5 Rendering Engines
 
-- Lead the default viewport with spatial diagrams and scannable status rows (Attention Queue + Animated Circuit Flow + Agent Herd Rows + Multi-Agent Swimlanes) instead of verbose paragraphs or duplicated navigation strips.
-- Express hierarchy through brightness steps (`#F7F8F8` primary -> `#8A8F98` secondary -> `#62666D` muted), hairline dividers, and `font-variant-numeric: tabular-nums` rather than card-in-card nesting or rainbow badge borders.
-- Keep headers clean: one unmistakable primary action (`+ Dispatch`), quiet connection status, search, language, and theme switch.
+1. **Summary & Mindmaps**: `@antv/infographic` (structural fleet summary cards with instant text fallback) and `markmap-lib` + `markmap-view` (collapsible knowledge and skills mindmaps).
+2. **Telemetry & Budgets**: Apache `echarts` (Token & Cache Flow Sankey, 4-week calendar activity heatmap, parallel execution Gantt timeline, agent reliability bars, per-server MCP schema budget bars).
+3. **Interactive DAG Workflow Canvas**: `@xyflow/react` (zoomable/draggable multi-agent task graph with live typed handoff validation badges directly on edges).
+4. **Code Star Graph**: `@antv/g6` v5 (Obsidian-style asset dependency topology sized by PageRank, Blast Radius neighbor inspector, and red halos on cross-worktree semantic collisions).
+5. **Local Architecture Whiteboard & Declarative Cards**: Offline `@excalidraw/excalidraw` serving fonts and icons strictly from local `/excalidraw-assets/` and persisting scenes to Artifact Vault, plus an allowlisted `GenerativeCard` JSON renderer.
 
-## Motion & Micro-Interactions
+## Motion & Interaction Rules
 
-- Follow Emil Kowalski / Rauno Freiberg discipline: GPU-composited `transform`, `opacity`, and SVG `stroke-dashoffset` under `200ms` using `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`.
-- Never flash transitions across elements when switching dark/light themes (`.theme-switching * { transition: none !important; }`).
-- Pause SVG animations when the tab is hidden (`document.hidden`) and satisfy `@media (prefers-reduced-motion: reduce)`.
+- Global `Ctrl+K` / `Cmd+K` command menu (`cmdk`) snaps open at `0ms`; slide-over task drawers (`TaskDrawer` / `DetailDrawer`) use clean easing under `220ms`; numeric counters interpolate smoothly without layout shift.
+- Theme swaps wrap root changes with `.theme-switching` across two animation frames so theme toggles never flash mismatched transitions.
+- Full support for `@media (prefers-reduced-motion: reduce)`.
 
-## Accessibility Floor
+## Accessibility & Anti-Slop Constraints
 
-- Include `<meta name="viewport" content="width=device-width, initial-scale=1.0" />`, responsive breakpoints, visible `:focus-visible` focus rings (`#5E6AD2`), and keyboard navigation (`Alt+J` / `Ctrl+K`).
-- Maintain WCAG AA contrast (`>= 4.5:1` body copy, `>= 3:1` UI graphics).
-
-## Anti-Slop Bans (DO NOT)
-
-- DO NOT stack rainbow outlined `.pill` badges in headers, toolbars, or card metadata.
-- DO NOT use purple ambient corner glows, blurry drop-shadow cards, or decorative purple-to-cyan gradients.
-- DO NOT use middle-dot (`\u00b7`) separators anywhere in UI chrome, labels, or diagrams; use clean horizontal gaps, `/` or `|`.
-- DO NOT block the first screen with marketing copy cards when real live agent state belongs there.
+- Zero external font/script CDNs at runtime (`script-src 'self'`, `base-uri 'none'`, `frame-ancestors 'none'`).
+- Zero middle-dot (`\u00b7`) separators across navigation, headers, cards, diagrams, or copy.
+- Destructive worktree merges and running task cancellations require an explicit `ConfirmModal` confirmation dialog before calling write endpoints.

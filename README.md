@@ -1,8 +1,8 @@
 <div align="center">
 
-# ⚡ CollabHub v3.3
+# CollabHub v4.0
 
-**Local control plane and resident cockpit for coordinating multiple AI coding agents without walls of text — zero npm dependencies, Node >= 22.13 SQLite.**
+**Local visual workbench and multi-agent control plane built with zero runtime npm dependencies (Node >= 22.13 SQLite + pre-bundled React 19 / Vite 6 frontend).**
 
 [![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -11,13 +11,30 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-34d399?style=flat&logo=nodedotjs)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat)](./LICENSE)
 
-[English](./README.md) | [**简体中文**](./README.zh-CN.md) | [**Live Interactive Demo →**](https://mortal7520.github.io/collab-hub/) | [**Standalone Cockpit Demo →**](https://mortal7520.github.io/collab-hub/cockpit.html)
+[English](./README.md) | [**简体中文**](./README.zh-CN.md) | [**Live Interactive Demo ->**](https://mortal7520.github.io/collab-hub/) | [**Standalone Cockpit Demo ->**](https://mortal7520.github.io/collab-hub/cockpit.html)
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 Architecture and Visual Workbench" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v4.0 Architecture and Visual Workbench" width="100%" />
 
 </div>
+
+---
+
+## What Changed in v4.0
+
+1. **10-View Visual Workbench + 5 Lazy-Loaded GitHub Engines (`web/` -> `public/dist/`)**
+   - **Review Inbox & Gantt Timeline (`overview`)**: P0 blocking gates (`approval`, `rejected_handoff`, `budget_paused`, `needs_input`), P1 recovery items, P2 quiet completions, `@antv/infographic` visual summary cards, and interactive Apache `echarts` parallel Gantt bars.
+   - **Interactive DAG & Code Star Graph (`dag`, `graph`)**: Draggable `@xyflow/react` workflow nodes with wire-level handoff validation badges, plus `@antv/g6` v5 code dependency star graphs sized by PageRank with semantic collision halos.
+   - **Cost Flow & Offline Whiteboard (`analytics`, `rooms`, `mcphub`, `skills`, `worktrees`, `system`)**: `echarts` Token Sankey, 4-week activity heatmap, per-MCP schema token breakdown (`30-tool` option-paralysis alert), `markmap` collapsible skill/memory mindmaps, and offline `@excalidraw/excalidraw` whiteboards persisted into Artifact Vault.
+   - Zero-latency `Ctrl+K` Command Palette (`cmdk`), `1`..`0` keyboard view shortcuts, EN / ZH bilingual UI, and Light/Dark theme twins.
+2. **8 Multi-Agent Failure-Proofing Core Engines (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
+   - **Mid-Flight Steering Queue** (`POST /api/tasks/steer`, `collab-hub steer`) injects priority constraints into running tasks without killing progress.
+   - **Typed Handoff Contracts** (`POST /api/v4/handoffs/validate`, `collab-hub handoffs`) block unverified handoffs when test exit codes fail without declared open risks or modified files disagree with git state.
+   - **Diff Test-Tampering Detector** (`POST /api/v4/diff/tamper-check`) catches `test.skip`, commented assertions, and net assertion removals before merge.
+   - **Worktree Semantic Collision & Port Isolation** (`GET /api/v4/worktrees/collisions`, `collab-hub worktree-collisions`) catches 1-hop shared dependency hubs across branches plus tracks isolated port ranges.
+   - **Causal Trace Replay, Memory Freshness & Rule Parity** (`GET /api/v4/trace-replay`, `/api/v4/memory/freshness`, `/api/v4/rules/parity`) detect stale referenced paths, speculative unverified notes, and drift across `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`.
+   - **Batch Token/USD Circuit Breakers & Cooldown Reroutes** (`POST /api/v4/batch-budgets`, `/api/v4/deferred-resumes`, `/api/v4/parallelism/check`) cap infinite loop burn and offer cross-lane reroutes on rate limits.
 
 ---
 
@@ -87,7 +104,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **Native IDE Extension** (`extensions/collab-hub-vscode/`) | **VS Code, Cursor, Windsurf, Antigravity IDE, Kiro** | Pinned StatusBar + Activity Bar & Panel views (`retainContextWhenHidden`) + **`@collabhub`** Chat Participant (`/route`, `/usage`, `/roster`) + `Pin Beside Chat` (`Ctrl+Alt+C`) & `Copy Ctx`. |
 | **Terminal Native HUD & Split** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`), Codex CLI, Gemini CLI, OpenCode, tmux, Zsh, PowerShell, WSL** | `<30ms` SQLite `statusLine`, 36-col tmux/Windows Terminal side split (`collab-hub cockpit --split`), and 24-bit TUI (`collab-hub tui`). |
 | **Pinned Floating Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS, Windows, Linux Desktops** | Frameless always-on-top compact dock (`collab-hub cockpit --dock --pin`) sitting cleanly beside Claude/Codex Desktop + installable PWA. |
-| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | Sticky Live Usage Dock Bar across all 9 views, Light/Dark themes, EN/中文 toggle, `Ctrl+K` Command Palette. |
+| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | 10-view React 19 workbench (`?legacy=1` fallback), 5 lazy visual engines (`echarts`, `@xyflow/react`, `@antv/g6`, `@antv/infographic`/`markmap`, `@excalidraw/excalidraw`), `Ctrl+K` palette, Light/Dark & EN/ZH UI. |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
 
@@ -179,7 +196,7 @@ Connect over **stdio** (`npx collab-hub mcp --profile cockpit`) OR **Streamable 
 
 ## Comparison
 
-| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v3.3** |
+| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v4.0** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero runtime npm dependencies (local-first)** | Rarely | No | N/A | **Yes (Node 22+ built-ins)** |
 | **Sticky Always-On UI *inside* IDE / Desktop / CLI** | IDE-locked | Web only | No | **Yes (VS Code/Cursor/Windsurf/AGY/Kiro/Claude/Codex/TUI/Dock)** |

@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { listApprovalRequests } from './approval-gates.mjs';
@@ -32,10 +33,11 @@ import {
   resolveWorktreeComment, validateMergeQueue,
 } from './merge-queue.mjs';
 import { runPlaybook } from './playbooks.mjs';
-import { probeAllMembers, probeMailHub } from './prober.mjs';
+import { planDispatch, probeAllMembers, probeMailHub } from './prober.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { getAgent, probeCustomAgent, registerAgent, removeAgent } from './registry.mjs';
 import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
+import { handleV4Routes } from './routes-v4.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
@@ -50,7 +52,7 @@ import {
 import { checkExpiredCooldowns, startTriggerScheduler } from './triggers.mjs';
 import { startWebhookDispatcher } from './webhooks.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
-import { cleanupWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
+import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const PROBE_MIN_INTERVAL_MS = 15000;
@@ -77,11 +79,53 @@ const STATIC_ASSETS = new Map([
   ['manifest.webmanifest', 'application/manifest+json; charset=utf-8'],
 ]);
 
-const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+
+const PUBLIC_DIST_DIR = path.join(PUBLIC_DIR, 'dist');
+const V4_EXT_MIME = new Map([
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.html', 'text/html; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+  ['.png', 'image/png'],
+  ['.woff2', 'font/woff2'],
+  ['.woff', 'font/woff'],
+  ['.ttf', 'font/ttf'],
+  ['.wasm', 'application/wasm'],
+]);
+
+/**
+ * Resolve `/v4-assets/*` and `/excalidraw-assets/*` strictly inside `public/dist/`.
+ */
+function resolveV4DistAsset(rawPathname) {
+  if (typeof rawPathname !== 'string') return null;
+  if (!rawPathname.startsWith('/v4-assets/') && !rawPathname.startsWith('/excalidraw-assets/')) return null;
+  const encodedRel = rawPathname.slice(1);
+  let rel;
+  try { rel = decodeURIComponent(encodedRel); } catch { return null; }
+  if (!rel || rel.includes('\0') || rel.includes('\\') || rel.includes('..')) return null;
+  const segs = rel.split('/');
+  if (segs.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+  const ext = path.extname(rel).toLowerCase();
+  const contentType = V4_EXT_MIME.get(ext);
+  if (!contentType) return null;
+  if (!fsSync.existsSync(PUBLIC_DIST_DIR)) return null;
+  const realRoot = fsSync.realpathSync(PUBLIC_DIST_DIR);
+  const candidate = path.resolve(realRoot, rel);
+  if (!candidate.startsWith(realRoot + path.sep)) return null;
+  if (!fsSync.existsSync(candidate)) return null;
+  const realFile = fsSync.realpathSync(candidate);
+  if (!realFile.startsWith(realRoot + path.sep)) return null;
+  const st = fsSync.statSync(realFile);
+  if (!st.isFile()) return null;
+  return { name: rel, filePath: realFile, contentType };
+}
 
 /**
  * Resolve a raw request path segment to a served asset.
- * Returns null for anything that is not one of the three allowlisted flat files.
+ * Returns null for anything that is not one of the allowlisted flat files.
  * Defense in depth: allowlist first, then character gate, then path.resolve + dirname check.
  */
 function resolveStaticAsset(rawPathname) {
@@ -1332,6 +1376,11 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
+        const v4Entry = path.join(PUBLIC_DIST_DIR, 'index.html');
+        if (url.searchParams.get('legacy') !== '1' && fsSync.existsSync(v4Entry)) {
+          await sendStaticAsset(req, res, { name: 'dist/index.html', filePath: v4Entry, contentType: 'text/html; charset=utf-8' }, req.method === 'HEAD');
+          return;
+        }
         await sendStaticAsset(req, res, 'index.html', req.method === 'HEAD');
         return;
       }
@@ -1356,6 +1405,10 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/assets/')) {
         await sendStaticAsset(req, res, resolveStaticAsset(url.pathname), req.method === 'HEAD');
+        return;
+      }
+      if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname.startsWith('/v4-assets/') || url.pathname.startsWith('/excalidraw-assets/'))) {
+        await sendStaticAsset(req, res, resolveV4DistAsset(url.pathname), req.method === 'HEAD');
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/events/stream') {
@@ -2123,16 +2176,61 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       }
       if (req.method === 'POST' && url.pathname === '/api/tasks/dispatch') {
         const parsed = await readBoundedJson(req);
+        let createdWt = null;
+        let hadWorktree = false;
         try {
           const isAsync = parsed.async === true;
+          const wantsWorktree = parsed.worktree === true;
+          const role = parsed.role || 'researcher';
+          let effectiveMember = parsed.member;
+          let effectiveTaskId = parsed.task_id || null;
+          let effectiveProjectDir = parsed.project_dir;
+          let worktreePath = parsed.worktree_path || null;
+          let branchName = parsed.branch_name || null;
+
+          if (wantsWorktree) {
+            if (!effectiveProjectDir) {
+              throw new Error('project_dir is required when worktree=true');
+            }
+            if (!effectiveMember || effectiveMember === 'auto') {
+              const plan = planDispatch(db, {
+                role,
+                prompt: parsed.prompt,
+                title: parsed.title,
+                requireBackgroundAuto: true,
+              });
+              if (!plan.recommended) {
+                throw new Error(`Auto-routing found no online background agent for worktree role="${role}"`);
+              }
+              effectiveMember = plan.recommended.member;
+            }
+            if (!effectiveTaskId) {
+              effectiveTaskId = `wt_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+            }
+            hadWorktree = Boolean(db.prepare("SELECT task_id FROM worktrees WHERE task_id = ? AND state = 'active'").get(effectiveTaskId));
+            createdWt = createWorktree(db, {
+              repoDir: effectiveProjectDir,
+              taskId: effectiveTaskId,
+              member: effectiveMember,
+              baseRef: parsed.base_ref || null,
+              worktreeRoot: dispatchDeps.worktreeRoot,
+              workspaceRoot: dispatchDeps.workspaceRoot,
+            });
+            effectiveProjectDir = createdWt.repo_dir;
+            worktreePath = createdWt.worktree_path;
+            branchName = createdWt.branch_name;
+          }
+
           const task = await dispatchBackgroundTask(db, {
-            taskId: parsed.task_id || null,
-            member: parsed.member,
-            role: parsed.role || 'researcher',
-            projectDir: parsed.project_dir,
+            taskId: effectiveTaskId,
+            member: effectiveMember,
+            role,
+            projectDir: effectiveProjectDir,
             title: parsed.title,
             prompt: parsed.prompt,
             batchId: parsed.batch_id || null,
+            worktreePath,
+            branchName,
             autoFallback: Boolean(parsed.auto_fallback),
             injectGuardrails: parsed.inject_guardrails !== false,
             injectGraphContext: Boolean(parsed.inject_graph_context),
@@ -2142,8 +2240,11 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             asyncRun: isAsync,
             waitSec: 0,
           }, dispatchDeps);
-          sendJson(res, isAsync ? 202 : 200, { task });
+          sendJson(res, isAsync ? 202 : 200, { task, ...(createdWt ? { worktree: createdWt } : {}) });
         } catch (err) {
+          if (createdWt && !hadWorktree && err?.code !== 'APPROVAL_REQUIRED') {
+            try { cleanupWorktree(db, { taskId: createdWt.task_id, force: true, deleteBranch: true }); } catch {}
+          }
           if (err?.code === 'APPROVAL_REQUIRED') {
             sendJson(res, 202, {
               ok: false,
@@ -2153,7 +2254,12 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
               gate: err.gate || null,
             });
           } else {
-            sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
+            const status = err?.code === 'BATCH_BUDGET_EXCEEDED' ? 409 : 400;
+            sendJson(res, status, {
+              error: String(err.message || err),
+              code: err.code || undefined,
+              ...(err?.budget ? { budget: err.budget } : {}),
+            });
           }
         }
         return;
@@ -2389,6 +2495,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         return;
       }
       if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
+      if (await handleV4Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });

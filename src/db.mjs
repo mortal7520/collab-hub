@@ -1656,6 +1656,62 @@ function initSchema(db) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS task_steering (
+      steering_id TEXT PRIMARY KEY,
+      task_id TEXT,
+      room_id TEXT,
+      actor TEXT NOT NULL DEFAULT 'operator',
+      priority TEXT NOT NULL DEFAULT 'high',
+      instruction TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      applied_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_steering_target ON task_steering(task_id, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS handoff_contracts (
+      contract_id TEXT PRIMARY KEY,
+      from_task_id TEXT NOT NULL,
+      to_task_id TEXT,
+      batch_id TEXT,
+      schema_version TEXT NOT NULL DEFAULT '1',
+      files_touched_json TEXT NOT NULL DEFAULT '[]',
+      contract_changes_json TEXT NOT NULL DEFAULT '[]',
+      verification_proof_json TEXT NOT NULL DEFAULT '{}',
+      open_risks_json TEXT NOT NULL DEFAULT '[]',
+      validation_status TEXT NOT NULL DEFAULT 'valid',
+      validation_errors_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoff_contracts_task ON handoff_contracts(from_task_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS batch_budgets (
+      batch_id TEXT PRIMARY KEY,
+      project_dir TEXT,
+      max_tokens INTEGER,
+      max_cost_usd REAL,
+      max_loop_steps INTEGER NOT NULL DEFAULT 24,
+      status TEXT NOT NULL DEFAULT 'active',
+      spent_tokens INTEGER NOT NULL DEFAULT 0,
+      spent_cost_usd REAL NOT NULL DEFAULT 0,
+      paused_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS deferred_resumes (
+      resume_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      member TEXT NOT NULL,
+      auto_resume INTEGER NOT NULL DEFAULT 0,
+      fallback_member TEXT,
+      status TEXT NOT NULL DEFAULT 'waiting',
+      trigger_after TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_deferred_resumes_status ON deferred_resumes(status, member);
+
     CREATE TRIGGER IF NOT EXISTS trg_collab_rooms_topo_ai AFTER INSERT ON collab_rooms BEGIN
       INSERT INTO hub_meta (key, value, updated_at) VALUES ('room_dir_topology_rev', '1', COALESCE(NEW.updated_at, ''))
       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(hub_meta.value AS INTEGER) + 1 AS TEXT), updated_at = COALESCE(NEW.updated_at, hub_meta.updated_at);

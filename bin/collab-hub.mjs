@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,10 @@ import { getAutostartStatus, installAutostart, removeAutostart } from '../src/au
 import {
   APP_ROOT, APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, ensureRuntimeDirs,
 } from '../src/config.mjs';
+import {
+  addSteeringNote, auditRuleParity, buildReviewInbox, buildTraceReplay,
+  computeSteeringIdempotencyKey, detectWorktreeCollisions, listHandoffContracts,
+} from '../src/collab-v4.mjs';
 import { createDashboardServer, startReadOnlyAutoPoller } from '../src/dashboard.mjs';
 import { getMemberStatuses, openHubDb, openHubDbReadOnly, parseTaskRow, pruneRetentionTables } from '../src/db.mjs';
 import { discoverLocalAgents } from '../src/discovery.mjs';
@@ -148,12 +153,16 @@ if (cmd === 'mcp') {
     try { db?.close(); } catch {}
   }
 } else {
-  const RAW_RO_CMDS = new Set(['hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces']);
+  const RAW_RO_CMDS = new Set([
+    'hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces',
+    'inbox', 'trace', 'worktree-collisions', 'rule-parity', 'handoffs',
+  ]);
   const isReadOnlyCmd = RAW_RO_CMDS.has(cmd)
     || (cmd === 'quality' && !rawArgs.includes('--record'))
     || (cmd === 'skills-hub' && rawArgs.includes('guide'));
   if (!isReadOnlyCmd) ensureRuntimeDirs();
-  const db = isReadOnlyCmd ? openHubDbReadOnly() : openHubDb();
+  const useWslHttpBridge = process.platform !== 'win32' && cmd === 'steer' && !process.env.COLLAB_HUB_DB_PATH;
+  const db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
 
   function parseArgs(argv) {
     const positionals = [];
@@ -877,10 +886,103 @@ if (cmd === 'mcp') {
         maxChars: Number(flag('max-chars', '12000')),
       });
       console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'inbox') {
+      const res = buildReviewInbox(db, { projectDir: flag('dir') || process.cwd() });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'steer') {
+      const idempotencyKey = flag('idempotency-key') || `cli_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+      const expectedSteeringId = computeSteeringIdempotencyKey(idempotencyKey);
+      const payload = {
+        task_id: flag('task') || null,
+        room_id: flag('room') || null,
+        priority: flag('priority', 'high'),
+        instruction: flag('instruction') || positionals.join(' '),
+        idempotency_key: idempotencyKey,
+      };
+      let res = null;
+      let httpFailure = null;
+      if (process.platform !== 'win32' && !process.env.COLLAB_HUB_DB_PATH) {
+        const base = `http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`;
+        try {
+          const r = await fetch(`${base}/api/tasks/steer`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1', Origin: base },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(4000),
+          });
+          if (r.ok) {
+            res = { transport: 'wsl-single-writer-http', ...(await r.json()) };
+          } else {
+            httpFailure = `HTTP ${r.status}: ${await r.text().catch(() => r.statusText)}`;
+          }
+        } catch (err) {
+          // Ambiguous network/timeout outcome: inspect original server state before retrying or falling back
+          const qs = new URLSearchParams();
+          if (payload.task_id) qs.set('task_id', payload.task_id);
+          if (payload.room_id) qs.set('room_id', payload.room_id);
+          try {
+            const check = await fetch(`${base}/api/v4/steering?${qs.toString()}`, { signal: AbortSignal.timeout(2500) });
+            if (check.ok) {
+              const body = await check.json();
+              const existing = (body?.notes || []).find((n) => n.steering_id === expectedSteeringId);
+              if (existing) {
+                res = { transport: 'wsl-single-writer-http', ok: true, deduplicated: true, note: existing };
+              } else {
+                const retry = await fetch(`${base}/api/tasks/steer`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1', Origin: base },
+                  body: JSON.stringify(payload),
+                  signal: AbortSignal.timeout(4000),
+                });
+                if (retry.ok) {
+                  res = { transport: 'wsl-single-writer-http', ...(await retry.json()) };
+                } else {
+                  httpFailure = `HTTP ${retry.status}: ${await retry.text().catch(() => retry.statusText)}`;
+                }
+              }
+            }
+          } catch {
+            // Confirm daemon is truly offline via health check before local DB fallback
+            try {
+              const hc = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1500) });
+              if (hc.ok) httpFailure = String(err?.message || err);
+            } catch { /* daemon offline; safe to fall back to local write below */ }
+          }
+        }
+      }
+      if (httpFailure && !res) {
+        console.error(JSON.stringify({ ok: false, error: httpFailure }, null, 2));
+        process.exitCode = 1;
+      } else {
+        if (!res) {
+          const writeDb = db || openHubDb();
+          res = {
+            ok: true,
+            note: addSteeringNote(writeDb, {
+              taskId: payload.task_id,
+              roomId: payload.room_id,
+              priority: payload.priority,
+              instruction: payload.instruction,
+              idempotencyKey,
+            }),
+          };
+          if (!db) writeDb.close();
+        }
+        console.log(JSON.stringify(res, null, 2));
+      }
+    } else if (cmd === 'handoffs') {
+      console.log(JSON.stringify({ handoffs: listHandoffContracts(db, { batchId: flag('batch') || null, taskId: flag('task') || null }) }, null, 2));
+    } else if (cmd === 'trace') {
+      console.log(JSON.stringify(buildTraceReplay(db, { batchId: flag('batch') || null, taskId: flag('task') || null }), null, 2));
+    } else if (cmd === 'worktree-collisions') {
+      console.log(JSON.stringify(detectWorktreeCollisions(db, { projectDir: flag('dir') || process.cwd() }), null, 2));
+    } else if (cmd === 'rule-parity') {
+      console.log(JSON.stringify(auditRuleParity({ projectDir: flag('dir') || process.cwd() }), null, 2));
     } else {
       console.log([
         `CollabHub v${APP_VERSION} — Zero-Dependency Host-Native Multi-Agent Mission Control`,
         'Commands:',
+        '  inbox | trace | handoffs | steer | worktree-collisions | rule-parity  v4 multi-agent collaboration tools',
         '  setup [--profile core|cockpit|full --clients a,b --confirm --bootstrap --autostart]  Auto-detect 14 AI clients, HUD & hooks',
         '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',
         '  brief [--dir D --client C --mode standard|glance --format toon]  Build concise metadata-only Session Brief',
