@@ -191,14 +191,14 @@ test('v3.0: Real-Time Cross-Agent Usage Engine (MCP telemetry + local JSONL scan
   }
 });
 
-test('v3.0: MCP Profiles (16/33/54), Streamable HTTP /mcp security, and SDK createCollabHub', async () => {
-  assert.equal(TOOLS.length, 54);
+test('v3.0: MCP Profiles (16/36/57), Streamable HTTP /mcp security, and SDK createCollabHub', async () => {
+  assert.equal(TOOLS.length, 57);
   assert.equal(getToolsForProfile('core').length, 16);
-  assert.equal(getToolsForProfile('cockpit').length, 33);
-  assert.equal(getToolsForProfile('full').length, 54);
+  assert.equal(getToolsForProfile('cockpit').length, 36);
+  assert.equal(getToolsForProfile('full').length, 57);
   assert.equal(getToolsForProfile('full', ['collab_roster', 'collab_usage']).length, 2);
   assert.equal(MCP_PROFILES.core.length, 16);
-  assert.equal(MCP_PROFILES.cockpit.length, 33);
+  assert.equal(MCP_PROFILES.cockpit.length, 36);
   const coreSet = new Set(MCP_PROFILES.core);
   const cockpitSet = new Set(MCP_PROFILES.cockpit);
   const fullSet = new Set(TOOLS.map((t) => t.name));
@@ -608,12 +608,12 @@ test('v3.0 chat-adjacent embedding: inline chat-strip MCP App, GET /api/route/re
     new vm.Script(m[1]);
     assert.ok(html.includes('ui/update-model-context'));
 
-    // 2. collab_plan & collab_usage carry inline chat-strip resourceUri while keeping 54/33/16 profile counts
+    // 2. collab_plan & collab_usage carry inline chat-strip resourceUri while keeping 57/36/16 profile counts
     const planTool = TOOLS.find((t) => t.name === 'collab_plan');
     const usageTool = TOOLS.find((t) => t.name === 'collab_usage');
     assert.equal(planTool._meta.ui.resourceUri, 'ui://collab-hub/chat-strip.html');
     assert.equal(usageTool._meta.ui.resourceUri, 'ui://collab-hub/chat-strip.html');
-    assert.equal(TOOLS.length, 54);
+    assert.equal(TOOLS.length, 57);
 
     // 3. Read-only GET /api/route/recommend & /chat-strip preview endpoints
     upsertMemberStatus(hub.db, { member: 'codex', channel: 'desktop-native', state: 'online', detail: 'Active' });

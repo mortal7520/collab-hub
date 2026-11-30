@@ -33,6 +33,9 @@ const OPS_I18N = {
     'usage.colRate': 'Rate',
     'usage.colCost': 'Est. Cost (7d)',
     'usage.colTool': 'Last Tool',
+    'usage.cacheHit': 'Cache Hit',
+    'usage.saved': 'saved',
+    'usage.cacheTitle': 'Prompt KV / prefix cache hit ratio and estimated 7d API cost savings',
     'ops.title': 'Rooms, Governance, Webhooks & Guided Setup',
     'ops.sub': 'Shared multi-agent file leases, voting consensus, Artifact Vault, budget guardrails, SSRF-safe webhooks, and 1-command onboarding for 14 AI coding clients.',
     'ops.tabRooms': 'Shared Rooms & Leases',
@@ -71,6 +74,9 @@ const OPS_I18N = {
     'usage.colRate': '速率',
     'usage.colCost': '7 日估算费用',
     'usage.colTool': '最近调用',
+    'usage.cacheHit': '缓存命中',
+    'usage.saved': '已省',
+    'usage.cacheTitle': '提示词前缀缓存命中率与近 7 日估算节省费用',
     'ops.title': '协作室 · 共识治理 · Webhook · 一键接入',
     'ops.sub': '共享租约防冲突编辑、多 Agent 仲裁共识、脱敏产物库与交接包、预算与定时触发器、SSRF 防护 Webhook，以及 14 款主流客户端 60 秒一键安装。',
     'ops.tabRooms': '共享协作室与租约',
@@ -203,6 +209,7 @@ export function createOpsStudioController(ctx) {
     routeMatrix: [],
     routeResult: null,
     pluginPlan: null,
+    qualityResult: null,
   };
 
   function ensureShellInjected() {
@@ -266,6 +273,7 @@ export function createOpsStudioController(ctx) {
           `<div class="dock-kpi"><span class="dock-kpi-l">${esc(t('dock.todayTok'))}</span><strong class="mono">${esc(fmtTok(tot.today_tokens))}</strong></div>` +
           `<div class="dock-kpi"><span class="dock-kpi-l">${esc(t('dock.rate'))}</span><strong class="mono cyan">${esc(fmtTok(tot.tokens_per_min || 0))}/m</strong></div>` +
           `<div class="dock-kpi"><span class="dock-kpi-l">${esc(t('dock.cost'))}</span><strong class="mono">${esc(fmtUsd(tot.est_cost_usd_today))}</strong></div>` +
+          `<div class="dock-kpi"><span class="dock-kpi-l">${esc(t('usage.cacheHit'))}</span><strong class="mono cyan">${esc(String(tot.cache_hit_rate_pct ?? 0))}%</strong></div>` +
           `<div class="dock-kpi"><span class="dock-kpi-l">${esc(t('dock.calls'))}</span><strong class="mono">${esc(String(tot.mcp_calls_total || 0))}</strong></div>` +
         `</div>` +
       `</div>` +
@@ -297,6 +305,11 @@ export function createOpsStudioController(ctx) {
       return `<span class="usage-spark-bar" style="height:${hPct}%" title="-${23 - i}h: ${fmtTok(v)} tokens"></span>`;
     }).join('');
 
+    const hitRateNum = Number(tot.cache_hit_rate_pct || 0);
+    const effGrade = Number(tot.input_tokens || 0) > 0
+      ? (hitRateNum >= 60 ? 'A' : (hitRateNum >= 35 ? 'B' : (hitRateNum >= 15 ? 'C' : 'D')))
+      : (Number(tot.mcp_calls_total || 0) > 0 ? 'B' : 'cold');
+
     const rows = agents.map((a, i) => `
       <tr>
         <td>
@@ -310,6 +323,7 @@ export function createOpsStudioController(ctx) {
         <td class="mono"><strong>${esc(fmtTok(a.today_tokens))}</strong></td>
         <td class="mono">${esc(fmtTok(a.total_7d_tokens))}</td>
         <td class="mono">${a.tokens_per_min ? `${esc(fmtTok(a.tokens_per_min))}/m` : '—'}</td>
+        <td class="mono">${a.input_tokens ? `${esc(String(a.cache_hit_rate_pct ?? 0))}%` : '—'}</td>
         <td class="mono">${esc(fmtUsd(a.est_cost_usd_7d))}</td>
         <td class="mono">${esc(a.last_tool || '—')}</td>
       </tr>
@@ -323,7 +337,8 @@ export function createOpsStudioController(ctx) {
         `</div>` +
         `<div class="panel-tools">` +
           `<span class="pill ok">${esc(String(tot.connected_agents || agents.length))} ${esc(t('usage.clients'))}</span>` +
-          `<span class="pill mono">${esc(fmtTok(tot.total_7d_tokens || 0))} tok · ${esc(fmtUsd(tot.est_cost_usd_7d))} (7d)</span>` +
+          `<span class="pill cyan" title="${esc(t('usage.cacheTitle'))}">${esc(t('usage.cacheHit'))} ${esc(String(tot.cache_hit_rate_pct ?? 0))}% (${esc(t('usage.saved'))} ${esc(fmtUsd(tot.est_cache_savings_usd_7d || 0))}) | Grade ${esc(effGrade)}</span>` +
+          `<span class="pill mono">${esc(fmtTok(tot.total_7d_tokens || 0))} tok | ${esc(fmtUsd(tot.est_cost_usd_7d))} (7d)</span>` +
         `</div>` +
       `</div>` +
       `<div class="usage-visual-strip">` +
@@ -335,9 +350,9 @@ export function createOpsStudioController(ctx) {
           `<thead><tr>` +
             `<th>${esc(t('usage.colAgent'))}</th><th>${esc(t('usage.colStatus'))}</th><th>${esc(t('usage.colTransport'))}</th>` +
             `<th>${esc(t('usage.colModel'))}</th><th>${esc(t('usage.colToday'))}</th><th>${esc(t('usage.col7d'))}</th>` +
-            `<th>${esc(t('usage.colRate'))}</th><th>${esc(t('usage.colCost'))}</th><th>${esc(t('usage.colTool'))}</th>` +
+            `<th>${esc(t('usage.colRate'))}</th><th>${esc(t('usage.cacheHit'))}</th><th>${esc(t('usage.colCost'))}</th><th>${esc(t('usage.colTool'))}</th>` +
           `</tr></thead>` +
-          `<tbody>${rows || '<tr><td colspan="9" class="meta">Connect any MCP client or run `collab-hub setup` to stream live usage.</td></tr>'}</tbody>` +
+          `<tbody>${rows || '<tr><td colspan="10" class="meta">Connect any MCP client or run `collab-hub setup` to stream live usage.</td></tr>'}</tbody>` +
         `</table>` +
       `</div>`;
   }
@@ -545,7 +560,7 @@ collab-hub autostart install --confirm</pre>
           </div>
           <div class="wt-card">
             <h3 style="margin-bottom:6px">Streamable HTTP <code>/mcp</code> &amp; Context Profiles</h3>
-            <p class="meta" style="margin-bottom:8px">Choose <code>core</code> (13 tools), <code>cockpit</code> (23 tools), or <code>full</code> (53 tools) to match any context budget.</p>
+            <p class="meta" style="margin-bottom:8px">Choose <code>core</code> (16 tools), <code>cockpit</code> (36 tools), or <code>full</code> (57 tools) to match any context budget.</p>
             <pre class="code-box">${esc(httpCfg)}</pre>
           </div>
         </div>
@@ -560,6 +575,7 @@ collab-hub autostart install --confirm</pre>
     } else {
       const ides = opsState.pluginPlan?.ides || [];
       const rr = opsState.routeResult;
+      const wo = opsState.workOrderResult;
       const savedPrompt = opsState.routePrompt ?? 'Security audit of SSRF and /mcp origin checks';
       const savedStrategy = opsState.routeStrategy || 'balanced';
       body = `
@@ -568,7 +584,7 @@ collab-hub autostart install --confirm</pre>
             <h3 style="margin-bottom:6px">Model-Strength Smart Router Simulator</h3>
             <p class="meta" style="margin-bottom:8px">Routes each task to the strongest available agent &amp; model (inspired by RouteLLM + LiteLLM Router).</p>
             <div class="field-row" style="margin-bottom:8px">
-              <input type="text" class="input grow" id="opsRoutePrompt" aria-label="Smart router task prompt" placeholder="e.g. Security audit of SSRF / 写双语推广文案 / Fix Docker Linux CI" value="${esc(savedPrompt)}" />
+              <input type="text" class="input grow" id="opsRoutePrompt" aria-label="Smart router task prompt" placeholder="e.g. Security audit of SSRF / Write bilingual docs / Fix Docker Linux CI" value="${esc(savedPrompt)}" />
               <select class="input" id="opsRouteStrategy" aria-label="Routing strategy" style="max-width:120px">
                 <option value="balanced" ${savedStrategy === 'balanced' ? 'selected' : ''}>balanced</option>
                 <option value="quality" ${savedStrategy === 'quality' ? 'selected' : ''}>quality</option>
@@ -576,6 +592,7 @@ collab-hub autostart install --confirm</pre>
                 <option value="speed" ${savedStrategy === 'speed' ? 'selected' : ''}>speed</option>
               </select>
               <button type="button" class="btn primary sm" id="btnOpsRouteTest">Recommend Agent</button>
+              <button type="button" class="btn cyan sm" id="btnOpsWorkOrder">Build Work-Order Blueprint</button>
             </div>
             ${rr?.recommended ? `
               <div class="wt-card" style="border-color:var(--accent-border)">
@@ -585,6 +602,20 @@ collab-hub autostart install --confirm</pre>
                 </div>
                 <div class="meta mono">${esc(rr.task_classification?.category || '')} (${esc(rr.task_classification?.complexity || '')}) · ${(rr.recommended.routing_reasons || []).map(esc).join(' · ')}</div>
               </div>` : '<div class="meta">Enter any English or Chinese task above to inspect why CollabHub routes it to a specific agent/model.</div>'}
+            ${wo?.work_items ? `
+              <div class="wt-card" style="margin-top:8px;border-color:var(--border)">
+                <div class="panel-head" style="margin-bottom:4px">
+                  <strong>Work-Order Blueprint (${esc(String(wo.summary?.activated_items || wo.work_items.length))} items | saved ${esc(String(wo.summary?.saved_unneeded_lanes ?? 0))} unneeded lanes)</strong>
+                  <span class="pill cyan mono">${esc(wo.spec_contract?.schema || 'spec-kit/v1')}</span>
+                </div>
+                <div class="meta mono" style="margin-bottom:6px">prefix ${esc(String(wo.shared_cache_prefix_sha256 || '').slice(0, 12))} | waves ${(wo.spec_contract?.execution_waves || []).length}</div>
+                <div class="list">${wo.work_items.map((w) => `
+                  <div style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-top:1px solid var(--border)">
+                    <span><strong>${esc(w.lane)}/${esc(w.sub_lane)}</strong> (${esc(w.isolation_mode)})</span>
+                    <span class="mono meta">${esc(w.primary_member || 'none')} vs ${esc(w.adversarial_reviewer || 'peer')}</span>
+                  </div>
+                `).join('')}</div>
+              </div>` : ''}
           </div>
           <div class="wt-card">
             <div class="panel-head" style="margin-bottom:6px">
@@ -602,6 +633,22 @@ collab-hub cockpit --dock --pin
 collab-hub cockpit --split
 # Chrome/Edge Shadow DOM Companion: load unpacked extensions/collab-hub-browser/</pre>
           </div>
+        </div>
+        <div class="wt-card" style="margin-bottom:12px">
+          <div class="panel-head" style="margin-bottom:6px">
+            <div>
+              <h3>Deliverable Quality &amp; Anti-Slop Gate</h3>
+              <p class="meta">Deterministic 4-dimension check across code completeness, UI craft, copy humanizer, and DESIGN.md / SPEC.md contracts.</p>
+            </div>
+            <button type="button" class="btn primary sm" id="btnOpsQualityAudit">Run Quality Audit</button>
+          </div>
+          ${opsState.qualityResult ? `
+            <div class="panel-head" style="margin-bottom:4px">
+              <strong>${esc(opsState.qualityResult.project || 'workspace')} | ${esc(String(opsState.qualityResult.score))}/100 (Grade ${esc(opsState.qualityResult.grade || 'A')})</strong>
+              <span class="pill ${opsState.qualityResult.verdict === 'pass' ? 'ok' : 'demo'}">${esc(opsState.qualityResult.verdict)}</span>
+            </div>
+            <div class="meta mono">${esc(opsState.qualityResult.summary || '')}</div>
+          ` : '<div class="meta">Click Run Quality Audit to scan workspace deliverables or scaffold DESIGN.md / SPEC.md via CLI/MCP.</div>'}
         </div>
         <div class="roster-grid">${opsState.routeMatrix.map((m) => `
           <div class="wt-card" style="padding:9px 11px">
@@ -652,7 +699,7 @@ collab-hub cockpit --split
       if (state.demo && target.closest('#roomsOpsRoot button')) {
         const btn = target.closest('button');
         const id = btn?.id || '';
-        if (id !== 'btnOpsDockNow' && id !== 'btnOpsRouteTest') {
+        if (id !== 'btnOpsDockNow' && id !== 'btnOpsRouteTest' && id !== 'btnOpsWorkOrder' && id !== 'btnOpsQualityAudit') {
           toast('Interactive static demo preview: mutations run against your local CollabHub daemon (`collab-hub start`).');
           return;
         }
@@ -787,6 +834,59 @@ collab-hub cockpit --split
         }
         try {
           opsState.routeResult = await apiPost('/api/route/recommend', { prompt, role: 'researcher', strategy });
+          renderOpsView();
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      if (target.closest('#btnOpsWorkOrder')) {
+        const prompt = ($('#opsRoutePrompt')?.value || '').trim();
+        const strategy = $('#opsRouteStrategy')?.value || 'balanced';
+        opsState.routePrompt = prompt;
+        opsState.routeStrategy = strategy;
+        if (state.demo) {
+          const items = [];
+          if (/audit|ssrf|db|sqlite|api|backend|安全|并发|后端/i.test(prompt) || !/ui|css|文案|docs|docker|linux/i.test(prompt)) {
+            items.push({ id: 'wo_1_security_invariants', lane: 'backend_core', sub_lane: 'security_invariants', isolation_mode: 'worktree', primary_member: 'codex', adversarial_reviewer: 'claude' });
+          }
+          if (/ui|css|contrast|视觉|审美/i.test(prompt)) {
+            items.push({ id: 'wo_ui_visual_design', lane: 'aesthetics_ui', sub_lane: 'visual_design', isolation_mode: 'worktree', primary_member: 'claude', adversarial_reviewer: 'codex' });
+          }
+          if (/readme|copy|docs|文案|文档/i.test(prompt)) {
+            items.push({ id: 'wo_docs_bilingual', lane: 'copywriting_docs', sub_lane: 'bilingual_copy', isolation_mode: 'room_lease', primary_member: 'agy', adversarial_reviewer: 'codex' });
+          }
+          if (/linux|docker|wsl|test|测试/i.test(prompt)) {
+            items.push({ id: 'wo_ops_cli_test', lane: 'grunt_ops', sub_lane: 'cli_test_runner', isolation_mode: 'worktree', primary_member: 'dsh', adversarial_reviewer: 'codex' });
+          }
+          const lanes = new Set(items.map((x) => x.lane));
+          opsState.workOrderResult = {
+            shared_cache_prefix_sha256: 'demo9f8e7d6c5b4a',
+            work_items: items,
+            spec_contract: { schema: 'spec-kit/v1', execution_waves: [{ wave: 1 }, { wave: 2 }, { wave: 3 }] },
+            summary: { activated_items: items.length, saved_unneeded_lanes: 5 - lanes.size },
+          };
+          renderOpsView();
+          return;
+        }
+        try {
+          opsState.workOrderResult = await apiPost('/api/route/work-order', { goal: prompt, strategy });
+          renderOpsView();
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      if (target.closest('#btnOpsQualityAudit')) {
+        if (state.demo) {
+          opsState.qualityResult = {
+            project: 'collab-hub-demo',
+            score: 96,
+            grade: 'A',
+            verdict: 'pass',
+            summary: 'Quality pass (96/100, grade A) across 48 files: 0 critical, 0 high, 0 medium, 1 low.',
+          };
+          renderOpsView();
+          return;
+        }
+        try {
+          opsState.qualityResult = await apiPost('/api/quality/audit', {});
           renderOpsView();
         } catch (err) { toast(err.message); }
         return;

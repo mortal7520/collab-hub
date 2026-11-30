@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { evaluateBudget } from './budget.mjs';
-import { INTEGRATIONS, MAIL_BASE_URL, VALID_ROLES, isOptionalIntegrationConfigured } from './config.mjs';
-import { getMemberStatuses, logEvent, upsertMemberStatus } from './db.mjs';
+import { INTEGRATIONS, MAIL_BASE_URL, VALID_ROLES, isOptionalIntegrationConfigured, normalizeRole } from './config.mjs';
+import { getMemberStatuses, isChannelProjectAuthDenied, logEvent, upsertMemberStatus } from './db.mjs';
 import { listAgents, probeCustomAgent } from './registry.mjs';
-import { classifyTaskIntent, getAgentCapabilityProfile, scoreAgentForTask } from './router.mjs';
+import { getAgentCapabilityProfile, resolveTaskLane, scoreAgentForTask } from './router.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -283,7 +283,8 @@ export function planDispatch(db, {
   role, prefer = [], exclude = [], requireLocalFiles = false, requireLinux = false, requireBackgroundAuto = false, desktopTtlMs,
   prompt = '', title = '', taskCategory = null, complexity = null, strategy = 'balanced', projectDir = null,
 }) {
-  if (!VALID_ROLES.has(role)) throw new Error(`Invalid role: ${role}`);
+  const canonicalRole = normalizeRole(role);
+  if (!VALID_ROLES.has(canonicalRole)) throw new Error(`Invalid role: ${role}`);
   const statuses = getMemberStatuses(db, desktopTtlMs !== undefined ? { desktopTtlMs } : {});
   const teleReport = computeAgentTelemetry(db, { days: 30 });
   const channelTelemetry = teleReport.channels || {};
@@ -296,9 +297,10 @@ export function planDispatch(db, {
     || complexity
     || (strategy && strategy !== 'balanced'),
   );
-  const classification = useCapabilityRouting
-    ? classifyTaskIntent({ prompt, title, role, taskCategory, complexity })
+  const laneInfo = useCapabilityRouting
+    ? resolveTaskLane({ prompt, title, role: canonicalRole, taskCategory, complexity })
     : null;
+  const classification = laneInfo?.classification || null;
   const calibrationMap = new Map();
   if (classification) {
     try {
@@ -323,8 +325,8 @@ export function planDispatch(db, {
       skipped.push({ member: m.member, reason: 'excluded_by_caller' });
       continue;
     }
-    if (!(m.roles || []).includes(role)) {
-      skipped.push({ member: m.member, reason: `role_${role}_unsupported` });
+    if (!(m.roles || []).includes(canonicalRole)) {
+      skipped.push({ member: m.member, reason: `role_${canonicalRole}_unsupported` });
       continue;
     }
     if (requireLocalFiles && (m.driver === 'muse-tailnet' || m.driver === 'openai-http')) {
@@ -350,6 +352,15 @@ export function planDispatch(db, {
     }
     if (['offline', 'dormant', 'unconfigured', 'unknown', 'stale'].includes(m.state)) {
       skipped.push({ member: m.member, reason: `state_${m.state}`, detail: m.detail });
+      continue;
+    }
+    if (projectDir && isChannelProjectAuthDenied(db, { member: m.member, channel: m.channel, projectDir })) {
+      skipped.push({
+        member: m.member,
+        channel: m.channel,
+        reason: 'channel_project_not_authorized',
+        detail: `Channel ${m.channel} was previously denied project authorization for ${projectDir}`,
+      });
       continue;
     }
 
@@ -391,6 +402,10 @@ export function planDispatch(db, {
 
     const executionMode = (m.channel === 'desktop-native') ? 'desktop_native_bridge' : 'background_auto';
     const reasonsList = [...(capInfo.reasons || [])];
+    if (laneInfo && strategy !== 'cost' && laneInfo.preferred_members.includes(m.member)) {
+      score += 8;
+      reasonsList.push(`lane_affinity=${laneInfo.lane}(+8)`);
+    }
     if (loadPenalty > 0) reasonsList.push(`active_load=${activeCount}(-${loadPenalty})`);
     eligible.push({
       member: m.member,
@@ -415,8 +430,17 @@ export function planDispatch(db, {
 
   eligible.sort((a, b) => b.score - a.score);
   return {
-    role,
-    ...(classification ? { task_classification: classification, strategy } : {}),
+    role: canonicalRole,
+    ...(role && canonicalRole !== role ? { requested_role: role } : {}),
+    ...(classification ? {
+      task_classification: classification,
+      task_lane: {
+        lane: laneInfo.lane,
+        sub_lane: laneInfo.sub_lane,
+        sub_lane_owner: laneInfo.sub_lane_owner,
+      },
+      strategy,
+    } : {}),
     recommended: eligible[0] || null,
     candidates: eligible,
     skipped,

@@ -1,20 +1,24 @@
-import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateBudget } from './budget.mjs';
 import {
-  APP_VERSION, INTEGRATIONS, MAX_PROMPT_BYTES, NATIVE_MEMBERS, PAYLOAD_DIR,
-  VALID_ROLES, WORKTREE_DIR, assertValidAgentId, assertValidMember, assertValidTaskId, loadPolicy, resolveProjectDir, toWslPath,
+  claimApprovalForExecutionTx, createApprovalRequest, evaluateExecutionGates,
+  finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
+} from './approval-gates.mjs';
+import {
+  MAX_PROMPT_BYTES, NATIVE_MEMBERS, PAYLOAD_DIR,
+  VALID_ROLES, WORKTREE_DIR, assertValidAgentId, assertValidTaskId, loadPolicy, resolveProjectDir,
 } from './config.mjs';
-import { isProcessAlive, logEvent, parseTaskRow, setMemberCooldown } from './db.mjs';
+import { getBusStreamKey, getCommittedMemorySnapshot, isProcessAlive, logEvent, onDbTransactionSettled, openCommittedReadDb, parseTaskRow, queueCommittedTaskLog, recordChannelProjectAuthDenied, setMemberCooldown } from './db.mjs';
+import { distillGraphContext, recordEvidenceReceipt } from './dual-graph.mjs';
 import { hubBus } from './event-bus.mjs';
 import {
   callBatonTool, callClaudeWorkerClient, canonicalGoJson, classifyDshWait,
-  detectClaude429, extractDshText, isAckOnlyText, killProcessTree,
+  detectClaude429, extractDshText, isAckOnlyText,
   runGenericCliDriver, runMuseOperator, runOpenAiHttpDriver, sha256Hex, uuidv5Url,
 } from './executor-drivers.mjs';
-import { postMailUpdate, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
+import { findMailReservationsByToken, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
 import { planDispatch } from './prober.mjs';
 import { getAgent } from './registry.mjs';
 import { recordImprovementItem } from './self-evolution.mjs';
@@ -32,24 +36,1033 @@ const ALLOWED_TASK_COLUMNS = new Set([
 const MAX_LOG_TASKS = 100;
 const MAX_LOG_ENTRIES_PER_TASK = 200;
 const MAX_LOG_BYTES_PER_TASK = 64 * 1024;
+const MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS = 3600 * 1000;
 const ACTIVE_DISPATCHES = new Set();
+const ACTIVE_SEND_TOKENS = new Set();
+const ACTIVE_PRE_SEND_TOKENS = new Set();
+const PENDING_PRE_SEND_ROLLBACKS = new WeakMap();
+const PENDING_MAIL_CLEANUP_FNS = new Map();
+const PENDING_MAIL_FIND_FNS = new Map();
+const IN_FLIGHT_MAIL_CLEANUPS = new Map();
 const ACTIVE_RUNS = new Map();
 const TASK_LOGS = new Map();
+const TASK_LOGS_BY_STREAM = new Map();
+
+function activeRunKey(db, taskId) {
+  const sk = db ? getBusStreamKey(db) : null;
+  return sk ? `${sk}\0${taskId}` : `\0${taskId}`;
+}
+
+function hasAnyActiveRunForTask(taskId) {
+  const suffix = `\0${taskId}`;
+  for (const k of ACTIVE_RUNS.keys()) {
+    if (k.endsWith(suffix) || k === taskId) return true;
+  }
+  return false;
+}
+
+function pushEntryToLogMap(map, key, entry) {
+  let bucket = map.get(key);
+  if (!bucket) {
+    if (map.size >= MAX_LOG_TASKS) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey) map.delete(oldestKey);
+    }
+    bucket = { bytes: 0, entries: [] };
+    map.set(key, bucket);
+  }
+  bucket.entries.push(entry);
+  bucket.bytes += Buffer.byteLength(entry.text, 'utf8');
+  while (bucket.entries.length > MAX_LOG_ENTRIES_PER_TASK || bucket.bytes > MAX_LOG_BYTES_PER_TASK) {
+    const dropped = bucket.entries.shift();
+    if (!dropped) break;
+    bucket.bytes -= Buffer.byteLength(dropped.text, 'utf8');
+  }
+}
+let updateTaskCasSavepointSeq = 0;
 let cancelWatcherTimer = null;
 let cancelWatcherDb = null;
+
+function getPendingPreSendMap(db) {
+  let m = PENDING_PRE_SEND_ROLLBACKS.get(db);
+  if (!m) {
+    m = new Map();
+    PENDING_PRE_SEND_ROLLBACKS.set(db, m);
+  }
+  return m;
+}
+
+function parseMetaJsonSafe(raw) {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function normProjectKey(dir) {
+  const raw = String(dir || '').trim();
+  if (!raw) return '';
+  let resolved = raw;
+  if (!/^\/mnt\/[a-z]\//i.test(raw)) {
+    try { resolved = path.resolve(raw); } catch {}
+  } else {
+    resolved = raw.replace(/^\/mnt\/([a-z])\/(.*)$/i, (_, d, rest) => `${d}:/${rest}`);
+  }
+  const s = resolved.replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+function normLeasePath(p) {
+  return String(p || '').trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function pathsOverlap(pathsA, pathsB) {
+  const a = new Set((Array.isArray(pathsA) ? pathsA : []).map(normLeasePath).filter(Boolean));
+  const b = new Set((Array.isArray(pathsB) ? pathsB : []).map(normLeasePath).filter(Boolean));
+  if (a.size === 0 || b.size === 0 || a.has('*') || b.has('*')) return true;
+  for (const p of a) {
+    if (b.has(p)) return true;
+  }
+  return false;
+}
+
+function expectedRoomClaimNote(taskId, dispatchToken) {
+  return `Task ${taskId} #${dispatchToken}`.slice(0, 200);
+}
+
+function legacyRoomClaimNote(taskId) {
+  return `Task ${taskId}`.slice(0, 200);
+}
+
+function allowedRoomClaimNotes(taskId, dispatchToken = null, { includeLegacy = false } = {}) {
+  const notes = [];
+  if (taskId && dispatchToken) notes.push(expectedRoomClaimNote(taskId, dispatchToken));
+  if (includeLegacy && taskId) notes.push(legacyRoomClaimNote(taskId));
+  return [...new Set(notes)];
+}
+
+function normalizeScopeForCompare(scope) {
+  return scope === null || scope === undefined ? '' : String(scope).trim();
+}
+
+function matchesTaskRoomClaimOwnership(claimRow, {
+  expectedClaimId = null,
+  ownerAgent = null,
+  hasTaskScope = false,
+  taskScope = '',
+  allowedNotes = [],
+} = {}) {
+  if (!claimRow || claimRow.status !== 'active') return false;
+  if (expectedClaimId && String(claimRow.claim_id) !== String(expectedClaimId)) return false;
+  if (ownerAgent && String(claimRow.owner_agent || '') !== String(ownerAgent)) return false;
+  if (hasTaskScope && normalizeScopeForCompare(claimRow.task_scope) !== normalizeScopeForCompare(taskScope)) return false;
+  if (Array.isArray(allowedNotes) && allowedNotes.length > 0) {
+    if (!allowedNotes.includes(String(claimRow.notes || ''))) return false;
+  }
+  return true;
+}
+
+function roomCleanupId(taskId, dispatchToken, claimId) {
+  return dispatchToken ? `room:${dispatchToken}:${claimId}` : `room:legacy:${taskId}:${claimId}`;
+}
+
+function parsePositiveIntId(val) {
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val > 0 ? val : null;
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+    const n = Number(val.trim());
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function extractReservationIds(leaseInfo) {
+  if (!Array.isArray(leaseInfo?.granted)) return [];
+  return leaseInfo.granted
+    .map((g) => parsePositiveIntId(g?.id ?? g?.file_reservation_id))
+    .filter((n) => n !== null);
+}
+
+function classifyMailLeaseOutcome(leaseInfo, { reserveAttempted = false } = {}) {
+  if (!leaseInfo?.synced) {
+    if (leaseInfo?.attempted === true || (reserveAttempted && !leaseInfo)) {
+      return { kind: 'unknown_require_verify', resIds: [], uncertainAck: true };
+    }
+    return { kind: 'not_synced', resIds: [], uncertainAck: false };
+  }
+  const resIds = extractReservationIds(leaseInfo);
+  if (Array.isArray(leaseInfo.granted)) {
+    if (leaseInfo.granted.length === 0) {
+      return leaseInfo.granted_known === false
+        ? { kind: 'unknown_require_verify', resIds: [], uncertainAck: false }
+        : { kind: 'confirmed_zero', resIds: [], uncertainAck: false };
+    }
+    if (resIds.length === leaseInfo.granted.length) {
+      return { kind: 'known_ids', resIds, uncertainAck: false };
+    }
+    return { kind: 'unknown_require_verify', resIds, uncertainAck: false };
+  }
+  if (leaseInfo.has_conflicts === true || leaseInfo.granted_known === false) {
+    return { kind: 'unknown_require_verify', resIds: [], uncertainAck: false };
+  }
+  return { kind: 'legacy_path_only', resIds: [], uncertainAck: false };
+}
+
+function buildMetaWithoutSendInFlight(metaObj, extraPatch = null) {
+  const next = { ...(metaObj && typeof metaObj === 'object' ? metaObj : {}), ...(extraPatch || {}) };
+  delete next.send_in_flight;
+  delete next.send_owner_pid;
+  delete next.send_started_at;
+  return Object.keys(next).length ? JSON.stringify(next) : null;
+}
+
+function insertPreSendLeaseCleanupsTx(db, { taskId, dispatchToken = '', roomClaims = [], mailLease = null }) {
+  if (!taskId) return;
+  const tok = dispatchToken ? String(dispatchToken) : '';
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO pre_send_lease_cleanups (
+      clean_id, task_id, dispatch_token, kind, project_dir, member, paths_json, reservation_ids_json, claim_id, task_scope, expected_notes, require_token_verify, verify_until, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const c of (Array.isArray(roomClaims) ? roomClaims : [])) {
+    if (!c?.claim_id) continue;
+    const cid = roomCleanupId(taskId, tok, c.claim_id);
+    const expNotes = (c.expected_notes !== null && c.expected_notes !== undefined)
+      ? String(c.expected_notes).slice(0, 200)
+      : (c.notes !== null && c.notes !== undefined
+        ? String(c.notes).slice(0, 200)
+        : (tok ? expectedRoomClaimNote(taskId, tok) : legacyRoomClaimNote(taskId)));
+    stmt.run(
+      cid,
+      taskId,
+      tok,
+      'room_claim',
+      '',
+      String(c.owner_agent || ''),
+      '[]',
+      '[]',
+      String(c.claim_id),
+      c.task_scope != null ? String(c.task_scope) : '',
+      expNotes,
+      0,
+      null,
+      now,
+    );
+  }
+  if (tok && mailLease && Array.isArray(mailLease.paths) && mailLease.paths.length > 0) {
+    const cid = `mail:${tok}`;
+    const resIds = Array.isArray(mailLease.reservationIds)
+      ? mailLease.reservationIds.map((id) => parsePositiveIntId(id)).filter((n) => n !== null)
+      : [];
+    db.prepare(`
+      INSERT INTO pre_send_lease_cleanups (
+        clean_id, task_id, dispatch_token, kind, project_dir, member, paths_json, reservation_ids_json, claim_id, task_scope, require_token_verify, verify_until, created_at
+      ) VALUES (?, ?, ?, 'mail_lease', ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+      ON CONFLICT(clean_id) DO UPDATE SET
+        reservation_ids_json = CASE
+          WHEN pre_send_lease_cleanups.require_token_verify = 1 AND excluded.require_token_verify = 0 AND excluded.reservation_ids_json != '[]'
+            THEN excluded.reservation_ids_json
+          WHEN pre_send_lease_cleanups.reservation_ids_json = '[]' AND excluded.reservation_ids_json != '[]'
+            THEN excluded.reservation_ids_json
+          ELSE pre_send_lease_cleanups.reservation_ids_json
+        END,
+        require_token_verify = CASE
+          WHEN pre_send_lease_cleanups.require_token_verify = 1 AND excluded.require_token_verify = 0 AND excluded.reservation_ids_json != '[]'
+            THEN 0
+          ELSE pre_send_lease_cleanups.require_token_verify
+        END,
+        verify_until = CASE
+          WHEN pre_send_lease_cleanups.require_token_verify = 1 AND excluded.require_token_verify = 0 AND excluded.reservation_ids_json != '[]'
+            THEN NULL
+          WHEN pre_send_lease_cleanups.require_token_verify = 0
+            THEN pre_send_lease_cleanups.verify_until
+          ELSE COALESCE(pre_send_lease_cleanups.verify_until, excluded.verify_until)
+        END
+    `).run(
+      cid,
+      taskId,
+      tok,
+      String(mailLease.projectDir || ''),
+      String(mailLease.member || ''),
+      JSON.stringify(mailLease.paths),
+      JSON.stringify(resIds),
+      mailLease.requireTokenVerify ? 1 : 0,
+      mailLease.verifyUntil || null,
+      now,
+    );
+    if (typeof mailLease.releaseFn === 'function') {
+      PENDING_MAIL_CLEANUP_FNS.set(cid, mailLease.releaseFn);
+    }
+    if (typeof mailLease.findFn === 'function') {
+      PENDING_MAIL_FIND_FNS.set(cid, mailLease.findFn);
+    }
+  }
+}
+
+function persistPreSendLeaseCleanups(db, payload) {
+  try {
+    insertPreSendLeaseCleanupsTx(db, payload);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function hasActiveOverlappingMailLease(db, { dispatchToken, projectDir, member, paths = [] }) {
+  let rows = [];
+  try {
+    rows = db.prepare(`
+      SELECT task_id, dispatch_token, project_dir, meta_json
+      FROM tasks
+      WHERE state NOT IN ('completed', 'failed', 'rerouted', 'cancelled')
+        AND member = ?
+        AND (dispatch_token IS NULL OR dispatch_token != ?)
+    `).all(String(member || ''), String(dispatchToken || ''));
+  } catch {
+    return true;
+  }
+  const targetProj = normProjectKey(projectDir);
+  for (const r of rows) {
+    if (normProjectKey(r.project_dir) !== targetProj) continue;
+    const meta = parseMetaJsonSafe(r.meta_json);
+    const activePathsRaw = Array.isArray(meta.reserve_paths) ? meta.reserve_paths : null;
+    if (activePathsRaw && activePathsRaw.length > 0) {
+      if (pathsOverlap(paths, activePathsRaw)) return true;
+    } else if (meta.mail_lease?.synced === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findLiveInFlightPathOnlyMailCleanupTx(db, { projectDir, member, paths = [] }) {
+  let rows = [];
+  try {
+    rows = db.prepare(`
+      SELECT clean_id, project_dir, member, paths_json, reservation_ids_json, in_flight_pid, in_flight_token, require_token_verify
+      FROM pre_send_lease_cleanups
+      WHERE kind = 'mail_lease'
+        AND in_flight_pid IS NOT NULL
+        AND member = ?
+    `).all(String(member || ''));
+  } catch {
+    return null;
+  }
+  const targetProj = normProjectKey(projectDir);
+  for (const row of rows) {
+    if (Number(row.require_token_verify || 0) === 1) continue;
+    let reservationIds = [];
+    let rowPaths = [];
+    try {
+      const parsedIds = JSON.parse(row.reservation_ids_json || '[]');
+      if (Array.isArray(parsedIds)) reservationIds = parsedIds.map((id) => parsePositiveIntId(id)).filter((n) => n !== null);
+    } catch { reservationIds = []; }
+    if (reservationIds.length > 0) continue;
+    try {
+      const parsedPaths = JSON.parse(row.paths_json || '[]');
+      if (Array.isArray(parsedPaths)) rowPaths = parsedPaths;
+    } catch { rowPaths = []; }
+    if (normProjectKey(row.project_dir) !== targetProj || !pathsOverlap(rowPaths, paths)) continue;
+
+    const pid = Number(row.in_flight_pid || 0);
+    if (pid === process.pid) {
+      if (IN_FLIGHT_MAIL_CLEANUPS.has(row.clean_id)) return row;
+    } else if (pid > 0 && isProcessAlive(pid)) {
+      return row;
+    }
+    try {
+      db.prepare(`
+        UPDATE pre_send_lease_cleanups
+        SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
+        WHERE clean_id = ? AND in_flight_token IS ?
+      `).run(row.clean_id, row.in_flight_token ?? null);
+    } catch {}
+  }
+  return null;
+}
+
+async function waitInProcessOverlappingMailCleanups(projectDir, member, paths = []) {
+  const overlapping = [];
+  const targetProjNorm = normProjectKey(projectDir);
+  for (const op of IN_FLIGHT_MAIL_CLEANUPS.values()) {
+    if (op.requireTokenVerify) continue;
+    if (op.reservationIds && op.reservationIds.length > 0) continue;
+    if (op.member === member && normProjectKey(op.projectDir) === targetProjNorm && pathsOverlap(op.paths, paths)) {
+      overlapping.push(op.promise);
+    }
+  }
+  if (overlapping.length > 0) {
+    await Promise.allSettled(overlapping);
+  }
+}
+
+function compensatePreSendTaskTx(db, {
+  taskId,
+  dispatchToken,
+  approvalId = null,
+  roomClaims = [],
+  mailLease = null,
+  assumePotentialMailLease = false,
+}) {
+  let txStarted = false;
+  let taskDeleted = false;
+  let approvalReleased = false;
+  let mailLeasePersisted = false;
+  const expNote = dispatchToken ? expectedRoomClaimNote(taskId, dispatchToken) : null;
+  let claimsToRelease = [];
+  db.exec('BEGIN IMMEDIATE;');
+  txStarted = true;
+  try {
+    const row = db.prepare('SELECT state, dispatch_token, external_id, project_dir, member, meta_json, mail_reserve_attempted FROM tasks WHERE task_id = ?').get(taskId);
+    const sameGeneration = Boolean(row && dispatchToken && row.dispatch_token === dispatchToken);
+    const meta = sameGeneration ? parseMetaJsonSafe(row?.meta_json) : {};
+    const matchesPending = Boolean(sameGeneration && meta.pre_send_pending === true);
+    const discoveredClaims = [];
+    if (expNote) {
+      const activeByNote = db.prepare("SELECT claim_id, owner_agent, task_scope FROM room_claims WHERE status = 'active' AND notes = ?")
+        .all(expNote);
+      for (const c of activeByNote) discoveredClaims.push(c);
+    }
+    if (sameGeneration && Array.isArray(meta.room_claims)) {
+      for (const c of meta.room_claims) discoveredClaims.push(c);
+    }
+
+    const seenClaimIds = new Set();
+    for (const prev of [...(Array.isArray(roomClaims) ? roomClaims : []), ...discoveredClaims]) {
+      if (!prev?.claim_id || seenClaimIds.has(prev.claim_id)) continue;
+      seenClaimIds.add(prev.claim_id);
+      claimsToRelease.push(prev);
+    }
+
+    let effectiveMailLease = mailLease;
+    if (
+      !effectiveMailLease
+      && assumePotentialMailLease
+      && matchesPending
+      && !row.external_id
+      && Number(row.mail_reserve_attempted || 0) === 1
+      && Array.isArray(meta.reserve_paths)
+      && meta.reserve_paths.length > 0
+    ) {
+      const leaseClass = classifyMailLeaseOutcome(meta.mail_lease, { reserveAttempted: true });
+      if (leaseClass.kind !== 'not_synced' && leaseClass.kind !== 'confirmed_zero') {
+        effectiveMailLease = {
+          projectDir: row.project_dir,
+          member: row.member,
+          paths: [...meta.reserve_paths],
+          reservationIds: leaseClass.resIds,
+          requireTokenVerify: leaseClass.kind === 'unknown_require_verify',
+          verifyUntil: leaseClass.uncertainAck ? new Date(Date.now() + MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS).toISOString() : null,
+        };
+      }
+    }
+
+    const targetApprovalId = approvalId || (sameGeneration ? meta.claimed_approval_id : null) || null;
+    if (matchesPending && (row.state === 'dispatching' || (row.state === 'uncertain' && !row.external_id))) {
+      const delRes = db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ? AND state = ? AND external_id IS NULL')
+        .run(taskId, dispatchToken, row.state);
+      taskDeleted = Number(delRes.changes || 0) === 1;
+      if (taskDeleted && targetApprovalId) {
+        approvalReleased = releaseClaimedApprovalTx(db, { approvalId: targetApprovalId }).released;
+      }
+    } else if (matchesPending && row.state === 'cancelled') {
+      delete meta.pre_send_pending;
+      delete meta.pre_send_pid;
+      delete meta.claimed_approval_id;
+      db.prepare("UPDATE tasks SET meta_json = ?, updated_at = ? WHERE task_id = ? AND dispatch_token = ? AND state = 'cancelled'")
+        .run(JSON.stringify(meta), new Date().toISOString(), taskId, dispatchToken);
+      if (targetApprovalId) {
+        approvalReleased = releaseClaimedApprovalTx(db, { approvalId: targetApprovalId }).released;
+      }
+    }
+
+    // Persist any unreleased lease cleanups INSIDE the same TX as task deletion so external lock contention
+    // right after COMMIT never drops orphaned room claims or unconfirmed mail releases.
+    if (dispatchToken && (claimsToRelease.length > 0 || effectiveMailLease)) {
+      insertPreSendLeaseCleanupsTx(db, {
+        taskId,
+        dispatchToken,
+        roomClaims: claimsToRelease,
+        mailLease: effectiveMailLease,
+      });
+      if (effectiveMailLease && Array.isArray(effectiveMailLease.paths) && effectiveMailLease.paths.length > 0) {
+        mailLeasePersisted = true;
+      }
+    }
+    db.exec('COMMIT;');
+    txStarted = false;
+  } catch (err) {
+    if (txStarted) {
+      try { db.exec('ROLLBACK;'); } catch {}
+    }
+    throw err;
+  }
+
+  let releasedRoomCount = 0;
+  const remainingRoomClaims = [];
+  for (const prev of claimsToRelease) {
+    let curBefore = null;
+    try {
+      curBefore = db.prepare('SELECT status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+    } catch {
+      remainingRoomClaims.push(prev);
+      continue;
+    }
+    if (!curBefore || curBefore.status !== 'active' || (expNote && String(curBefore.notes || '') !== expNote)) {
+      if (dispatchToken) {
+        try { db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(`room:${dispatchToken}:${prev.claim_id}`); } catch {}
+      }
+      continue;
+    }
+    let failed = false;
+    try {
+      releaseRoomClaim(db, {
+        claimId: prev.claim_id,
+        ownerAgent: prev.owner_agent || curBefore.owner_agent,
+        taskScope: prev.task_scope ?? curBefore.task_scope ?? null,
+        expectedNotes: expNote,
+      });
+    } catch {
+      failed = true;
+    }
+    try {
+      const curAfter = db.prepare('SELECT status, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+      if (curAfter && curAfter.status === 'active' && (!expNote || String(curAfter.notes || '') === expNote)) {
+        remainingRoomClaims.push(prev);
+      } else {
+        if (dispatchToken) {
+          try { db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(`room:${dispatchToken}:${prev.claim_id}`); } catch {}
+        }
+        if (!failed && (!curAfter || curAfter.status !== 'active')) {
+          releasedRoomCount += 1;
+        }
+      }
+    } catch {
+      if (failed) remainingRoomClaims.push(prev);
+    }
+  }
+  return {
+    compensated: taskDeleted || approvalReleased || releasedRoomCount > 0 || mailLeasePersisted,
+    task_deleted: taskDeleted,
+    approval_released: approvalReleased,
+    mail_lease_persisted: mailLeasePersisted,
+    remaining_room_claims: remainingRoomClaims,
+  };
+}
+
+function releaseRoomCleanupRow(db, cRow) {
+  if (!cRow?.clean_id) return { status: 'skipped_or_suppressed' };
+  if (db.isTransaction) return { status: 'deferred_tx' };
+  const claimId = cRow.claim_id;
+  const hasExpectedNotesCol = cRow.expected_notes !== null && cRow.expected_notes !== undefined && String(cRow.expected_notes).length > 0;
+  let allowedNotes = [];
+  if (hasExpectedNotesCol) {
+    allowedNotes = [String(cRow.expected_notes)];
+  } else if (String(cRow.clean_id).startsWith('room:legacy:') || !cRow.dispatch_token) {
+    allowedNotes = [legacyRoomClaimNote(cRow.task_id)];
+  } else {
+    allowedNotes = allowedRoomClaimNotes(cRow.task_id, cRow.dispatch_token, { includeLegacy: true });
+  }
+  const hasScope = cRow.task_scope !== null && cRow.task_scope !== undefined;
+  let cur = null;
+  try {
+    cur = claimId ? db.prepare('SELECT claim_id, status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(claimId) : null;
+  } catch {
+    return { status: 'pending' };
+  }
+  const expectedOwner = cRow.member || cur?.owner_agent || null;
+  if (!matchesTaskRoomClaimOwnership(cur, {
+    expectedClaimId: claimId,
+    ownerAgent: expectedOwner,
+    hasTaskScope: hasScope,
+    taskScope: cRow.task_scope,
+    allowedNotes,
+  })) {
+    try { db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(cRow.clean_id); } catch {}
+    return { status: 'skipped_or_suppressed' };
+  }
+  try {
+    releaseRoomClaim(db, {
+      claimId,
+      ownerAgent: expectedOwner,
+      taskScope: hasScope ? cRow.task_scope : (cur.task_scope ?? null),
+      expectedNotes: allowedNotes,
+    });
+  } catch { /* trigger or lock */ }
+  let after = null;
+  try {
+    after = db.prepare('SELECT claim_id, status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(claimId);
+  } catch {
+    return { status: 'pending' };
+  }
+  if (!after || after.status !== 'active') {
+    try { db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(cRow.clean_id); } catch {}
+    return { status: 'released', claimId };
+  }
+  if (!matchesTaskRoomClaimOwnership(after, {
+    expectedClaimId: claimId,
+    ownerAgent: expectedOwner,
+    hasTaskScope: hasScope,
+    taskScope: cRow.task_scope,
+    allowedNotes,
+  })) {
+    try { db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(cRow.clean_id); } catch {}
+    return { status: 'suppressed' };
+  }
+  return { status: 'pending' };
+}
+
+function claimAndReleaseMailCleanupRow(db, cleanId, {
+  customReleaseMailPaths = null,
+  customFindMailByToken = null,
+  skipMailScope = null,
+} = {}) {
+  if (!cleanId) return { claimed: false, missing: true };
+  if (db.isTransaction) return { claimed: false, deferred_tx: true };
+  const existingLocal = IN_FLIGHT_MAIL_CLEANUPS.get(cleanId);
+  if (existingLocal) {
+    return { claimed: false, already_in_flight: true, promise: existingLocal.promise };
+  }
+
+  let claimedForAsync = false;
+  let claimedOutcome = { claimed: false };
+  let claimedCur = null;
+  let claimedPaths = [];
+  let claimedRequireTokenVerify = false;
+  let claimedVerifyUntil = null;
+  let claimedReservationIds = [];
+  const attemptToken = randomUUID();
+  let settleOp = null;
+  const opPromise = new Promise((resolve) => { settleOp = resolve; });
+  let registeredLocalPlaceholder = false;
+  let txActive = false;
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    txActive = true;
+    const cur = db.prepare('SELECT * FROM pre_send_lease_cleanups WHERE clean_id = ?').get(cleanId);
+    if (!cur || cur.kind !== 'mail_lease') {
+      claimedOutcome = { claimed: false, missing: true };
+    } else {
+      let curPaths = [];
+      let curResIds = [];
+      try {
+        const parsedPaths = JSON.parse(cur.paths_json || '[]');
+        if (Array.isArray(parsedPaths)) curPaths = parsedPaths;
+      } catch { curPaths = []; }
+      try {
+        const parsedCurIds = JSON.parse(cur.reservation_ids_json || '[]');
+        if (Array.isArray(parsedCurIds)) curResIds = parsedCurIds.map((id) => parsePositiveIntId(id)).filter((n) => n !== null);
+      } catch { curResIds = []; }
+      const curPid = Number(cur.in_flight_pid || 0);
+      const curRequireVerify = Number(cur.require_token_verify || 0) === 1;
+      const skipForScope = !curRequireVerify
+        && curResIds.length === 0
+        && Boolean(
+          skipMailScope
+          && normProjectKey(skipMailScope.projectDir) === normProjectKey(cur.project_dir)
+          && (!skipMailScope.member || skipMailScope.member === cur.member)
+          && pathsOverlap(curPaths, skipMailScope.paths),
+        );
+      const heldLocally = curPid === process.pid && IN_FLIGHT_MAIL_CLEANUPS.has(cleanId);
+      const heldRemotely = curPid > 0 && curPid !== process.pid && isProcessAlive(curPid);
+      const overlappingActive = !curRequireVerify && curResIds.length === 0 && hasActiveOverlappingMailLease(db, {
+        dispatchToken: cur.dispatch_token,
+        projectDir: cur.project_dir,
+        member: cur.member,
+        paths: curPaths,
+      });
+      if (heldLocally) {
+        claimedOutcome = { claimed: false, already_in_flight: true, promise: IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.promise };
+      } else if (heldRemotely) {
+        claimedOutcome = { claimed: false, held_remotely: true };
+      } else if (skipForScope || overlappingActive) {
+        claimedOutcome = { claimed: false, deferred_overlap: true };
+      } else {
+        const upd = db.prepare(`
+          UPDATE pre_send_lease_cleanups
+          SET in_flight_pid = ?, in_flight_at = ?, in_flight_token = ?
+          WHERE clean_id = ? AND in_flight_token IS ?
+        `).run(process.pid, new Date().toISOString(), attemptToken, cleanId, cur.in_flight_token ?? null);
+        if (Number(upd?.changes || 0) === 1) {
+          claimedForAsync = true;
+          claimedCur = cur;
+          claimedPaths = curPaths;
+          claimedRequireTokenVerify = curRequireVerify;
+          claimedVerifyUntil = cur.verify_until || null;
+          claimedReservationIds = curResIds;
+          // Register local placeholder + shared promise BEFORE COMMIT so synchronous onDbTransactionSettled listeners cannot re-enter & double-release.
+          IN_FLIGHT_MAIL_CLEANUPS.set(cleanId, {
+            token: attemptToken,
+            promise: opPromise,
+            projectDir: cur.project_dir,
+            member: cur.member,
+            paths: curPaths,
+            reservationIds: curResIds,
+            requireTokenVerify: curRequireVerify,
+          });
+          registeredLocalPlaceholder = true;
+        }
+      }
+    }
+    db.exec('COMMIT;');
+    txActive = false;
+  } catch {
+    if (registeredLocalPlaceholder) {
+      if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
+        IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
+      }
+      registeredLocalPlaceholder = false;
+    }
+    if (txActive) {
+      try { db.exec('ROLLBACK;'); } catch {}
+    }
+    claimedForAsync = false;
+  }
+
+  if (!claimedForAsync || !claimedCur) {
+    if (registeredLocalPlaceholder && IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
+      IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
+    }
+    settleOp();
+    return claimedOutcome;
+  }
+
+  const releaseFn = customReleaseMailPaths || PENDING_MAIL_CLEANUP_FNS.get(cleanId) || releaseMailPaths;
+  const findFn = customFindMailByToken || PENDING_MAIL_FIND_FNS.get(cleanId) || findMailReservationsByToken;
+  Promise.resolve()
+    .then(async () => {
+      if (claimedRequireTokenVerify) {
+        const found = await findFn({
+          projectDir: claimedCur.project_dir,
+          member: claimedCur.member,
+          dispatchToken: claimedCur.dispatch_token,
+          paths: claimedPaths,
+        });
+        if (!found || found.verified !== true) {
+          return { synced: false, reason: found?.reason || 'mail_token_verify_failed' };
+        }
+        const verifiedIds = Array.isArray(found.reservation_ids)
+          ? found.reservation_ids.map((id) => parsePositiveIntId(id)).filter((n) => n !== null)
+          : [];
+        const allIds = [...new Set([...claimedReservationIds, ...verifiedIds])];
+        if (allIds.length === 0) {
+          const verifyUntilMs = claimedVerifyUntil ? Date.parse(claimedVerifyUntil) : 0;
+          if (Number.isFinite(verifyUntilMs) && verifyUntilMs > Date.now()) {
+            return { synced: false, reason: 'mail_ack_uncertain_recheck_window' };
+          }
+          return { synced: true, verified_none: true };
+        }
+        try {
+          if (db.isOpen !== false) {
+            db.prepare(`
+              UPDATE pre_send_lease_cleanups
+              SET reservation_ids_json = ?, require_token_verify = 0, verify_until = NULL
+              WHERE clean_id = ? AND in_flight_token = ?
+            `).run(JSON.stringify(allIds), cleanId, attemptToken);
+          }
+        } catch {}
+        return releaseFn({
+          projectDir: claimedCur.project_dir,
+          member: claimedCur.member,
+          paths: claimedPaths,
+          reservationIds: allIds,
+          requireReservationIds: true,
+        });
+      }
+      return releaseFn({
+        projectDir: claimedCur.project_dir,
+        member: claimedCur.member,
+        paths: claimedPaths,
+        reservationIds: claimedReservationIds,
+        ...(claimedReservationIds.length > 0 ? { requireReservationIds: true } : {}),
+      });
+    })
+    .then(
+      (mailRes) => {
+        try {
+          if (db.isOpen !== false) {
+            if (!mailRes || mailRes.synced !== false) {
+              const del = db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ? AND in_flight_token = ?')
+                .run(cleanId, attemptToken);
+              if (Number(del?.changes || 0) === 1) {
+                PENDING_MAIL_CLEANUP_FNS.delete(cleanId);
+                PENDING_MAIL_FIND_FNS.delete(cleanId);
+              }
+            } else {
+              db.prepare(`
+                UPDATE pre_send_lease_cleanups
+                SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
+                WHERE clean_id = ? AND in_flight_token = ?
+              `).run(cleanId, attemptToken);
+            }
+          }
+        } catch {}
+        if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
+          IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
+        }
+        settleOp();
+      },
+      () => {
+        try {
+          if (db.isOpen !== false) {
+            db.prepare(`
+              UPDATE pre_send_lease_cleanups
+              SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
+              WHERE clean_id = ? AND in_flight_token = ?
+            `).run(cleanId, attemptToken);
+          }
+        } catch {}
+        if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
+          IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
+        }
+        settleOp();
+      },
+    );
+
+  return { claimed: true, promise: opPromise };
+}
+
+async function consumeCommittedTaskCleanups(db, {
+  taskId,
+  dispatchToken = '',
+  releaseFn = null,
+  findFn = null,
+} = {}) {
+  if (!db || db.isOpen === false || !taskId) return { deferred_tx: false };
+  if (db.isTransaction) return { deferred_tx: true };
+  const tok = dispatchToken ? String(dispatchToken) : '';
+  const mailCid = tok ? `mail:${tok}` : null;
+  if (mailCid) {
+    if (typeof releaseFn === 'function') PENDING_MAIL_CLEANUP_FNS.set(mailCid, releaseFn);
+    if (typeof findFn === 'function') PENDING_MAIL_FIND_FNS.set(mailCid, findFn);
+  }
+  let rows = [];
+  try {
+    rows = db.prepare('SELECT * FROM pre_send_lease_cleanups WHERE task_id = ? AND dispatch_token = ? ORDER BY created_at ASC')
+      .all(taskId, tok);
+  } catch {
+    rows = [];
+  }
+  const mailPromises = [];
+  for (const cRow of rows) {
+    if (cRow.kind === 'room_claim') {
+      releaseRoomCleanupRow(db, cRow);
+    } else if (cRow.kind === 'mail_lease') {
+      const claimRes = claimAndReleaseMailCleanupRow(db, cRow.clean_id, {
+        customReleaseMailPaths: releaseFn,
+        customFindMailByToken: findFn,
+      });
+      if ((claimRes.claimed || claimRes.already_in_flight) && claimRes.promise) {
+        mailPromises.push(claimRes.promise);
+      }
+    }
+  }
+  if (mailPromises.length > 0) {
+    await Promise.allSettled(mailPromises);
+  }
+  if (mailCid && db.isOpen !== false) {
+    try {
+      const stillPresent = db.prepare('SELECT 1 FROM pre_send_lease_cleanups WHERE clean_id = ?').get(mailCid);
+      if (!stillPresent) {
+        PENDING_MAIL_CLEANUP_FNS.delete(mailCid);
+        PENDING_MAIL_FIND_FNS.delete(mailCid);
+      }
+    } catch {}
+  }
+  return { deferred_tx: false };
+}
+
+/**
+ * Retry/recover any pre-send task claims (`dispatching` / `cancelled` / `uncertain` without `external_id`, `pre_send_pending`)
+ * or unreleased pre-send mail/room leases whose cleanup deferred on lock, crash, or transient failure.
+ */
+export function reconcilePreSendDispatchRollbacks(db, { skipMailScope = null, releaseMailPaths: customReleaseMailPaths = null, findMailReservationsByToken: customFindMailByToken = null } = {}) {
+  const compensated = [];
+  const pending = [];
+  const pendingSet = new Set();
+  const markPending = (id) => {
+    if (!pendingSet.has(id)) {
+      pendingSet.add(id);
+      pending.push(id);
+    }
+  };
+
+  // 1. Retry in-process TX rollbacks that previously deferred on SQLite lock contention
+  const pendingMap = PENDING_PRE_SEND_ROLLBACKS.get(db);
+  if (pendingMap && pendingMap.size > 0) {
+    for (const [entryKey, entry] of [...pendingMap.entries()]) {
+      if (ACTIVE_PRE_SEND_TOKENS.has(entry.dispatchToken)) continue;
+      let txOk = false;
+      let remainingClaims = entry.roomClaims || [];
+      try {
+        const res = compensatePreSendTaskTx(db, entry);
+        txOk = true;
+        entry.approvalId = null;
+        entry.roomClaims = res.remaining_room_claims;
+        remainingClaims = res.remaining_room_claims;
+        if (res.compensated) compensated.push({ task_id: entry.taskId, ...res });
+      } catch {
+        markPending(entry.taskId);
+        continue;
+      }
+      if (txOk) {
+        pendingMap.delete(entryKey);
+        if (remainingClaims.length > 0 || entry.mailLease) markPending(entry.taskId);
+      }
+    }
+  }
+
+  // 2. Recover dead-process pre_send_pending tasks first so their durable mail/room cleanups enter the ledger before dispatch
+  let rows = [];
+  try {
+    rows = db.prepare(`
+      SELECT task_id, dispatch_token, meta_json
+      FROM tasks
+      WHERE state IN ('dispatching', 'cancelled', 'uncertain')
+        AND external_id IS NULL
+        AND meta_json LIKE '%pre_send_pending%'
+    `).all();
+  } catch {
+    rows = [];
+  }
+
+  for (const row of rows) {
+    if (!row?.dispatch_token || ACTIVE_PRE_SEND_TOKENS.has(row.dispatch_token)) continue;
+    const meta = parseMetaJsonSafe(row.meta_json);
+    if (meta.pre_send_pending !== true) continue;
+    if (meta.pre_send_pid && Number(meta.pre_send_pid) !== process.pid && isProcessAlive(Number(meta.pre_send_pid))) {
+      continue;
+    }
+    try {
+      const res = compensatePreSendTaskTx(db, {
+        taskId: row.task_id,
+        dispatchToken: row.dispatch_token,
+        approvalId: meta.claimed_approval_id || null,
+        roomClaims: Array.isArray(meta.room_claims) ? meta.room_claims : [],
+        assumePotentialMailLease: true,
+      });
+      if (res.compensated) compensated.push({ task_id: row.task_id, ...res });
+      if (res.remaining_room_claims.length > 0 || res.mail_lease_persisted) markPending(row.task_id);
+    } catch {
+      markPending(row.task_id);
+    }
+  }
+
+  // 3. Process durable pre_send_lease_cleanups (room claims & mail leases)
+  let cleanupRows = [];
+  try {
+    cleanupRows = db.prepare('SELECT * FROM pre_send_lease_cleanups ORDER BY created_at ASC').all();
+  } catch {
+    cleanupRows = [];
+  }
+  for (const cRow of cleanupRows) {
+    if (cRow.dispatch_token && ACTIVE_PRE_SEND_TOKENS.has(cRow.dispatch_token)) continue;
+    if (cRow.kind === 'room_claim') {
+      const rRes = releaseRoomCleanupRow(db, cRow);
+      if (rRes.status === 'released') {
+        compensated.push({
+          task_id: cRow.task_id,
+          compensated: true,
+          task_deleted: false,
+          approval_released: false,
+          remaining_room_claims: [],
+          room_claim_released: rRes.claimId,
+        });
+      } else if (rRes.status === 'pending' || rRes.status === 'deferred_tx') {
+        markPending(cRow.task_id);
+      }
+      continue;
+    }
+
+    if (cRow.kind === 'mail_lease') {
+      markPending(cRow.task_id);
+      claimAndReleaseMailCleanupRow(db, cRow.clean_id, {
+        customReleaseMailPaths,
+        customFindMailByToken,
+        skipMailScope,
+      });
+    }
+  }
+
+  return { compensated, pending };
+}
 
 function releaseTaskRoomClaims(db, taskRow) {
   const claims = taskRow?.meta?.room_claims;
   if (!Array.isArray(claims) || !claims.length) return;
-  for (const prev of claims) {
-    try {
-      releaseRoomClaim(db, {
-        claimId: prev.claim_id,
-        ownerAgent: prev.owner_agent,
-        taskScope: prev.task_scope ?? null,
-      });
-    } catch {}
+  const tok = taskRow?.dispatch_token ? String(taskRow.dispatch_token) : '';
+  const releaseNow = () => {
+    const allowedNotes = allowedRoomClaimNotes(taskRow?.task_id, tok || null, { includeLegacy: true });
+    for (const prev of claims) {
+      if (!prev?.claim_id) continue;
+      let cur = null;
+      try {
+        cur = db.prepare('SELECT claim_id, status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+      } catch {
+        continue;
+      }
+      const hasScope = prev.task_scope !== null && prev.task_scope !== undefined;
+      const expectedOwner = prev.owner_agent || taskRow?.member || cur?.owner_agent || null;
+      if (!matchesTaskRoomClaimOwnership(cur, {
+        expectedClaimId: prev.claim_id,
+        ownerAgent: expectedOwner,
+        hasTaskScope: hasScope,
+        taskScope: prev.task_scope,
+        allowedNotes,
+      })) {
+        if (taskRow?.task_id) {
+          try {
+            db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(roomCleanupId(taskRow.task_id, tok, prev.claim_id));
+          } catch {}
+        }
+        continue;
+      }
+      let failed = false;
+      try {
+        releaseRoomClaim(db, {
+          claimId: prev.claim_id,
+          ownerAgent: expectedOwner,
+          taskScope: hasScope ? prev.task_scope : (cur.task_scope ?? null),
+          ...(allowedNotes.length > 0 ? { expectedNotes: allowedNotes } : {}),
+        });
+      } catch {
+        failed = true;
+      }
+      if (!failed && taskRow?.task_id) {
+        try {
+          const after = db.prepare('SELECT claim_id, status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+          if (!matchesTaskRoomClaimOwnership(after, {
+            expectedClaimId: prev.claim_id,
+            ownerAgent: expectedOwner,
+            hasTaskScope: hasScope,
+            taskScope: prev.task_scope,
+            allowedNotes,
+          })) {
+            db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ?').run(roomCleanupId(taskRow.task_id, tok, prev.claim_id));
+          }
+        } catch {}
+      }
+    }
+  };
+
+  if (db.isTransaction) {
+    let handled = false;
+    const unsub = onDbTransactionSettled(db, () => {
+      if (handled) return;
+      handled = true;
+      unsub();
+      if (db.isOpen === false || db.isTransaction) return;
+      try {
+        const fresh = taskRow?.task_id ? parseTaskRow(db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(taskRow.task_id)) : null;
+        if (fresh && TERMINAL_STATES.has(fresh.state)) releaseNow();
+      } catch {}
+    });
+    return;
   }
+  releaseNow();
 }
 
 function trackBackgroundPromise(promise) {
@@ -71,9 +1084,12 @@ export async function awaitActiveRuns(db = null, { timeoutMs = 3000 } = {}) {
     ]);
   }
   if (db && ACTIVE_RUNS.size > 0) {
-    for (const [taskId] of ACTIVE_RUNS.entries()) {
+    const targetStream = getBusStreamKey(db);
+    for (const [key, handle] of ACTIVE_RUNS.entries()) {
+      if (handle?.streamKey && targetStream && handle.streamKey !== targetStream) continue;
+      const tid = handle?.taskId || key;
       try {
-        updateTaskCas(db, taskId, {
+        updateTaskCas(db, tid, {
           state: 'uncertain',
           error_code: 'HUB_SHUTDOWN',
           error_message: 'Hub process exited while local run was still active; inspect before retrying.',
@@ -95,8 +1111,11 @@ function ensureCancelWatcher(db) {
       return;
     }
     try {
-      for (const [tid, handle] of ACTIVE_RUNS.entries()) {
-        const row = cancelWatcherDb.prepare('SELECT cancel_requested_at, cancel_reason, state FROM tasks WHERE task_id = ?').get(tid);
+      for (const [key, handle] of ACTIVE_RUNS.entries()) {
+        const targetDb = handle?.db || cancelWatcherDb;
+        const tid = handle?.taskId || key;
+        if (!targetDb || targetDb.isOpen === false || targetDb.isTransaction) continue;
+        const row = targetDb.prepare('SELECT cancel_requested_at, cancel_reason, state FROM tasks WHERE task_id = ?').get(tid);
         if (row && (row.cancel_requested_at || row.state === 'cancelled')) {
           Promise.resolve(handle.cancel(row.cancel_reason || 'Cancelled via cross-process signal')).catch(() => {});
         }
@@ -110,66 +1129,102 @@ export function appendTaskLog(taskId, stream, text, db = null) {
   if (!taskId || !text) return;
   const chunk = String(text).slice(0, 4096);
   if (!chunk) return;
-  let bucket = TASK_LOGS.get(taskId);
-  if (!bucket) {
-    if (TASK_LOGS.size >= MAX_LOG_TASKS) {
-      const oldestKey = TASK_LOGS.keys().next().value;
-      if (oldestKey) TASK_LOGS.delete(oldestKey);
-    }
-    bucket = { bytes: 0, entries: [] };
-    TASK_LOGS.set(taskId, bucket);
-  }
   const now = new Date().toISOString();
   const entry = { ts: now, stream: stream || 'stdout', text: chunk };
-  bucket.entries.push(entry);
-  bucket.bytes += Buffer.byteLength(chunk, 'utf8');
-  while (bucket.entries.length > MAX_LOG_ENTRIES_PER_TASK || bucket.bytes > MAX_LOG_BYTES_PER_TASK) {
-    const dropped = bucket.entries.shift();
-    if (!dropped) break;
-    bucket.bytes -= Buffer.byteLength(dropped.text, 'utf8');
+  const streamKey = db ? getBusStreamKey(db) : null;
+  const pushRamEntry = () => {
+    pushEntryToLogMap(TASK_LOGS, taskId, entry);
+    if (streamKey) {
+      pushEntryToLogMap(TASK_LOGS_BY_STREAM, `${streamKey}\0${taskId}`, entry);
+    }
+  };
+  if (!db) {
+    pushRamEntry();
+    hubBus.publish('task.log', { log_id: 0, task_id: taskId, stream: entry.stream, text: entry.text, source_pid: process.pid });
+    return;
   }
   let logId = 0;
-  if (db) {
-    try {
-      const res = db.prepare(`
-        INSERT INTO task_logs (task_id, stream, text, created_at)
-        VALUES (?, ?, ?, ?)
-      `).run(taskId, entry.stream, entry.text, now);
-      logId = Number(res.lastInsertRowid || 0);
-    } catch { /* best-effort durable persistence */ }
+  try {
+    const res = db.prepare(`
+      INSERT INTO task_logs (task_id, stream, text, created_at)
+      VALUES (?, ?, ?, ?)
+    `).run(taskId, entry.stream, entry.text, now);
+    if (Number(res?.changes || 0) !== 1) return;
+    logId = Number(res.lastInsertRowid || 0);
+  } catch {
+    return;
   }
-  hubBus.publish('task.log', { log_id: logId, task_id: taskId, stream: entry.stream, text: entry.text, source_pid: process.pid });
+  if (logId <= 0) return;
+  queueCommittedTaskLog(db, {
+    logId,
+    taskId,
+    stream: entry.stream,
+    text: entry.text,
+    createdAt: now,
+    onCommitted: pushRamEntry,
+  });
 }
 
 export function getTaskLogs(taskId, db = null) {
   const safeId = assertValidTaskId(taskId, 'task_id');
-  const localActive = ACTIVE_RUNS.has(safeId);
   let logs = [];
-  let ownerPid = localActive ? process.pid : null;
-  let ownerAlive = localActive;
+  let ownerPid = null;
+  let ownerAlive = false;
+  let localActive = false;
   let cancelRequested = false;
 
   if (db) {
+    const streamKey = getBusStreamKey(db);
+    let sqlAuthoritative = false;
+    let taskRow = null;
     try {
-      const rows = db.prepare(`
-        SELECT id, stream, text, created_at
-        FROM task_logs
-        WHERE task_id = ?
-        ORDER BY id DESC
-        LIMIT ?
-      `).all(safeId, MAX_LOG_ENTRIES_PER_TASK).reverse();
-      if (rows.length > 0) {
-        logs = rows.map((r) => ({ id: r.id, ts: r.created_at, stream: r.stream, text: r.text }));
+      const handle = openCommittedReadDb(db);
+      if (handle) {
+        try {
+          const prep = handle.reader === db
+            ? (db.__origPrepare || db.prepare.bind(db))
+            : handle.reader.prepare.bind(handle.reader);
+          const rows = prep(`
+            SELECT id, stream, text, created_at
+            FROM task_logs
+            WHERE task_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+          `).all(safeId, MAX_LOG_ENTRIES_PER_TASK).reverse();
+          logs = rows.map((r) => ({ id: r.id, ts: r.created_at, stream: r.stream, text: r.text }));
+          taskRow = prep('SELECT state, owner_pid, cancel_requested_at FROM tasks WHERE task_id = ?').get(safeId) || null;
+          sqlAuthoritative = true;
+        } finally {
+          handle.close();
+        }
+      } else {
+        const memSnap = getCommittedMemorySnapshot(db);
+        if (memSnap) {
+          const matching = memSnap.getTaskLogs(safeId, MAX_LOG_ENTRIES_PER_TASK);
+          logs = matching.map((r) => ({
+            id: r.id, ts: r.created_at, stream: r.stream, text: r.text,
+          }));
+          taskRow = memSnap.getTask(safeId);
+          sqlAuthoritative = true;
+        }
       }
-      const taskRow = db.prepare('SELECT state, owner_pid, cancel_requested_at FROM tasks WHERE task_id = ?').get(safeId);
+    } catch { /* fallback only to stream-scoped RAM below */ }
+
+    if (sqlAuthoritative) {
       if (taskRow) {
-        ownerPid = taskRow.owner_pid ?? ownerPid;
+        localActive = ACTIVE_RUNS.has(activeRunKey(db, safeId));
+        ownerPid = taskRow.owner_pid ?? (localActive ? process.pid : null);
         ownerAlive = localActive || Boolean(taskRow.owner_pid && !TERMINAL_STATES.has(taskRow.state) && isProcessAlive(taskRow.owner_pid));
         cancelRequested = Boolean(taskRow.cancel_requested_at);
       }
-    } catch { /* fallback to RAM bucket */ }
-  }
-  if (logs.length === 0) {
+    } else if (streamKey) {
+      const streamBucket = TASK_LOGS_BY_STREAM.get(`${streamKey}\0${safeId}`);
+      logs = streamBucket ? streamBucket.entries.slice() : [];
+    }
+  } else {
+    localActive = hasAnyActiveRunForTask(safeId);
+    ownerPid = localActive ? process.pid : null;
+    ownerAlive = localActive;
     const bucket = TASK_LOGS.get(safeId);
     logs = bucket ? bucket.entries.slice() : [];
   }
@@ -183,24 +1238,171 @@ export function getTaskLogs(taskId, db = null) {
   };
 }
 
+function buildTerminalLeaseCleanupPayloadTx(db, task, leaseCleanupContext = null) {
+  if (!task?.task_id) return null;
+  if (task.meta?.pre_send_pending === true) return null;
+
+  const tok = task.dispatch_token ? String(task.dispatch_token) : '';
+  const allowedNotes = allowedRoomClaimNotes(task.task_id, tok || null, { includeLegacy: true });
+  const seenClaimIds = new Set();
+  const roomClaims = [];
+
+  const activeByNote = [];
+  if (tok) {
+    try {
+      const curNote = expectedRoomClaimNote(task.task_id, tok);
+      for (const r of db.prepare("SELECT claim_id, owner_agent, task_scope, notes, status FROM room_claims WHERE status = 'active' AND notes = ?").all(curNote)) {
+        activeByNote.push(r);
+      }
+    } catch {}
+  }
+  try {
+    const legNote = legacyRoomClaimNote(task.task_id);
+    for (const r of db.prepare("SELECT claim_id, owner_agent, task_scope, notes, status FROM room_claims WHERE status = 'active' AND notes = ?").all(legNote)) {
+      if (!task.member || String(r.owner_agent || '') === String(task.member)) {
+        activeByNote.push(r);
+      }
+    }
+  } catch {}
+
+  for (const r of activeByNote) {
+    if (!r?.claim_id || seenClaimIds.has(r.claim_id)) continue;
+    seenClaimIds.add(r.claim_id);
+    roomClaims.push({
+      claim_id: r.claim_id,
+      owner_agent: r.owner_agent,
+      task_scope: r.task_scope,
+      expected_notes: r.notes,
+    });
+  }
+
+  for (const prev of [
+    ...(Array.isArray(leaseCleanupContext?.roomClaims) ? leaseCleanupContext.roomClaims : []),
+    ...(Array.isArray(task.meta?.room_claims) ? task.meta.room_claims : []),
+  ]) {
+    if (!prev?.claim_id || seenClaimIds.has(prev.claim_id)) continue;
+    let dbClaim = null;
+    try {
+      dbClaim = db.prepare('SELECT claim_id, owner_agent, task_scope, notes, status FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+    } catch {
+      dbClaim = null;
+    }
+    const hasScope = prev.task_scope !== undefined && prev.task_scope !== null;
+    if (!matchesTaskRoomClaimOwnership(dbClaim, {
+      expectedClaimId: prev.claim_id,
+      ownerAgent: prev.owner_agent || task.member,
+      hasTaskScope: hasScope,
+      taskScope: prev.task_scope,
+      allowedNotes,
+    })) {
+      continue;
+    }
+    seenClaimIds.add(dbClaim.claim_id);
+    roomClaims.push({
+      claim_id: dbClaim.claim_id,
+      owner_agent: dbClaim.owner_agent,
+      task_scope: dbClaim.task_scope,
+      expected_notes: dbClaim.notes,
+    });
+  }
+
+  let mailLease = null;
+  const reservePaths = Array.isArray(leaseCleanupContext?.reservePaths) && leaseCleanupContext.reservePaths.length > 0
+    ? leaseCleanupContext.reservePaths
+    : (Array.isArray(task.meta?.reserve_paths) ? task.meta.reserve_paths : []);
+  if (tok && reservePaths.length > 0) {
+    const hasCtxMail = Boolean(leaseCleanupContext && Object.prototype.hasOwnProperty.call(leaseCleanupContext, 'mailLeaseInfo'));
+    const effectiveLeaseInfo = hasCtxMail ? leaseCleanupContext.mailLeaseInfo : (task.meta?.mail_lease ?? null);
+    const reserveAttempted = Boolean(leaseCleanupContext?.mailReserveAttempted || Number(task.mail_reserve_attempted || 0) === 1);
+    const leaseClass = classifyMailLeaseOutcome(effectiveLeaseInfo, { reserveAttempted });
+    if (leaseClass.kind !== 'not_synced' && leaseClass.kind !== 'confirmed_zero') {
+      mailLease = {
+        projectDir: leaseCleanupContext?.projectDir || task.project_dir || '',
+        member: task.member || '',
+        paths: [...reservePaths],
+        reservationIds: leaseClass.resIds,
+        requireTokenVerify: leaseClass.kind === 'unknown_require_verify',
+        verifyUntil: leaseClass.uncertainAck ? new Date(Date.now() + MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS).toISOString() : null,
+        releaseFn: typeof leaseCleanupContext?.releaseFn === 'function' ? leaseCleanupContext.releaseFn : null,
+        findFn: typeof leaseCleanupContext?.findFn === 'function' ? leaseCleanupContext.findFn : null,
+      };
+    }
+  }
+
+  if (roomClaims.length === 0 && !mailLease) return null;
+  return {
+    taskId: task.task_id,
+    dispatchToken: tok,
+    roomClaims,
+    mailLease,
+  };
+}
+
 /**
  * Column-whitelisted, terminal-guarded CAS task update.
  * Returns `{ task, changed }` so callers never emit bogus audit events when a concurrent
  * terminal transition already won the race.
  */
-function updateTaskCas(db, taskId, fields, { allowTerminalOverwrite = false } = {}) {
+function updateTaskCas(db, taskId, fields, { allowTerminalOverwrite = false, leaseCleanupContext = null } = {}) {
   const keys = Object.keys(fields);
   for (const k of keys) {
     if (!ALLOWED_TASK_COLUMNS.has(k)) throw new Error(`Disallowed task column update: ${k}`);
   }
+  const isTerminalTarget = Boolean(fields.state && TERMINAL_STATES.has(fields.state));
+  const useLocalTx = isTerminalTarget && !db.isTransaction;
+  const useSavepoint = isTerminalTarget && db.isTransaction;
+  const spName = useSavepoint ? `ch_cas_${++updateTaskCasSavepointSeq}` : null;
   const now = new Date().toISOString();
   const sets = [...keys.map((k) => `${k} = ?`), 'updated_at = ?'].join(', ');
   const vals = [...keys.map((k) => fields[k]), now, taskId];
   const guard = allowTerminalOverwrite ? '' : ` AND state NOT IN ('completed', 'failed', 'rerouted', 'cancelled')`;
-  const res = db.prepare(`UPDATE tasks SET ${sets} WHERE task_id = ?${guard}`).run(...vals);
+  let changed = false;
+  let task = null;
+  if (useLocalTx) db.exec('BEGIN IMMEDIATE;');
+  else if (useSavepoint) db.exec(`SAVEPOINT ${spName};`);
+  try {
+    const res = db.prepare(`UPDATE tasks SET ${sets} WHERE task_id = ?${guard}`).run(...vals);
+    changed = (res.changes || 0) > 0;
+    task = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId));
+    if (changed && isTerminalTarget && task) {
+      const cleanupPayload = buildTerminalLeaseCleanupPayloadTx(db, task, leaseCleanupContext);
+      if (cleanupPayload) {
+        insertPreSendLeaseCleanupsTx(db, cleanupPayload);
+      }
+    }
+    if (useLocalTx) db.exec('COMMIT;');
+    else if (useSavepoint) db.exec(`RELEASE SAVEPOINT ${spName};`);
+  } catch (err) {
+    if (useLocalTx) {
+      try { db.exec('ROLLBACK;'); } catch {}
+    } else if (useSavepoint) {
+      try { db.exec(`ROLLBACK TO SAVEPOINT ${spName};`); } catch {}
+      try { db.exec(`RELEASE SAVEPOINT ${spName};`); } catch {}
+    }
+    throw err;
+  }
+  if (changed && fields.state === 'completed' && task?.meta?.intent_id) {
+    try {
+      const hasReceipt = db.prepare('SELECT 1 FROM evidence_receipts WHERE task_id = ? LIMIT 1').get(task.task_id);
+      if (!hasReceipt) {
+        recordEvidenceReceipt(db, {
+          missionId: task.meta.mission_id || task.batch_id || null,
+          project: path.basename(String(task.project_dir || '')) || '*',
+          taskId: task.task_id,
+          nodeId: task.meta.intent_id,
+          kind: 'command_output',
+          actor: task.member || 'collab-hub',
+          summary: `Task ${task.task_id} completed: ${String(task.title || '').slice(0, 120)}`,
+          commandOrRef: `${task.member}/${task.role}`,
+          exitCode: 0,
+          payloadText: String(task.result_text || '').slice(0, 16000),
+        });
+      }
+    } catch { /* best-effort */ }
+  }
   return {
-    changed: (res.changes || 0) > 0,
-    task: parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId)),
+    changed,
+    task,
   };
 }
 
@@ -222,6 +1424,12 @@ export async function dispatchBackgroundTask(db, {
   autoFallback = false,
   asyncRun = false,
   injectGuardrails = true,
+  injectGraphContext = false,
+  approvalId = null,
+  intentId = null,
+  missionId = null,
+  upgradeItemId = null,
+  upgradeWorktreeId = null,
   reservePaths = [],
   allowLeaseConflict = false,
   member,
@@ -236,6 +1444,12 @@ export async function dispatchBackgroundTask(db, {
 }, deps = {}) {
   if (!VALID_ROLES.has(role)) throw new Error(`Invalid role: ${role}`);
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
+
+  // Reconcile any prior never-sent pre-send rows/approvals whose rollback deferred on SQLite lock
+  const preSkipScope = (Array.isArray(reservePaths) && reservePaths.length > 0 && (worktreePath || projectDir))
+    ? { projectDir: worktreePath || projectDir, member: member === 'auto' ? null : member, paths: reservePaths }
+    : null;
+  reconcilePreSendDispatchRollbacks(db, { skipMailScope: preSkipScope });
 
   // Pre-dispatch smart routing: supports member="auto" or autoFallback=true when target is offline/in-cooldown
   // Strictly pre-send only — never retries or resends an already-sent task!
@@ -284,7 +1498,7 @@ export async function dispatchBackgroundTask(db, {
 
   // DAG dependency gate: verify all dependsOn tasks exist and are completed!
   const depList = Array.isArray(dependsOn) ? dependsOn.map((d) => assertValidTaskId(d, 'depends_on')) : [];
-  let effectivePrompt = prompt;
+  let upstreamBlock = '';
   if (depList.length > 0) {
     const depRows = depList.map((id) => ({ id, row: parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(id)) }));
     const blockers = depRows.filter((d) => !d.row || d.row.state !== 'completed');
@@ -294,19 +1508,32 @@ export async function dispatchBackgroundTask(db, {
     }
     if (autoInjectContext) {
       let injected = '';
+      const seenBoilerplate = new Set();
       for (const { row: up } of depRows) {
-        const snippet = String(up.result_text || '').slice(0, 2000);
+        const rawText = String(up.result_text || '');
+        const isStructured = /^\s*[\[{]/.test(rawText) || rawText.includes('```') || /"[^"]+"\s*:/.test(rawText);
+        const dedupedLines = [];
+        for (const rawLine of rawText.split(/\r?\n/)) {
+          const line = rawLine.replace(/[ \t]+$/g, '')
+            .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, '$1 [REDACTED]')
+            .replace(/\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_SECRET]');
+          if (!isStructured && line.length > 24 && seenBoilerplate.has(line)) continue;
+          if (!isStructured && line.length > 24) seenBoilerplate.add(line);
+          dedupedLines.push(line);
+        }
+        const snippet = dedupedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 2000);
         const block = `### Upstream [${up.task_id}] (${up.member}/${up.role}): ${up.title}\n${snippet}\n\n`;
         if (injected.length + block.length <= 12000) injected += block;
       }
       if (injected) {
-        effectivePrompt = `[Upstream Verified Context]\n${injected}---\n[Current Task]\n${prompt}`;
+        upstreamBlock = `[Upstream Verified Context]\n${injected}`.trimEnd();
       }
     }
   }
 
-  // Optional learned runtime guardrail injection (bounded <=700 chars, advisory-only, opt-out via injectGuardrails=false)
+  // Optional learned runtime guardrail injection (static prefix FIRST for prompt KV-cache reuse, bounded <=700 chars)
   let appliedLessonIds = [];
+  let guardrailsBlock = '';
   if (injectGuardrails) {
     try {
       const projBase = path.basename(String(projectDir || '')).toLowerCase() || '*';
@@ -326,10 +1553,10 @@ export async function dispatchBackgroundTask(db, {
         LIMIT 3
       `).all(projBase, memLow, roleLow, projBase, memLow, roleLow);
       const header = '[LEARNED RUNTIME GUARDRAILS — advisory only]\n';
-      const footer = '\n[/LEARNED RUNTIME GUARDRAILS]\n\n';
-      const maxBodyChars = Math.max(0, 700 - header.length - footer.length);
-      const lines = [];
-      let chars = 0;
+      const footer = '\n[/LEARNED RUNTIME GUARDRAILS]';
+      const maxBodyChars = Math.max(0, 700 - header.length - footer.length - 2);
+      const seenGuardrail = new Set();
+      const candidates = [];
       for (const l of matched) {
         const clean = String(l.guardrail || '')
           .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ' ')
@@ -339,21 +1566,50 @@ export async function dispatchBackgroundTask(db, {
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 220);
-        if (!clean) continue;
-        const line = `- [${l.error_code || l.member}] ${clean}`;
-        const added = lines.length > 0 ? line.length + 1 : line.length;
+        if (!clean || seenGuardrail.has(clean.toLowerCase())) continue;
+        seenGuardrail.add(clean.toLowerCase());
+        candidates.push({ id: l.id, line: `- [${l.error_code || l.member}] ${clean}` });
+      }
+      candidates.sort((a, b) => a.line.localeCompare(b.line));
+      const lines = [];
+      let chars = 0;
+      for (const c of candidates) {
+        const added = lines.length > 0 ? c.line.length + 1 : c.line.length;
         if (chars + added > maxBodyChars) break;
-        lines.push(line);
-        appliedLessonIds.push(l.id);
+        lines.push(c.line);
+        appliedLessonIds.push(c.id);
         chars += added;
       }
       if (lines.length > 0) {
-        const block = `${header}${lines.join('\n')}${footer}`;
-        effectivePrompt = `${block}${effectivePrompt}`;
-        const bump = db.prepare('UPDATE incident_lessons SET hits = hits + 1 WHERE id = ?');
-        for (const lid of appliedLessonIds) bump.run(lid);
+        guardrailsBlock = `${header}${lines.join('\n')}${footer}`;
       }
     } catch { /* table may not exist in older mocks */ }
+  }
+
+  // Optional Dual-Graph distilled context injection (semi-static, placed AFTER guardrails and BEFORE volatile upstream/task)
+  let graphBlock = '';
+  if (injectGraphContext || intentId || missionId) {
+    try {
+      const projHint = path.basename(String(worktreePath || projectDir || '')) || null;
+      const distilled = distillGraphContext(db, {
+        missionId: missionId || batchId || null,
+        project: projHint,
+        maxChars: 1600,
+      });
+      if ((distilled && distilled.includes('Active Goals')) || (distilled && (intentId || missionId || injectGraphContext))) {
+        graphBlock = distilled;
+      }
+    } catch { /* graph tables may be empty */ }
+  }
+
+  // Cache-friendly prompt ordering: Static Guardrails -> Semi-Static Dual-Graph -> Compacted Upstream -> Volatile Current Task
+  const middleParts = [];
+  if (graphBlock) middleParts.push(graphBlock);
+  if (upstreamBlock) middleParts.push(upstreamBlock);
+  middleParts.push(upstreamBlock ? `[Current Task]\n${prompt}` : prompt);
+  let effectivePrompt = middleParts.join('\n\n---\n');
+  if (guardrailsBlock) {
+    effectivePrompt = `${guardrailsBlock}\n\n${effectivePrompt}`;
   }
 
   if (Buffer.byteLength(effectivePrompt, 'utf8') > MAX_PROMPT_BYTES) {
@@ -381,6 +1637,99 @@ export async function dispatchBackgroundTask(db, {
     throw new Error(`${member} [${channel}] is in 429 cooldown (${rem}s remaining: ${st.cooldown_reason || 'quota'}). Reroute to another online member or clear cooldown explicitly.`);
   }
 
+  const effectiveTitle = title || `${member}:${role}`;
+  const effectivePromptSha = sha256Hex(effectivePrompt);
+  const gateDescriptor = {
+    actionType: 'task_dispatch',
+    member,
+    role,
+    projectDir: resolvedDir.windows,
+    title: effectiveTitle,
+    prompt,
+    batchId,
+    reservePaths,
+    extra: {
+      task_id: taskId ? safeTaskId : null,
+      parent_task_id: parentTaskId || null,
+      depends_on: [...depList].sort(),
+      mail_message_id: mailMessageId || null,
+      worktree_path: worktreePath || null,
+      branch_name: branchName || null,
+      intent_id: intentId || null,
+      mission_id: missionId || null,
+      upgrade_item_id: upgradeItemId || null,
+      upgrade_worktree_id: upgradeWorktreeId || null,
+      auto_inject_context: Boolean(autoInjectContext),
+      auto_fallback: Boolean(autoFallback),
+      async_run: Boolean(asyncRun),
+      inject_guardrails: Boolean(injectGuardrails),
+      inject_graph_context: Boolean(injectGraphContext),
+      allow_lease_conflict: Boolean(allowLeaseConflict),
+      effective_prompt_sha256: effectivePromptSha,
+    },
+  };
+  const preGate = evaluateExecutionGates(db, {
+    ...gateDescriptor,
+    approvalId,
+  });
+  if (preGate.decision === 'deny') {
+    throw Object.assign(
+      new Error(`EXECUTION_BRAKE_DENIED: ${preGate.reason}`),
+      { code: preGate.code || 'EXECUTION_BRAKE_DENIED', gate: preGate },
+    );
+  }
+  if (preGate.decision === 'require_approval') {
+    const approval = createApprovalRequest(db, {
+      actionType: 'task_dispatch',
+      riskLevel: preGate.matched_brake?.risk_level || 'high',
+      actor: 'collab-hub',
+      member,
+      projectDir: resolvedDir.windows,
+      batchId,
+      summary: `Dispatch ${member} (${role}): ${String(effectiveTitle || prompt).slice(0, 140)}`,
+      payloadSha256: preGate.payload_sha256,
+      payloadPreview: {
+        member,
+        role,
+        project_dir: resolvedDir.windows,
+        title: effectiveTitle,
+        prompt_excerpt: String(prompt || '').slice(0, 300),
+        reserve_paths: reservePaths,
+      },
+      resumePayload: {
+        taskId: taskId ? safeTaskId : null,
+        batchId,
+        parentTaskId,
+        dependsOn: depList,
+        autoInjectContext,
+        autoFallback,
+        asyncRun,
+        injectGuardrails,
+        injectGraphContext,
+        intentId,
+        missionId,
+        upgradeItemId,
+        upgradeWorktreeId,
+        reservePaths,
+        allowLeaseConflict,
+        member,
+        role,
+        projectDir: resolvedDir.windows,
+        title: effectiveTitle,
+        prompt,
+        worktreePath,
+        branchName,
+        mailMessageId,
+        waitSec,
+      },
+      matchedBrakeId: preGate.matched_brake?.brake_id || null,
+    });
+    throw Object.assign(
+      new Error(`APPROVAL_REQUIRED: ${preGate.reason} (approval_id=${approval.approval_id})`),
+      { code: 'APPROVAL_REQUIRED', approval, gate: preGate },
+    );
+  }
+
   const payloadHash = sha256Hex(JSON.stringify({ member, role, cwd: resolvedDir.windows, prompt: effectivePrompt }));
   const dispatchToken = randomUUID();
   const metaObj = {};
@@ -402,108 +1751,647 @@ export async function dispatchBackgroundTask(db, {
     }
   }
   if (appliedLessonIds.length > 0) metaObj.applied_lesson_ids = appliedLessonIds;
-  const initialMeta = Object.keys(metaObj).length ? JSON.stringify(metaObj) : null;
+  if (intentId) metaObj.intent_id = intentId;
+  if (missionId) metaObj.mission_id = missionId;
+  if (upgradeItemId) metaObj.upgrade_item_id = upgradeItemId;
+  if (approvalId) metaObj.approval_id = approvalId;
+  if (Array.isArray(reservePaths) && reservePaths.length > 0) metaObj.reserve_paths = [...reservePaths];
+  metaObj.pre_send_pending = true;
+  metaObj.pre_send_pid = process.pid;
 
-  // Atomic budget check + task-id claim in ONE BEGIN IMMEDIATE transaction (prevents concurrent call-cap oversubscription!)
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const budgetCheck = evaluateBudget(db, { member, projectDir: resolvedDir.windows });
-    if (budgetCheck.action === 'block') {
-      throw Object.assign(
-        new Error(`BUDGET_EXCEEDED: Dispatch blocked for "${member}" (status=${budgetCheck.status}, agent_calls_24h=${budgetCheck.usage?.agent_calls_24h}, global_calls_24h=${budgetCheck.usage?.global_calls_24h}).`),
-        { code: 'BUDGET_EXCEEDED', budget: budgetCheck },
-      );
-    }
-    db.prepare(`
-      INSERT INTO tasks (task_id, batch_id, parent_task_id, depends_on_json, project_dir, member, role, channel, title, prompt, state, payload_sha256, worktree_path, branch_name, mail_message_id, meta_json, dispatch_token, attempted_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      safeTaskId, batchId, parentTaskId, depList.length ? JSON.stringify(depList) : null, resolvedDir.windows, member, role, channel,
-      title || `${member}:${role}`, effectivePrompt, payloadHash, worktreePath, branchName,
-      mailMessageId, initialMeta, dispatchToken, now, now, now,
-    );
-    db.exec('COMMIT;');
-  } catch (err) {
-    try { db.exec('ROLLBACK;'); } catch {}
-    const existing = err?.code === 'BUDGET_EXCEEDED' ? null : db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(safeTaskId);
-    if (existing) {
-      throw new Error(`Task ${safeTaskId} already exists in state=${existing.state}. Never blindly resend; use collab_poll or collab_task_reconcile.`);
-    }
-    throw err;
-  }
-
-  // Optional advisory file reservation via mcp-agent-mail + Living Shared Room lease AFTER atomic claim
+  let mailReserveAttemptedInCall = false;
   let leaseInfo = null;
+  let mailReservationIds = [];
   let acquiredRoomClaims = [];
-  if (Array.isArray(reservePaths) && reservePaths.length > 0) {
-    try {
-      const reserveFn = deps.reserveMailPaths || reserveMailPaths;
-      leaseInfo = await reserveFn({
-        projectDir: resolvedDir.windows,
-        member,
-        paths: reservePaths,
-        reason: `CollabHub task ${safeTaskId}`,
-      });
-      if (leaseInfo?.has_conflicts && !allowLeaseConflict) {
-        db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ?').run(safeTaskId, dispatchToken);
-        throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(leaseInfo.conflicts)}`);
+  const expClaimNote = expectedRoomClaimNote(safeTaskId, dispatchToken);
+  const releasePreSendLeases = async () => {
+    let pendingMailLease = null;
+    const leaseClass = (Array.isArray(reservePaths) && reservePaths.length > 0)
+      ? classifyMailLeaseOutcome(leaseInfo, { reserveAttempted: mailReserveAttemptedInCall })
+      : { kind: 'not_synced', resIds: [] };
+    if (leaseClass.kind === 'known_ids') {
+      const releaseFn = deps.releaseMailPaths || releaseMailPaths;
+      const resIds = leaseClass.resIds;
+      let mailConfirmed = false;
+      try {
+        const mailRes = await releaseFn({
+          projectDir: resolvedDir.windows,
+          member,
+          paths: reservePaths,
+          reservationIds: resIds,
+          requireReservationIds: true,
+        });
+        if (!mailRes || mailRes.synced !== false) mailConfirmed = true;
+      } catch {
+        mailConfirmed = false;
       }
-      const room = findRoomForProjectDir(db, resolvedDir.windows);
-      const claimScope = batchId || safeTaskId;
-      if (room) {
-        for (const p of reservePaths) {
-          const clean = String(p || '').trim();
-          if (!clean || clean.startsWith('worktree:')) continue;
+      if (!mailConfirmed) {
+        pendingMailLease = {
+          projectDir: resolvedDir.windows,
+          member,
+          paths: [...reservePaths],
+          reservationIds: resIds,
+          requireTokenVerify: false,
+          releaseFn,
+          inFlight: false,
+        };
+      }
+    } else if (leaseClass.kind === 'unknown_require_verify') {
+      const releaseFn = deps.releaseMailPaths || releaseMailPaths;
+      const findFn = deps.findMailReservationsByToken || findMailReservationsByToken;
+      const verifyUntilIso = leaseClass.uncertainAck ? new Date(Date.now() + MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS).toISOString() : null;
+      let mailConfirmed = false;
+      let verifiedIds = [];
+      let verifiedOk = false;
+      try {
+        const found = await findFn({
+          projectDir: resolvedDir.windows,
+          member,
+          dispatchToken,
+          paths: reservePaths,
+        });
+        if (found?.verified === true) {
+          verifiedOk = true;
+          verifiedIds = Array.isArray(found.reservation_ids)
+            ? found.reservation_ids.map((id) => parsePositiveIntId(id)).filter((n) => n !== null)
+            : [];
+        }
+      } catch {
+        verifiedOk = false;
+      }
+      if (verifiedOk) {
+        const allIds = [...new Set([...leaseClass.resIds, ...verifiedIds])];
+        if (allIds.length === 0) {
+          if (leaseClass.uncertainAck) {
+            pendingMailLease = {
+              projectDir: resolvedDir.windows,
+              member,
+              paths: [...reservePaths],
+              reservationIds: [],
+              requireTokenVerify: true,
+              verifyUntil: verifyUntilIso,
+              releaseFn,
+              inFlight: false,
+            };
+          } else {
+            mailConfirmed = true;
+          }
+        } else {
           try {
-            const clm = claimRoomPath(db, {
-              roomId: room.room_id,
-              pathGlob: clean,
-              ownerAgent: member,
-              taskScope: claimScope,
-              ttlMinutes: 45,
-              notes: `Task ${safeTaskId}`,
+            const mailRes = await releaseFn({
+              projectDir: resolvedDir.windows,
+              member,
+              paths: reservePaths,
+              reservationIds: allIds,
+              requireReservationIds: true,
             });
-            acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member, task_scope: clm.task_scope });
-          } catch (roomErr) {
-            if (!allowLeaseConflict) {
-              for (const prev of acquiredRoomClaims) {
-                try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent, taskScope: prev.task_scope ?? null }); } catch {}
-              }
-              if (leaseInfo?.synced) {
-                try { await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }); } catch {}
-              }
-              db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ?').run(safeTaskId, dispatchToken);
-              throw roomErr;
-            }
+            if (!mailRes || mailRes.synced !== false) mailConfirmed = true;
+          } catch {
+            mailConfirmed = false;
+          }
+          if (!mailConfirmed) {
+            pendingMailLease = {
+              projectDir: resolvedDir.windows,
+              member,
+              paths: [...reservePaths],
+              reservationIds: allIds,
+              requireTokenVerify: false,
+              releaseFn,
+              inFlight: false,
+            };
           }
         }
       }
-      metaObj.mail_lease = leaseInfo;
-      if (acquiredRoomClaims.length > 0) metaObj.room_claims = acquiredRoomClaims;
-      db.prepare('UPDATE tasks SET meta_json = ?, updated_at = ? WHERE task_id = ? AND dispatch_token = ? AND state = ?')
-        .run(JSON.stringify(metaObj), new Date().toISOString(), safeTaskId, dispatchToken, 'dispatching');
-    } catch (leaseErr) {
-      try { db.prepare('DELETE FROM tasks WHERE task_id = ? AND dispatch_token = ?').run(safeTaskId, dispatchToken); } catch {}
-      throw leaseErr;
+      if (!verifiedOk && !mailConfirmed) {
+        pendingMailLease = {
+          projectDir: resolvedDir.windows,
+          member,
+          paths: [...reservePaths],
+          reservationIds: leaseClass.resIds,
+          requireTokenVerify: true,
+          verifyUntil: verifyUntilIso,
+          releaseFn,
+          inFlight: false,
+        };
+      }
+    } else if (leaseClass.kind === 'legacy_path_only') {
+      const releaseFn = deps.releaseMailPaths || releaseMailPaths;
+      const resIds = [];
+      let mailConfirmed = false;
+      let skipOverlappingRelease = false;
+      let placeholderCommitted = false;
+      const claimedCid = `mail:${dispatchToken}`;
+      const attemptToken = randomUUID();
+      let settleOp = null;
+      const opPromise = new Promise((r) => { settleOp = r; });
+      let registeredLocalPlaceholder = false;
+      try {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const cur = db.prepare('SELECT in_flight_pid FROM pre_send_lease_cleanups WHERE clean_id = ?').get(claimedCid);
+          const curPid = Number(cur?.in_flight_pid || 0);
+          const heldLocally = curPid === process.pid && IN_FLIGHT_MAIL_CLEANUPS.has(claimedCid);
+          const heldRemotely = curPid > 0 && curPid !== process.pid && isProcessAlive(curPid);
+          if (heldLocally || heldRemotely || hasActiveOverlappingMailLease(db, {
+            dispatchToken,
+            projectDir: resolvedDir.windows,
+            member,
+            paths: reservePaths,
+          })) {
+            skipOverlappingRelease = true;
+          } else {
+            const nowIso = new Date().toISOString();
+            db.prepare(`
+              INSERT INTO pre_send_lease_cleanups (
+                clean_id, task_id, dispatch_token, kind, project_dir, member, paths_json, reservation_ids_json, claim_id, task_scope, in_flight_pid, in_flight_at, in_flight_token, created_at
+              ) VALUES (?, ?, ?, 'mail_lease', ?, ?, ?, '[]', NULL, NULL, ?, ?, ?, ?)
+              ON CONFLICT(clean_id) DO UPDATE SET
+                in_flight_pid = excluded.in_flight_pid,
+                in_flight_at = excluded.in_flight_at,
+                in_flight_token = excluded.in_flight_token
+            `).run(
+              claimedCid,
+              safeTaskId,
+              dispatchToken,
+              String(resolvedDir.windows || ''),
+              String(member || ''),
+              JSON.stringify([...reservePaths]),
+              process.pid,
+              nowIso,
+              attemptToken,
+              nowIso,
+            );
+            IN_FLIGHT_MAIL_CLEANUPS.set(claimedCid, {
+              token: attemptToken,
+              promise: opPromise,
+              projectDir: resolvedDir.windows,
+              member,
+              paths: [...reservePaths],
+              reservationIds: resIds,
+            });
+            registeredLocalPlaceholder = true;
+          }
+          db.exec('COMMIT;');
+          placeholderCommitted = !skipOverlappingRelease;
+        } catch {
+          placeholderCommitted = false;
+          if (registeredLocalPlaceholder && IN_FLIGHT_MAIL_CLEANUPS.get(claimedCid)?.token === attemptToken) {
+            IN_FLIGHT_MAIL_CLEANUPS.delete(claimedCid);
+          }
+          registeredLocalPlaceholder = false;
+          try { db.exec('ROLLBACK;'); } catch {}
+        }
+      } catch {
+        placeholderCommitted = false;
+        if (registeredLocalPlaceholder && IN_FLIGHT_MAIL_CLEANUPS.get(claimedCid)?.token === attemptToken) {
+          IN_FLIGHT_MAIL_CLEANUPS.delete(claimedCid);
+        }
+        registeredLocalPlaceholder = false;
+      }
+      if (!skipOverlappingRelease && placeholderCommitted) {
+        try {
+          const mailRes = await releaseFn({ projectDir: resolvedDir.windows, member, paths: reservePaths, reservationIds: resIds });
+          if (!mailRes || mailRes.synced !== false) mailConfirmed = true;
+        } catch {
+          mailConfirmed = false;
+        } finally {
+          try {
+            if (db.isOpen !== false) {
+              if (mailConfirmed) {
+                db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ? AND in_flight_token = ?').run(claimedCid, attemptToken);
+              } else {
+                db.prepare(`
+                  UPDATE pre_send_lease_cleanups
+                  SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
+                  WHERE clean_id = ? AND in_flight_token = ?
+                `).run(claimedCid, attemptToken);
+              }
+            }
+          } catch {}
+          if (IN_FLIGHT_MAIL_CLEANUPS.get(claimedCid)?.token === attemptToken) {
+            IN_FLIGHT_MAIL_CLEANUPS.delete(claimedCid);
+          }
+          settleOp();
+        }
+      } else {
+        if (registeredLocalPlaceholder && IN_FLIGHT_MAIL_CLEANUPS.get(claimedCid)?.token === attemptToken) {
+          IN_FLIGHT_MAIL_CLEANUPS.delete(claimedCid);
+        }
+        settleOp();
+      }
+      if (!mailConfirmed) {
+        pendingMailLease = {
+          projectDir: resolvedDir.windows,
+          member,
+          paths: [...reservePaths],
+          reservationIds: resIds,
+          requireTokenVerify: false,
+          releaseFn,
+          findFn: deps.findMailReservationsByToken || findMailReservationsByToken,
+          inFlight: false,
+        };
+      }
     }
-  }
-
-  // Atomic dispatch-ownership verification right before calling ANY external bridge/agent:
-  // if the task was cancelled, failed, or reconciled while awaiting a Mail reservation, release lease & abort send!
-  const stillOwned = db.prepare(`
-    SELECT task_id FROM tasks
-    WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'
-  `).get(safeTaskId, dispatchToken);
-  if (!stillOwned) {
-    if (leaseInfo?.synced && Array.isArray(reservePaths) && reservePaths.length > 0) {
-      try { await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }); } catch {}
-    }
+    leaseInfo = null;
+    const unreleasedRoomClaims = [];
     for (const prev of acquiredRoomClaims) {
-      try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+      let curBefore = null;
+      try {
+        curBefore = db.prepare('SELECT status, owner_agent, task_scope, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+      } catch {
+        unreleasedRoomClaims.push(prev);
+        continue;
+      }
+      if (!curBefore || curBefore.status !== 'active' || String(curBefore.notes || '') !== expClaimNote) {
+        continue;
+      }
+      let failed = false;
+      try {
+        releaseRoomClaim(db, {
+          claimId: prev.claim_id,
+          ownerAgent: prev.owner_agent || curBefore.owner_agent,
+          taskScope: prev.task_scope ?? curBefore.task_scope ?? null,
+          expectedNotes: expClaimNote,
+        });
+      } catch {
+        failed = true;
+      }
+      try {
+        const cur = db.prepare('SELECT status, notes FROM room_claims WHERE claim_id = ?').get(prev.claim_id);
+        if (cur && cur.status === 'active' && String(cur.notes || '') === expClaimNote) unreleasedRoomClaims.push(prev);
+      } catch {
+        if (failed) unreleasedRoomClaims.push(prev);
+      }
     }
-    return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
+    acquiredRoomClaims = [];
+    return { unreleasedRoomClaims, pendingMailLease };
+  };
+  const terminalLeaseContext = () => ({
+    projectDir: resolvedDir.windows,
+    reservePaths,
+    mailLeaseInfo: leaseInfo,
+    mailReserveAttempted: mailReserveAttemptedInCall,
+    roomClaims: acquiredRoomClaims,
+    releaseFn: deps.releaseMailPaths || releaseMailPaths,
+    findFn: deps.findMailReservationsByToken || findMailReservationsByToken,
+  });
+  const releaseAndPersistTerminalLeases = async () => {
+    const releaseFn = deps.releaseMailPaths || releaseMailPaths;
+    const findFn = deps.findMailReservationsByToken || findMailReservationsByToken;
+    const mailCid = dispatchToken ? `mail:${dispatchToken}` : null;
+    if (mailCid) {
+      if (typeof releaseFn === 'function') PENDING_MAIL_CLEANUP_FNS.set(mailCid, releaseFn);
+      if (typeof findFn === 'function') PENDING_MAIL_FIND_FNS.set(mailCid, findFn);
+    }
+    if (db.isTransaction) {
+      let settledHandled = false;
+      const unsub = onDbTransactionSettled(db, () => {
+        if (settledHandled) return;
+        settledHandled = true;
+        unsub();
+        if (db.isOpen === false || db.isTransaction) return;
+        const p = consumeCommittedTaskCleanups(db, {
+          taskId: safeTaskId,
+          dispatchToken,
+          releaseFn,
+          findFn,
+        }).catch(() => {});
+        trackBackgroundPromise(p);
+      });
+      return;
+    }
+    await consumeCommittedTaskCleanups(db, {
+      taskId: safeTaskId,
+      dispatchToken,
+      releaseFn,
+      findFn,
+    });
+    leaseInfo = null;
+    acquiredRoomClaims = [];
+  };
+
+  if (Array.isArray(reservePaths) && reservePaths.length > 0) {
+    await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
   }
 
+  let ownedAtPhase2 = false;
+  let claimedApproval = false;
+  ACTIVE_PRE_SEND_TOKENS.add(dispatchToken);
+  try {
+    // Phase 1: Atomic budget check, two-phase approval claim (approved -> executing), and task-id reservation
+    let pendingGateInsideTx = null;
+    let phase1TxStarted = false;
+    db.exec('BEGIN IMMEDIATE;');
+    phase1TxStarted = true;
+    try {
+      const txGate = evaluateExecutionGates(db, {
+        ...gateDescriptor,
+        approvalId,
+      });
+      if (txGate.decision === 'deny') {
+        throw Object.assign(
+          new Error(`EXECUTION_BRAKE_DENIED: ${txGate.reason}`),
+          { code: txGate.code || 'EXECUTION_BRAKE_DENIED', gate: txGate },
+        );
+      }
+      if (txGate.decision === 'require_approval') {
+        pendingGateInsideTx = txGate;
+        throw Object.assign(new Error('APPROVAL_REQUIRED_TX'), { code: 'APPROVAL_REQUIRED_TX' });
+      }
+      if (Array.isArray(reservePaths) && reservePaths.length > 0) {
+        const inFlightConflict = findLiveInFlightPathOnlyMailCleanupTx(db, {
+          projectDir: resolvedDir.windows,
+          member,
+          paths: reservePaths,
+        });
+        if (inFlightConflict) {
+          throw Object.assign(
+            new Error(`MAIL_LEASE_RELEASE_IN_FLIGHT: Path-scoped mail lease cleanup (${inFlightConflict.clean_id}, pid=${inFlightConflict.in_flight_pid}) is actively in flight for "${member}"; retry after cleanup completes.`),
+            { code: 'MAIL_LEASE_RELEASE_IN_FLIGHT', clean_id: inFlightConflict.clean_id, in_flight_pid: inFlightConflict.in_flight_pid },
+          );
+        }
+      }
+      let shouldClaim = false;
+      if (txGate.consume_approval && approvalId) {
+        claimApprovalForExecutionTx(db, { approvalId, expectedActionType: 'task_dispatch', expectedPayloadSha256: txGate.payload_sha256 });
+        shouldClaim = true;
+        metaObj.claimed_approval_id = approvalId;
+      }
+      const phase1Meta = JSON.stringify(metaObj);
+
+      const budgetCheck = evaluateBudget(db, { member, projectDir: resolvedDir.windows });
+      if (budgetCheck.action === 'block') {
+        throw Object.assign(
+          new Error(`BUDGET_EXCEEDED: Dispatch blocked for "${member}" (status=${budgetCheck.status}, agent_calls_24h=${budgetCheck.usage?.agent_calls_24h}, global_calls_24h=${budgetCheck.usage?.global_calls_24h}).`),
+          { code: 'BUDGET_EXCEEDED', budget: budgetCheck },
+        );
+      }
+      db.prepare(`
+        INSERT INTO tasks (task_id, batch_id, parent_task_id, depends_on_json, project_dir, member, role, channel, title, prompt, state, payload_sha256, worktree_path, branch_name, mail_message_id, meta_json, dispatch_token, attempted_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        safeTaskId, batchId, parentTaskId, depList.length ? JSON.stringify(depList) : null, resolvedDir.windows, member, role, channel,
+        effectiveTitle, effectivePrompt, payloadHash, worktreePath, branchName,
+        mailMessageId, phase1Meta, dispatchToken, now, now, now,
+      );
+      claimedApproval = shouldClaim;
+      db.exec('COMMIT;');
+      phase1TxStarted = false;
+    } catch (err) {
+      claimedApproval = false;
+      if (phase1TxStarted) {
+        try { db.exec('ROLLBACK;'); } catch {}
+      }
+      if (err?.code === 'APPROVAL_REQUIRED_TX' && pendingGateInsideTx) {
+        const approval = createApprovalRequest(db, {
+          actionType: 'task_dispatch',
+          riskLevel: pendingGateInsideTx.matched_brake?.risk_level || 'high',
+          actor: 'collab-hub',
+          member,
+          projectDir: resolvedDir.windows,
+          batchId,
+          summary: `Dispatch ${member} (${role}): ${String(effectiveTitle || prompt).slice(0, 140)}`,
+          payloadSha256: pendingGateInsideTx.payload_sha256,
+          payloadPreview: {
+            member,
+            role,
+            project_dir: resolvedDir.windows,
+            title: effectiveTitle,
+            prompt_excerpt: String(prompt || '').slice(0, 300),
+            reserve_paths: reservePaths,
+          },
+          resumePayload: {
+            taskId: taskId ? safeTaskId : null,
+            batchId,
+            parentTaskId,
+            dependsOn: depList,
+            autoInjectContext,
+            autoFallback,
+            asyncRun,
+            injectGuardrails,
+            injectGraphContext,
+            intentId,
+            missionId,
+            upgradeItemId,
+            upgradeWorktreeId,
+            reservePaths,
+            allowLeaseConflict,
+            member,
+            role,
+            projectDir: resolvedDir.windows,
+            title: effectiveTitle,
+            prompt,
+            worktreePath,
+            branchName,
+            mailMessageId,
+            waitSec,
+          },
+          matchedBrakeId: pendingGateInsideTx.matched_brake?.brake_id || null,
+        });
+        throw Object.assign(
+          new Error(`APPROVAL_REQUIRED: ${pendingGateInsideTx.reason} (approval_id=${approval.approval_id})`),
+          { code: 'APPROVAL_REQUIRED', approval, gate: pendingGateInsideTx },
+        );
+      }
+      if (err?.code === 'ERR_SQLITE_ERROR') {
+        const existing = db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(safeTaskId);
+        if (existing) {
+          throw new Error(`Task ${safeTaskId} already exists in state=${existing.state}. Never blindly resend; use collab_poll or collab_task_reconcile.`);
+        }
+      }
+      throw err;
+    }
+
+    const rollbackPreSendClaim = ({ unreleasedRoomClaims = [], pendingMailLease = null } = {}) => {
+      const pendingKey = `${safeTaskId}:${dispatchToken}`;
+      const entry = {
+        taskId: safeTaskId,
+        dispatchToken,
+        approvalId: claimedApproval ? approvalId : null,
+        roomClaims: unreleasedRoomClaims,
+        mailLease: pendingMailLease,
+      };
+      try {
+        const res = compensatePreSendTaskTx(db, entry);
+        claimedApproval = false;
+        PENDING_PRE_SEND_ROLLBACKS.get(db)?.delete(pendingKey);
+        return { ok: true, lease_pending: Boolean(res.remaining_room_claims.length > 0 || pendingMailLease) };
+      } catch (rbErr) {
+        getPendingPreSendMap(db).set(pendingKey, entry);
+        return { ok: false, error: rbErr };
+      }
+    };
+
+    // Optional advisory file reservation via mcp-agent-mail + Living Shared Room lease AFTER atomic claim
+    if (Array.isArray(reservePaths) && reservePaths.length > 0) {
+      try {
+        // Wait for any already in-flight overlapping path-only stale releases BEFORE reserving new lease
+        await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
+
+        const markAttempt = db.prepare("UPDATE tasks SET mail_reserve_attempted = 1 WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'")
+          .run(safeTaskId, dispatchToken);
+        if (Number(markAttempt?.changes || 0) === 1) {
+          mailReserveAttemptedInCall = true;
+          const reserveFn = deps.reserveMailPaths || reserveMailPaths;
+          leaseInfo = await reserveFn({
+            projectDir: resolvedDir.windows,
+            member,
+            paths: reservePaths,
+            reason: `CollabHub task ${safeTaskId} #${dispatchToken}`,
+          });
+          mailReservationIds = extractReservationIds(leaseInfo);
+          if (leaseInfo?.has_conflicts && !allowLeaseConflict) {
+            const conflicts = leaseInfo.conflicts;
+            throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(conflicts)}`);
+          }
+          const room = findRoomForProjectDir(db, resolvedDir.windows);
+          const claimScope = batchId || safeTaskId;
+          if (room) {
+            for (const p of reservePaths) {
+              const clean = String(p || '').trim();
+              if (!clean || clean.startsWith('worktree:')) continue;
+              try {
+                const clm = claimRoomPath(db, {
+                  roomId: room.room_id,
+                  pathGlob: clean,
+                  ownerAgent: member,
+                  taskScope: claimScope,
+                  ttlMinutes: 45,
+                  notes: expClaimNote,
+                });
+                acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member, task_scope: clm.task_scope });
+              } catch (roomErr) {
+                if (!allowLeaseConflict) throw roomErr;
+              }
+            }
+          }
+          metaObj.mail_lease = leaseInfo;
+          if (acquiredRoomClaims.length > 0) metaObj.room_claims = acquiredRoomClaims;
+        }
+      } catch (leaseErr) {
+        const leaseOutcome = await releasePreSendLeases();
+        rollbackPreSendClaim(leaseOutcome);
+        throw leaseErr;
+      }
+    }
+
+    // Phase 2: Atomic dispatch-ownership verification, lease metadata save, approval finalization, and link updates
+    // BEFORE calling any external bridge/agent.
+    let phase2TxStarted = false;
+    let releasedOrFinalizedInPhase2 = false;
+    let cancelSnapshotRoomClaims = [];
+    let cancelSnapshotMailLease = null;
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      phase2TxStarted = true;
+      const stillOwned = db.prepare(`
+        SELECT task_id FROM tasks
+        WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'
+      `).get(safeTaskId, dispatchToken);
+      if (!stillOwned) {
+        if (claimedApproval) {
+          releaseClaimedApprovalTx(db, { approvalId });
+          releasedOrFinalizedInPhase2 = true;
+        }
+        const curRow = db.prepare('SELECT meta_json FROM tasks WHERE task_id = ?').get(safeTaskId);
+        const curMeta = parseMetaJsonSafe(curRow?.meta_json);
+        if (curMeta.pre_send_pending || curMeta.pre_send_pid || curMeta.claimed_approval_id) {
+          delete curMeta.pre_send_pending;
+          delete curMeta.pre_send_pid;
+          delete curMeta.claimed_approval_id;
+          db.prepare('UPDATE tasks SET meta_json = ?, updated_at = ? WHERE task_id = ?')
+            .run(JSON.stringify(curMeta), new Date().toISOString(), safeTaskId);
+        }
+        cancelSnapshotRoomClaims = acquiredRoomClaims.slice();
+        const cancelLeaseClass = (Array.isArray(reservePaths) && reservePaths.length > 0)
+          ? classifyMailLeaseOutcome(leaseInfo, { reserveAttempted: mailReserveAttemptedInCall })
+          : { kind: 'not_synced', resIds: [] };
+        cancelSnapshotMailLease = (cancelLeaseClass.kind !== 'not_synced' && cancelLeaseClass.kind !== 'confirmed_zero')
+          ? {
+              projectDir: resolvedDir.windows,
+              member,
+              paths: [...reservePaths],
+              reservationIds: cancelLeaseClass.resIds,
+              requireTokenVerify: cancelLeaseClass.kind === 'unknown_require_verify',
+              verifyUntil: cancelLeaseClass.uncertainAck ? new Date(Date.now() + MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS).toISOString() : null,
+              releaseFn: deps.releaseMailPaths || releaseMailPaths,
+              findFn: deps.findMailReservationsByToken || findMailReservationsByToken,
+            }
+          : null;
+        if (cancelSnapshotRoomClaims.length > 0 || cancelSnapshotMailLease) {
+          insertPreSendLeaseCleanupsTx(db, {
+            taskId: safeTaskId,
+            dispatchToken,
+            roomClaims: cancelSnapshotRoomClaims,
+            mailLease: cancelSnapshotMailLease,
+          });
+        }
+        db.exec('COMMIT;');
+        phase2TxStarted = false;
+      } else {
+        ownedAtPhase2 = true;
+        const finNow = new Date().toISOString();
+        delete metaObj.pre_send_pending;
+        delete metaObj.pre_send_pid;
+        delete metaObj.claimed_approval_id;
+        metaObj.send_in_flight = true;
+        metaObj.send_owner_pid = process.pid;
+        metaObj.send_started_at = finNow;
+        const finalMetaJson = JSON.stringify(metaObj);
+        db.prepare('UPDATE tasks SET meta_json = ?, owner_pid = ?, updated_at = ? WHERE task_id = ? AND dispatch_token = ? AND state = ?')
+          .run(finalMetaJson, process.pid, finNow, safeTaskId, dispatchToken, 'dispatching');
+        if (claimedApproval) {
+          finalizeApprovalExecutionTx(db, { approvalId });
+          releasedOrFinalizedInPhase2 = true;
+        }
+        if (appliedLessonIds.length > 0) {
+          const bump = db.prepare('UPDATE incident_lessons SET hits = hits + 1 WHERE id = ?');
+          for (const lid of appliedLessonIds) bump.run(lid);
+        }
+        if (intentId) {
+          db.prepare('UPDATE exploration_nodes SET linked_task_id = ?, updated_at = ? WHERE node_id = ?').run(safeTaskId, finNow, String(intentId));
+        }
+        if (upgradeItemId) {
+          db.prepare(`
+            UPDATE improvement_items
+            SET status = 'in_progress',
+                linked_worktree_id = COALESCE(linked_worktree_id, ?),
+                linked_task_id = ?,
+                updated_at = ?
+            WHERE item_id = ?
+          `).run(upgradeWorktreeId || null, safeTaskId, finNow, String(upgradeItemId));
+        }
+        ACTIVE_SEND_TOKENS.add(dispatchToken);
+        db.exec('COMMIT;');
+        phase2TxStarted = false;
+      }
+      if (releasedOrFinalizedInPhase2) claimedApproval = false;
+    } catch (finErr) {
+      ACTIVE_SEND_TOKENS.delete(dispatchToken);
+      if (phase2TxStarted) {
+        try { db.exec('ROLLBACK;'); } catch {}
+      }
+      const leaseOutcome = await releasePreSendLeases();
+      const rb = rollbackPreSendClaim(leaseOutcome);
+      if (!rb.ok) {
+        try {
+          finErr.rollback_pending = true;
+          finErr.task_id = safeTaskId;
+          finErr.approval_id = claimedApproval ? approvalId : null;
+        } catch {}
+      }
+      throw finErr;
+    }
+    if (!ownedAtPhase2) {
+      await releaseAndPersistTerminalLeases();
+      return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
+    }
+  } finally {
+    ACTIVE_PRE_SEND_TOKENS.delete(dispatchToken);
+  }
+
+  let sendHandoffStarted = false;
+  try {
   logEvent(db, { taskId: safeTaskId, eventType: 'task.dispatching', actor: member, payload: { role, channel, projectDir: resolvedDir.windows, dispatchToken, dependsOn: depList } });
   tryLogProjectRoom(db, resolvedDir.windows, {
     actor: member,
@@ -522,10 +2410,10 @@ export async function dispatchBackgroundTask(db, {
       const runId = sendRes?.run_id || sendRes?.data?.run_id;
       const sessionId = sendRes?.session_id || sendRes?.data?.session_id || null;
       if (!runId) {
-        updateTask(db, safeTaskId, { state: 'uncertain', error_code: 'DSH_NO_RUN_ID', error_message: 'dsh_send returned without run_id; inspect DSH sessions and call collab_task_reconcile' });
+        updateTask(db, safeTaskId, { state: 'uncertain', meta_json: buildMetaWithoutSendInFlight(metaObj), error_code: 'DSH_NO_RUN_ID', error_message: 'dsh_send returned without run_id; inspect DSH sessions and call collab_task_reconcile' });
         return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
       }
-      updateTask(db, safeTaskId, { state: 'running', external_id: runId, session_id: sessionId, error_code: null, error_message: null });
+      updateTask(db, safeTaskId, { state: 'running', external_id: runId, session_id: sessionId, meta_json: buildMetaWithoutSendInFlight(metaObj), error_code: null, error_message: null });
       logEvent(db, { taskId: safeTaskId, eventType: 'task.dispatched', actor: 'dsh', payload: { runId, sessionId } });
       if (waitSec > 0) return await pollBackgroundTask(db, safeTaskId, { waitSec }, deps);
       return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
@@ -539,6 +2427,7 @@ export async function dispatchBackgroundTask(db, {
         updateTask(db, safeTaskId, {
           state: 'uncertain',
           external_id: mapCheck.result?.request_id || null,
+          meta_json: buildMetaWithoutSendInFlight(metaObj),
           error_code: 'MUSE_MAPPING_EXISTS',
           error_message: 'Mapping already exists or inspection failed; never duplicate publish',
         });
@@ -582,7 +2471,7 @@ export async function dispatchBackgroundTask(db, {
           state: 'uncertain',
           external_id: reqId,
           payload_sha256: envDigest,
-          meta_json: JSON.stringify({ envelope }),
+          meta_json: buildMetaWithoutSendInFlight(metaObj, { envelope }),
           error_code: 'MUSE_PUBLISH_UNCERTAIN',
           error_message: `Publish returned http_status=${pubRes?.http_status}; call collab_poll to reconcile mapping`,
         });
@@ -593,7 +2482,7 @@ export async function dispatchBackgroundTask(db, {
         state: 'running',
         external_id: reqId,
         payload_sha256: envDigest,
-        meta_json: JSON.stringify({ envelope }),
+        meta_json: buildMetaWithoutSendInFlight(metaObj, { envelope }),
         error_code: null,
         error_message: null,
       });
@@ -609,13 +2498,18 @@ export async function dispatchBackgroundTask(db, {
       let canSend = false;
       try {
         const existingReceipt = await claudeClient('read', { requestId: workerReqId, waitSec: 0 });
+        const existingTerminal = existingReceipt.status === 'completed';
         updateTask(db, safeTaskId, {
-          state: existingReceipt.status === 'completed' ? 'completed' : 'uncertain',
+          state: existingTerminal ? 'completed' : 'uncertain',
           external_id: workerReqId,
           session_id: existingReceipt.sessionId || null,
+          meta_json: buildMetaWithoutSendInFlight(metaObj),
           error_code: 'WORKER_RECEIPT_ALREADY_EXISTS',
           error_message: 'Worker receipt already existed; did not duplicate send',
-        });
+        }, existingTerminal ? { leaseCleanupContext: terminalLeaseContext() } : {});
+        if (existingTerminal) {
+          await releaseAndPersistTerminalLeases();
+        }
         return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
       } catch (err) {
         if (err.code === 'WORKER_RECEIPT_NOT_FOUND') canSend = true;
@@ -637,9 +2531,11 @@ export async function dispatchBackgroundTask(db, {
           state: 'failed',
           external_id: workerReqId,
           session_id: receipt?.sessionId || null,
+          meta_json: buildMetaWithoutSendInFlight(metaObj),
           error_code: 'CLAUDE_UPSTREAM_429',
           error_message: q429.detail,
-        });
+        }, { leaseCleanupContext: terminalLeaseContext() });
+        await releaseAndPersistTerminalLeases();
         return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
       }
 
@@ -647,6 +2543,7 @@ export async function dispatchBackgroundTask(db, {
         state: 'running',
         external_id: workerReqId,
         session_id: receipt?.sessionId || null,
+        meta_json: buildMetaWithoutSendInFlight(metaObj),
         error_code: null,
         error_message: null,
       });
@@ -661,6 +2558,7 @@ export async function dispatchBackgroundTask(db, {
       updateTask(db, safeTaskId, {
         state: 'running',
         external_id: `cli-${dispatchToken.slice(0, 12)}`,
+        meta_json: buildMetaWithoutSendInFlight(metaObj),
         owner_pid: process.pid,
         owner_token: ownerToken,
       });
@@ -670,6 +2568,8 @@ export async function dispatchBackgroundTask(db, {
   cwd: resolvedDir.windows,
   prompt: effectivePrompt,
   taskId: safeTaskId,
+  runKey: activeRunKey(db, safeTaskId),
+  streamKey: getBusStreamKey(db),
   db,
   activeRuns: ACTIVE_RUNS,
   appendTaskLog,
@@ -683,7 +2583,7 @@ export async function dispatchBackgroundTask(db, {
             error_code: null,
             error_message: null,
             completed_at: new Date().toISOString(),
-          });
+          }, { leaseCleanupContext: terminalLeaseContext() });
           if (changed && updated?.state === 'completed') {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'generic-cli' } });
             tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
@@ -698,7 +2598,7 @@ export async function dispatchBackgroundTask(db, {
               error_code: 'TASK_CANCELLED',
               error_message: msg,
               completed_at: new Date().toISOString(),
-            });
+            }, { leaseCleanupContext: terminalLeaseContext() });
             if (changed) {
               appendTaskLog(safeTaskId, 'system', `[cancelled] ${msg}`, db);
               logEvent(db, { taskId: safeTaskId, eventType: 'task.cancelled', actor: member, payload: { reason: msg, aborted_live_process: true } });
@@ -710,7 +2610,7 @@ export async function dispatchBackgroundTask(db, {
             error_code: code,
             error_message: msg,
             completed_at: new Date().toISOString(),
-          });
+          }, { leaseCleanupContext: terminalLeaseContext() });
           if (changed) {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
             try {
@@ -727,12 +2627,7 @@ export async function dispatchBackgroundTask(db, {
           }
           return fTask;
         } finally {
-          if (leaseInfo?.synced) {
-            await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }).catch(() => {});
-          }
-          for (const prev of acquiredRoomClaims) {
-            try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
-          }
+          await releaseAndPersistTerminalLeases();
         }
       };
       if (asyncRun) {
@@ -748,6 +2643,7 @@ export async function dispatchBackgroundTask(db, {
       updateTask(db, safeTaskId, {
         state: 'running',
         external_id: `http-${dispatchToken.slice(0, 12)}`,
+        meta_json: buildMetaWithoutSendInFlight(metaObj),
         owner_pid: process.pid,
         owner_token: ownerToken,
       });
@@ -756,6 +2652,8 @@ export async function dispatchBackgroundTask(db, {
           const out = await httpRunner(agent, {
   prompt: effectivePrompt,
   taskId: safeTaskId,
+  runKey: activeRunKey(db, safeTaskId),
+  streamKey: getBusStreamKey(db),
   db,
   activeRuns: ACTIVE_RUNS,
   appendTaskLog,
@@ -769,7 +2667,7 @@ export async function dispatchBackgroundTask(db, {
             error_code: null,
             error_message: null,
             completed_at: new Date().toISOString(),
-          });
+          }, { leaseCleanupContext: terminalLeaseContext() });
           if (changed && updated?.state === 'completed') {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'openai-http', model: out.model } });
             tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
@@ -784,7 +2682,7 @@ export async function dispatchBackgroundTask(db, {
               error_code: 'TASK_CANCELLED',
               error_message: msg,
               completed_at: new Date().toISOString(),
-            });
+            }, { leaseCleanupContext: terminalLeaseContext() });
             if (changed) {
               appendTaskLog(safeTaskId, 'system', `[cancelled] ${msg}`, db);
               logEvent(db, { taskId: safeTaskId, eventType: 'task.cancelled', actor: member, payload: { reason: msg, aborted_live_process: true } });
@@ -800,7 +2698,7 @@ export async function dispatchBackgroundTask(db, {
             error_code: code,
             error_message: msg,
             completed_at: new Date().toISOString(),
-          });
+          }, { leaseCleanupContext: terminalLeaseContext() });
           if (changed) {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
             try {
@@ -817,12 +2715,7 @@ export async function dispatchBackgroundTask(db, {
           }
           return fTask;
         } finally {
-          if (leaseInfo?.synced) {
-            await (deps.releaseMailPaths || releaseMailPaths)({ projectDir: resolvedDir.windows, member, paths: reservePaths }).catch(() => {});
-          }
-          for (const prev of acquiredRoomClaims) {
-            try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
-          }
+          await releaseAndPersistTerminalLeases();
         }
       };
       if (asyncRun) {
@@ -836,9 +2729,17 @@ export async function dispatchBackgroundTask(db, {
     const code = err.code || 'DISPATCH_ERROR';
     const current = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
     if (code === 'TASK_CANCELLED' || current?.state === 'cancelled') {
-      return current?.state === 'cancelled'
+      const finalCancelled = current?.state === 'cancelled'
         ? current
-        : updateTask(db, safeTaskId, { state: 'cancelled', error_code: 'TASK_CANCELLED', error_message: msg, completed_at: new Date().toISOString() });
+        : updateTask(db, safeTaskId, {
+            state: 'cancelled',
+            meta_json: buildMetaWithoutSendInFlight(metaObj),
+            error_code: 'TASK_CANCELLED',
+            error_message: msg,
+            completed_at: new Date().toISOString(),
+          }, { leaseCleanupContext: terminalLeaseContext() });
+      await releaseAndPersistTerminalLeases();
+      return finalCancelled;
     }
     if (member === 'claude' || agent.driver === 'openai-http') {
       const q429 = detectClaude429(null, err);
@@ -846,16 +2747,24 @@ export async function dispatchBackgroundTask(db, {
         setMemberCooldown(db, member, policy.claudeCooldownSeconds, `Upstream 429/quota on ${safeTaskId}: ${q429.detail}`, channel);
       }
     }
+    if (code === 'WORKER_PROJECT_NOT_AUTHORIZED' || /WORKER_PROJECT_NOT_AUTHORIZED/.test(msg)) {
+      recordChannelProjectAuthDenied(db, { member, channel, projectDir: resolvedDir.windows, reason: msg });
+    }
     const uncertainCodes = new Set(['BATON_TIMEOUT_UNCERTAIN', 'BATON_WRITE_UNCERTAIN', 'MUSE_OPERATOR_UNCERTAIN', 'WORKER_CLIENT_TIMEOUT_UNKNOWN', 'EPIPE']);
     const isUncertain = uncertainCodes.has(code) || /timeout|uncertain|unknown|epipe/i.test(`${code} ${msg}`);
     updateTask(db, safeTaskId, {
       state: isUncertain ? 'uncertain' : 'failed',
+      meta_json: buildMetaWithoutSendInFlight(metaObj),
       error_code: code,
       error_message: msg,
-    });
+    }, isUncertain ? {} : { leaseCleanupContext: terminalLeaseContext() });
     logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
-    for (const prev of acquiredRoomClaims) {
-      try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent }); } catch {}
+    if (isUncertain) {
+      for (const prev of acquiredRoomClaims) {
+        try { releaseRoomClaim(db, { claimId: prev.claim_id, ownerAgent: prev.owner_agent, expectedNotes: expClaimNote }); } catch {}
+      }
+    } else {
+      await releaseAndPersistTerminalLeases();
     }
     try {
       recordImprovementItem(db, {
@@ -869,15 +2778,22 @@ export async function dispatchBackgroundTask(db, {
       });
     } catch {}
     return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
+  } finally {
+    ACTIVE_SEND_TOKENS.delete(dispatchToken);
   }
   };
 
   // True non-blocking HTTP 202 asyncRun for remote bridges (dsh/muse/claude) too!
   if (asyncRun && !['generic-cli', 'openai-http'].includes(agent.driver)) {
+    sendHandoffStarted = true;
     trackBackgroundPromise(executeRemoteOrLocal());
     return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   }
+  sendHandoffStarted = true;
   return await executeRemoteOrLocal();
+  } finally {
+    if (!sendHandoffStarted) ACTIVE_SEND_TOKENS.delete(dispatchToken);
+  }
 }
 
 /**
@@ -902,7 +2818,8 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
   let upstreamCancel = null;
   let stopConfirmed = false;
 
-  const active = ACTIVE_RUNS.get(safeTaskId);
+  const runKey = activeRunKey(db, safeTaskId);
+  const active = ACTIVE_RUNS.get(runKey);
   if (active && typeof active.cancel === 'function') {
     abortedLiveProcess = true;
     try {
@@ -912,7 +2829,7 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
       stopConfirmed = false;
     }
     if (stopConfirmed) {
-      ACTIVE_RUNS.delete(safeTaskId);
+      ACTIVE_RUNS.delete(runKey);
     } else if (!force) {
       const { task: uncTask } = updateTaskCas(db, safeTaskId, {
         state: 'uncertain',
@@ -1062,6 +2979,7 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
  * whose recorded `owner_pid` is dead and transitions them cleanly to `failed` (`OWNER_PROCESS_DEAD`).
  */
 export function sweepOrphanTasks(db) {
+  const preSendRecovery = reconcilePreSendDispatchRollbacks(db);
   const candidates = db.prepare(`
     SELECT task_id, member, channel, owner_pid
     FROM tasks
@@ -1071,7 +2989,7 @@ export function sweepOrphanTasks(db) {
   `).all();
   const recovered = [];
   for (const row of candidates) {
-    if (row.owner_pid === process.pid && ACTIVE_RUNS.has(row.task_id)) continue;
+    if (row.owner_pid === process.pid && ACTIVE_RUNS.has(activeRunKey(db, row.task_id))) continue;
     if (isProcessAlive(row.owner_pid)) continue;
     const { task, changed } = updateTaskCas(db, row.task_id, {
       state: 'uncertain',
@@ -1084,7 +3002,7 @@ export function sweepOrphanTasks(db) {
       recovered.push(row.task_id);
     }
   }
-  return { checked: candidates.length, recovered };
+  return { checked: candidates.length, recovered, pre_send_rolled_back: preSendRecovery.compensated };
 }
 
 /**
@@ -1097,6 +3015,35 @@ export async function pollBackgroundTask(db, taskId, { waitSec = 15 } = {}, deps
   if (!row) throw new Error(`Task not found: ${safeTaskId}`);
   if (TERMINAL_STATES.has(row.state)) return row;
   if (row.channel === 'desktop-native') return row;
+  if (row.state === 'dispatching' && !row.external_id) {
+    if (row.meta?.pre_send_pending === true) {
+      const prePid = Number(row.meta?.pre_send_pid || 0);
+      const localPre = Boolean(row.dispatch_token && ACTIVE_PRE_SEND_TOKENS.has(row.dispatch_token));
+      if (localPre || !prePid || (prePid !== process.pid && isProcessAlive(prePid))) return row;
+      const comp = compensatePreSendTaskTx(db, {
+        taskId: row.task_id,
+        dispatchToken: row.dispatch_token,
+        approvalId: row.meta?.claimed_approval_id || null,
+        roomClaims: Array.isArray(row.meta?.room_claims) ? row.meta.room_claims : [],
+        assumePotentialMailLease: true,
+      });
+      const after = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
+      if (after) return after;
+      return {
+        ...row,
+        state: 'rolled_back',
+        error_code: 'PRE_SEND_OWNER_DEAD',
+        error_message: `Pre-send owner pid=${prePid} exited before external dispatch; task rolled back and approval released.`,
+        pre_send_rolled_back: true,
+        approval_released: comp.approval_released,
+      };
+    }
+    if (row.meta?.send_in_flight === true) {
+      const sendPid = Number(row.meta?.send_owner_pid || row.owner_pid || 0);
+      const localSend = Boolean(row.dispatch_token && ACTIVE_SEND_TOKENS.has(row.dispatch_token));
+      if (localSend || (sendPid > 0 && sendPid !== process.pid && isProcessAlive(sendPid))) return row;
+    }
+  }
 
   const clampedWait = Math.max(0, Math.min(60, Number(waitSec) || 0));
 

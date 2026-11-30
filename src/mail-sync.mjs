@@ -109,9 +109,9 @@ export async function ensureMailIdentity({ projectDir, member }, opts = {}) {
  * Best-effort advisory file reservation in mcp-agent-mail when creating a worktree or dispatching file-scoped work.
  */
 export async function reserveMailPaths({ projectDir, member, paths = [], reason = '', ttlSeconds = 3600 }, opts = {}) {
-  if (!Array.isArray(paths) || paths.length === 0) return { synced: false, reason: 'no_paths' };
+  if (!Array.isArray(paths) || paths.length === 0) return { synced: false, attempted: false, reason: 'no_paths' };
   const ident = await ensureMailIdentity({ projectDir, member }, opts);
-  if (!ident.synced) return ident;
+  if (!ident.synced) return { ...ident, attempted: false };
   try {
     const result = await callMailTool('file_reservation_paths', {
       project_key: ident.project_key,
@@ -121,29 +121,136 @@ export async function reserveMailPaths({ projectDir, member, paths = [], reason 
       exclusive: true,
       reason: String(reason || `CollabHub ${member} task`).slice(0, 240),
     }, opts);
+    const rawGranted = Array.isArray(result?.granted)
+      ? result.granted
+      : (Array.isArray(result?.reservations) ? result.reservations : null);
     const conflicts = result?.conflicts || result?.data?.conflicts || [];
     return {
       synced: true,
+      attempted: true,
       project_key: ident.project_key,
       agent_name: ident.agent_name,
-      granted: result?.granted || result?.reservations || [],
+      granted: rawGranted || [],
+      granted_known: rawGranted !== null,
       conflicts,
       has_conflicts: Array.isArray(conflicts) && conflicts.length > 0,
     };
   } catch (err) {
-    return { synced: false, reason: err.message };
+    return { synced: false, attempted: true, reason: err.message };
+  }
+}
+
+function extractReservationList(res) {
+  if (Array.isArray(res)) return res;
+  if (res && Array.isArray(res.reservations)) return res.reservations;
+  if (typeof res?.text === 'string') {
+    try {
+      const parsed = JSON.parse(res.text);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && Array.isArray(parsed.reservations)) return parsed.reservations;
+    } catch {}
+  }
+  if (res && Array.isArray(res.contents)) {
+    for (const item of res.contents) {
+      const rawText = typeof item?.text === 'string'
+        ? item.text
+        : (typeof item?.text?.text === 'string' ? item.text.text : null);
+      if (rawText !== null) {
+        try {
+          const parsed = JSON.parse(rawText);
+          if (Array.isArray(parsed)) return parsed;
+          if (parsed && Array.isArray(parsed.reservations)) return parsed.reservations;
+        } catch {}
+      }
+    }
+  }
+  return null;
+}
+
+function escapeRegexLiteral(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parsePositiveIntId(val) {
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val > 0 ? val : null;
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+    const n = Number(val.trim());
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function matchesExactDispatchTokenReason(reason, cleanTok) {
+  const re = new RegExp(`(?:^|\\s)#${escapeRegexLiteral(cleanTok)}(?=$|[\\s,;:)\\]])`);
+  return re.test(String(reason || ''));
+}
+
+/**
+ * Query active external Mail file reservations and return only reservation IDs
+ * authoritatively owned by `ident.agent_name` and tagged with the exact dispatch token in `reason` (`#<dispatchToken>`).
+ */
+export async function findMailReservationsByToken({ projectDir, member, dispatchToken }, opts = {}) {
+  const cleanTok = String(dispatchToken || '').trim();
+  if (!cleanTok) return { verified: false, reason: 'dispatch_token_required' };
+  const ident = await ensureMailIdentity({ projectDir, member }, opts);
+  if (!ident.synced) return { verified: false, reason: ident.reason || 'mail_identity_unavailable' };
+  try {
+    const uri = `resource://file_reservations/${encodeURIComponent(ident.project_key)}?active_only=true`;
+    const res = await mailRpc('resources/read', { uri }, opts);
+    const list = extractReservationList(res);
+    if (!Array.isArray(list)) {
+      return { verified: false, reason: 'unexpected_reservations_payload' };
+    }
+    const matchedIds = [];
+    for (const r of list) {
+      if (!r || typeof r !== 'object') {
+        return { verified: false, reason: 'malformed_reservation_record' };
+      }
+      if (r.released_ts) continue;
+      if (!matchesExactDispatchTokenReason(r.reason, cleanTok)) continue;
+      const rAgent = (typeof r.agent_name === 'string' && r.agent_name.trim())
+        ? r.agent_name.trim()
+        : ((typeof r.agent === 'string' && r.agent.trim()) ? r.agent.trim() : '');
+      if (!rAgent) {
+        return { verified: false, reason: 'incomplete_reservation_owner' };
+      }
+      if (rAgent !== ident.agent_name) continue;
+      const rid = parsePositiveIntId(r.id ?? r.file_reservation_id);
+      if (rid === null) {
+        return { verified: false, reason: 'incomplete_reservation_id' };
+      }
+      matchedIds.push(rid);
+    }
+    return {
+      verified: true,
+      reservation_ids: [...new Set(matchedIds)],
+      project_key: ident.project_key,
+      agent_name: ident.agent_name,
+    };
+  } catch (err) {
+    return { verified: false, reason: err?.message || String(err) };
   }
 }
 
 /**
  * Best-effort release of advisory file reservations when a worktree is merged or cleaned up.
  */
-export async function releaseMailPaths({ projectDir, member, paths = [] }, opts = {}) {
+export async function releaseMailPaths({ projectDir, member, paths = [], reservationIds = [], requireReservationIds = false }, opts = {}) {
+  const cleanIds = Array.isArray(reservationIds)
+    ? reservationIds.map((id) => parsePositiveIntId(id)).filter((n) => n !== null)
+    : [];
+  if (requireReservationIds && cleanIds.length === 0) {
+    return { synced: false, reason: 'reservation_ids_required' };
+  }
   const ident = await ensureMailIdentity({ projectDir, member }, opts);
   if (!ident.synced) return ident;
   try {
     const args = { project_key: ident.project_key, agent_name: ident.agent_name };
-    if (Array.isArray(paths) && paths.length > 0) args.paths = paths;
+    if (cleanIds.length > 0) {
+      args.file_reservation_ids = cleanIds;
+    } else if (Array.isArray(paths) && paths.length > 0) {
+      args.paths = paths;
+    }
     const result = await callMailTool('release_file_reservations', args, opts);
     return { synced: true, released: result };
   } catch (err) {

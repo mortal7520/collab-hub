@@ -1,8 +1,8 @@
 <div align="center">
 
-# ⚡ CollabHub v3.1
+# ⚡ CollabHub v3.2
 
-**One Always-On Self-Evolving Brain for Every AI Coding Agent — Live Usage HUD, 4-Lane Strength Routing, First-Principles Adversarial Review, 14-Client MCP Hub & Sticky Native Plugins.**
+**One Always-On Self-Evolving Brain for Every AI Coding Agent — Dual-Graph Asset/Exploration Map, Verifiable Evidence Receipts, Runtime Approval Gates, Live Usage HUD, 5-Lane Strength Routing, TOON Compression, A2A Discovery & OTLP GenAI Trace Export across 14 Clients.**
 
 [![CI Matrix (Ubuntu + Windows · Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -30,13 +30,18 @@ If you code with **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Wind
 3. **Every client repeats the same mistakes** — duplicated `mcpServers` JSON/TOML configs with accidental plaintext API keys, drifting `SKILL.md` / `AGENTS.md` / `CLAUDE.md` rules, and parallel agents stomping on the same files.
 4. **Weak models get flagship tasks (and vice versa)** — nothing checks whether a task needs Codex/Claude/Gemini-Pro vs a fast free local Ollama model.
 
-**CollabHub v3.1 fixes all four (and learns from every run) in one local-first, zero-npm-dependency SQLite hub:**
+**CollabHub v3.2 fixes all four (and enforces proof-gated engineering rigor) in one local-first, zero-npm-dependency SQLite hub:**
 
 - **Always-On Resident UI Inside Every Major Agent** — sticky StatusBar + Sidebar Webview extension inside **VS Code / Cursor / Windsurf / Antigravity IDE / Kiro**, sticky SEP-1865 MCP App (`position: sticky`) inside **Antigravity (`aux_pane` + `global`) / Claude Desktop / Codex Desktop**, plus sub-30ms **Claude Code `statusLine`**, **tmux**, **Zsh/PowerShell** HUD hooks, **24-bit TUI**, and an installable floating **Dock Window** (`collab-hub cockpit --dock`).
+- **Dual-Graph Engineering Map & Verifiable Receipts (`collab_graph`, `collab_evidence`, `dual-graph-mission`)** — ARTEX-inspired **Shared Asset Graph** (deterministic modules, endpoints, tables, tests & coverage %) linked via anchors to a **Per-Mission Exploration Graph** (`goal → intent → fact/hint/finding` with TTL-leased intents and proof-gated `evidence_receipts`).
+- **Runtime Execution Brakes & Approval Gates (`collab_approvals`)** — hard non-LLM runtime guardrails (`scope_allow`, `scope_deny`, `risk_gate`, `fanout_brake`, `retry_brake`) paired with a one-time `payload_sha256`-bound human approval queue enforced inside SQLite transactions.
 - **Real-Time Cross-Agent Usage & Cost Ledger (Metadata-Only)** — tracks every stdio and Streamable HTTP `/mcp` client in real time plus read-only token/cost counters from local CLI sessions. **Zero prompts, code, or secrets are ever extracted or stored.**
-- **4-Lane Strength Router, First-Principles Briefs & Cross-Model Adversarial Review** — bilingual (EN + 中文) classifier across 10 categories + 4 specialty lanes (`Codex` backend/security, `Claude + AGY` UI/aesthetics/copy, `AGY-hy + WSL DSH` grunt/tests/Linux, `Muse` independent critique) with empirical calibration (`agent_skill_calibration`) and `team-sprint`.
+- **5-Lane / 12-Sub-Lane Strength Router, Selective Work-Orders & Adversarial Review** — bilingual (EN + 中文) classifier across 10 categories + 5 specialty lanes (`Codex` backend/security, `Claude` UI/aesthetics, `AGY` bilingual copy/docs, `DSH + AGY-hy` grunt ops/tests, `Muse` research/critique), selective `planWorkOrder` blueprints with `spec-kit` execution waves, Bayesian calibration, and cross-family adversarial review.
+- **TOON Token Compression, Token Efficiency Audit, A2A Card & OTLP GenAI Traces** — zero-dep `toon-format/toon` compact encoding (`_format="toon"` / `?format=toon`), `collab_usage(action="audit")` & `/api/usage/audit`, `/.well-known/agent-card.json`, OTLP/JSON GenAI `invoke_agent` spans (`/api/traces/otlp`), compact `collab_roster` default payloads, and `ETag` + `gzip` static asset caching.
+- **5-Lane / 12-Sub-Lane Work-Orders, Every-Session Lifecycle Hooks & Bootstrap (`src/session-hooks.mjs`, `src/bootstrap.mjs`, `src/recipes.mjs`)** — fail-open `SessionStart`/`PostToolUse`/`Stop` hooks for Antigravity & Claude Code (`collab-hub hook`) auto-injecting PageRank core files, memory notes, active gotchas & `SPEC.md`/`DESIGN.md` contract status into every fresh chat; 1-command `collab-hub bootstrap` workspace hydration + 20 built-in Superpowers/Gstack/GSD/Anti-Slop engineering recipes.
+- **Deliverable Quality & Anti-Slop Gate (`src/quality-gate.mjs`, `collab_evidence`, `POST /api/quality/audit`)** — zero-dep 4-dimension audit (`engineering_completeness`, `ui_anti_slop`, `copy_humanizer`, `proof_and_review`) + `DESIGN.md` (`design-md`) and `OpenSpec`-style `SPEC.md` (`vibe-spec`) contract scaffolders + Goldfish fresh-context zero-bias review briefs + `verifyWorktree` quality overlay.
 - **Autonomous Self-Evolution Engine (`collab_evolve`)** — captures failures, MCP errors, consensus blockers & conflicts into `improvement_items`, calibrates routing deltas, and dispatches verified worktree upgrades (`dispatch_upgrade` -> `verify_upgrade` -> Merge Queue -> `applied`).
-- **54 MCP Tools (`core` 16 / `cockpit` 33 / `full` 54) + Streamable HTTP `/mcp`** — plug in without blowing your LLM context window.
+- **57 MCP Tools (`core` 16 / `cockpit` 36 / `full` 57) + Streamable HTTP `/mcp`** — plug in without blowing your LLM context window.
 
 ---
 
@@ -49,8 +54,8 @@ Requires **Node.js >= 22.13.0** (uses built-in `node:sqlite` — **zero** runtim
 npm install -g collab-hub
 # Or run from a local clone before npm publish: git clone https://github.com/mortal7520/collab-hub.git && cd collab-hub
 
-# 1. Detect all 14 local AI clients & configure zero-secret MCP + Claude Code StatusLine (.bak backup first)
-collab-hub setup --profile cockpit --confirm
+# 1. Detect all 14 local AI clients & configure zero-secret MCP + StatusLine + Session Hooks + hydrate workspace (.bak backup first)
+collab-hub setup --profile cockpit --bootstrap --confirm
 
 # 2. Install the Sticky Always-On Native Extension into VS Code / Cursor / Windsurf / Antigravity / Kiro
 collab-hub install-plugins --confirm
@@ -120,15 +125,15 @@ $ collab-hub plan --prompt "Quick log formatting summary" --strategy cost
 
 ---
 
-## 4. Streamable HTTP `/mcp` & Context-Budget Profiles (54 Tools)
+## 4. Streamable HTTP `/mcp` & Context-Budget Profiles (57 Tools)
 
 Don't waste 20k context tokens on tool definitions you aren't using. Pick your profile:
 
 | Profile | Tools | Designed For |
 | :--- | :---: | :--- |
 | `--profile core` | **16** | Tight context budgets: Cockpit, Roster, Smart Plan, Dispatch, Poll, Cancel, Tasks, Shared Rooms, Handoff Pack, Native Handoff, Full Worktree Flow (`create`/`review`/`verify`/`merge`), Live Usage |
-| `--profile cockpit` | **33** | **Recommended default**: `core` + Self-Evolution (`collab_evolve`), Consensus, Artifacts, Budgets, Triggers, Webhooks, MCP Hub, Meta-MCP Call/Find, Skills Sync, Diff Comments, Merge Queue, Self-Check & Auto-Heal |
-| `--profile full` | **54** | Power orchestrators: everything above + FTS5 Memory, Code Toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), Multi-Stage DAG Workflows, `team-sprint` Playbooks & Dynamic Agent Registry |
+| `--profile cockpit` | **36** | **Recommended default**: `core` + Dual-Graph (`collab_graph`, `collab_evidence`, `collab_approvals`), Self-Evolution (`collab_evolve`), Consensus, Artifacts, Budgets, Triggers, Webhooks, MCP Hub, Meta-MCP Call/Find, Skills Sync, Diff Comments, Merge Queue, Self-Check & Auto-Heal |
+| `--profile full` | **57** | Power orchestrators: everything above + FTS5 Memory, Code Toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), Multi-Stage DAG Workflows, `team-sprint` / `dual-graph-mission` Playbooks & Dynamic Agent Registry |
 
 Connect over **stdio** (`npx collab-hub mcp --profile cockpit`) OR **Streamable HTTP** (`POST/GET/DELETE http://127.0.0.1:5290/mcp?profile=cockpit` with strict loopback `Host` & `Origin` protection).
 
@@ -165,12 +170,12 @@ Connect over **stdio** (`npx collab-hub mcp --profile cockpit`) OR **Streamable 
 
 ## Comparison
 
-| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v3.1** |
+| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v3.2** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero runtime npm dependencies (local-first)** | Rarely | No | N/A | **Yes (Node 22+ built-ins)** |
 | **Sticky Always-On UI *inside* IDE / Desktop / CLI** | IDE-locked | Web only | No | **Yes (VS Code/Cursor/Windsurf/AGY/Kiro/Claude/Codex/TUI/Dock)** |
 | **Real-time usage across 14 clients (zero prompt leak)** | 1 client | Proxy-only | No | **Yes (stdio + `/mcp` + local sessions)** |
-| **4-Lane router, First-Principles & Self-Evolution** | No | API-only | No | **Yes (Bayesian calibration + worktree self-upgrades)** |
+| **5-Lane router, First-Principles & Self-Evolution** | No | API-only | No | **Yes (Selective work-orders + Bayesian calibration + self-upgrades)** |
 | **Zero-secret multi-client MCP & Skills/Rules sync** | No | No | Manual copy | **Yes (Dry-Run diff + `.bak` + secret scanner)** |
 | **Speculative Git Merge Queue & Shared Rooms** | Partial | No | No | **Yes (`git merge-tree` + TTL file leases)** |
 

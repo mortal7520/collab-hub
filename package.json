@@ -1,6 +1,6 @@
 {
   "name": "collab-hub",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "files": [
     "bin/",
     "extensions/",
@@ -12,7 +12,7 @@
     "README.zh-CN.md",
     "LICENSE"
   ],
-  "description": "Zero-dependency, local-first multi-agent Mission Control (54 MCP tools, Streamable HTTP /mcp, MCP Profiles 16/33/54, Self-Evolution & Upgrade Engine collab_evolve, 4-Lane Strength Router with First-Principles & Cross-Model Adversarial Review, real-time cross-agent usage engine across 14 clients) with Always-On Resident Cockpits, TUI v2, Live StatusLine HUD, Shared Rooms, Consensus & Worktree Merge Queue.",
+  "description": "Zero-dependency, local-first multi-agent Mission Control (57 MCP tools across 16/36/57 profiles, Dual-Graph Asset/Exploration Engine, Verifiable Evidence Receipts, Runtime Approval Gates & Execution Brakes, Self-Evolution Engine, 5-Lane Strength Router, TOON compression, A2A v1.0 Agent Card, OTLP GenAI Trace export, real-time cross-agent usage across 14 clients) with Always-On Resident Cockpits, TUI v2, Live StatusLine HUD, Shared Rooms, Consensus & Worktree Merge Queue.",
   "type": "module",
   "exports": {
     ".": "./src/index.mjs",

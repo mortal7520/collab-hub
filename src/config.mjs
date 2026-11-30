@@ -169,6 +169,34 @@ export const MEMBERS = Object.freeze({
 export const DEFAULT_MEMBER_SEEDS = MEMBERS;
 
 export const VALID_ROLES = new Set(['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer']);
+export const ROLE_ALIASES = Object.freeze({
+  architect: 'planner',
+  designer: 'implementer',
+  ui: 'implementer',
+  ux: 'implementer',
+  frontend: 'implementer',
+  developer: 'implementer',
+  engineer: 'implementer',
+  writer: 'synthesizer',
+  copywriter: 'synthesizer',
+  docs: 'synthesizer',
+  editor: 'synthesizer',
+  auditor: 'reviewer',
+  security: 'reviewer',
+  critic: 'reviewer',
+  qa: 'tester',
+  ops: 'tester',
+  devops: 'tester',
+  runner: 'tester',
+  analyst: 'researcher',
+  scout: 'researcher',
+});
+
+export function normalizeRole(role) {
+  const raw = String(role || '').trim().toLowerCase();
+  if (VALID_ROLES.has(raw)) return raw;
+  return ROLE_ALIASES[raw] || String(role || '').trim();
+}
 export const VALID_MEMBERS = new Set(Object.keys(MEMBERS));
 export const NATIVE_MEMBERS = new Set(['codex', 'agy', 'claude']);
 export const BACKGROUND_MEMBERS = new Set(['dsh', 'muse', 'claude']);

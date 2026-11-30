@@ -12,8 +12,8 @@
  * - Sets `redirect: 'error'` and bounded 5s timeout.
  */
 import { createHmac, randomUUID } from 'node:crypto';
-import { logEvent } from './db.mjs';
-import { hubBus } from './event-bus.mjs';
+import { getBusStreamKey, logEvent } from './db.mjs';
+import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { assertSafeRemoteUrl, detectInlineSecret, pinnedHttpJsonPost } from './mcp-hub.mjs';
 
 export const VALID_WEBHOOK_FORMATS = new Set(['generic', 'slack', 'discord', 'feishu', 'dingtalk', 'telegram']);
@@ -267,8 +267,11 @@ export function startWebhookDispatcher(db, deps = {}) {
   let active = true;
   let inflight = 0;
   const MAX_INFLIGHT = 16;
+  const dbStreamKey = getBusStreamKey(db);
   const onEvent = (evt) => {
     if (!active || !evt) return;
+    const evtStreamKey = evt?.[DB_STREAM_KEY_SYM] || null;
+    if (evtStreamKey && dbStreamKey && evtStreamKey !== dbStreamKey) return;
     const evType = String(evt.event_type || evt.type || '');
     if (!evType || evType.startsWith('webhook.')) return;
     const hooks = listWebhooks(db).filter((h) => h.enabled && eventMatches(h.events, evType));

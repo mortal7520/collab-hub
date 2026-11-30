@@ -524,8 +524,10 @@ export function collectHudSnapshot(db, { worktreeDir, now } = {}) {
 
   /* ------------------------------ health ------------------------------- */
   let health;
+  let stuckLoopsCount = 0;
   try {
-    const summary = getSelfImproveSummary(db, worktreeDir ? { worktreeDir } : undefined);
+    const summary = getSelfImproveSummary(db, { ...(worktreeDir ? { worktreeDir } : {}), sqlOnly: true });
+    stuckLoopsCount = toInt(summary?.stuck_loops_count);
     health = {
       score: Number.isFinite(summary?.health_score) ? summary.health_score : null,
       overall: summary?.overall || 'unknown',
@@ -537,6 +539,15 @@ export function collectHudSnapshot(db, { worktreeDir, now } = {}) {
   } catch {
     health = { score: null, overall: 'unknown', findings: 0, healable: 0, active_lessons: lessons.active, last_heal_at: null };
   }
+
+  /* ----------------------- dual-graph & approvals ---------------------- */
+  const assetAgg = safeGet(db, 'SELECT COUNT(*) AS total FROM asset_nodes') || {};
+  const aprAgg = safeGet(db, "SELECT COUNT(*) AS pending FROM approval_requests WHERE status = 'pending' AND expires_at > ?", new Date(nowMs).toISOString()) || {};
+  const graph = {
+    assets: toInt(assetAgg.total),
+    pending_approvals: toInt(aprAgg.pending),
+    stuck_loops: stuckLoopsCount,
+  };
 
   /* ------------------------ client usage telemetry --------------------- */
   const usageAgg = safeGet(db, `
@@ -563,6 +574,7 @@ export function collectHudSnapshot(db, { worktreeDir, now } = {}) {
     rooms,
     mcp,
     lessons,
+    graph,
     usage,
     health,
     duration_ms: Math.round(durationMs * 100) / 100,
@@ -635,12 +647,25 @@ function renderOneLine(snap, { width, level, frame }) {
   ].join(' ');
   const mcpSeg = `${s('MCP', P.slate)}${s(String(toInt(mcp.registered)), P.indigo)}`;
   const usage = snap.usage || {};
+  const graph = snap.graph || {};
+  const aprSeg = toInt(graph.pending_approvals) > 0
+    ? `${s('APR', P.slate)}${s(String(toInt(graph.pending_approvals)), P.amber, { bold: true })}`
+    : null;
+  const stkSeg = toInt(graph.stuck_loops) > 0
+    ? `${s('STK', P.slate)}${s(String(toInt(graph.stuck_loops)), P.rose, { bold: true })}`
+    : null;
   const usageSeg = (usage.connected_clients > 0 || usage.mcp_calls > 0)
     ? `${s('CLI', P.slate)}${s(String(toInt(usage.connected_clients)), P.emerald)}/${s(`${toInt(usage.mcp_calls)}c`, P.cyan)}`
     : null;
   const ageSeg = s(tasks.latest_age_human || '—', P.slate);
 
-  const wideSegs = [brand, healthSeg, agentSeg, taskSeg, wtSeg, mqSeg, mcpSeg, ...(usageSeg ? [usageSeg] : []), ageSeg];
+  const wideSegs = [
+    brand, healthSeg, agentSeg, taskSeg, wtSeg, mqSeg, mcpSeg,
+    ...(aprSeg ? [aprSeg] : []),
+    ...(stkSeg ? [stkSeg] : []),
+    ...(usageSeg ? [usageSeg] : []),
+    ageSeg,
+  ];
   const tiers = [
     { min: 108, segs: wideSegs },
     { min: 88, segs: [brand, healthSeg, agentSeg, taskSeg, wtSeg, mqSeg, mcpSeg] },
@@ -727,6 +752,13 @@ function renderCard(snap, { width, level, frame }) {
     ` ${s('⚙', P.indigo)} ${s('MCP', P.slate)} ${s(String(toInt(mcp.registered)), P.indigo)} registered · ${s(`${toInt(mcp.tools)} tools`, P.cyan)}   ${s('▤', P.indigo)} ${s(`${toInt(lessons.active)} lessons`, P.slate)}`,
     '', s));
 
+  const graph = snap.graph || {};
+  if (toInt(graph.assets) > 0 || toInt(graph.pending_approvals) > 0 || toInt(graph.stuck_loops) > 0) {
+    rows.push(cardRow(inner,
+      ` ${s('⬡', P.cyan)} ${s('GRAPH', P.slate)} ${s(`${toInt(graph.assets)} assets`, P.cyan)} · ${s(`${toInt(graph.pending_approvals)} apr`, graph.pending_approvals ? P.amber : P.slate)} · ${s(`${toInt(graph.stuck_loops)} stuck`, graph.stuck_loops ? P.rose : P.slate)}`,
+      '', s));
+  }
+
   const barW = Math.min(24, Math.max(6, inner - 34));
   const overall = String(health.overall || 'unknown').toUpperCase();
   rows.push(cardRow(inner,
@@ -768,6 +800,7 @@ function renderJson(snap) {
     worktrees: { active: toInt(wt.active) },
     merge_queue: { ready: toInt(queue.ready), conflict: toInt(queue.conflict), queued: toInt(queue.queued) },
     mcp: { registered: toInt(mcp.registered), tools: toInt(mcp.tools) },
+    graph: snap.graph || { assets: 0, pending_approvals: 0, stuck_loops: 0 },
     usage: snap.usage || { connected_clients: 0, mcp_calls: 0, est_mcp_tokens: 0 },
   });
 }

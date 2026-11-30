@@ -295,7 +295,7 @@ export function detectClaude429(receipt, err = null) {
   return { is429: QUOTA_429_PATTERN.test(haystack), detail: haystack.slice(0, 300) };
 }
 
-export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, db = null, activeRuns = null, appendTaskLog = null, ensureCancelWatcher = null }) {
+export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, runKey = null, streamKey = null, db = null, activeRuns = null, appendTaskLog = null, ensureCancelWatcher = null }) {
   const cfg = agent.config || {};
   const command = cfg.command;
   if (!command) throw new Error(`generic-cli agent "${agent.id}" has no command configured`);
@@ -303,6 +303,7 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, d
   const rawArgs = Array.isArray(cfg.args) ? cfg.args : [];
   const argv = rawArgs.map((a) => a.replaceAll('{{prompt}}', prompt).replaceAll('{{cwd}}', cwd));
   const useStdin = cfg.prompt_mode === 'stdin' || !rawArgs.some((a) => a.includes('{{prompt}}'));
+  const effectiveRunKey = runKey || taskId;
 
   const childEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
   for (const key of (cfg.env_allow || [])) {
@@ -330,15 +331,18 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, d
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        if (taskId && activeRuns) activeRuns.delete(taskId);
+        if (effectiveRunKey && activeRuns) activeRuns.delete(effectiveRunKey);
         fn(v);
       }
     };
     if (taskId) {
       appendTaskLog?.(taskId, 'system', `[start] ${command} (${agent.id}, pid=${child.pid || 'n/a'})`, db);
-      activeRuns?.set(taskId, {
+      activeRuns?.set(effectiveRunKey, {
         kind: 'generic-cli',
         pid: child.pid || null,
+        taskId,
+        db,
+        streamKey,
         async cancel(reason) {
           if (cancelled) return exitedPromise.then(() => childClosed);
           cancelled = true;
@@ -395,8 +399,9 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, d
   });
 }
 
-export async function runOpenAiHttpDriver(agent, { prompt, taskId = null, db = null, activeRuns = null, appendTaskLog = null, ensureCancelWatcher = null }) {
+export async function runOpenAiHttpDriver(agent, { prompt, taskId = null, runKey = null, streamKey = null, db = null, activeRuns = null, appendTaskLog = null, ensureCancelWatcher = null }) {
   const cfg = validateDriverConfig('openai-http', agent.config || {});
+  const effectiveRunKey = runKey || taskId;
   const headers = { 'Content-Type': 'application/json' };
   if (cfg.api_key_env) {
     const key = process.env[cfg.api_key_env];
@@ -415,8 +420,11 @@ export async function runOpenAiHttpDriver(agent, { prompt, taskId = null, db = n
   const settledPromise = new Promise((r) => { resolveSettled = r; });
   if (taskId) {
     appendTaskLog?.(taskId, 'system', `[http] POST ${cfg.base_url}/chat/completions (model=${cfg.model})`, db);
-    activeRuns?.set(taskId, {
+    activeRuns?.set(effectiveRunKey, {
       kind: 'openai-http',
+      taskId,
+      db,
+      streamKey,
       async cancel(reason) {
         cancelled = true;
         controller.abort(new Error(reason || 'Cancelled by operator'));
@@ -481,6 +489,6 @@ export async function runOpenAiHttpDriver(agent, { prompt, taskId = null, db = n
   } finally {
     httpSettled = true;
     resolveSettled?.();
-    if (taskId) activeRuns?.delete(taskId);
+    if (effectiveRunKey) activeRuns?.delete(effectiveRunKey);
   }
 }

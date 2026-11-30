@@ -423,7 +423,7 @@ export function validateMergeQueue(db) {
  * - Automatically binds `reviewWorktree` SHA before each merge and stops on any conflict/failure.
  */
 export function processMergeQueue(db, {
-  confirmed = false, requireVerified = false, cleanup = true, stopOnFailure = true,
+  confirmed = false, requireVerified = false, cleanup = true, stopOnFailure = true, approvalIds = null,
 } = {}) {
   const preflight = validateMergeQueue(db);
   if (confirmed !== true) {
@@ -471,6 +471,7 @@ export function processMergeQueue(db, {
         confirmed: true,
         cleanup,
         requireVerified,
+        approvalId: approvalIds?.[item.task_id] || null,
       });
       db.prepare("UPDATE merge_queue SET status = 'merged', check_summary = ?, updated_at = ? WHERE task_id = ? AND status = 'validating' AND updated_at = ?")
         .run(`Merged into ${item.base_ref} at ${now}`, now, item.task_id, claimMarker);
@@ -479,7 +480,7 @@ export function processMergeQueue(db, {
       const msg = String(err.message || err).slice(0, 260);
       db.prepare("UPDATE merge_queue SET status = 'failed', check_summary = ?, updated_at = ? WHERE task_id = ? AND status = 'validating' AND updated_at = ?")
         .run(msg, now, item.task_id, claimMarker);
-      failed.push({ task_id: item.task_id, branch_name: item.branch_name, error: msg });
+      failed.push({ task_id: item.task_id, branch_name: item.branch_name, error: msg, code: err.code || null, approval: err.approval || null });
       if (stopOnFailure) break;
     }
   }

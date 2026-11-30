@@ -1,8 +1,8 @@
 <div align="center">
 
-# ⚡ CollabHub v3.1
+# ⚡ CollabHub v3.2
 
-**一套本地优先、可自我进化的全端常驻多 Agent 统一大脑 —— 跨 Agent 实时用量监控、四路强弱分层与第一性原理对抗审查、`collab_evolve` 自我改进闭环、14 款主流客户端 MCP 中枢、以及原生嵌进各大 Agent 内部的常驻插件。**
+**一套本地优先、可自我进化的全端常驻多 Agent 统一大脑 —— 借鉴 ARTEX 的双图工程覆盖拓扑、SHA-256 证据收据验证与运行时人工审批刹车闸门，集成 5 路 12 子域强弱分工与 `spec-kit` 选择性工作单、`toon-format/toon` 紧凑序列化、A2A v1.0 服务发现卡与 OTLP GenAI Trace 导出、跨 Agent 实时用量与 Token/缓存效率审计、以及 14 款主流客户端 MCP 中枢。**
 
 [![CI Matrix (Ubuntu + Windows · Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/在线互动演示-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -21,16 +21,16 @@
 
 ---
 
-## 为什么做 CollabHub v3.1？
+## 为什么做 CollabHub v3.2？
 
 当你同时使用 **Claude Code**、**Codex**、**Antigravity**、**Cursor**、**Windsurf**、**Cline**、**Ollama** 协作开发时，最痛的往往是这四件事：
 
 1. **看不到真实消耗与实时速率**：各客户端各自为战，今日烧了多少 Tokens、当前速率 (`tok/min`)、哪个客户端最活跃全是一笔糊涂账。
 2. **控制面板如果不“常驻在工作流里”，做了等于白做**：关掉网页就忘了看；真正好用的界面应该像原生插件一样，**直接嵌进你的 IDE 侧边栏与底部状态栏、Desktop 边栏与终端提示行里，跟着滚动始终可见**。
 3. **配置重复、上下文灾难与“同错再犯”**：14 款工具各自维护一套配置且偶发泄漏明文密钥；系统报错和历史摩擦没有沉淀为路由权重校正、防护教训与可验证的代码自升级闭环。
-4. **“用谁干什么”与“谁来审查”全靠拍脑袋**：后端与安全由 Codex 把关、前端审美与双语交给 Claude/AGY、杂活与 Linux 测试交给 AGY-hy/WSL DSH、独立调研与争议裁决由 Muse 承担——并通过第一性原理拆解与跨模型对抗审查避免自审盲区。
+4. **“精细分工”、“新会话零门槛激活”、“交付物防敷衍质量门禁”与“跨框架标准互通”**：后端/并发/安全由 Codex 把关、前端审美由 Claude 负责、双语文档与提示词文案由 AGY 承担、杂活与 Linux 测试由 AGY-hy 与 WSL DSH 处理、独立调研由 Muse 负责——v3.2 在双图证据与审批刹车闸门之上，新增 **Antigravity / Claude 原生生命周期 Hooks（每次新开对话自动注入 PageRank 核心文件 + 记忆 + 经验教训 + `DESIGN.md`/`SPEC.md` 契约简报）、一键工作区注水 (`collab-hub bootstrap`) 与 20 套 Superpowers/Gstack/GSD/Anti-Slop 高频工程配方、4 维确定性交付物防敷衍质量门禁（`collab_evidence quality_audit` + `DESIGN.md`/`SPEC.md` 脚手架 + Goldfish 无偏见复核简报）、5 路 12 子域选择性工作单、`TOON` 紧凑编码、Token/缓存效率审计、A2A 发现卡（`/.well-known/agent-card.json`）、OTLP GenAI Trace 导出与静态资源 `ETag/gzip` 缓存**。
 
-**CollabHub v3.1 用纯原生 Node.js (>=22.13，`0` npm 运行时依赖) 一次性解决，并通过 `collab_evolve` 从每次协作实战中持续自我进化升级：**
+**CollabHub v3.2 用纯原生 Node.js (>=22.13，`0` npm 运行时依赖) 一次性解决，并通过 `collab_evolve` 与双图证据系统持续演进：**
 
 ---
 
@@ -43,8 +43,8 @@
 npm install -g collab-hub
 # 或直接克隆源码运行：git clone https://github.com/mortal7520/collab-hub.git && cd collab-hub
 
-# 1. 自动扫描本机 14 款主流 AI 客户端 + 写入零密钥 MCP 配置 + 安装 Claude Code 状态栏 (.bak 自动备份)
-collab-hub setup --profile cockpit --confirm
+# 1. 自动扫描本机 14 款主流 AI 客户端 + 写入零密钥 MCP / 状态栏 / 原生 Session Hooks + 自动索引工作区 (.bak 自动备份)
+collab-hub setup --profile cockpit --bootstrap --confirm
 
 # 2. 一键把零依赖“原生常驻扩展”安装进 VS Code / Cursor / Windsurf / Antigravity IDE / Kiro
 collab-hub install-plugins --confirm
@@ -120,15 +120,15 @@ collab-hub plan --prompt "quick format log summary" --strategy cost
 
 ---
 
-## 四、54 个 MCP 工具 · 3 档按需 Profile · Streamable HTTP `/mcp`
+## 四、57 个 MCP 工具 · 3 档按需 Profile · Streamable HTTP `/mcp`
 
 不再一次性向大模型塞入几十个工具浪费上下文：
 
 | Profile 档位 | 工具数 | 适用场景 |
 | :--- | :---: | :--- |
 | `--profile core` | **16** | 极致省上下文：Cockpit、Roster、智能路由 Plan、派单/轮询/取消、Shared Room 租约、Handoff 交接包、桌面端交接、完整 Worktree 流、实时用量 |
-| `--profile cockpit` | **33** | **推荐默认档**：包含 `core` + 自进化引擎 (`collab_evolve`)、共识投票、产物库、预算护栏、事件/定时触发器、Webhook 通知、MCP Hub/Meta-MCP、Skills 同步、行内 Diff 评论、合并队列与自检自愈 |
-| `--profile full` | **54** | 完整工程编排：全部工具 + FTS5 记忆、`ast-grep`/`repomix`/`markitdown`/`beads`/`cass` 工具箱、多阶段 DAG 流水线、`team-sprint` 战术编排与动态 Agent 注册中心 |
+| `--profile cockpit` | **36** | **推荐默认档**：包含 `core` + 双图与证据/审批闸门 (`collab_graph` / `collab_evidence` / `collab_approvals`)、自进化引擎 (`collab_evolve`)、共识投票、产物库、预算护栏、事件/定时触发器、Webhook 通知、MCP Hub/Meta-MCP、Skills 同步、行内 Diff 评论、合并队列与自检自愈 |
+| `--profile full` | **57** | 完整工程编排：全部工具 + FTS5 记忆、`ast-grep`/`repomix`/`markitdown`/`beads`/`cass` 工具箱、多阶段 DAG 流水线、`team-sprint` / `dual-graph-mission` 战术编排与动态 Agent 注册中心 |
 
 支持标准 **stdio** 与 **Streamable HTTP**（`http://127.0.0.1:5290/mcp?profile=cockpit`，带回环 `Host` / `Origin` 防重绑定保护与 `Mcp-Session-Id` 会话管理）。
 

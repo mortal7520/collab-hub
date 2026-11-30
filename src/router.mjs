@@ -10,6 +10,8 @@
  * Strictly deterministic & explainable — always emits transparent `routing_reasons[]`.
  */
 
+import { createHash } from 'node:crypto';
+
 export const TASK_CATEGORIES = Object.freeze([
   'coding',
   'security_audit',
@@ -28,25 +30,63 @@ export const ROUTING_STRATEGIES = new Set(['balanced', 'quality', 'cost', 'speed
 export const SPECIALTY_LANES = Object.freeze({
   backend_core: Object.freeze({
     preferred_members: Object.freeze(['codex']),
-    categories: Object.freeze(['coding', 'security_audit', 'debugging']),
-    summary: 'Backend logic, concurrency, database correctness, and defensive review.',
+    categories: Object.freeze(['coding', 'security_audit', 'debugging', 'architecture']),
+    sub_lanes: Object.freeze({
+      concurrency_tx: Object.freeze({ owner: 'codex', summary: 'Concurrency control, SQLite WAL/transactions, locks, and race-free state transitions.' }),
+      security_invariants: Object.freeze({ owner: 'codex', summary: 'Security boundaries, SSRF/CSRF/XSS, authz, secret containment, and protocol invariants.' }),
+      core_api_db: Object.freeze({ owner: 'codex', summary: 'Backend APIs, database schema/queries, deep debugging, and architecture rigor.' }),
+    }),
+    summary: 'Backend kernel, concurrency, transactions, database correctness, and security invariants.',
   }),
   aesthetics_ui: Object.freeze({
-    preferred_members: Object.freeze(['claude', 'agy']),
-    categories: Object.freeze(['frontend_ui', 'copywriting', 'architecture']),
-    summary: 'Interface design, visual polish, accessibility, and copy.',
+    preferred_members: Object.freeze(['claude']),
+    categories: Object.freeze(['frontend_ui']),
+    sub_lanes: Object.freeze({
+      visual_design: Object.freeze({ owner: 'claude', summary: 'Visual aesthetics, typography, color contrast, CSS craft, and layout hierarchy.' }),
+      interaction_motion: Object.freeze({ owner: 'claude', summary: 'Interactive UX flows, micro-interactions, canvas/motion polish, and accessibility.' }),
+    }),
+    summary: 'Visual aesthetics, UI typography, dark/light contrast, motion, and UX craft.',
+  }),
+  copywriting_docs: Object.freeze({
+    preferred_members: Object.freeze(['agy']),
+    categories: Object.freeze(['copywriting', 'long_context']),
+    sub_lanes: Object.freeze({
+      bilingual_copy: Object.freeze({ owner: 'agy', summary: 'Bilingual EN/ZH copywriting, UI microcopy, and product messaging clarity.' }),
+      docs_narrative: Object.freeze({ owner: 'agy', summary: 'README, changelogs, release notes, and architectural narrative.' }),
+      prompt_polish: Object.freeze({ owner: 'agy', summary: 'Prompt wording, skill specs, and structured agent instructions.' }),
+    }),
+    summary: 'Bilingual EN/ZH copywriting, product narrative, README/docs, and prompt wording polish.',
   }),
   grunt_ops: Object.freeze({
     preferred_members: Object.freeze(['dsh', 'agy-hy']),
     categories: Object.freeze(['linux_ops', 'fast_cheap']),
-    summary: 'Linux operations, test suites, scaffolding, and routine maintenance.',
+    sub_lanes: Object.freeze({
+      cli_test_runner: Object.freeze({ owner: 'dsh', summary: 'WSL/Linux ops, regression suites, CLI/CI checks, and git/worktree build chores.' }),
+      light_code_chores: Object.freeze({ owner: 'agy-hy', summary: 'Repetitive mechanical edits, boilerplate scaffolding, symbol scans, and log triage.' }),
+    }),
+    summary: 'Engineering grunt work: WSL/CLI ops & test suites (DSH), plus rapid light code/log chores (AGY-hy).',
   }),
   research_critique: Object.freeze({
-    preferred_members: Object.freeze(['muse']),
-    categories: Object.freeze(['research', 'long_context']),
-    summary: 'Independent research, protocol critique, and resolving disagreements.',
+    preferred_members: Object.freeze(['muse', 'agy-hy']),
+    categories: Object.freeze(['research']),
+    sub_lanes: Object.freeze({
+      external_survey: Object.freeze({ owner: 'muse', summary: 'External project benchmarking, OSS comparisons, and structured protocol critiques.' }),
+      synthesis_triage: Object.freeze({ owner: 'muse', summary: 'Information inventory, thread/issue digestion, and cross-doc reconciliation.' }),
+    }),
+    summary: 'Independent external research, OSS comparison, structured triage, and protocol critique.',
   }),
 });
+
+export const TASK_SUB_LANES = Object.freeze(
+  Object.fromEntries(
+    Object.entries(SPECIALTY_LANES).flatMap(([lane, spec]) =>
+      Object.entries(spec.sub_lanes).map(([subLane, info]) => [
+        subLane,
+        Object.freeze({ lane, owner: info.owner, summary: info.summary }),
+      ]),
+    ),
+  ),
+);
 
 const ROLE_TO_CATEGORY = Object.freeze({
   implementer: 'coding',
@@ -86,7 +126,7 @@ const MODEL_FAMILY_PRESETS = [
     family: 'agy-hy-fast-worker',
     tier: 'fast',
     cost_tier: 'low',
-    strengths: { coding: 83, security_audit: 65, architecture: 68, frontend_ui: 75, copywriting: 76, long_context: 80, linux_ops: 85, debugging: 84, research: 82, fast_cheap: 98 },
+    strengths: { coding: 83, security_audit: 65, architecture: 68, frontend_ui: 75, copywriting: 76, long_context: 80, linux_ops: 86, debugging: 84, research: 84, fast_cheap: 98 },
   },
   {
     match: /ollama|lmstudio|vllm|qwen|llama|mistral|gemma|local/i,
@@ -107,21 +147,21 @@ const MODEL_FAMILY_PRESETS = [
     family: 'claude-flagship',
     tier: 'flagship',
     cost_tier: 'high',
-    strengths: { coding: 94, security_audit: 90, architecture: 96, frontend_ui: 97, copywriting: 95, long_context: 92, linux_ops: 86, debugging: 91, research: 92, fast_cheap: 58 },
+    strengths: { coding: 93, security_audit: 90, architecture: 94, frontend_ui: 99, copywriting: 88, long_context: 92, linux_ops: 85, debugging: 90, research: 90, fast_cheap: 58 },
   },
   {
     match: /codex|gpt-?5|o3\b|o4\b/i,
     family: 'openai-codex-flagship',
     tier: 'flagship',
     cost_tier: 'high',
-    strengths: { coding: 98, security_audit: 97, architecture: 93, frontend_ui: 86, copywriting: 80, long_context: 88, linux_ops: 90, debugging: 97, research: 88, fast_cheap: 55 },
+    strengths: { coding: 99, security_audit: 99, architecture: 95, frontend_ui: 82, copywriting: 76, long_context: 88, linux_ops: 90, debugging: 98, research: 88, fast_cheap: 55 },
   },
   {
     match: /gemini.*(pro|3|2\.5)|antigravity|\bagy\b/i,
     family: 'gemini-agy-flagship',
     tier: 'flagship',
     cost_tier: 'medium',
-    strengths: { coding: 91, security_audit: 88, architecture: 94, frontend_ui: 96, copywriting: 96, long_context: 98, linux_ops: 86, debugging: 89, research: 95, fast_cheap: 72 },
+    strengths: { coding: 91, security_audit: 88, architecture: 94, frontend_ui: 86, copywriting: 99, long_context: 98, linux_ops: 86, debugging: 89, research: 93, fast_cheap: 72 },
   },
 ];
 
@@ -129,8 +169,8 @@ const BUILTIN_DEFAULTS = {
   codex: MODEL_FAMILY_PRESETS.find(({ family }) => family === 'openai-codex-flagship'),
   claude: MODEL_FAMILY_PRESETS.find(({ family }) => family === 'claude-flagship'),
   agy: MODEL_FAMILY_PRESETS.find(({ family }) => family === 'gemini-agy-flagship'),
-  dsh: { family: 'wsl-dsh-runtime', tier: 'balanced', cost_tier: 'medium', strengths: { coding: 91, security_audit: 87, architecture: 84, frontend_ui: 76, copywriting: 70, long_context: 84, linux_ops: 99, debugging: 93, research: 84, fast_cheap: 88 } },
-  muse: { family: 'cloud-muse-research', tier: 'fast', cost_tier: 'low', strengths: { coding: 45, security_audit: 72, architecture: 74, frontend_ui: 50, copywriting: 60, long_context: 82, linux_ops: 40, debugging: 50, research: 92, fast_cheap: 82 } },
+  dsh: { family: 'wsl-dsh-runtime', tier: 'balanced', cost_tier: 'medium', strengths: { coding: 91, security_audit: 87, architecture: 84, frontend_ui: 74, copywriting: 70, long_context: 84, linux_ops: 99, debugging: 93, research: 84, fast_cheap: 90 } },
+  muse: { family: 'cloud-muse-research', tier: 'fast', cost_tier: 'low', strengths: { coding: 45, security_audit: 72, architecture: 74, frontend_ui: 50, copywriting: 60, long_context: 86, linux_ops: 40, debugging: 50, research: 96, fast_cheap: 84 } },
 };
 
 export function classifyTaskIntent({
@@ -177,6 +217,67 @@ export function classifyTaskIntent({
   }
 
   return { category, complexity: level, signals };
+}
+
+const CATEGORY_TO_LANE = Object.freeze({
+  coding: 'backend_core',
+  security_audit: 'backend_core',
+  debugging: 'backend_core',
+  architecture: 'backend_core',
+  frontend_ui: 'aesthetics_ui',
+  copywriting: 'copywriting_docs',
+  long_context: 'copywriting_docs',
+  linux_ops: 'grunt_ops',
+  fast_cheap: 'grunt_ops',
+  research: 'research_critique',
+});
+
+const SUB_LANE_RULES = [
+  { lane: 'backend_core', subLane: 'concurrency_tx', re: /\b(concurren|lock|mutex|transaction|sqlite|wal|deadlock|race|toctou|atomicity)\b|并发|锁|事务|竞态|原子性/i },
+  { lane: 'backend_core', subLane: 'security_invariants', re: /\b(security|audit|ssrf|csrf|xss|sqli|authz?|hmac|secret|path|boundary|sandbox|invariant)\b|安全|审计|越权|脱敏|沙箱|不变量/i },
+  { lane: 'aesthetics_ui', subLane: 'interaction_motion', re: /\b(animation|motion|transition|canvas|a11y|accessibility|keyboard|hover|focus|interaction|drawer)\b|交互|动效|动画|无障碍|体验/i },
+  { lane: 'aesthetics_ui', subLane: 'visual_design', re: /\b(ui|css|color|contrast|theme|palette|typography|layout|visual|aesthetic|polish|chip|badge)\b|审美|视觉|配色|排版|样式|界面|美观/i },
+  { lane: 'copywriting_docs', subLane: 'prompt_polish', re: /\b(prompt|system[- ]?prompt|skill|rubric|brief|instruction)\b|提示词|指令|话术/i },
+  { lane: 'copywriting_docs', subLane: 'docs_narrative', re: /\b(readme|changelog|release[- ]?notes|docs|documentation|guide|overview)\b|文档|说明|变更|发布说明/i },
+  { lane: 'copywriting_docs', subLane: 'bilingual_copy', re: /\b(copywriting|bilingual|i18n|translation|microcopy|slogan|showcase)\b|文案|双语|翻译|宣传|润色|产品表达/i },
+  { lane: 'grunt_ops', subLane: 'light_code_chores', re: /\b(boilerplate|scaffold|typo|lint|format|rename|bulk|scan|grep|triage|log[- ]?clean|hydrogen|flash)\b|样板|脚手架|批量|扫描|错别字|清洗|杂活|hydrogen/i },
+  { lane: 'grunt_ops', subLane: 'cli_test_runner', re: /\b(linux|wsl|ubuntu|bash|docker|ci|test[- ]?suite|regression|node --test|worktree|build|cli)\b|回归|测试|终端|部署|构建|运维/i },
+  { lane: 'research_critique', subLane: 'external_survey', re: /\b(benchmark|compare|github|upstream|alternative|survey|competitor)\b|对比|调研|开源|竞品|外部/i },
+  { lane: 'research_critique', subLane: 'synthesis_triage', re: /\b(inventory|digest|summarize|reconcile|curate|triage|minutes)\b|整理|汇总|复盘|清单|归档/i },
+];
+
+export function resolveTaskLane({
+  prompt = '',
+  title = '',
+  role = 'researcher',
+  taskCategory = null,
+  complexity = null,
+} = {}) {
+  const classification = classifyTaskIntent({ prompt, title, role, taskCategory, complexity });
+  const lane = CATEGORY_TO_LANE[classification.category] || 'research_critique';
+  const spec = SPECIALTY_LANES[lane];
+  const combined = `${title || ''} ${prompt || ''}`.trim();
+
+  let subLane = Object.keys(spec.sub_lanes)[0];
+  if (combined) {
+    const hit = SUB_LANE_RULES.find((r) => r.lane === lane && r.re.test(combined));
+    if (hit) subLane = hit.subLane;
+  } else if (classification.category === 'security_audit') {
+    subLane = 'security_invariants';
+  } else if (classification.category === 'fast_cheap') {
+    subLane = 'light_code_chores';
+  } else if (classification.category === 'long_context') {
+    subLane = 'docs_narrative';
+  }
+  const subMeta = spec.sub_lanes[subLane];
+  return {
+    lane,
+    sub_lane: subLane,
+    preferred_members: spec.preferred_members,
+    sub_lane_owner: subMeta?.owner || spec.preferred_members[0],
+    summary: subMeta?.summary || spec.summary,
+    classification,
+  };
 }
 
 export function getAgentCapabilityProfile(member, { modelHint = null } = {}) {
@@ -351,14 +452,19 @@ export function decomposeFirstPrinciplesSquad(members = [], { goal = '', calibra
     });
     const role = category === 'security_audit' ? 'reviewer'
       : lane === 'grunt_ops' ? 'tester'
-        : lane === 'research_critique' ? 'researcher' : 'implementer';
+        : lane === 'copywriting_docs' ? 'synthesizer'
+          : lane === 'research_critique' ? 'researcher' : 'implementer';
+    const subagentHint = lane === 'grunt_ops'
+      ? 'agy-hy (flash subagent) + dsh'
+      : (lane === 'research_critique' ? 'muse + agy-hy (flash subagent)' : null);
     return {
       lane,
       category,
       summary,
+      sub_lanes: Object.keys(SPECIALTY_LANES[lane].sub_lanes),
       primary_member: primary?.member ?? null,
       adversarial_reviewer: reviewer?.member ?? null,
-      subagent_worker_hint: lane === 'grunt_ops' ? 'agy-hy (flash subagent) + dsh' : null,
+      subagent_worker_hint: subagentHint,
       first_principles_brief: buildFirstPrinciplesBrief({ goal, role, category }),
     };
   });
@@ -379,4 +485,184 @@ export function buildCapabilityMatrix(members = [], liveUsage = null) {
       ...prof,
     };
   });
+}
+
+const LANE_ROLE_DEFAULT = Object.freeze({
+  backend_core: 'implementer',
+  aesthetics_ui: 'implementer',
+  copywriting_docs: 'synthesizer',
+  grunt_ops: 'tester',
+  research_critique: 'researcher',
+});
+
+const SUB_LANE_ROLE_OVERRIDE = Object.freeze({
+  security_invariants: 'reviewer',
+});
+
+const LANE_FILE_SCOPE_HINTS = Object.freeze({
+  backend_core: Object.freeze(['src/**', 'test/**']),
+  aesthetics_ui: Object.freeze(['public/*.css', 'public/*.html', 'public/*.js']),
+  copywriting_docs: Object.freeze(['README*.md', 'docs/**', 'public/i18n.js', 'public/llms.txt']),
+  grunt_ops: Object.freeze(['test/**', 'bin/**']),
+  research_critique: Object.freeze(['inbox/<agent>/<scope>/**']),
+});
+
+const CORE_BACKEND_SIGNAL_RE = /\b(api|backend|db|database|sqlite|endpoint|route|schema|migration|server)\b|后端|接口|数据库|路由|重构/i;
+
+/**
+ * Generate a selective multi-agent work-order blueprint from live members and task signals.
+ * Avoids spinning up unneeded lanes on focused single-domain tasks while keeping worktree isolation
+ * and cross-family adversarial review explicit for every activated lane.
+ */
+export function planWorkOrder(members = [], {
+  goal = '',
+  projectDir = null,
+  strategy = 'balanced',
+  calibrationMap = null,
+  sharedCachePrefixSha = null,
+} = {}) {
+  const safeStrategy = ROUTING_STRATEGIES.has(strategy) ? strategy : 'balanced';
+  const eligible = members
+    .filter((m) => m && ['online', 'idle'].includes(m.state) && m.enabled !== false && !m.in_cooldown)
+    .map((m) => ({ ...m, member: m.member || m.agent_id || m.id }))
+    .filter((m) => m.member);
+
+  const primaryLaneInfo = resolveTaskLane({ prompt: goal, role: 'implementer' });
+  const chosenSlots = [];
+  const seenSubLanes = new Set();
+
+  const pushSlot = (lane, subLane, category, reason) => {
+    if (!SPECIALTY_LANES[lane] || seenSubLanes.has(subLane)) return;
+    seenSubLanes.add(subLane);
+    chosenSlots.push({ lane, sub_lane: subLane, category, reason });
+  };
+
+  pushSlot(primaryLaneInfo.lane, primaryLaneInfo.sub_lane, primaryLaneInfo.classification.category, 'primary_intent');
+
+  const trimmedGoal = String(goal || '').trim();
+  if (trimmedGoal) {
+    for (const rule of SUB_LANE_RULES) {
+      if (rule.re.test(trimmedGoal) && !seenSubLanes.has(rule.subLane)) {
+        const laneSpec = SPECIALTY_LANES[rule.lane];
+        pushSlot(rule.lane, rule.subLane, laneSpec.categories[0], `matched_signal:${rule.subLane}`);
+      }
+    }
+    if (!chosenSlots.some((s) => s.lane === 'backend_core') && CORE_BACKEND_SIGNAL_RE.test(trimmedGoal)) {
+      pushSlot('backend_core', 'core_api_db', 'coding', 'matched_signal:core_api_db');
+    }
+  }
+
+  const activatedLanes = new Set();
+  const workItems = chosenSlots.map((slot, idx) => {
+    activatedLanes.add(slot.lane);
+    const spec = SPECIALTY_LANES[slot.lane];
+    const subMeta = spec.sub_lanes[slot.sub_lane] || {};
+    const scored = eligible.map((member) => {
+      const key = `${member.member}::${slot.category}`;
+      const cal = calibrationMap instanceof Map ? calibrationMap.get(key) : calibrationMap?.[key];
+      const { delta, model_family } = scoreAgentForTask(member, {
+        category: slot.category,
+        complexity: idx === 0 ? primaryLaneInfo.classification.complexity : 'medium',
+        strategy: safeStrategy,
+        calibrationDelta: cal?.delta ?? cal,
+      });
+      const lanePref = spec.preferred_members.includes(member.member) ? 16 : 0;
+      const subOwner = subMeta.owner === member.member ? 8 : 0;
+      const avail = member.state === 'online' ? 5 : 0;
+      return { member: member.member, model_family, score: delta + lanePref + subOwner + avail };
+    }).sort((a, b) => b.score - a.score || a.member.localeCompare(b.member));
+
+    const primary = scored[0] || null;
+    const backup = scored[1] || null;
+    const reviewer = selectAdversarialReviewer(scored, {
+      authorMember: primary?.member,
+      authorFamily: primary?.model_family,
+    });
+    const role = SUB_LANE_ROLE_OVERRIDE[slot.sub_lane] || LANE_ROLE_DEFAULT[slot.lane] || 'implementer';
+    const isolationMode = ['backend_core', 'aesthetics_ui', 'grunt_ops'].includes(slot.lane) ? 'worktree' : 'room_lease';
+    const worktreeTaskId = isolationMode === 'worktree' && primary?.member
+      ? `wt_${slot.sub_lane}_${primary.member}`
+      : null;
+
+    return {
+      id: `wo_${idx + 1}_${slot.sub_lane}`,
+      lane: slot.lane,
+      sub_lane: slot.sub_lane,
+      role,
+      priority: idx === 0 ? 'p0_critical' : ((slot.lane === 'backend_core' || slot.lane === 'aesthetics_ui') ? 'p1_core' : 'p2_support'),
+      rationale: slot.reason,
+      primary_member: primary?.member ?? null,
+      backup_member: backup?.member ?? null,
+      adversarial_reviewer: reviewer?.member ?? null,
+      isolation_mode: isolationMode,
+      worktree_task_id: worktreeTaskId,
+      file_scope_hints: [...(LANE_FILE_SCOPE_HINTS[slot.lane] || [])],
+      first_principles_brief: buildFirstPrinciplesBrief({ goal: trimmedGoal, role, category: slot.category }),
+    };
+  });
+
+  const sharedCacheSha = (typeof sharedCachePrefixSha === 'string' && sharedCachePrefixSha.trim())
+    ? sharedCachePrefixSha.trim()
+    : createHash('sha256').update(`${trimmedGoal.slice(0, 240)}|${projectDir || ''}|${safeStrategy}`, 'utf8').digest('hex');
+
+  const skippedLanes = Object.keys(SPECIALTY_LANES)
+    .filter((lane) => !activatedLanes.has(lane))
+    .map((lane) => ({ lane, reason: 'no_goal_signal_detected' }));
+
+  const specContract = {
+    schema: 'spec-kit/v1',
+    invariants: [
+      'Non-overlapping file ownership or isolated git worktree per parallel editing lane',
+      'Cross-family adversarial review before merge (no same-family self-review)',
+      'Secret-redacted SHA-256 evidence receipts required for verified findings',
+    ],
+    execution_waves: [
+      {
+        wave: 1,
+        mode: 'parallel',
+        phase: 'implement_and_explore',
+        item_ids: workItems.map((w) => w.id),
+      },
+      {
+        wave: 2,
+        mode: 'parallel',
+        phase: 'adversarial_review_and_receipts',
+        reviewers: [...new Set(workItems.map((w) => w.adversarial_reviewer).filter(Boolean))],
+      },
+      {
+        wave: 3,
+        mode: 'serial',
+        phase: 'speculative_merge_queue',
+        worktree_ids: workItems.map((w) => w.worktree_task_id).filter(Boolean),
+      },
+    ],
+    acceptance_checklist: workItems.map((w) => ({
+      item_id: w.id,
+      lane: w.lane,
+      owner: w.primary_member,
+      reviewer: w.adversarial_reviewer,
+      gate: w.isolation_mode === 'worktree'
+        ? 'verifyWorktree + test_run receipt + speculative merge check'
+        : 'artifact/room promotion + peer sign-off',
+    })),
+  };
+
+  return {
+    goal: trimmedGoal,
+    strategy: safeStrategy,
+    project_dir: projectDir || null,
+    shared_cache_prefix_sha256: sharedCacheSha,
+    primary_lane: primaryLaneInfo.lane,
+    primary_sub_lane: primaryLaneInfo.sub_lane,
+    work_items: workItems,
+    skipped_lanes: skippedLanes,
+    spec_contract: specContract,
+    summary: {
+      activated_items: workItems.length,
+      activated_lanes: activatedLanes.size,
+      total_lanes: Object.keys(SPECIALTY_LANES).length,
+      saved_unneeded_lanes: Object.keys(SPECIALTY_LANES).length - activatedLanes.size,
+      worktree_isolated_count: workItems.filter((w) => w.isolation_mode === 'worktree').length,
+    },
+  };
 }

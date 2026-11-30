@@ -1,16 +1,21 @@
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
+import { listApprovalRequests } from './approval-gates.mjs';
 import {
   APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DB_PATH,
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
-import { clearMemberCooldown, getMemberStatuses, isRegisteredAgent, openHubDb, parseTaskRow, pruneRetentionTables, upsertMemberStatus } from './db.mjs';
+import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getMemberStatuses, isRegisteredAgent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
-import { hubBus } from './event-bus.mjs';
+import { computeAssetCoverage } from './dual-graph.mjs';
+import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { awaitActiveRuns, cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, reconcileTask, sweepOrphanTasks } from './executors.mjs';
+import { buildA2AAgentCard } from './interop.mjs';
 import { getLiveAgentUsage } from './live-usage.mjs';
 import { releaseMailPaths } from './mail-sync.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
@@ -35,6 +40,7 @@ import {
 } from './self-improve.mjs';
 import { getEvolutionSummary } from './self-evolution.mjs';
 import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
+import { detectStuckPatterns } from './stuck-detector.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 import {
   convertDocToMd, getCassStats, getToolkitStatus, packRepoRepomix,
@@ -63,6 +69,7 @@ const STATIC_ASSETS = new Map([
   ['app.js', 'text/javascript; charset=utf-8'],
   ['studios.js', 'text/javascript; charset=utf-8'],
   ['ops-studio.js', 'text/javascript; charset=utf-8'],
+  ['graph-studio.js', 'text/javascript; charset=utf-8'],
   ['llms.txt', 'text/plain; charset=utf-8'],
   ['manifest.webmanifest', 'application/manifest+json; charset=utf-8'],
 ]);
@@ -638,6 +645,17 @@ function buildDemoOverview() {
         { agent_id: 'cline', name: 'Cline', status: 'recent', sources: ['mcp'], transport: 'stdio', profile: 'core', last_tool: 'collab_usage', last_model: 'deepseek-r1', mcp_calls: 5, today_tokens: 7400, total_7d_tokens: 39000, est_cost_usd_today: 0.02, est_cost_usd_7d: 0.04, tokens_per_min: 0, last_seen_at: at(95) },
       ],
     },
+    dual_graph: {
+      total_assets: 14,
+      in_scope_assets: 14,
+      covered_assets: 8,
+      in_progress_assets: 3,
+      flagged_assets: 1,
+      unexplored_assets: 2,
+      coverage_pct: 64,
+    },
+    approvals: { pending: 2, approved: 4, rejected: 0, expired: 0, consumed: 3 },
+    stuck_loops: { stuck: false, count: 0, critical_count: 0, high_count: 0 },
   };
 }
 
@@ -658,6 +676,9 @@ async function readBoundedJson(req, limitBytes = MAX_BODY_BYTES) {
   }
 }
 
+// Coordinates remote DB tailing onto shared hubBus across multiple Dashboard instances for one DB stream.
+const STREAM_RELAY_STATE = new Map();
+
 export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBOARD_PORT, dispatchDeps = {} } = {}) {
   let lastProbeAt = 0;
   let cachedCassStats = null;
@@ -666,16 +687,59 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
   let cachedDiscoverAt = 0;
   let discoverInFlight = null;
   const DISCOVER_TTL_MS = 30000;
-  const sseClients = new Map(); // res -> { hb }
+  const sseClients = new Map(); // res -> { hb, ready, cleanupWaiters }
+  const pendingEventWaiters = new Set(); // waiters deferred while waiting for :memory: TX settle
   const MAX_SSE_BACKPRESSURE_BYTES = 512 * 1024;
 
+  const dbStreamKey = getBusStreamKey(db);
+
   // Cross-process durable SSE cursor: tails SQLite `events` and `task_logs` written by MCP/CLI processes.
-  // Tracks locally emitted IDs separately so a local publish never advances past an uncommitted remote row!
-  let lastEventId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
-  let lastLogId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
+  // Tracks locally emitted IDs separately and drains unseen prior rows before advancing SSE cursors!
+  let cursorsInitialized = false;
+  let lastEventId = 0;
+  let lastLogId = 0;
+  {
+    const initHandle = openCommittedReadDb(db);
+    if (initHandle) {
+      try {
+        lastEventId = Number(initHandle.reader.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
+        lastLogId = Number(initHandle.reader.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
+        cursorsInitialized = true;
+      } catch { /* retry on relay/connect */ } finally {
+        initHandle.close();
+      }
+    } else {
+      const snap = getCommittedMemorySnapshot(db);
+      if (snap) {
+        lastEventId = Number(snap.eventTip || 0);
+        lastLogId = Number(snap.logTip || 0);
+        cursorsInitialized = true;
+      }
+    }
+  }
   const localEventIds = new Set();
   const localLogIds = new Set();
   let dbTailTimer = null;
+  let drainingTail = false;
+  const deferredLocalEvents = [];
+  let flushingDeferred = false;
+
+  let sharedStreamRelay = null;
+  let relayReleased = false;
+  if (dbStreamKey) {
+    sharedStreamRelay = STREAM_RELAY_STATE.get(dbStreamKey);
+    if (!sharedStreamRelay) {
+      sharedStreamRelay = {
+        refCount: 0,
+        automationEvCursor: cursorsInitialized ? lastEventId : null,
+        localPublishedEvIds: new Set(),
+      };
+      STREAM_RELAY_STATE.set(dbStreamKey, sharedStreamRelay);
+    } else if (sharedStreamRelay.automationEvCursor === null && cursorsInitialized) {
+      sharedStreamRelay.automationEvCursor = lastEventId;
+    }
+    sharedStreamRelay.refCount += 1;
+  }
 
   const rememberLocalId = (set, id) => {
     if (!id) return;
@@ -686,20 +750,284 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
     }
   };
 
+  const rememberLocalAutomationId = (evId) => {
+    if (!sharedStreamRelay || !evId || evId <= 0) return;
+    if (sharedStreamRelay.automationEvCursor !== null && evId <= sharedStreamRelay.automationEvCursor) return;
+    sharedStreamRelay.localPublishedEvIds.add(evId);
+    if (sharedStreamRelay.localPublishedEvIds.size > 2000) {
+      const oldest = sharedStreamRelay.localPublishedEvIds.values().next().value;
+      if (oldest !== undefined) sharedStreamRelay.localPublishedEvIds.delete(oldest);
+    }
+  };
+
+  const advanceAutomationCursorContiguously = () => {
+    if (!sharedStreamRelay || sharedStreamRelay.automationEvCursor === null) return;
+    while (sharedStreamRelay.localPublishedEvIds.delete(sharedStreamRelay.automationEvCursor + 1)) {
+      sharedStreamRelay.automationEvCursor += 1;
+    }
+  };
+
   const broadcastSse = (evt, sseId = null) => {
     const idLine = sseId ? `id: ${sseId}\n` : '';
     const frame = `${idLine}data: ${JSON.stringify(evt)}\n\n`;
     for (const [res, meta] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded || res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+        try { meta.cleanupWaiters?.(); } catch {}
         clearInterval(meta.hb);
         sseClients.delete(res);
         try { res.destroy(); } catch {}
         continue;
       }
+      if (!meta.ready) continue;
       try { res.write(frame); } catch {
+        try { meta.cleanupWaiters?.(); } catch {}
         clearInterval(meta.hb);
         sseClients.delete(res);
       }
+    }
+  };
+
+  const buildRemoteEventPayload = (ev) => {
+    let payload = null;
+    try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
+    return {
+      id: ev.id,
+      type: ev.event_type,
+      event_type: ev.event_type,
+      task_id: ev.task_id,
+      actor: ev.actor,
+      payload,
+      created_at: ev.created_at,
+      at: ev.created_at,
+      remote_replayed: true,
+    };
+  };
+
+  const deliverRemoteEventSseOnly = (ev, ssePayload = null) => {
+    if (ev.id <= lastEventId) return;
+    lastEventId = Math.max(lastEventId, ev.id);
+    if (localEventIds.delete(ev.id)) return;
+    const msg = ssePayload || buildRemoteEventPayload(ev);
+    broadcastSse(msg, `e${lastEventId}-l${lastLogId}`);
+  };
+
+  const publishRemoteBatchToHubBus = (evs) => {
+    if (!Array.isArray(evs) || evs.length === 0) return;
+    const batch = [];
+    for (const ev of evs) {
+      if (!ev || !(ev.id > 0)) continue;
+      if (sharedStreamRelay) {
+        const cur = sharedStreamRelay.automationEvCursor ?? 0;
+        if (ev.id <= cur) continue;
+        if (sharedStreamRelay.localPublishedEvIds.delete(ev.id)) {
+          advanceAutomationCursorContiguously();
+          continue;
+        }
+        sharedStreamRelay.automationEvCursor = ev.id;
+        advanceAutomationCursorContiguously();
+      }
+      const ssePayload = buildRemoteEventPayload(ev);
+      batch.push({
+        eventType: ev.event_type,
+        payload: {
+          ...ssePayload,
+          [DB_STREAM_KEY_SYM]: dbStreamKey,
+        },
+      });
+    }
+    if (batch.length > 0) {
+      publishRemoteBusEvents(db, batch);
+    }
+  };
+
+  const catchUpRemoteRowsBefore = ({ beforeEventId = null, beforeLogId = null } = {}) => {
+    if (drainingTail) return { ok: false, reason: 'catchup_reentrant' };
+    if (!db || db.isOpen === false) return { ok: false, reason: 'db_closed' };
+    const handle = openCommittedReadDb(db);
+    if (!handle) return { ok: false, reason: 'committed_reader_unavailable' };
+    drainingTail = true;
+    const pendingEvs = [];
+    const extraAutomationEvs = [];
+    const pendingLogs = [];
+    let evCapExceeded = false;
+    let lgCapExceeded = false;
+    try {
+      const prep = handle.reader === db ? (db.__origPrepare || db.prepare.bind(db)) : handle.reader.prepare.bind(handle.reader);
+      const MAX_CATCHUP = 2000;
+      const MAX_AUTOMATION_CATCHUP = 20000;
+      try {
+        if (beforeEventId !== null) {
+          const minNeededEv = (sharedStreamRelay && sharedStreamRelay.automationEvCursor !== null)
+            ? Math.min(lastEventId, sharedStreamRelay.automationEvCursor)
+            : lastEventId;
+          if (beforeEventId > minNeededEv + 1) {
+            let evCursor = minNeededEv;
+            while (evCursor < beforeEventId - 1 && pendingEvs.length < MAX_CATCHUP) {
+              const takeLimit = Math.min(200, MAX_CATCHUP - pendingEvs.length);
+              const chunk = prep('SELECT * FROM events WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(evCursor, beforeEventId, takeLimit);
+              if (!chunk.length) break;
+              for (const ev of chunk) {
+                pendingEvs.push(ev);
+                evCursor = ev.id;
+              }
+            }
+            if (evCursor < beforeEventId - 1 && pendingEvs.length >= MAX_CATCHUP) {
+              evCapExceeded = Boolean(prep('SELECT 1 FROM events WHERE id > ? AND id < ? LIMIT 1').get(evCursor, beforeEventId));
+              while (evCursor < beforeEventId - 1 && (pendingEvs.length + extraAutomationEvs.length) < MAX_AUTOMATION_CATCHUP) {
+                const takeLimit = Math.min(500, MAX_AUTOMATION_CATCHUP - pendingEvs.length - extraAutomationEvs.length);
+                const chunk = prep('SELECT * FROM events WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(evCursor, beforeEventId, takeLimit);
+                if (!chunk.length) break;
+                for (const ev of chunk) {
+                  extraAutomationEvs.push(ev);
+                  evCursor = ev.id;
+                }
+              }
+            }
+          }
+        }
+        if (beforeLogId !== null && beforeLogId > lastLogId + 1) {
+          if (sseClients.size > 0) {
+            let lgCursor = lastLogId;
+            while (lgCursor < beforeLogId - 1 && pendingLogs.length < MAX_CATCHUP) {
+              const takeLimit = Math.min(200, MAX_CATCHUP - pendingLogs.length);
+              const chunk = prep('SELECT * FROM task_logs WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(lgCursor, beforeLogId, takeLimit);
+              if (!chunk.length) break;
+              for (const lg of chunk) {
+                pendingLogs.push(lg);
+                lgCursor = lg.id;
+              }
+            }
+            if (lgCursor < beforeLogId - 1 && pendingLogs.length >= MAX_CATCHUP) {
+              lgCapExceeded = Boolean(prep('SELECT 1 FROM task_logs WHERE id > ? AND id < ? LIMIT 1').get(lgCursor, beforeLogId));
+            }
+          } else {
+            lastLogId = Math.max(lastLogId, beforeLogId - 1);
+          }
+        }
+      } finally {
+        handle.close();
+      }
+      for (const ev of pendingEvs) {
+        deliverRemoteEventSseOnly(ev);
+      }
+      if (evCapExceeded) {
+        lastEventId = Math.max(lastEventId, beforeEventId - 1);
+        broadcastSse({
+          type: 'sync.reset',
+          reason: 'catchup_cap_exceeded',
+          at: new Date().toISOString(),
+        }, `e${lastEventId}-l${lastLogId}`);
+      }
+      for (const lg of pendingLogs) {
+        lastLogId = Math.max(lastLogId, lg.id);
+        if (localLogIds.delete(lg.id)) continue;
+        broadcastSse({
+          log_id: lg.id,
+          type: 'task.log',
+          task_id: lg.task_id,
+          stream: lg.stream,
+          text: lg.text,
+          at: lg.created_at,
+        }, `e${lastEventId}-l${lastLogId}`);
+      }
+      if (lgCapExceeded) {
+        lastLogId = Math.max(lastLogId, beforeLogId - 1);
+        broadcastSse({
+          type: 'sync.reset',
+          reason: 'catchup_cap_exceeded',
+          at: new Date().toISOString(),
+        }, `e${lastEventId}-l${lastLogId}`);
+      }
+      if (pendingEvs.length > 0 || extraAutomationEvs.length > 0) {
+        publishRemoteBatchToHubBus(extraAutomationEvs.length > 0 ? [...pendingEvs, ...extraAutomationEvs] : pendingEvs);
+      }
+      return { ok: true, evCapExceeded, lgCapExceeded };
+    } catch (err) {
+      return { ok: false, reason: String(err?.code || 'catchup_error') };
+    } finally {
+      drainingTail = false;
+    }
+  };
+
+  let flushDeferredLocalEvents = () => {};
+  const processLocalHubEvent = (evt) => {
+    const evtStreamKey = evt?.[DB_STREAM_KEY_SYM] || null;
+    const evId = Number(evt.id || 0);
+    const lgId = Number(evt.log_id || 0);
+    if (evtStreamKey && evId > 0 && evId <= lastEventId) return;
+    if (evtStreamKey && lgId > 0 && lgId <= lastLogId) return;
+    if (evId > 0) {
+      rememberLocalId(localEventIds, evId);
+      rememberLocalAutomationId(evId);
+      advanceAutomationCursorContiguously();
+      if (cursorsInitialized && evId > lastEventId + 1) {
+        const catchRes = catchUpRemoteRowsBefore({ beforeEventId: evId });
+        if (!catchRes?.ok) {
+          lastEventId = Math.max(lastEventId, evId - 1);
+          broadcastSse({
+            type: 'sync.reset',
+            reason: catchRes?.reason || 'catchup_failed',
+            missed_before_id: evId,
+            at: new Date().toISOString(),
+          }, `e${lastEventId}-l${lastLogId}`);
+        }
+        flushDeferredLocalEvents({ maxEventId: evId - 1 });
+      }
+      if (cursorsInitialized || evId > lastEventId) {
+        lastEventId = Math.max(lastEventId, evId);
+      }
+    }
+    if (lgId > 0) {
+      rememberLocalId(localLogIds, lgId);
+      if (cursorsInitialized && lgId > lastLogId + 1) {
+        const catchLogRes = catchUpRemoteRowsBefore({ beforeLogId: lgId });
+        if (!catchLogRes?.ok) {
+          lastLogId = Math.max(lastLogId, lgId - 1);
+          broadcastSse({
+            type: 'sync.reset',
+            reason: catchLogRes?.reason || 'catchup_failed',
+            missed_before_log_id: lgId,
+            at: new Date().toISOString(),
+          }, `e${lastEventId}-l${lastLogId}`);
+        }
+        flushDeferredLocalEvents({ maxEventId: evId > 0 ? evId - 1 : Infinity });
+      }
+      if (cursorsInitialized || lgId > lastLogId) {
+        lastLogId = Math.max(lastLogId, lgId);
+      }
+    }
+    const curEv = Math.max(lastEventId, evId);
+    const curLog = Math.max(lastLogId, lgId);
+    const sseId = (evId || lgId) ? `e${curEv}-l${curLog}` : null;
+    broadcastSse(evt, sseId);
+    if (!flushingDeferred && deferredLocalEvents.length > 0 && !drainingTail) {
+      flushDeferredLocalEvents();
+    }
+  };
+
+  flushDeferredLocalEvents = ({ maxEventId = Infinity } = {}) => {
+    if (flushingDeferred || drainingTail || deferredLocalEvents.length === 0) return;
+    flushingDeferred = true;
+    try {
+      while (!drainingTail && deferredLocalEvents.length > 0) {
+        let nextIdx = -1;
+        if (maxEventId === Infinity) {
+          nextIdx = 0;
+        } else {
+          for (let i = 0; i < deferredLocalEvents.length; i += 1) {
+            const candidateEvId = Number(deferredLocalEvents[i]?.id || 0);
+            if (candidateEvId > 0 && candidateEvId <= maxEventId) {
+              nextIdx = i;
+              break;
+            }
+          }
+        }
+        if (nextIdx === -1) break;
+        const [nextEvt] = deferredLocalEvents.splice(nextIdx, 1);
+        processLocalHubEvent(nextEvt);
+      }
+    } finally {
+      flushingDeferred = false;
     }
   };
 
@@ -707,29 +1035,37 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
     if (dbTailTimer) return;
     let lastTickMs = 0;
     dbTailTimer = setInterval(() => {
+      if (drainingTail) return;
+      try {
+        if (db.isOpen === false || db.isTransaction) return;
+      } catch {
+        return;
+      }
       const nowMs = Date.now();
-      // Poll rapidly (500ms) when live SSE clients are attached; otherwise poll every 2000ms for cross-process webhooks & event triggers
+      // Poll rapidly (450ms) when live SSE clients are attached; otherwise poll every 2000ms for cross-process webhooks & event triggers
       const intervalMs = sseClients.size > 0 ? 450 : 2000;
       if (nowMs - lastTickMs < intervalMs) return;
       lastTickMs = nowMs;
+      drainingTail = true;
       try {
-        const newEvents = db.prepare('SELECT * FROM events WHERE id > ? ORDER BY id ASC LIMIT 200').all(lastEventId);
+        if (!cursorsInitialized) {
+          lastEventId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
+          lastLogId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
+          cursorsInitialized = true;
+          if (sharedStreamRelay && sharedStreamRelay.automationEvCursor === null) {
+            sharedStreamRelay.automationEvCursor = lastEventId;
+          }
+          return;
+        }
+        const minEvCursor = (sharedStreamRelay && sharedStreamRelay.automationEvCursor !== null)
+          ? Math.min(lastEventId, sharedStreamRelay.automationEvCursor)
+          : lastEventId;
+        const newEvents = db.prepare('SELECT * FROM events WHERE id > ? ORDER BY id ASC LIMIT 200').all(minEvCursor);
         for (const ev of newEvents) {
-          lastEventId = Math.max(lastEventId, ev.id);
-          if (localEventIds.delete(ev.id)) continue;
-          let payload = null;
-          try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
-          hubBus.emit('hub-event', {
-            id: ev.id,
-            event_type: ev.event_type,
-            type: ev.event_type,
-            task_id: ev.task_id,
-            actor: ev.actor,
-            payload,
-            created_at: ev.created_at,
-            at: ev.created_at,
-            remote_replayed: true,
-          });
+          deliverRemoteEventSseOnly(ev);
+        }
+        if (newEvents.length > 0) {
+          publishRemoteBatchToHubBus(newEvents);
         }
         if (sseClients.size > 0) {
           const newLogs = db.prepare('SELECT * FROM task_logs WHERE id > ? ORDER BY id ASC LIMIT 200').all(lastLogId);
@@ -749,30 +1085,85 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           const maxLog = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
           if (maxLog > lastLogId) lastLogId = maxLog;
         }
-      } catch { /* best-effort */ }
+      } catch { /* best-effort */ } finally {
+        drainingTail = false;
+        flushDeferredLocalEvents();
+      }
     }, 450);
     dbTailTimer.unref();
   };
   startDbRelay();
 
   const onHubEvent = (evt) => {
-    if (!evt.remote_replayed && evt.id) {
-      rememberLocalId(localEventIds, evt.id);
+    const evtStreamKey = evt?.[DB_STREAM_KEY_SYM] || null;
+    if (evtStreamKey && dbStreamKey && evtStreamKey !== dbStreamKey) {
+      return;
     }
-    if (evt.log_id) {
-      rememberLocalId(localLogIds, evt.log_id);
+    if (evt?.remote_replayed) {
+      return;
     }
-    const curEv = Math.max(lastEventId, Number(evt.id || 0));
-    const curLog = Math.max(lastLogId, Number(evt.log_id || 0));
-    const sseId = (evt.id || evt.log_id) ? `e${curEv}-l${curLog}` : null;
-    broadcastSse(evt, sseId);
+    const evId = Number(evt?.id || 0);
+    if (evId > 0) rememberLocalAutomationId(evId);
+    if (drainingTail) {
+      deferredLocalEvents.push(evt);
+      return;
+    }
+    processLocalHubEvent(evt);
   };
   hubBus.on('hub-event', onHubEvent);
+
+  const waitForCommittedHttp = (req, res, respondFromCommitted) => {
+    if (!db || db.isOpen === false) {
+      if (!res.destroyed && !res.writableEnded) sendJson(res, 503, { error: 'Database closed' });
+      return;
+    }
+    if (respondFromCommitted()) return;
+    let settled = false;
+    let unsub = () => {};
+    let fbTimer = null;
+    const cleanup = (abortErr = false) => {
+      if (settled) return;
+      settled = true;
+      unsub();
+      unsub = () => {};
+      if (fbTimer) { clearInterval(fbTimer); fbTimer = null; }
+      pendingEventWaiters.delete(waitEntry);
+      if (abortErr && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 503, { error: 'Server shutting down' });
+      }
+    };
+    const tryFinish = () => {
+      if (settled || res.destroyed || res.writableEnded) {
+        cleanup(false);
+        return;
+      }
+      if (respondFromCommitted()) {
+        cleanup(false);
+      }
+    };
+    const waitEntry = { cleanup };
+    pendingEventWaiters.add(waitEntry);
+    req.on('close', () => cleanup(false));
+    unsub = onDbTransactionSettled(db, tryFinish);
+    fbTimer = setInterval(tryFinish, 50);
+    fbTimer.unref();
+  };
 
   let cachedMail = null;
   let cachedMailAt = 0;
   let cachedMcpSum = null;
   let cachedMcpSumAt = 0;
+  let cachedToolkit = null;
+  let cachedToolkitAt = 0;
+  const TOOLKIT_TTL_MS = 30000;
+
+  const getCachedToolkitStatus = (force = false) => {
+    const now = Date.now();
+    if (!force && cachedToolkit && (now - cachedToolkitAt) < TOOLKIT_TTL_MS) return cachedToolkit;
+    cachedToolkit = getToolkitStatus();
+    cachedToolkitAt = now;
+    return cachedToolkit;
+  };
 
   const getCachedMail = async (force = false) => {
     const now = Date.now();
@@ -811,7 +1202,9 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
     res.end(body);
   };
 
-  const sendStaticAsset = async (res, assetRef, isHead = false) => {
+  const staticAssetCache = new Map();
+
+  const sendStaticAsset = async (req, res, assetRef, isHead = false) => {
     const asset = typeof assetRef === 'string'
       ? { name: assetRef, filePath: path.resolve(PUBLIC_DIR, assetRef), contentType: STATIC_ASSETS.get(assetRef) }
       : assetRef;
@@ -819,19 +1212,46 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       sendJson(res, 404, { error: 'Not found' });
       return;
     }
-    let body;
+    let cached;
     try {
-      body = await fs.readFile(asset.filePath);
+      const st = await fs.stat(asset.filePath);
+      const prev = staticAssetCache.get(asset.filePath);
+      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+        cached = prev;
+      } else {
+        const raw = await fs.readFile(asset.filePath);
+        const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
+        const gzip = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null;
+        cached = { mtimeMs: st.mtimeMs, size: st.size, raw, gzip, etag };
+        staticAssetCache.set(asset.filePath, cached);
+      }
     } catch (err) {
       sendJson(res, 500, { error: `Failed to read static asset ${asset.name}: ${err.code || err.message}` });
       return;
     }
+    const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+    if (ifNoneMatch && ifNoneMatch === cached.etag) {
+      res.writeHead(304, {
+        ...baseHeaders,
+        'Cache-Control': 'no-cache',
+        ETag: cached.etag,
+        Vary: 'Accept-Encoding',
+      });
+      res.end();
+      return;
+    }
+    const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')) && cached.gzip !== null;
+    const payload = acceptsGzip ? cached.gzip : cached.raw;
     res.writeHead(200, {
       ...baseHeaders,
+      'Cache-Control': 'no-cache',
       'Content-Type': asset.contentType,
-      'Content-Length': body.length,
+      'Content-Length': payload.length,
+      ETag: cached.etag,
+      Vary: 'Accept-Encoding',
+      ...(acceptsGzip ? { 'Content-Encoding': 'gzip' } : {}),
     });
-    res.end(isHead ? undefined : body);
+    res.end(isHead ? undefined : payload);
   };
 
   const isAllowedHost = (hostHeader, actualPort) => {
@@ -876,19 +1296,30 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
-        await sendStaticAsset(res, 'index.html', req.method === 'HEAD');
+        await sendStaticAsset(req, res, 'index.html', req.method === 'HEAD');
         return;
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/llms.txt') {
-        await sendStaticAsset(res, 'llms.txt', req.method === 'HEAD');
+        await sendStaticAsset(req, res, 'llms.txt', req.method === 'HEAD');
         return;
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/manifest.webmanifest') {
-        await sendStaticAsset(res, 'manifest.webmanifest', req.method === 'HEAD');
+        await sendStaticAsset(req, res, 'manifest.webmanifest', req.method === 'HEAD');
+        return;
+      }
+      if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/.well-known/agent-card.json' || url.pathname === '/.well-known/agent.json')) {
+        const card = buildA2AAgentCard(db, { baseUrl: `http://${host}:${actualPort}` });
+        const body = Buffer.from(JSON.stringify(card, null, 2), 'utf8');
+        res.writeHead(200, {
+          ...baseHeaders,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length,
+        });
+        res.end(req.method === 'HEAD' ? undefined : body);
         return;
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/assets/')) {
-        await sendStaticAsset(res, resolveStaticAsset(url.pathname), req.method === 'HEAD');
+        await sendStaticAsset(req, res, resolveStaticAsset(url.pathname), req.method === 'HEAD');
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/events/stream') {
@@ -902,80 +1333,151 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           Connection: 'keep-alive',
         });
         res.write(`data: ${JSON.stringify({ type: 'connected', at: new Date().toISOString() })}\n\n`);
-        // Snapshot current DB tip synchronously so paginated catch-up & live handoff are 100% lossless!
-        const tipEventId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
-        const tipLogId = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
-        const lastHdr = String(req.headers['last-event-id'] || '').trim();
-        let sinceEv = null;
-        let sinceLog = null;
-        const dualMatch = /^e(\d+)-l(\d+)$/.exec(lastHdr);
-        const singleMatch = /^(ev|log)-(\d+)$/.exec(lastHdr);
-        if (dualMatch) {
-          sinceEv = Number(dualMatch[1]);
-          sinceLog = Number(dualMatch[2]);
-        } else if (singleMatch) {
-          if (singleMatch[1] === 'ev') {
-            sinceEv = Number(singleMatch[2]);
-            // Also replay logs created at/after the last seen event's timestamp so reconnect never drops logs
-            const evAnchor = db.prepare('SELECT created_at FROM events WHERE id = ?').get(sinceEv);
-            if (evAnchor?.created_at) {
-              sinceLog = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs WHERE created_at < ?').get(evAnchor.created_at)?.m || 0);
-            } else {
-              sinceLog = tipLogId;
-            }
-          } else {
-            sinceLog = Number(singleMatch[2]);
-            sinceEv = tipEventId;
-          }
-        }
-        if (sinceEv !== null || sinceLog !== null) {
-          const MAX_REPLAY_ROWS = 2000;
-          let replayed = 0;
-          let curEv = sinceEv ?? tipEventId;
-          let curLog = sinceLog ?? tipLogId;
-          try {
-            while (curEv < tipEventId && replayed < MAX_REPLAY_ROWS) {
-              const chunk = db.prepare('SELECT * FROM events WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curEv, tipEventId);
-              if (!chunk.length) break;
-              for (const ev of chunk) {
-                curEv = ev.id;
-                replayed += 1;
-                let payload = null;
-                try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
-                res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ id: ev.id, type: ev.event_type, task_id: ev.task_id, actor: ev.actor, payload, created_at: ev.created_at, at: ev.created_at })}\n\n`);
-              }
-            }
-            while (curLog < tipLogId && replayed < MAX_REPLAY_ROWS) {
-              const chunk = db.prepare('SELECT * FROM task_logs WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curLog, tipLogId);
-              if (!chunk.length) break;
-              for (const lg of chunk) {
-                curLog = lg.id;
-                replayed += 1;
-                res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ log_id: lg.id, type: 'task.log', task_id: lg.task_id, stream: lg.stream, text: lg.text, at: lg.created_at })}\n\n`);
-              }
-            }
-            if (curEv < tipEventId || curLog < tipLogId) {
-              res.write(`id: e${tipEventId}-l${tipLogId}\ndata: ${JSON.stringify({ type: 'sync.reset', reason: 'replay_cap_exceeded', at: new Date().toISOString() })}\n\n`);
-            }
-          } catch { /* best-effort replay */ }
-        }
-        // Align tail cursor to exact tip snapshot when first subscriber connects after idle
-        if (sseClients.size === 0) {
-          lastEventId = Math.max(lastEventId, tipEventId);
-          lastLogId = Math.max(lastLogId, tipLogId);
-        }
+        try { res.write('retry: 3000\n\n'); } catch {}
         const hb = setInterval(() => { try { res.write(': keepalive\n\n'); } catch {} }, 10000);
         hb.unref();
-        try { res.write('retry: 3000\n\n'); } catch {}
-        sseClients.set(res, { hb });
-        startDbRelay();
-        req.on('close', () => { clearInterval(hb); sseClients.delete(res); });
+        const lastHdr = String(req.headers['last-event-id'] || '').trim();
+        const memSnapAtAccept = db.isTransaction ? getCommittedMemorySnapshot(db) : null;
+        const acceptEvTip = memSnapAtAccept ? Number(memSnapAtAccept.eventTip || 0) : null;
+        const acceptLogTip = memSnapAtAccept ? Number(memSnapAtAccept.logTip || 0) : null;
+        let deferredOnTx = false;
+
+        let attached = false;
+        let unsubTx = () => {};
+        let fallbackTimer = null;
+        const cleanupWaiters = () => {
+          unsubTx();
+          unsubTx = () => {};
+          if (fallbackTimer) {
+            clearInterval(fallbackTimer);
+            fallbackTimer = null;
+          }
+        };
+        const clientMeta = { hb, ready: false, cleanupWaiters };
+        sseClients.set(res, clientMeta);
+
+        const attachWithCommittedSnapshot = () => {
+          if (attached || res.destroyed || res.writableEnded || !sseClients.has(res)) {
+            cleanupWaiters();
+            return true;
+          }
+          const handle = openCommittedReadDb(db);
+          if (!handle) {
+            deferredOnTx = true;
+            return false;
+          }
+          attached = true;
+          cleanupWaiters();
+          try {
+            const rdb = handle.reader;
+            // Snapshot committed DB tip so paginated catch-up & live handoff never leak uncommitted rows!
+            const tipEventId = Number(rdb.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
+            const tipLogId = Number(rdb.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
+            let sinceEv = null;
+            let sinceLog = null;
+            const dualMatch = /^e(\d+)-l(\d+)$/.exec(lastHdr);
+            const singleMatch = /^(ev|log)-(\d+)$/.exec(lastHdr);
+            if (dualMatch) {
+              sinceEv = Number(dualMatch[1]);
+              sinceLog = Number(dualMatch[2]);
+            } else if (singleMatch) {
+              if (singleMatch[1] === 'ev') {
+                sinceEv = Number(singleMatch[2]);
+                const evAnchor = rdb.prepare('SELECT created_at FROM events WHERE id = ?').get(sinceEv);
+                if (evAnchor?.created_at) {
+                  sinceLog = Number(rdb.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs WHERE created_at < ?').get(evAnchor.created_at)?.m || 0);
+                } else {
+                  sinceLog = tipLogId;
+                }
+              } else {
+                sinceLog = Number(singleMatch[2]);
+                sinceEv = tipEventId;
+              }
+            }
+            if (sinceEv === null && sinceLog === null && deferredOnTx) {
+              sinceEv = acceptEvTip !== null ? acceptEvTip : tipEventId;
+              sinceLog = acceptLogTip !== null ? acceptLogTip : tipLogId;
+            }
+            if (sinceEv !== null || sinceLog !== null) {
+              const MAX_REPLAY_ROWS = 2000;
+              let replayed = 0;
+              let curEv = sinceEv ?? tipEventId;
+              let curLog = sinceLog ?? tipLogId;
+              try {
+                while (curEv < tipEventId && replayed < MAX_REPLAY_ROWS) {
+                  const chunk = rdb.prepare('SELECT * FROM events WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curEv, tipEventId);
+                  if (!chunk.length) break;
+                  for (const ev of chunk) {
+                    curEv = ev.id;
+                    replayed += 1;
+                    let payload = null;
+                    try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
+                    res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ id: ev.id, type: ev.event_type, task_id: ev.task_id, actor: ev.actor, payload, created_at: ev.created_at, at: ev.created_at })}\n\n`);
+                  }
+                }
+                while (curLog < tipLogId && replayed < MAX_REPLAY_ROWS) {
+                  const chunk = rdb.prepare('SELECT * FROM task_logs WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curLog, tipLogId);
+                  if (!chunk.length) break;
+                  for (const lg of chunk) {
+                    curLog = lg.id;
+                    replayed += 1;
+                    res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ log_id: lg.id, type: 'task.log', task_id: lg.task_id, stream: lg.stream, text: lg.text, at: lg.created_at })}\n\n`);
+                  }
+                }
+                if (curEv < tipEventId || curLog < tipLogId) {
+                  res.write(`id: e${tipEventId}-l${tipLogId}\ndata: ${JSON.stringify({ type: 'sync.reset', reason: 'replay_cap_exceeded', at: new Date().toISOString() })}\n\n`);
+                }
+              } catch { /* best-effort replay */ }
+            }
+            // Align tail cursor to exact committed tip snapshot when first subscriber becomes ready after idle
+            const hasReadyClients = [...sseClients.values()].some((m) => m.ready);
+            if (!hasReadyClients) {
+              lastEventId = Math.max(lastEventId, tipEventId);
+              lastLogId = Math.max(lastLogId, tipLogId);
+              cursorsInitialized = true;
+            }
+            clientMeta.ready = true;
+            startDbRelay();
+          } finally {
+            handle.close();
+          }
+          return true;
+        };
+
+        req.on('close', () => {
+          cleanupWaiters();
+          clearInterval(hb);
+          sseClients.delete(res);
+        });
+        if (!attachWithCommittedSnapshot()) {
+          unsubTx = onDbTransactionSettled(db, attachWithCommittedSnapshot);
+          fallbackTimer = setInterval(attachWithCommittedSnapshot, 50);
+          fallbackTimer.unref();
+        }
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/events') {
         const lim = Math.max(1, Math.min(200, Number(url.searchParams.get('limit')) || 60));
-        const events = db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(lim);
-        sendJson(res, 200, { count: events.length, events });
+        const respondFromCommitted = () => {
+          const handle = openCommittedReadDb(db);
+          if (handle) {
+            try {
+              const events = handle.reader.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(lim);
+              sendJson(res, 200, { count: events.length, events });
+            } finally {
+              handle.close();
+            }
+            return true;
+          }
+          const memSnap = getCommittedMemorySnapshot(db);
+          if (memSnap) {
+            const events = Array.isArray(memSnap.recentEvents) ? memSnap.recentEvents.slice(0, lim) : [];
+            sendJson(res, 200, { count: events.length, events });
+            return true;
+          }
+          return false;
+        };
+        waitForCommittedHttp(req, res, respondFromCommitted);
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/workspaces') {
@@ -1124,13 +1626,32 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         const mergeQueue = listMergeQueue(db);
         const openComments = Number(db.prepare("SELECT COUNT(*) AS c FROM worktree_comments WHERE status = 'open'").get()?.c || 0);
         const liveUsage = getLiveAgentUsage(db, { includeLocalScan: true });
+        const dualGraph = computeAssetCoverage(db);
+        const approvalSummary = listApprovalRequests(db, { limit: 10 }).counts;
+        const stuckLoops = detectStuckPatterns(db);
         sendJson(res, 200, {
           generated_at: new Date().toISOString(),
           mail_hub: mail,
-          toolkit: getToolkitStatus(),
+          toolkit: getCachedToolkitStatus(),
           metrics,
           telemetry,
           live_usage: liveUsage,
+          dual_graph: {
+            total_assets: dualGraph.total_assets,
+            in_scope_assets: dualGraph.in_scope_assets,
+            covered_assets: dualGraph.covered_assets,
+            in_progress_assets: dualGraph.in_progress_assets,
+            flagged_assets: dualGraph.flagged_assets,
+            unexplored_assets: dualGraph.unexplored_assets,
+            coverage_pct: dualGraph.coverage_pct,
+          },
+          approvals: approvalSummary,
+          stuck_loops: {
+            stuck: stuckLoops.stuck,
+            count: stuckLoops.count,
+            critical_count: stuckLoops.critical_count,
+            high_count: stuckLoops.high_count,
+          },
           self_improve: selfImprove,
           evolution,
           mcp_hub_summary: mcpHubSummary,
@@ -1356,6 +1877,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             requireVerified: Boolean(parsed.require_verified),
             cleanup: parsed.cleanup !== false,
             stopOnFailure: parsed.stop_on_failure !== false,
+            approvalIds: parsed.approval_ids || null,
           }));
         } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
         return;
@@ -1395,18 +1917,63 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       if (req.method === 'GET' && url.pathname === '/api/tasks/logs') {
         const rawId = url.searchParams.get('task_id') || '';
         if (!rawId) { sendJson(res, 400, { error: 'task_id is required' }); return; }
+        let safeId;
         try {
-          sendJson(res, 200, getTaskLogs(rawId, db));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          safeId = assertValidTaskId(rawId, 'task_id');
+        } catch (err) {
+          sendJson(res, 400, { error: String(err.message || err) });
+          return;
+        }
+        const respondLogs = () => {
+          const handle = openCommittedReadDb(db);
+          if (handle) {
+            try {
+              sendJson(res, 200, getTaskLogs(safeId, handle.reader));
+            } finally {
+              handle.close();
+            }
+            return true;
+          }
+          if (getCommittedMemorySnapshot(db)) {
+            sendJson(res, 200, getTaskLogs(safeId, db));
+            return true;
+          }
+          return false;
+        };
+        waitForCommittedHttp(req, res, respondLogs);
         return;
       }
       if (req.method === 'GET' && url.pathname.startsWith('/api/tasks/')) {
         const rawId = decodeURIComponent(url.pathname.slice('/api/tasks/'.length));
         const safeId = assertValidTaskId(rawId, 'task_id');
-        const task = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeId));
-        if (!task) { sendJson(res, 404, { error: 'Task not found' }); return; }
-        const events = db.prepare('SELECT * FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 40').all(safeId);
-        sendJson(res, 200, { task, events, live_logs: getTaskLogs(safeId, db) });
+        const respondTaskDetail = () => {
+          const handle = openCommittedReadDb(db);
+          if (handle) {
+            try {
+              const prep = handle.reader === db
+                ? (db.__origPrepare || db.prepare.bind(db))
+                : handle.reader.prepare.bind(handle.reader);
+              const task = parseTaskRow(prep('SELECT * FROM tasks WHERE task_id = ?').get(safeId));
+              if (!task) { sendJson(res, 404, { error: 'Task not found' }); return true; }
+              const events = prep('SELECT * FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 40').all(safeId);
+              sendJson(res, 200, { task, events, live_logs: getTaskLogs(safeId, handle.reader) });
+            } finally {
+              handle.close();
+            }
+            return true;
+          }
+          const memSnap = getCommittedMemorySnapshot(db);
+          if (memSnap) {
+            const rawTask = memSnap.getTask(safeId);
+            const task = parseTaskRow(rawTask);
+            if (!task) { sendJson(res, 404, { error: 'Task not found' }); return true; }
+            const events = memSnap.getTaskEvents(safeId, 40);
+            sendJson(res, 200, { task, events, live_logs: getTaskLogs(safeId, db) });
+            return true;
+          }
+          return false;
+        };
+        waitForCommittedHttp(req, res, respondTaskDetail);
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/tasks/cancel') {
@@ -1434,11 +2001,27 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             batchId: parsed.batch_id || null,
             autoFallback: Boolean(parsed.auto_fallback),
             injectGuardrails: parsed.inject_guardrails !== false,
+            injectGraphContext: Boolean(parsed.inject_graph_context),
+            approvalId: parsed.approval_id || null,
+            intentId: parsed.intent_id || null,
+            missionId: parsed.mission_id || null,
             asyncRun: isAsync,
             waitSec: 0,
           }, dispatchDeps);
           sendJson(res, isAsync ? 202 : 200, { task });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        } catch (err) {
+          if (err?.code === 'APPROVAL_REQUIRED') {
+            sendJson(res, 202, {
+              ok: false,
+              code: err.code,
+              error: String(err.message || err),
+              approval: err.approval || null,
+              gate: err.gate || null,
+            });
+          } else {
+            sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
+          }
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/tasks/poll') {
@@ -1541,10 +2124,23 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             confirmed: parsed.confirmed === true,
             cleanup: parsed.cleanup !== false,
             requireVerified: Boolean(parsed.require_verified),
+            approvalId: parsed.approval_id || null,
           });
           if (wtBefore) await releaseMailPaths({ projectDir: wtBefore.repo_dir, member: wtBefore.member }).catch(() => {});
           sendJson(res, 200, merged);
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        } catch (err) {
+          if (err?.code === 'APPROVAL_REQUIRED') {
+            sendJson(res, 202, {
+              ok: false,
+              code: err.code,
+              error: String(err.message || err),
+              approval: err.approval || null,
+              gate: err.gate || null,
+            });
+          } else {
+            sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
+          }
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/cleanup') {
@@ -1651,7 +2247,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         sendJson(res, 200, data);
         return;
       }
-      if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson })) return;
+      if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });
@@ -1660,8 +2256,20 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
 
   const cleanupSse = () => {
     hubBus.off('hub-event', onHubEvent);
+    if (sharedStreamRelay && !relayReleased) {
+      relayReleased = true;
+      sharedStreamRelay.refCount -= 1;
+      if (sharedStreamRelay.refCount <= 0 && dbStreamKey) {
+        STREAM_RELAY_STATE.delete(dbStreamKey);
+      }
+    }
     if (dbTailTimer) { clearInterval(dbTailTimer); dbTailTimer = null; }
+    for (const w of [...pendingEventWaiters]) {
+      try { w.cleanup(true); } catch {}
+    }
+    pendingEventWaiters.clear();
     for (const [res, meta] of sseClients.entries()) {
+      try { meta.cleanupWaiters?.(); } catch {}
       clearInterval(meta.hb);
       try { res.end(); } catch {}
     }
@@ -1670,7 +2278,9 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
 
   server.shutdown = async ({ drainMs = 3000 } = {}) => {
     cleanupSse();
-    await new Promise((resolve) => server.close(() => resolve()));
+    const closePromise = new Promise((resolve) => server.close(() => resolve()));
+    try { server.closeIdleConnections?.(); } catch {}
+    await closePromise;
     await awaitActiveRuns(db, { timeoutMs: drainMs });
   };
   server.on('close', cleanupSse);

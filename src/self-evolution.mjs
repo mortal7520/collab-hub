@@ -1,5 +1,5 @@
 /**
- * CollabHub v3.1.0 — Autonomous Self-Evolution & Upgrade Engine (`src/self-evolution.mjs`)
+ * CollabHub v3.2.0 — Autonomous Self-Evolution & Upgrade Engine (`src/self-evolution.mjs`)
  *
  * Inspired by verbal reinforcement & verified patch loops (noahshinn/reflexion + SWE-agent):
  * 1. Multi-source shortcoming & error capture (`improvement_items` with SHA-256 fingerprint dedupe
@@ -10,9 +10,14 @@
  * 4. Isolated worktree self-upgrade dispatch (`dispatch_upgrade`) -> verified test + merge-queue
  *    preflight (`verify_upgrade`) -> automatic `applied` transition on confirmed merge.
  */
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { WORKSPACE_ROOT } from './config.mjs';
+import {
+  claimApprovalForExecutionTx, consumeApprovalTx, createApprovalRequest,
+  evaluateExecutionGates, finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
+} from './approval-gates.mjs';
+import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
 import { writeMemoryNote } from './memory.mjs';
@@ -459,12 +464,41 @@ export function applyEvolutionTuning(db, { days = 30 } = {}) {
  */
 export async function dispatchUpgradeTask(db, {
   itemId,
-  projectDir = WORKSPACE_ROOT,
+  projectDir = null,
   member = null,
   waitSec = 0,
+  approvalId = null,
 } = {}, deps = {}) {
   const item = db.prepare('SELECT * FROM improvement_items WHERE item_id = ?').get(String(itemId || ''));
   if (!item) throw new Error(`Improvement item not found: ${itemId}`);
+
+  const requestedDir = projectDir || loadPolicy().allowedWorkspaceRoot || WORKSPACE_ROOT;
+  const resolvedInput = resolveProjectDir(requestedDir, {
+    requireSubdir: true,
+    workspaceRoot: deps.workspaceRoot,
+    extraRoots: deps.worktreeRoot ? [deps.worktreeRoot] : undefined,
+  });
+  let canonicalProjectDir = resolvedInput.windows;
+  try {
+    const rawTop = execFileSync('git', ['--no-optional-locks', 'rev-parse', '--show-toplevel'], {
+      cwd: resolvedInput.windows,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    }).trim();
+    if (rawTop) {
+      const topLevel = process.platform === 'win32' ? rawTop.replaceAll('/', '\\') : rawTop;
+      canonicalProjectDir = resolveProjectDir(topLevel, {
+        requireSubdir: true,
+        workspaceRoot: deps.workspaceRoot,
+        extraRoots: deps.worktreeRoot ? [deps.worktreeRoot] : undefined,
+      }).windows;
+    }
+  } catch {
+    // Non-git paths keep resolvedInput.windows for gate evaluation; createWorktree rejects invalid repos.
+  }
 
   const beforeHealth = diagnoseSystem(db);
   const beforeMetric = {
@@ -483,7 +517,7 @@ export async function dispatchUpgradeTask(db, {
       requireLocalFiles: true,
       requireBackgroundAuto: true,
       prompt: `${item.title} ${item.proposed_fix || ''}`,
-      projectDir,
+      projectDir: canonicalProjectDir,
     });
     chosenMember = plan.recommended?.member || null;
     if (!chosenMember) {
@@ -492,19 +526,88 @@ export async function dispatchUpgradeTask(db, {
         requireLocalFiles: true,
         requireBackgroundAuto: false,
         prompt: `${item.title} ${item.proposed_fix || ''}`,
-        projectDir,
+        projectDir: canonicalProjectDir,
       });
       chosenMember = anyPlan.recommended?.member || 'codex';
     }
   }
 
-  const wt = createWorktree(db, {
-    repoDir: projectDir,
-    taskId: wtTaskId,
+  const upgradeGate = evaluateExecutionGates(db, {
+    actionType: 'upgrade_dispatch',
     member: chosenMember,
-    worktreeRoot: deps.worktreeRoot,
-    workspaceRoot: deps.workspaceRoot,
+    role: 'implementer',
+    projectDir: canonicalProjectDir,
+    title: item.title,
+    prompt: item.proposed_fix || item.title,
+    approvalId,
   });
+  if (upgradeGate.decision === 'deny') {
+    throw Object.assign(
+      new Error(`EXECUTION_BRAKE_DENIED: ${upgradeGate.reason}`),
+      { code: upgradeGate.code || 'EXECUTION_BRAKE_DENIED', gate: upgradeGate },
+    );
+  }
+  if (upgradeGate.decision === 'require_approval') {
+    const approval = createApprovalRequest(db, {
+      actionType: 'upgrade_dispatch',
+      riskLevel: upgradeGate.matched_brake?.risk_level || 'high',
+      actor: 'collab-hub',
+      member: chosenMember,
+      projectDir: canonicalProjectDir,
+      summary: `Dispatch self-upgrade ${item.item_id}: ${String(item.title).slice(0, 140)}`,
+      payloadSha256: upgradeGate.payload_sha256,
+      payloadPreview: {
+        item_id: item.item_id,
+        member: chosenMember,
+        project_dir: canonicalProjectDir,
+        title: item.title,
+      },
+      resumePayload: {
+        itemId: item.item_id,
+        projectDir: canonicalProjectDir,
+        member: chosenMember,
+        waitSec,
+      },
+      matchedBrakeId: upgradeGate.matched_brake?.brake_id || null,
+    });
+    throw Object.assign(
+      new Error(`APPROVAL_REQUIRED: ${upgradeGate.reason} (approval_id=${approval.approval_id})`),
+      { code: 'APPROVAL_REQUIRED', approval, gate: upgradeGate },
+    );
+  }
+
+  let claimedApproval = false;
+  if (upgradeGate.consume_approval && approvalId) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      claimApprovalForExecutionTx(db, {
+        approvalId,
+        expectedActionType: 'upgrade_dispatch',
+        expectedPayloadSha256: upgradeGate.payload_sha256,
+      });
+      db.exec('COMMIT;');
+      claimedApproval = true;
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+
+  let wt;
+  try {
+    wt = createWorktree(db, {
+      repoDir: canonicalProjectDir,
+      taskId: wtTaskId,
+      member: chosenMember,
+      worktreeRoot: deps.worktreeRoot,
+      workspaceRoot: deps.workspaceRoot,
+    });
+  } catch (err) {
+    if (claimedApproval) {
+      try { releaseClaimedApprovalTx(db, { approvalId }); } catch {}
+    }
+    throw err;
+  }
 
   const upgradePrompt = [
     `[CollabHub Self-Upgrade Task | item=${item.item_id}]`,
@@ -524,24 +627,64 @@ export async function dispatchUpgradeTask(db, {
 
   const now = new Date().toISOString();
   if (bgCapable) {
-    const task = await dispatchBackgroundTask(db, {
-      taskId: `ch_ev_${short}`,
-      member: chosenMember,
-      role: 'implementer',
-      projectDir: wt.repo_dir,
-      worktreePath: wt.worktree_path,
-      branchName: wt.branch_name,
-      title: `[Self-Upgrade] ${item.title.slice(0, 60)}`,
-      prompt: upgradePrompt,
-      asyncRun: true,
-      waitSec,
-    }, deps);
+    let task;
+    try {
+      task = await dispatchBackgroundTask(db, {
+        taskId: `ch_ev_${short}`,
+        member: chosenMember,
+        role: 'implementer',
+        projectDir: wt.repo_dir,
+        worktreePath: wt.worktree_path,
+        branchName: wt.branch_name,
+        title: `[Self-Upgrade] ${item.title.slice(0, 60)}`,
+        prompt: upgradePrompt,
+        upgradeItemId: item.item_id,
+        upgradeWorktreeId: wt.task_id,
+        asyncRun: true,
+        waitSec,
+      }, deps);
+    } catch (err) {
+      if (err?.code === 'APPROVAL_REQUIRED') {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          if (claimedApproval) {
+            finalizeApprovalExecutionTx(db, { approvalId });
+          }
+          db.prepare(`
+            UPDATE improvement_items
+            SET linked_worktree_id = COALESCE(linked_worktree_id, ?),
+                before_metric_json = COALESCE(before_metric_json, ?),
+                updated_at = ?
+            WHERE item_id = ?
+          `).run(wt.task_id, JSON.stringify(beforeMetric), now, item.item_id);
+          db.exec('COMMIT;');
+        } catch (txErr) {
+          try { db.exec('ROLLBACK;'); } catch {}
+          throw txErr;
+        }
+        throw err;
+      }
+      if (claimedApproval) {
+        try { releaseClaimedApprovalTx(db, { approvalId }); } catch {}
+      }
+      throw err;
+    }
 
-    db.prepare(`
-      UPDATE improvement_items
-      SET status = 'in_progress', linked_worktree_id = ?, linked_task_id = ?, before_metric_json = ?, updated_at = ?
-      WHERE item_id = ?
-    `).run(wt.task_id, task.task_id, JSON.stringify(beforeMetric), now, item.item_id);
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (claimedApproval) {
+        finalizeApprovalExecutionTx(db, { approvalId });
+      }
+      db.prepare(`
+        UPDATE improvement_items
+        SET status = 'in_progress', linked_worktree_id = ?, linked_task_id = ?, before_metric_json = COALESCE(before_metric_json, ?), updated_at = ?
+        WHERE item_id = ?
+      `).run(wt.task_id, task.task_id, JSON.stringify(beforeMetric), now, item.item_id);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
 
     tryLogProjectRoom(db, wt.repo_dir, {
       actor: chosenMember,
@@ -557,11 +700,24 @@ export async function dispatchUpgradeTask(db, {
     };
   }
 
-  db.prepare(`
-    UPDATE improvement_items
-    SET status = 'in_progress', linked_worktree_id = ?, before_metric_json = ?, updated_at = ?
-    WHERE item_id = ?
-  `).run(wt.task_id, JSON.stringify(beforeMetric), now, item.item_id);
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (claimedApproval) {
+      finalizeApprovalExecutionTx(db, { approvalId });
+    }
+    db.prepare(`
+      UPDATE improvement_items
+      SET status = 'in_progress', linked_worktree_id = ?, before_metric_json = COALESCE(before_metric_json, ?), updated_at = ?
+      WHERE item_id = ?
+    `).run(wt.task_id, JSON.stringify(beforeMetric), now, item.item_id);
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    if (claimedApproval) {
+      try { releaseClaimedApprovalTx(db, { approvalId }); } catch {}
+    }
+    throw err;
+  }
 
   return {
     mode: 'desktop_packet',
@@ -663,10 +819,10 @@ export async function verifyUpgradeTask(db, {
 }
 
 /**
- * Automatically transition any `improvement_items` bound to a merged worktree into `applied`
- * and persist an audit trail note in Shared Memory + Room Log.
+ * Atomically mark any non-applied `improvement_items` bound to a merged worktree as `applied`
+ * inside the caller's SQLite transaction (no nested-transaction memory/room writes).
  */
-export function markUpgradesAppliedForWorktree(db, worktreeTaskId, { repoDir = null } = {}) {
+export function markUpgradesAppliedForWorktreeTx(db, worktreeTaskId) {
   const safeWt = String(worktreeTaskId || '').trim();
   if (!safeWt) return [];
   const rows = db.prepare("SELECT * FROM improvement_items WHERE linked_worktree_id = ? AND status != 'applied'").all(safeWt);
@@ -688,11 +844,23 @@ export function markUpgradesAppliedForWorktree(db, worktreeTaskId, { repoDir = n
       actor: 'collab-hub',
       payload: { item_id: r.item_id, worktree_id: safeWt },
     });
+  }
+  return updated;
+}
+
+/**
+ * Best-effort Shared Memory & Room Log side-effects for applied upgrades AFTER TX commit
+ * (`writeMemoryNote` opens its own transaction so it must never run inside an outer BEGIN).
+ */
+export function exportAppliedUpgradeSideEffects(db, updatedItems, worktreeTaskId, { repoDir = null } = {}) {
+  const safeWt = String(worktreeTaskId || '').trim();
+  if (!safeWt || !Array.isArray(updatedItems) || updatedItems.length === 0) return;
+  for (const r of updatedItems) {
     try {
       writeMemoryNote(db, {
         project: r.project && r.project !== '*' ? r.project : 'collab-hub-evolution',
         slug: `evolve-${r.item_id}`,
-        title: `Self-Upgrade Applied: ${r.title.slice(0, 60)}`,
+        title: `Self-Upgrade Applied: ${String(r.title || '').slice(0, 60)}`,
         author: 'collab-hub',
         tags: ['evolution', r.category, safeWt],
         content: `Applied upgrade \`${r.item_id}\` from worktree \`${safeWt}\`.\n\n- **Source**: ${r.source}\n- **Root Cause**: ${r.root_cause || 'N/A'}\n- **Fix**: ${r.proposed_fix || 'Verified & merged'}`,
@@ -702,10 +870,19 @@ export function markUpgradesAppliedForWorktree(db, worktreeTaskId, { repoDir = n
       tryLogProjectRoom(db, repoDir, {
         actor: 'collab-hub',
         kind: 'evolve',
-        message: `Applied self-upgrade ${r.item_id} (${r.title.slice(0, 80)}) via worktree ${safeWt}`,
+        message: `Applied self-upgrade ${r.item_id} (${String(r.title || '').slice(0, 80)}) via worktree ${safeWt}`,
       });
     }
   }
+}
+
+/**
+ * Automatically transition any `improvement_items` bound to a merged worktree into `applied`
+ * and persist an audit trail note in Shared Memory + Room Log.
+ */
+export function markUpgradesAppliedForWorktree(db, worktreeTaskId, { repoDir = null } = {}) {
+  const updated = markUpgradesAppliedForWorktreeTx(db, worktreeTaskId);
+  exportAppliedUpgradeSideEffects(db, updated, worktreeTaskId, { repoDir });
   return updated;
 }
 

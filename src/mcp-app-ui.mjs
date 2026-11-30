@@ -31,6 +31,9 @@ export function formatCyberHudCard(snap = {}) {
   const stalled = tasks.filter((t) => ['stalled', 'uncertain', 'needs_input'].includes(t.state)).length;
   const readyQ = mq.filter((q) => q.status === 'ready').length;
   const conflictQ = mq.filter((q) => q.status === 'conflict').length;
+  const covPct = snap.dual_graph?.coverage_pct ?? 0;
+  const pendApr = snap.pending_approvals?.pending ?? 0;
+  const stuckCnt = snap.stuck_loops?.count ?? 0;
   const filled = Math.max(0, Math.min(10, Math.round(health / 10)));
   const bar = '█'.repeat(filled) + '░'.repeat(10 - filled);
   const fleet = members.slice(0, 6).map((m) => {
@@ -46,6 +49,7 @@ export function formatCyberHudCard(snap = {}) {
     `║ Tasks : ${running} running · ${stalled} attention · ${tasks.length} total`.slice(0, 63).padEnd(63) + '║',
     `║ MCP   : ${mcpSum.servers_count ?? 0} servers · ${mcpSum.clients_detected ?? 0} clients · ${mcpSum.drift_count ?? 0} drift`.slice(0, 63).padEnd(63) + '║',
     `║ Queue : ${mq.length} queued (${readyQ} ready · ${conflictQ} conflict)`.slice(0, 63).padEnd(63) + '║',
+    `║ Graph : ${covPct}% cov · ${pendApr} approvals · ${stuckCnt} stuck`.slice(0, 63).padEnd(63) + '║',
     `╚══════════════════════════════════════════════════════════════╝`,
   ].join('\n');
 }

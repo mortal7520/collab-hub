@@ -12,12 +12,20 @@ import { getMemberStatuses, openHubDb, openHubDbReadOnly, parseTaskRow, pruneRet
 import { discoverLocalAgents } from '../src/discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from '../src/doctor.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from '../src/artifacts.mjs';
+import {
+  decideApprovalRequest, expireStaleApprovals, listApprovalRequests, listExecutionBrakes,
+} from '../src/approval-gates.mjs';
+import { approveAndResumeWithRuntime } from '../src/approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from '../src/budget.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from '../src/consensus.mjs';
+import {
+  computeAssetCoverage, computeBlastRadius, distillGraphContext, rankAssetsPageRank, scanProjectAssets,
+} from '../src/dual-graph.mjs';
 import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, sweepOrphanTasks } from '../src/executors.mjs';
 import { buildHandoffPack } from '../src/handoff-pack.mjs';
 import { runHudCli } from '../src/hud.mjs';
-import { getLiveAgentUsageAsync } from '../src/live-usage.mjs';
+import { buildA2AAgentCard, exportOtlpGenAiTraces } from '../src/interop.mjs';
+import { auditTokenEfficiency, getLiveAgentUsageAsync } from '../src/live-usage.mjs';
 import { installNativePlugins, planPluginInstall } from '../src/plugin-installer.mjs';
 import { planDispatch, probeAllMembers } from '../src/prober.mjs';
 import { startMcpStdioServer } from '../src/mcp-server.mjs';
@@ -27,19 +35,23 @@ import { enqueueMergeQueue, listMergeQueue, processMergeQueue, validateMergeQueu
 import { runPlaybook } from '../src/playbooks.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from '../src/recipes.mjs';
 import { listAgents, registerAgent, removeAgent } from '../src/registry.mjs';
-import { decomposeFirstPrinciplesSquad } from '../src/router.mjs';
+import { decomposeFirstPrinciplesSquad, planWorkOrder } from '../src/router.mjs';
+import { encodeToon } from '../src/toon.mjs';
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
   listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
 } from '../src/self-evolution.mjs';
 import { applySelfHeal, diagnoseSystem, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson } from '../src/self-improve.mjs';
 import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from '../src/skills-hub.mjs';
+import { detectStuckPatterns } from '../src/stuck-detector.mjs';
 import { computeAgentTelemetry } from '../src/telemetry.mjs';
 import {
   convertDocToMd, getCassStats, getToolkitStatus, packRepoRepomix,
   reindexSessionsCass, runBeads, searchAstGrep, searchSessionsCass,
 } from '../src/toolkit.mjs';
 import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger, startTriggerScheduler } from '../src/triggers.mjs';
+import { bootstrapWorkspace } from '../src/bootstrap.mjs';
+import { buildSessionBrief, runLifecycleHook } from '../src/session-hooks.mjs';
 import { applySetup, planSetup } from '../src/setup.mjs';
 import { startInteractiveTui } from '../src/tui.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook, startWebhookDispatcher } from '../src/webhooks.mjs';
@@ -49,16 +61,25 @@ import {
   promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from '../src/workspace-room.mjs';
 import { verifyWorktree } from '../src/worktree.mjs';
+import { auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from '../src/quality-gate.mjs';
 
 const [cmd, ...rawArgs] = process.argv.slice(2);
 
 if (cmd === 'mcp') {
-  const profIdx = rawArgs.indexOf('--profile');
-  const profile = profIdx >= 0 && rawArgs[profIdx + 1] ? rawArgs[profIdx + 1] : null;
-  const toolsIdx = rawArgs.indexOf('--tools');
-  const allowlist = toolsIdx >= 0 && rawArgs[toolsIdx + 1]
-    ? rawArgs[toolsIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
+  let profile = null;
+  let allowlist = null;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg === '--profile' && i + 1 < rawArgs.length) {
+      profile = rawArgs[++i] || null;
+    } else if (arg.startsWith('--profile=')) {
+      profile = arg.slice('--profile='.length) || null;
+    } else if (arg === '--tools' && i + 1 < rawArgs.length) {
+      allowlist = rawArgs[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg.startsWith('--tools=')) {
+      allowlist = arg.slice('--tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
   startMcpStdioServer({ profile, allowlist });
 } else if (cmd === 'start') {
   ensureRuntimeDirs();
@@ -95,6 +116,32 @@ if (cmd === 'mcp') {
     triggerSched = startTriggerScheduler(db);
     webhookDisp = startWebhookDispatcher(db);
   });
+} else if (cmd === 'hook') {
+  let db = null;
+  try {
+    ensureRuntimeDirs();
+    db = openHubDb();
+    let client = 'antigravity';
+    let event = 'session-start';
+    for (let i = 0; i < rawArgs.length; i += 1) {
+      const a = rawArgs[i];
+      if (a === '--client' && i + 1 < rawArgs.length) client = rawArgs[++i] || client;
+      else if (a.startsWith('--client=')) client = a.slice('--client='.length) || client;
+      else if (!a.startsWith('-')) event = a;
+    }
+    let payload = {};
+    if (!process.stdin.isTTY) {
+      try {
+        const rawStdin = fs.readFileSync(0, 'utf8');
+        if (rawStdin && rawStdin.trim()) payload = JSON.parse(rawStdin);
+      } catch { /* fail-open on invalid stdin */ }
+    }
+    console.log(JSON.stringify(runLifecycleHook(db, { event, client, payload })));
+  } catch {
+    console.log('{}');
+  } finally {
+    try { db?.close(); } catch {}
+  }
 } else {
   const isReadOnlyUi = cmd === 'hud' || cmd === 'tui';
   if (!isReadOnlyUi) ensureRuntimeDirs();
@@ -189,6 +236,10 @@ if (cmd === 'mcp') {
         prompt: flag('prompt'),
         batchId: flag('batch'),
         autoFallback: Boolean(flags.fallback),
+        injectGraphContext: Boolean(flags['graph-context']),
+        approvalId: flag('approval') || null,
+        intentId: flag('intent') || null,
+        missionId: flag('mission') || null,
         waitSec: Number(flag('wait', '0')),
       }), null, 2));
     } else if (cmd === 'poll') {
@@ -410,7 +461,9 @@ if (cmd === 'mcp') {
           agent: flag('agent') || positionals[2],
           relPath: flag('file') || positionals[3],
           destRelPath: flag('dest') || null,
+          taskScope: flag('scope', ''),
           confirmed: flags.confirm === true,
+          approvalId: flag('approval') || null,
         }), null, 2));
       } else if (sub === 'reconcile-stale') {
         console.log(JSON.stringify(reconcileStaleClaimsInAllRooms(db), null, 2));
@@ -465,13 +518,15 @@ if (cmd === 'mcp') {
       const profile = flag('profile', 'cockpit');
       const clients = flag('clients') ? String(flag('clients')).split(',').map((s) => s.trim()).filter(Boolean) : null;
       const installHud = flags['no-hud'] !== true;
+      const installHooks = flags['no-hooks'] !== true;
+      const hydrateWorkspace = flags.bootstrap === true;
       const regClis = flags['no-clis'] !== true;
       const out = flags.confirm === true
         ? await applySetup(db, {
-          profile, clients, installClaudeStatusLine: installHud, registerLocalClis: regClis, confirmed: true,
+          profile, clients, installClaudeStatusLine: installHud, installHooks, hydrateWorkspace, registerLocalClis: regClis, confirmed: true,
         })
         : await planSetup(db, {
-          profile, clients, installClaudeStatusLine: installHud, registerLocalClis: regClis,
+          profile, clients, installClaudeStatusLine: installHud, installHooks, registerLocalClis: regClis,
         });
       if (flags.autostart === true && flags.confirm === true) {
         out.autostart = await installAutostart({ confirmed: true, force: flags.force === true });
@@ -563,14 +618,24 @@ if (cmd === 'mcp') {
       else if (sub === 'remove') console.log(JSON.stringify(await removeAutostart({ confirmed: flags.confirm === true }), null, 2));
       else throw new Error(`Unknown autostart subcommand "${sub}". Use: status | install | remove`);
     } else if (cmd === 'usage') {
-      console.log(JSON.stringify(await getLiveAgentUsageAsync(db, {
-        includeLocalScan: !flags['no-scan'],
-        includeOllama: flags.ollama !== false,
-      }), null, 2));
+      const out = flags.audit
+        ? auditTokenEfficiency(db, { includeLocalScan: !flags['no-scan'] })
+        : (flags.traces
+          ? exportOtlpGenAiTraces(db, {
+            batchId: flag('batch') || null,
+            taskId: flag('task') || null,
+            limit: Number(flag('limit', '50')),
+          })
+          : await getLiveAgentUsageAsync(db, {
+            includeLocalScan: !flags['no-scan'],
+            includeOllama: flags.ollama !== false,
+          }));
+      console.log(flag('format') === 'toon' ? encodeToon(out) : JSON.stringify(out, null, 2));
     } else if (cmd === 'plan') {
+      const planPrompt = flag('prompt', positionals.join(' '));
       const planOut = planDispatch(db, {
         role: flag('role', 'researcher'),
-        prompt: flag('prompt', positionals.join(' ')),
+        prompt: planPrompt,
         title: flag('title', ''),
         taskCategory: flag('category'),
         complexity: flag('complexity'),
@@ -579,10 +644,17 @@ if (cmd === 'mcp') {
       });
       if (flags.squad === true) {
         planOut.squad = decomposeFirstPrinciplesSquad(getMemberStatuses(db), {
-          goal: flag('prompt') || positionals.join(' ') || '',
+          goal: planPrompt || '',
         });
       }
-      console.log(JSON.stringify(planOut, null, 2));
+      if (flags['work-order'] === true) {
+        planOut.work_order = planWorkOrder(getMemberStatuses(db), {
+          goal: planPrompt || '',
+          projectDir: flag('dir') || null,
+          strategy: flag('strategy', 'balanced'),
+        });
+      }
+      console.log(flag('format') === 'toon' ? encodeToon(planOut) : JSON.stringify(planOut, null, 2));
     } else if (cmd === 'evolve') {
       const sub = positionals[0] || 'list';
       if (sub === 'list') {
@@ -604,7 +676,7 @@ if (cmd === 'mcp') {
       } else if (sub === 'tune') {
         console.log(JSON.stringify(applyEvolutionTuning(db, { days: Number(flag('days', '30')) }), null, 2));
       } else if (sub === 'upgrade') {
-        console.log(JSON.stringify(await dispatchUpgradeTask(db, { itemId: flag('id') || positionals[1], projectDir: flag('dir') || WORKSPACE_ROOT, member: flag('member') || null, waitSec: Number(flag('wait', '0')) }), null, 2));
+        console.log(JSON.stringify(await dispatchUpgradeTask(db, { itemId: flag('id') || positionals[1], projectDir: flag('dir') || WORKSPACE_ROOT, member: flag('member') || null, waitSec: Number(flag('wait', '0')), approvalId: flag('approval') || null }), null, 2));
       } else if (sub === 'verify') {
         console.log(JSON.stringify(await verifyUpgradeTask(db, { itemId: flag('id') || positionals[1], preset: flag('preset', 'auto'), enqueue: flags['no-enqueue'] !== true }), null, 2));
       } else if (sub === 'resolve') {
@@ -629,16 +701,143 @@ if (cmd === 'mcp') {
       else if (sub === 'validate') console.log(JSON.stringify(validateMergeQueue(db), null, 2));
       else if (sub === 'process') console.log(JSON.stringify(processMergeQueue(db, { confirmed: flags.confirm === true }), null, 2));
       else throw new Error(`Unknown merge-queue subcommand "${sub}". Use: list | enqueue | validate | process`);
+    } else if (cmd === 'graph') {
+      const sub = positionals[0] || 'coverage';
+      if (sub === 'scan') {
+        console.log(JSON.stringify(scanProjectAssets(db, {
+          projectDir: flag('dir') || null,
+          project: flag('project'),
+          maxFiles: Number(flag('max', '200')),
+        }), null, 2));
+      } else if (sub === 'coverage') {
+        console.log(JSON.stringify(computeAssetCoverage(db, {
+          project: flag('project'),
+          missionId: flag('mission'),
+        }), null, 2));
+      } else if (sub === 'rank') {
+        const focusRaw = flag('focus', '');
+        console.log(JSON.stringify(rankAssetsPageRank(db, {
+          project: flag('project'),
+          focusAssets: focusRaw ? String(focusRaw).split(',').map((s) => s.trim()).filter(Boolean) : [],
+          limit: Number(flag('limit', '30')),
+        }), null, 2));
+      } else if (sub === 'impact') {
+        const rawTargets = positionals[1] || flag('target') || '';
+        const targetAssets = String(rawTargets).split(',').map((s) => s.trim()).filter(Boolean);
+        console.log(JSON.stringify(computeBlastRadius(db, {
+          project: flag('project'),
+          targetAssets,
+          maxDepth: Number(flag('depth', '4')),
+        }), null, 2));
+      } else if (sub === 'distill') {
+        const focusRaw = flag('focus', '');
+        console.log(distillGraphContext(db, {
+          project: flag('project'),
+          missionId: flag('mission'),
+          focusFiles: focusRaw ? String(focusRaw).split(',').map((s) => s.trim()).filter(Boolean) : [],
+          maxChars: Number(flag('max', '1800')),
+        }));
+      } else if (sub === 'stuck') {
+        console.log(JSON.stringify(detectStuckPatterns(db, {
+          windowMinutes: Number(flag('window', '120')),
+          project: flag('project'),
+          batchId: flag('batch'),
+          missionId: flag('mission'),
+        }), null, 2));
+      } else {
+        throw new Error(`Unknown graph subcommand "${sub}". Use: scan | coverage | rank | impact | distill | stuck`);
+      }
+    } else if (cmd === 'approvals') {
+      const sub = positionals[0] || 'list';
+      if (sub === 'list') {
+        console.log(JSON.stringify(listApprovalRequests(db, { status: flag('status'), limit: Number(flag('limit', '50')) }), null, 2));
+      } else if (sub === 'brakes') {
+        console.log(JSON.stringify({ brakes: listExecutionBrakes(db, { project: flag('project') }) }, null, 2));
+      } else if (sub === 'approve') {
+        const approvalId = positionals[1] || flag('id');
+        console.log(JSON.stringify({ approval: decideApprovalRequest(db, { approvalId, decision: 'approve', decidedBy: flag('by', 'cli'), note: flag('note', '') }) }, null, 2));
+      } else if (sub === 'reject') {
+        const approvalId = positionals[1] || flag('id');
+        console.log(JSON.stringify({ approval: decideApprovalRequest(db, { approvalId, decision: 'reject', decidedBy: flag('by', 'cli'), note: flag('note', '') }) }, null, 2));
+      } else if (sub === 'resume') {
+        const approvalId = positionals[1] || flag('id');
+        console.log(JSON.stringify(await approveAndResumeWithRuntime(db, {
+          approvalId,
+          decidedBy: flag('by', 'cli'),
+          note: flag('note', ''),
+          allowAlreadyApproved: flags['allow-approved'] === true,
+        }), null, 2));
+      } else if (sub === 'expire') {
+        console.log(JSON.stringify(expireStaleApprovals(db), null, 2));
+      } else {
+        throw new Error(`Unknown approvals subcommand "${sub}". Use: list | brakes | approve | reject | resume | expire`);
+      }
+    } else if (cmd === 'a2a-card') {
+      console.log(JSON.stringify(buildA2AAgentCard(db), null, 2));
+    } else if (cmd === 'bootstrap') {
+      console.log(JSON.stringify(bootstrapWorkspace(db, {
+        workspaceRoot: flag('dir', WORKSPACE_ROOT),
+        maxRepos: Number(flag('max-repos', '6')),
+      }), null, 2));
+    } else if (cmd === 'brief') {
+      const res = buildSessionBrief(db, {
+        projectDir: flag('dir') || null,
+        client: flag('client', 'cli'),
+      });
+      console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
+    } else if (cmd === 'quality') {
+      const rawFiles = flag('files', '');
+      const files = rawFiles ? String(rawFiles).split(',').map((s) => s.trim()).filter(Boolean) : null;
+      const res = auditDeliverableQuality(db, {
+        projectDir: flag('dir') || WORKSPACE_ROOT,
+        files,
+        project: flag('project') || null,
+        maxFiles: Number(flag('max', '160')),
+        strict: flags.strict === true,
+        recordReceipt: flags.record === true,
+        actor: flag('actor', 'cli'),
+        taskId: flag('task') || null,
+      });
+      console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
+    } else if (cmd === 'design-md') {
+      const res = scaffoldDesignSystemMd({
+        projectDir: flag('dir') || null,
+        projectName: flag('name') || null,
+        preset: flag('preset', 'precision-obsidian'),
+        outputPath: flag('out', 'DESIGN.md'),
+        write: flags.write === true,
+        overwrite: flags.overwrite === true,
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'vibe-spec') {
+      const res = scaffoldVibeSpecMd({
+        projectDir: flag('dir') || null,
+        projectName: flag('name') || null,
+        goal: flag('goal', positionals.join(' ')),
+        outputPath: flag('out', 'SPEC.md'),
+        write: flags.write === true,
+        overwrite: flags.overwrite === true,
+      });
+      console.log(JSON.stringify(res, null, 2));
     } else {
       console.log([
         `CollabHub v${APP_VERSION} — Zero-Dependency Host-Native Multi-Agent Mission Control`,
         'Commands:',
-        '  setup [--profile core|cockpit|full --clients a,b --confirm --autostart]  Auto-detect 14 AI clients & install CollabHub + HUD',
+        '  setup [--profile core|cockpit|full --clients a,b --confirm --bootstrap --autostart]  Auto-detect 14 AI clients, HUD & hooks',
+        '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',
+        '  brief [--dir D --client C --format toon]     Build concise metadata-only Session Brief',
+        '  quality [--dir D --files a,b --strict --record --format toon]  4-dimension anti-slop & quality gate audit',
+        '  design-md [--dir D --preset precision-obsidian --name N --out DESIGN.md --write --overwrite]  Scaffold DESIGN.md contract',
+        '  vibe-spec [--dir D --goal G --name N --out SPEC.md --write --overwrite]  Scaffold OpenSpec-style SPEC.md contract',
+        '  hook session-start|post-tool|stop [--client antigravity|claude]  Execute fail-open lifecycle hook',
         '  cockpit [--dock --port 5290]                 Auto-start hub & pop out Always-On Resident Floating Cockpit',
         '  autostart [status|install|remove --confirm]  Manage zero-admin OS autostart (LaunchAgent / systemd / Task Scheduler)',
-        '  usage [--no-scan]                            Real-time cross-agent usage, token burn rate & est. USD cost',
+        '  usage [--audit|--traces --format json|toon]  Real-time cross-agent usage, efficiency audit & OTLP GenAI traces',
         '  tui [--demo --fps 8]                         Launch 24-bit TrueColor animated Terminal Cockpit (Codex/Claude/DSH)',
         '  hud [--format statusline|card|json --watch]  Sub-100ms live StatusLine & Cyber-HUD (Claude Code / tmux / WSL)',
+        '  a2a-card                                     Print A2A v1.0 discovery Agent Card JSON',
+        '  graph scan|coverage|rank|impact|distill|stuck  Dual-Graph assets, PageRank map, blast radius & stuck detector',
+        '  approvals list|brakes|approve|reject|resume|expire  Execution brakes, HITL approval queue & interrupt-resume',
         '  room create|list|status|claim|renew|release|log|stage|promote|reconcile-stale  Living shared room lifecycle',
         '  handoff [--dir D --room R --save]            Generate sanitized Context Handoff Pack',
         '  consensus list|create|vote|sync|synthesize   Multi-agent arbitration & consensus verdict',
@@ -649,13 +848,13 @@ if (cmd === 'mcp') {
         '  evolve list|record|analyze|tune|upgrade|verify|resolve  Self-evolution backlog, tuning & upgrade loop',
         '  reconcile-stale [--confirm --resolution R]   Batch-archive aged non-terminal tasks',
         '  start [--port 5290]                          Start Web Workbench, SSE & Streamable HTTP /mcp server',
-        '  mcp [--profile core|cockpit|full --tools ..] Start 54-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
+        '  mcp [--profile core|cockpit|full --tools ..] Start 57-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
         '  mcp-hub snapshot|import|probe|find-tools|sync  All-Agent MCP Hub (14 clients) & Meta-MCP tool discovery',
         '  skills-hub snapshot|sync-skill|sync-rule     Cross-Agent Skills & Rules sync hub',
         '  merge-queue list|enqueue|validate|process    Speculative Git Merge Queue',
         '  init                                         Initialize runtime directories & SQLite ledger',
         '  probe | roster                               Live-probe all agents + Mail Hub + toolkit',
-        '  plan [--prompt P --squad]                    Preview intent routing & optional first-principles squad',
+        '  plan [--prompt P --squad --work-order --format toon]  Preview routing, squad, or selective work-order',
         '  doctor [--backup]                            8-point system health check (+ optional VACUUM INTO backup)',
         '  backup                                       Create safe hot SQLite snapshot',
         '  metrics [--days 30]                          Per-agent success rate, latency & token telemetry',
@@ -665,7 +864,7 @@ if (cmd === 'mcp') {
         '  agent(s) list|add|remove                     Manage built-in & custom agents',
         '  tasks [task_id] [--limit N]                  List tasks or inspect task + audit trail',
         '  memory list|search|write                     Query or write shared FTS5 + Markdown project memory',
-        '  dispatch --member M|auto --dir D --prompt P  Dispatch background task [--fallback --role R --batch B]',
+        '  dispatch --member M|auto --dir D --prompt P  Dispatch background task [--fallback --role R --batch B --graph-context --approval ID --intent ID --mission ID]',
         '  poll <task_id> [--wait S]                    Poll task receipt without ever re-sending',
         '  poll-batch <batch_id> [--wait S]             Aggregate batch status',
         '  cancel <task_id> [--reason R]                Cancel active task & abort local process/HTTP run',

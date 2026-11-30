@@ -5,16 +5,19 @@
  * Enforces a per-trigger cooldown floor (min 60s on scheduled runs) to prevent event/disk storms.
  */
 import { randomUUID } from 'node:crypto';
+import { expireStaleApprovals } from './approval-gates.mjs';
 import { pruneExpiredArtifacts } from './artifacts.mjs';
 import { WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
 import { syncAllOpenConsensusRounds } from './consensus.mjs';
-import { logEvent } from './db.mjs';
+import { getBusStreamKey, logEvent } from './db.mjs';
 import { createHotBackup } from './doctor.mjs';
-import { hubBus } from './event-bus.mjs';
+import { expireStaleIntentLeases } from './dual-graph.mjs';
+import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { validateMergeQueue } from './merge-queue.mjs';
-import { analyzeEvolutionOpportunities } from './self-evolution.mjs';
+import { analyzeEvolutionOpportunities, recordImprovementItem } from './self-evolution.mjs';
 import { applySelfHeal, diagnoseSystem } from './self-improve.mjs';
 import { buildSkillsRulesSnapshot } from './skills-hub.mjs';
+import { detectStuckPatterns } from './stuck-detector.mjs';
 import { reconcileStaleClaimsInAllRooms } from './workspace-room.mjs';
 
 export const ALLOWED_TRIGGER_ACTIONS = new Set([
@@ -27,6 +30,8 @@ export const ALLOWED_TRIGGER_ACTIONS = new Set([
   'validate_merge_queue',
   'sync_open_consensus',
   'evolve_analyze',
+  'expire_stale_approvals',
+  'stuck_loop_scan',
 ]);
 
 const IN_FLIGHT_TRIGGERS = new Set();
@@ -171,6 +176,35 @@ export function runTriggerNow(db, triggerId, deps = {}) {
         Promise.resolve().then(() => analyzeEvolutionOpportunities(db, { projectDir: workspaceRoot })).catch(() => {});
         summary = 'Triggered evolution telemetry analysis';
         detail = res;
+      } else if (row.action === 'expire_stale_approvals') {
+        const expApr = expireStaleApprovals(db, now);
+        const expInt = expireStaleIntentLeases(db, now);
+        summary = `Expired ${expApr.expired_count} approval(s) and ${expInt.expired_count} stale intent lease(s)`;
+        detail = { approvals_expired: expApr.expired_count, intent_leases_expired: expInt.expired_count };
+      } else if (row.action === 'stuck_loop_scan') {
+        const stuck = detectStuckPatterns(db);
+        let recorded = 0;
+        for (const p of stuck.patterns) {
+          if (!['critical', 'high'].includes(p.severity)) continue;
+          try {
+            recordImprovementItem(db, {
+              source: 'stuck_detector',
+              category: 'reliability',
+              severity: p.severity,
+              project: p.project_dir ? p.project_dir.split(/[\\/]/).pop() || '*' : '*',
+              component: p.member || p.type,
+              title: p.summary,
+              evidenceSummary: JSON.stringify({ type: p.type, count: p.count, task_ids: p.task_ids || [] }),
+              proposedFix: `Apply stuck_brake or execute recommended action: ${p.recommended_action}`,
+            });
+            recorded += 1;
+          } catch { /* best-effort */ }
+        }
+        if (stuck.count > 0) {
+          logEvent(db, { eventType: 'system.stuck_detected', actor: 'collab-hub', payload: { count: stuck.count, recorded, types: stuck.patterns.map((p) => p.type) } });
+        }
+        summary = `Stuck scan: ${stuck.count} pattern(s) (${recorded} logged to evolution backlog)`;
+        detail = { count: stuck.count, critical_count: stuck.critical_count, high_count: stuck.high_count, recorded };
       }
     } catch (err) {
       status = 'error';
@@ -198,6 +232,11 @@ function eventMatchesTrigger(pattern, evType) {
 
 export function fireEventTriggers(db, event, deps = {}) {
   if (!event) return [];
+  const evtStreamKey = event?.[DB_STREAM_KEY_SYM] || null;
+  const dbStreamKey = getBusStreamKey(db);
+  if (evtStreamKey && dbStreamKey && evtStreamKey !== dbStreamKey) {
+    return [];
+  }
   const evType = String(event.event_type || event.type || '');
   if (!evType || evType.startsWith('trigger.') || evType.startsWith('webhook.') || evType.startsWith('system.') || evType.startsWith('evolve.')) {
     return [];
@@ -239,7 +278,10 @@ export function startTriggerScheduler(db, deps = {}) {
     }
   }, tickMs);
   timer.unref();
+  const dbStreamKey = getBusStreamKey(db);
   const onHubEvent = (evt) => {
+    const evtStreamKey = evt?.[DB_STREAM_KEY_SYM] || null;
+    if (evtStreamKey && dbStreamKey && evtStreamKey !== dbStreamKey) return;
     try { fireEventTriggers(db, evt, deps); } catch {}
   };
   hubBus.on('hub-event', onHubEvent);

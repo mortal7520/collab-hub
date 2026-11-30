@@ -3,7 +3,7 @@
  *
  * Covers, against a real `openHubDb(":memory:")` plus real temp dirs:
  *  1. Strength router: SPECIALTY_LANES, selectAdversarialReviewer, decomposeFirstPrinciplesSquad,
- *     empirical calibration override, and the `team-sprint` playbook (4-lane squad + consensus).
+ *     empirical calibration override, and the `team-sprint` playbook (5-lane squad + consensus).
  *  2. Self-evolution: `collab_evolve` record/list dedupe, verify-before-dispatch refusal, and the
  *     `verifyUpgradeTask` applied-state guard (already-applied items never regress / never re-log).
  *  3. Shared rooms: `stageInboxFile` jail/secret/size/overwrite guards, case-aware claim conflicts,
@@ -26,8 +26,8 @@ import { handleToolCall } from '../src/mcp-server.mjs';
 import { runPlaybook } from '../src/playbooks.mjs';
 import { planDispatch } from '../src/prober.mjs';
 import {
-  SPECIALTY_LANES, TASK_CATEGORIES, classifyTaskIntent, decomposeFirstPrinciplesSquad,
-  selectAdversarialReviewer,
+  SPECIALTY_LANES, TASK_CATEGORIES, TASK_SUB_LANES, classifyTaskIntent, decomposeFirstPrinciplesSquad,
+  resolveTaskLane, selectAdversarialReviewer,
 } from '../src/router.mjs';
 import { verifyUpgradeTask } from '../src/self-evolution.mjs';
 import { fireEventTriggers, listTriggers, runTriggerNow, saveTrigger } from '../src/triggers.mjs';
@@ -110,14 +110,20 @@ async function makeRoomFixture(db, rootDir, name) {
 test('v3.1 router: specialty lanes, adversarial reviewer selection & strength-calibrated squad', () => {
   // 1. Lane table is frozen, references real categories, and names preferred members.
   assert.ok(Object.isFrozen(SPECIALTY_LANES));
-  assert.deepEqual(Object.keys(SPECIALTY_LANES), ['backend_core', 'aesthetics_ui', 'grunt_ops', 'research_critique']);
+  assert.ok(Object.isFrozen(TASK_SUB_LANES));
+  assert.deepEqual(Object.keys(SPECIALTY_LANES), ['backend_core', 'aesthetics_ui', 'copywriting_docs', 'grunt_ops', 'research_critique']);
   for (const [lane, spec] of Object.entries(SPECIALTY_LANES)) {
     assert.ok(spec.preferred_members.length > 0, `${lane} must declare preferred members`);
     assert.ok(spec.categories.length > 0, `${lane} must declare categories`);
+    assert.ok(spec.sub_lanes && Object.keys(spec.sub_lanes).length >= 2, `${lane} must declare sub_lanes`);
     for (const category of spec.categories) assert.ok(TASK_CATEGORIES.includes(category), `${lane}: unknown category ${category}`);
     assert.ok(spec.summary.length > 10, `${lane} needs a human summary`);
   }
   assert.deepEqual(SPECIALTY_LANES.grunt_ops.preferred_members, ['dsh', 'agy-hy']);
+  assert.deepEqual(SPECIALTY_LANES.copywriting_docs.preferred_members, ['agy']);
+  assert.equal(resolveTaskLane({ prompt: '优化界面 CSS 配色审美和交互排版' }).lane, 'aesthetics_ui');
+  assert.equal(resolveTaskLane({ prompt: '撰写双语 README 和产品文案' }).sub_lane_owner, 'agy');
+  assert.equal(resolveTaskLane({ prompt: 'Fix SQLite transaction deadlock & concurrency race' }).sub_lane, 'concurrency_tx');
 
   // 2. Adversarial reviewer: never the author, cross-family candidates get the +12 bonus.
   assert.equal(selectAdversarialReviewer([{ member: 'codex', score: 99, model_family: 'f1' }], { authorMember: 'codex' }), null);
@@ -144,14 +150,17 @@ test('v3.1 router: specialty lanes, adversarial reviewer selection & strength-ca
   assert.deepEqual(classifyTaskIntent({ prompt: goal, role: 'implementer' }), { category: 'coding', complexity: 'medium', signals: ['matched:coding'] });
 
   const squad = decomposeFirstPrinciplesSquad(roster, { goal });
-  assert.equal(squad.length, 4);
+  assert.equal(squad.length, 5);
   assert.deepEqual(squad.map((lane) => lane.lane), Object.keys(SPECIALTY_LANES));
   const byLane = new Map(squad.map((lane) => [lane.lane, lane]));
   assert.equal(byLane.get('backend_core').primary_member, 'codex');
   assert.equal(byLane.get('aesthetics_ui').primary_member, 'claude');
+  // Offline `agy` falls back cleanly on copywriting_docs, then wins when `agy` is online:
+  assert.equal(byLane.get('copywriting_docs').primary_member, 'claude');
   assert.equal(byLane.get('grunt_ops').primary_member, 'dsh');
   assert.equal(byLane.get('research_critique').primary_member, 'muse');
   assert.equal(byLane.get('grunt_ops').subagent_worker_hint, 'agy-hy (flash subagent) + dsh');
+  assert.equal(byLane.get('research_critique').subagent_worker_hint, 'muse + agy-hy (flash subagent)');
   for (const lane of squad) {
     assert.notEqual(lane.primary_member, 'agy', `${lane.lane} selected an offline member`);
     assert.ok(lane.adversarial_reviewer, `${lane.lane} needs an adversarial reviewer`);
@@ -159,6 +168,9 @@ test('v3.1 router: specialty lanes, adversarial reviewer selection & strength-ca
     assert.match(lane.first_principles_brief, /^First-Principles & Adversarial Execution Contract/);
     assert.ok(lane.first_principles_brief.endsWith(`Goal: ${goal}`));
   }
+
+  const fullOnlineSquad = decomposeFirstPrinciplesSquad(roster.map((m) => ({ ...m, state: 'online' })), { goal });
+  assert.equal(fullOnlineSquad.find((l) => l.lane === 'copywriting_docs').primary_member, 'agy');
 
   // 4. Empirical calibration (the v3.1 feedback loop) flips the backend lane away from the default.
   const calibrated = decomposeFirstPrinciplesSquad(roster, {
@@ -169,14 +181,14 @@ test('v3.1 router: specialty lanes, adversarial reviewer selection & strength-ca
 
   // 5. No eligible members -> lanes still materialize, but with null assignments.
   const empty = decomposeFirstPrinciplesSquad([], { goal });
-  assert.equal(empty.length, 4);
+  assert.equal(empty.length, 5);
   for (const lane of empty) {
     assert.equal(lane.primary_member, null);
     assert.equal(lane.adversarial_reviewer, null);
   }
 });
 
-test('v3.1 team-sprint playbook: 4-lane strength squad, handoff, dispatch & consensus round', async () => {
+test('v3.1 team-sprint playbook: 5-lane strength squad, handoff, dispatch & consensus round', async () => {
   const hub = makeHub();
   const tmp = makeTempRoot();
   const ws = path.join(tmp.dir, 'ws');
@@ -207,7 +219,7 @@ test('v3.1 team-sprint playbook: 4-lane strength squad, handoff, dispatch & cons
     assert.equal(result.playbook, 'team-sprint');
     assert.match(result.batch_id, /^pb_/);
     assert.equal(result.handoff_artifact.artifact_id, 'art_v31_fixture');
-    assert.equal(result.squad.length, 4);
+    assert.equal(result.squad.length, 5);
     // Offline `agy` is filtered out; the explicitly requested background member is dispatched.
     assert.deepEqual(result.dispatched, [{ task_id: 'ts_dsh', member: 'dsh', state: 'running', external_id: null }]);
     assert.deepEqual(result.desktop_handoff_packets, []);

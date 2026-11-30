@@ -9,10 +9,12 @@
  */
 'use strict';
 import { I18N } from './i18n.js';
+import { createGraphStudioController, registerGraphStudioI18n } from './graph-studio.js';
 import { createOpsStudioController, registerOpsStudioI18n } from './ops-studio.js';
 import { createStudiosController, registerStudioI18n } from './studios.js';
 let studios = null;
 let opsStudio = null;
+let graphStudio = null;
 
 /* ------------------------------------------------------------------ */
 /* Utilities                                                           */
@@ -189,7 +191,7 @@ const state = {
   selfDemo: null,
   palette: { items: [], index: 0 },
   flags: { eventsLoaded: false, doctorLoaded: false, healthLoaded: false, selfLoaded: false, sseConnected: false },
-  timers: { reload: null, dag: null, poll: null, sse: null, filter: null },
+  timers: { reload: null, taskResetReload: null, dag: null, poll: null, sse: null, filter: null },
 };
 
 /* Single factory so every drawer mount starts from a clean, dedupe-ready log state. */
@@ -209,6 +211,7 @@ const VIEWS = {
   skills: { titleKey: 'nav.skills', subKey: 'view.skills.sub' },
   worktrees: { titleKey: 'nav.worktrees', subKey: 'view.worktrees.sub' },
   rooms: { titleKey: 'nav.rooms', subKey: 'view.rooms.sub' },
+  graph: { titleKey: 'nav.graph', subKey: 'view.graph.sub' },
   toolkit: { titleKey: 'nav.toolkit', subKey: 'view.toolkit.sub' },
   system: { titleKey: 'nav.ops', subKey: 'view.ops.sub' },
 };
@@ -405,6 +408,7 @@ function refreshDynamicI18n() {
   studios?.onLanguageChanged();
   studios?.renderOverviewBento(state.overviewRaw);
   opsStudio?.onLanguageChanged();
+  graphStudio?.onLanguageChanged();
   refreshDrawer();
 }
 
@@ -463,6 +467,7 @@ function setView(id, { silent = false, focus = false } = {}) {
   }
   studios?.onViewEnter(key);
   opsStudio?.onViewEnter(key);
+  graphStudio?.onViewEnter(key);
   closeMobileNav();
   if (!silent && typeof window.scrollTo === 'function') window.scrollTo({ top: 0, behavior: 'smooth' });
   if (focus) {
@@ -514,7 +519,7 @@ function buildPalette(query) {
   const match = (item) => !q || `${item.label} ${item.sub} ${item.kind}`.toLowerCase().includes(q);
   const groups = [
     [t('palette.groupActions'), actions.filter(match).slice(0, 8)],
-    [t('palette.groupViews'), views.filter(match).slice(0, 8)],
+    [t('palette.groupViews'), views.filter(match).slice(0, 12)],
     [t('palette.groupTasks'), tasks.filter(match).slice(0, 12)],
   ];
   const flat = groups.flatMap(([group, list]) => list.map((item) => ({ group, item })));
@@ -1117,6 +1122,7 @@ function applyOverviewData(data) {
   studios?.renderOverviewBento(data);
   studios?.renderMergeQueue();
   opsStudio?.renderOverviewData(data);
+  graphStudio?.renderOverviewData(data);
 }
 
 function applyDemoFixture(fixture) {
@@ -1128,6 +1134,17 @@ function applyDemoFixture(fixture) {
       { id: 2, task_id: 'demo-wt-02', branch_name: 'collab/demo/stream-router', head_sha: 'f9e8d7c6b5a4', base_ref: 'main', priority: 20, status: 'conflict', member: 'beacon', check_summary: 'Collides with preceding queued branch on src/router.mjs', conflict_files: ['src/router.mjs'] },
     ],
     worktree_comments_open: fixture.worktree_comments_open ?? 1,
+    dual_graph: fixture.dual_graph || {
+      total_assets: 6,
+      in_scope_assets: 6,
+      covered_assets: 3,
+      in_progress_assets: 1,
+      flagged_assets: 2,
+      unexplored_assets: 0,
+      coverage_pct: 83,
+    },
+    approvals: fixture.approvals || { pending: 1, approved: 0, rejected: 0, expired: 0, consumed: 0 },
+    stuck_loops: fixture.stuck_loops || { stuck: false, count: 0, critical_count: 0, high_count: 0 },
   };
   state.overviewRaw = enriched;
   state.members = enriched.members || [];
@@ -1147,6 +1164,7 @@ function applyDemoFixture(fixture) {
   studios?.renderOverviewBento(enriched);
   studios?.renderMergeQueue();
   opsStudio?.renderOverviewData(enriched);
+  graphStudio?.renderOverviewData(enriched);
 }
 
 /* Content signature of every panel renderAll() paints. `generated_at` is
@@ -2541,7 +2559,18 @@ async function verifyWorktree(taskId, button) {
 async function mergeWorktree(taskId) {
   if (state.demo) { toast(t('wt.demoReadonly'), 'warn'); return; }
   try {
-    await apiPost('/api/worktrees/merge', { task_id: taskId, confirmed: true, cleanup: true });
+    const res = await apiPost('/api/worktrees/merge', { task_id: taskId, confirmed: true, cleanup: true });
+    if (res?.code === 'APPROVAL_REQUIRED' || res?.ok === false) {
+      const aprId = res?.approval?.approval_id || '';
+      const notice = res?.error || (LANG === 'zh'
+        ? `需要审批 (${aprId || 'pending'}) — 请前往 Graph & Gates 审批恢复`
+        : `Approval required (${aprId || 'pending'}) — approve in Graph & Gates`);
+      const msg = $('#wtMergeMsg');
+      if (msg) msg.textContent = notice;
+      toast(notice, 'warn');
+      await loadOverview({ quiet: true });
+      return;
+    }
     closeDrawer();
     toast(t('wt.merged'), 'success');
     await loadOverview({ quiet: true });
@@ -2645,7 +2674,7 @@ async function loadDoctor(force = false) {
 
 async function loadHealth() {
   if (state.demo) {
-    state.health = { ok: true, version: '3.1.0', pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
+    state.health = { ok: true, version: '3.2.0', pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
     renderHealth();
     state.flags.healthLoaded = true;
     return;
@@ -4102,6 +4131,16 @@ async function submitDispatch() {
        * so local CLI/HTTP runs return at once instead of blocking the UI. */
       async: true,
     });
+    if (res?.code === 'APPROVAL_REQUIRED' || res?.ok === false) {
+      const aprId = res?.approval?.approval_id || '';
+      const notice = res?.error || (LANG === 'zh'
+        ? `派发需要审批 (${aprId || 'pending'}) — 请前往 Graph & Gates 审批恢复`
+        : `Dispatch requires approval (${aprId || 'pending'}) — approve in Graph & Gates`);
+      if (err) err.textContent = notice;
+      toast(notice, 'warn');
+      await loadOverview({ quiet: true });
+      return;
+    }
     closeModal('modalDispatchBg');
     toast(status === 202 ? t('dispatch.asyncQueued') : t('dispatch.done'), 'success');
     await loadOverview({ quiet: true });
@@ -4258,6 +4297,18 @@ function handleSseMessage(event) {
   if (type === 'task.cancelled') {
     toast(t('cancel.event', { id: payload.task_id || '—', member: payload.member || 'system' }), 'info');
     if (state.drawer.kind === 'task' && state.drawer.key === payload.task_id) openTask(payload.task_id);
+    scheduleOverviewReload();
+    return;
+  }
+  if (type === 'sync.reset') {
+    const openTaskId = (state.drawer.kind === 'task' && state.drawer.key) || state.taskLog.taskId || null;
+    if (openTaskId && !state.demo) {
+      clearTimeout(state.timers.taskResetReload);
+      state.timers.taskResetReload = setTimeout(() => {
+        const currentId = (state.drawer.kind === 'task' && state.drawer.key) || state.taskLog.taskId || null;
+        if (currentId === openTaskId) openTask(openTaskId);
+      }, 150);
+    }
     scheduleOverviewReload();
     return;
   }
@@ -4682,6 +4733,7 @@ function markDemoPill() {
 async function boot() {
   registerStudioI18n(I18N);
   registerOpsStudioI18n(I18N);
+  registerGraphStudioI18n(I18N);
   LANG = initialLang();
   state.lang = LANG;
   initTheme();
@@ -4696,6 +4748,11 @@ async function boot() {
     $, $$, esc, t, state, apiGet, apiPost, toast, setView,
   });
   opsStudio.bindEvents();
+
+  graphStudio = createGraphStudioController({
+    $, $$, esc, t, state, apiGet, apiPost, toast, setView,
+  });
+  graphStudio.bindEvents();
 
   applyStaticI18n();
   state.dagTemplates = state.demo ? [] : loadDagTemplates();

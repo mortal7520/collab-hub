@@ -1,13 +1,30 @@
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { APP_VERSION, ensureRuntimeDirs, MAIL_BASE_URL, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT } from './config.mjs';
+import { APP_VERSION, ensureRuntimeDirs, MAIL_BASE_URL, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, normalizeRole } from './config.mjs';
 import {
   clearMemberCooldown, getMemberStatuses, openHubDb, parseTaskRow, setMemberCooldown, touchPassiveDesktopHeartbeat,
 } from './db.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
+import {
+  APPROVAL_ACTION_TYPES, BRAKE_EFFECTS, BRAKE_KINDS, RISK_LEVELS,
+  createApprovalRequest, decideApprovalRequest, deleteExecutionBrake,
+  evaluateExecutionGates, expireStaleApprovals, listApprovalRequests,
+  listExecutionBrakes, saveExecutionBrake,
+} from './approval-gates.mjs';
+import { approveAndResumeWithRuntime } from './approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
+import {
+  ANCHOR_ROLES, ASSET_EDGE_RELATIONS, ASSET_KINDS, EXPLORATION_EDGE_RELATIONS,
+  EXPLORATION_NODE_KINDS, RECEIPT_KINDS, anchorNodeToAsset, claimIntent,
+  completeIntent, computeAssetCoverage, computeBlastRadius, distillGraphContext, getEvidenceReceipt,
+  getMissionGraph, linkAssets, linkExplorationNodes, listAssets, listEvidenceReceipts,
+  rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset, upsertExplorationNode,
+  verifyFindingWithReceipt,
+} from './dual-graph.mjs';
+import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import {
   cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, reconcileTask, recordNativeHandoff,
@@ -29,7 +46,7 @@ import { runPlaybook } from './playbooks.mjs';
 import { planDispatch, probeAllMembers } from './prober.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { listAgents, registerAgent, removeAgent } from './registry.mjs';
-import { decomposeFirstPrinciplesSquad, selectAdversarialReviewer, buildFirstPrinciplesBrief } from './router.mjs';
+import { decomposeFirstPrinciplesSquad, selectAdversarialReviewer, buildFirstPrinciplesBrief, planWorkOrder } from './router.mjs';
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
   getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
@@ -42,7 +59,10 @@ import { computeAgentTelemetry } from './telemetry.mjs';
 import {
   convertDocToMd, getToolkitStatus, packRepoRepomix, runBeads, searchAstGrep, searchSessionsCass,
 } from './toolkit.mjs';
-import { getLiveAgentUsage, recordMcpClientActivity } from './live-usage.mjs';
+import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
+import { exportOtlpGenAiTraces } from './interop.mjs';
+import { auditTokenEfficiency, getLiveAgentUsage, recordMcpClientActivity } from './live-usage.mjs';
+import { encodeToon } from './toon.mjs';
 import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './triggers.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
 import {
@@ -50,7 +70,7 @@ import {
   promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from './workspace-room.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
-import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
+import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reconcileWorktreeMerge, reviewWorktree, verifyWorktree } from './worktree.mjs';
 
 const COCKPIT_TOOL_META = Object.freeze({
   ui: { resourceUri: COCKPIT_RESOURCE_URI },
@@ -119,18 +139,19 @@ export const TOOLS = Object.freeze([
   {
     name: 'collab_roster',
     _meta: INLINE_COCKPIT_META,
-    description: 'Live-probe ALL registered agents (built-in Codex/AGY/Claude/DSH/Muse + any custom generic-cli/openai-http/desktop-native agents), verified Mail Hub, and installed GitHub toolkit status.',
+    description: 'Live-probe registered agents, Mail Hub, and toolkit status.',
     inputSchema: {
       type: 'object',
       properties: {
-        desktop_observations: { type: 'object', description: 'Optional live Desktop session snapshots keyed by agent id.' },
+        detail: { type: 'string', enum: ['compact', 'full'], description: 'compact (default) summarizes toolkit & built-in metadata; full returns raw objects.' },
+        desktop_observations: { type: 'object', description: 'Optional live Desktop snapshots by agent id.' },
       },
     },
   },
   {
     name: 'collab_plan',
     _meta: INLINE_CHAT_STRIP_META,
-    description: 'Recommend the best currently fresh & online agent for a role across ALL registered agents using model-strength capability profiles (coding, security_audit, architecture, frontend_ui, copywriting, long_context, linux_ops, debugging, research, fast_cheap), skipping offline/cooldown agents.',
+    description: 'Recommend best online agent for a role using capability profiles; supports squad decomposition & selective work_order.',
     inputSchema: {
       type: 'object',
       required: ['role'],
@@ -138,31 +159,33 @@ export const TOOLS = Object.freeze([
         role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
         prefer: { type: 'array', items: { type: 'string' } },
         exclude: { type: 'array', items: { type: 'string' } },
-        prompt: { type: 'string', description: 'Optional task prompt/description for capability-aware & complexity-stratified model routing.' },
+        prompt: { type: 'string' },
         task_category: { type: 'string', enum: ['coding', 'security_audit', 'architecture', 'frontend_ui', 'copywriting', 'long_context', 'linux_ops', 'debugging', 'research', 'fast_cheap'] },
         complexity: { type: 'string', enum: ['low', 'medium', 'high'] },
         strategy: { type: 'string', enum: ['balanced', 'quality', 'cost', 'speed'] },
+        project_dir: { type: 'string' },
         require_local_files: { type: 'boolean' },
         require_linux: { type: 'boolean' },
         require_background_auto: { type: 'boolean' },
-        decompose_squad: { type: 'boolean', description: 'When true, also return 4-lane First-Principles squad assignment & adversarial reviewer.' },
-        adversarial_against: { type: 'string', description: 'Author member id to select an independent cross-family adversarial reviewer against.' },
+        decompose_squad: { type: 'boolean' },
+        work_order: { type: 'boolean', description: 'Include selective sub-lane work_order blueprint with shared cache key.' },
+        adversarial_against: { type: 'string' },
       },
     },
   },
   {
     name: 'collab_agent_register',
-    description: 'Dynamically register or update ANY new agent (generic-cli like gemini/aider/opencode, openai-http like Ollama/LM Studio/gateway reading key from api_key_env, or desktop-native like Cursor/Windsurf). Never stores plaintext API keys.',
+    description: 'Register or update custom agents (generic-cli, openai-http with api_key_env, or desktop-native); no plaintext keys.',
     inputSchema: {
       type: 'object',
       required: ['agent_id', 'name', 'driver'],
       properties: {
-        agent_id: { type: 'string', description: 'Lowercase id, e.g. "gemini-cli", "ollama-qwen", "aider", "cursor".' },
+        agent_id: { type: 'string', description: 'Lowercase id, e.g. "gemini-cli", "ollama-qwen".' },
         name: { type: 'string' },
         driver: { type: 'string', enum: ['generic-cli', 'openai-http', 'desktop-native'] },
         roles: { type: 'array', items: { type: 'string' } },
         capabilities: { type: 'array', items: { type: 'string' } },
-        config: { type: 'object', description: 'Driver config: generic-cli {command, args, prompt_mode, timeout_s}; openai-http {base_url, model, api_key_env, system_prompt, max_tokens}.' },
+        config: { type: 'object', description: 'generic-cli {command, args, prompt_mode, timeout_s}; openai-http {base_url, model, api_key_env, ...}.' },
         enabled: { type: 'boolean' },
       },
     },
@@ -190,7 +213,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_dispatch',
-    description: 'Idempotently dispatch a bounded background task to ANY background-capable registered agent (dsh, muse, claude CLI, generic-cli, or openai-http). Supports depends_on DAG gate, auto_inject_context, reserve_paths file leases, and isolated worktrees.',
+    description: 'Idempotently dispatch a bounded background task (supports depends_on, context/graph injection, file leases, worktrees).',
     inputSchema: {
       type: 'object',
       required: ['member', 'project_dir', 'prompt'],
@@ -200,10 +223,14 @@ export const TOOLS = Object.freeze([
         parent_task_id: { type: 'string' },
         depends_on: { type: 'array', items: { type: 'string' } },
         auto_inject_context: { type: 'boolean' },
-        auto_fallback: { type: 'boolean', description: 'Pre-dispatch fallback to next online background agent if requested member is offline or in 429 cooldown (never resends already-sent tasks).' },
+        auto_fallback: { type: 'boolean', description: 'Pre-dispatch fallback if requested member is unavailable; never resends sent tasks.' },
+        inject_graph_context: { type: 'boolean', description: 'Inject bounded Dual-Graph context.' },
+        approval_id: { type: 'string' },
+        intent_id: { type: 'string' },
+        mission_id: { type: 'string' },
         reserve_paths: { type: 'array', items: { type: 'string' } },
         allow_lease_conflict: { type: 'boolean' },
-        member: { type: 'string', description: 'Any registered background-capable agent_id (or "auto" to auto-route via telemetry-aware collab_plan).' },
+        member: { type: 'string', description: 'Agent id or "auto".' },
         role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
         project_dir: { type: 'string' },
         title: { type: 'string' },
@@ -217,7 +244,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_poll',
-    description: 'Inspect or wait for an existing background task receipt without ever re-sending. Surfaces Muse relay_note / DSH harness_down as stalled and self-heals crash-interrupted Muse/Claude tasks.',
+    description: 'Inspect or wait on an existing background task receipt without resending.',
     inputSchema: {
       type: 'object',
       required: ['task_id'],
@@ -362,6 +389,7 @@ export const TOOLS = Object.freeze([
         task_id: { type: 'string' },
         confirmed: { type: 'boolean' },
         cleanup: { type: 'boolean' },
+        approval_id: { type: 'string' },
       },
     },
   },
@@ -492,13 +520,13 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_playbook_run',
-    description: 'Run a practical one-click multi-agent workflow playbook: "team-sprint" (Room + Handoff Artifact + 4-lane strength squad + Consensus), "code-review-squad", "research-and-pack", "adversarial-debate", or "multi-agent-build".',
+    description: 'Run a multi-agent workflow playbook (team-sprint, code-review-squad, research-and-pack, adversarial-debate, multi-agent-build, dual-graph-mission).',
     inputSchema: {
       type: 'object',
       required: ['playbook', 'project_dir'],
       properties: {
-        playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build'] },
-        batch_id: { type: 'string', description: 'Optional isolated batch_id / consensus round_id so concurrent tasks run independently.' },
+        playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build', 'dual-graph-mission'] },
+        batch_id: { type: 'string', description: 'Isolated batch_id / consensus round_id.' },
         project_dir: { type: 'string' },
         goal: { type: 'string' },
         members: { type: 'array', items: { type: 'string' } },
@@ -514,12 +542,12 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_agent_discover',
-    description: 'Safely auto-discover locally running OpenAI-compatible servers (Ollama, LM Studio, vLLM), installed external Agent CLIs (gemini, aider, opencode, qwen), and boolean API-key env readiness without ever exposing secrets.',
+    description: 'Auto-discover local OpenAI-compatible servers, installed CLIs, and boolean env key readiness (zero secrets).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'collab_workflow_run',
-    description: 'Run a custom multi-stage DAG workflow across any registered background agents with automatic topological wave execution, upstream context injection, and optional batch report saved to shared memory.',
+    description: 'Run a custom DAG workflow across background agents with wave execution and upstream context injection.',
     inputSchema: {
       type: 'object',
       required: ['project_dir', 'steps'],
@@ -629,33 +657,33 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_self_heal',
-    description: 'Preview (apply=false, default) or execute (apply=true) safe operational self-healing: sweep dead-owner orphans, clear expired cooldowns, reconcile missing worktrees, extract incident lessons, WAL checkpoint, or batch-reconcile stale tasks (action="reconcile_stale").',
+    description: 'Dry-run or apply operational self-healing (orphan sweep, cooldown cleanup, worktree reconcile, WAL checkpoint, stale tasks).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['heal', 'reconcile_stale'], description: 'Default "heal". Use "reconcile_stale" to preview/archive aged non-terminal tasks.' },
-        apply: { type: 'boolean', description: 'Default false (dry-run preview). Set true to execute safe operational heals.' },
-        confirmed: { type: 'boolean', description: 'Required true when action="reconcile_stale" to persist state changes.' },
-        task_ids: { type: 'array', items: { type: 'string' }, description: 'Optional specific stale task IDs to reconcile.' },
-        resolution: { type: 'string', enum: ['cancelled', 'completed'], description: 'Target state for reconciled stale tasks (default "cancelled").' },
-        note: { type: 'string', description: 'Optional reconciliation note recorded on each task.' },
-        record_lessons: { type: 'boolean', description: 'Extract repeating failure clusters into incident_lessons and shared memory (default true).' },
+        action: { type: 'string', enum: ['heal', 'reconcile_stale'] },
+        apply: { type: 'boolean' },
+        confirmed: { type: 'boolean' },
+        task_ids: { type: 'array', items: { type: 'string' } },
+        resolution: { type: 'string', enum: ['cancelled', 'completed'] },
+        note: { type: 'string' },
+        record_lessons: { type: 'boolean' },
       },
     },
   },
   {
     name: 'collab_lessons',
-    description: 'Manage learned runtime incident guardrails injected as bounded advisory context into future agent prompts (list, save, or toggle active/paused).',
+    description: 'List, save, or toggle bounded runtime incident guardrails.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
         action: { type: 'string', enum: ['list', 'save', 'toggle'] },
-        id: { type: 'integer', description: 'Lesson id (required for toggle).' },
-        active: { type: 'boolean', description: 'Active flag (for toggle or save).' },
-        project: { type: 'string', description: 'Project basename or * (default *).' },
-        member: { type: 'string', description: 'Agent id or * (default *).' },
-        role: { type: 'string', description: 'Role or * (default *).' },
+        id: { type: 'integer' },
+        active: { type: 'boolean' },
+        project: { type: 'string' },
+        member: { type: 'string' },
+        role: { type: 'string' },
         error_code: { type: 'string' },
         pattern: { type: 'string' },
         guardrail: { type: 'string' },
@@ -664,7 +692,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_mcp_hub',
-    description: 'All-Agent MCP Hub: scan/compare Antigravity, Codex, Claude Code, Cursor, Windsurf, VS Code MCP configs (zero-secret), register/import/probe servers, generate copyable JSON/TOML snippets, or run Dry-Run / confirmed `.bak`-backed safe client config sync.',
+    description: 'Scan, register, import, probe, snippet-export, or safely dry-run/sync client MCP configs (zero-secret).',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -682,13 +710,13 @@ export const TOOLS = Object.freeze([
         group_name: { type: 'string' },
         client_id: { type: 'string' },
         server_ids: { type: 'array', items: { type: 'string' } },
-        confirmed: { type: 'boolean', description: 'Must be true to write synced client config (default false = read-only dry-run diff preview).' },
+        confirmed: { type: 'boolean', description: 'true writes synced client config; default false previews diff.' },
       },
     },
   },
   {
     name: 'collab_mcp_find_tools',
-    description: 'Meta-MCP lazy tool discovery (adapted from warpdev/mcp-hub-mcp): search cached tool catalogs across all probed MCP servers by keyword without polluting agent context windows.',
+    description: 'Search cached tool catalogs across probed MCP servers by keyword.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -767,12 +795,13 @@ export const TOOLS = Object.freeze([
         require_verified: { type: 'boolean' },
         cleanup: { type: 'boolean' },
         stop_on_failure: { type: 'boolean' },
+        approval_ids: { type: 'object', description: 'Optional map of task_id -> approved approval_id for gated worktree merges.' },
       },
     },
   },
   {
     name: 'collab_room',
-    description: 'Living Shared Collaboration Room engine: create/attach rooms (SQLite + CLAIMS.md/ROOM-LOG.md), acquire/renew/release atomic path leases with TTL & overlap detection, append logs, stage & promote inbox/<agent>/ drafts safely, and list/inspect rooms.',
+    description: 'Shared Collaboration Room engine: create/attach rooms, acquire/renew/release scoped path leases, log, and stage/promote drafts.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -790,7 +819,7 @@ export const TOOLS = Object.freeze([
         confirmed: { type: 'boolean' },
         path_glob: { type: 'string' },
         owner_agent: { type: 'string' },
-        task_scope: { type: 'string', description: 'Optional task/session scope key so concurrent tasks by the same agent hold separate non-interfering leases.' },
+        task_scope: { type: 'string', description: 'Task/session scope key to isolate concurrent leases per task.' },
         ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
         claim_id: { type: 'string' },
         notes: { type: 'string' },
@@ -802,12 +831,13 @@ export const TOOLS = Object.freeze([
         dest_rel_path: { type: 'string' },
         content: { type: 'string' },
         overwrite: { type: 'boolean' },
+        approval_id: { type: 'string' },
       },
     },
   },
   {
     name: 'collab_handoff_pack',
-    description: 'Generate a single sanitized Markdown Handoff Pack (Git branch/status/diffstat, recent tasks, open diff comments, active room claims/log tail, guardrails, key memory notes) for instant cross-agent context handoff, optionally saving to the Artifact Vault.',
+    description: 'Build sanitized Markdown context handoff pack (git state, tasks, claims, notes) with optional Artifact Vault save.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -821,7 +851,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_consensus',
-    description: 'Multi-Agent Consensus & Arbitration engine: open voting rounds across heterogeneous agents (auto-dispatching background agents + preparing desktop voter briefs), submit votes, auto-sync task replies into votes, synthesize weighted verdicts into SQLite + Memory + Room Log, and list rounds.',
+    description: 'Multi-Agent Consensus engine: open voting rounds, record/sync votes, and synthesize weighted verdicts.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -888,7 +918,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_triggers',
-    description: 'Safe local automation triggers (interval, event, or manual; strict allowlist: self_check | self_heal_preview | hot_backup | skills_drift_check | prune_artifacts | reconcile_stale_claims | validate_merge_queue | sync_open_consensus | evolve_analyze; 60s min cooldown).',
+    description: 'Safe local automation triggers (interval/event/manual, 60s min cooldown, strict allowlist).',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -897,8 +927,8 @@ export const TOOLS = Object.freeze([
         trigger_id: { type: 'string' },
         name: { type: 'string' },
         kind: { type: 'string', enum: ['interval', 'event', 'manual'] },
-        event_match: { type: 'string', description: 'Event pattern for kind="event", e.g. "task.completed" or "worktree.*".' },
-        trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze'] },
+        event_match: { type: 'string', description: 'Event pattern, e.g. "task.completed".' },
+        trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze', 'expire_stale_approvals', 'stuck_loop_scan'] },
         interval_sec: { type: 'integer', minimum: 60, maximum: 86400 },
         enabled: { type: 'boolean' },
       },
@@ -906,7 +936,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_webhooks',
-    description: `Manage SSRF-guarded, HMAC-SHA256 signed outbound webhooks (${[...VALID_WEBHOOK_FORMATS].join(' | ')}) triggered by hub lifecycle events: list, save, delete, or test delivery.`,
+    description: `SSRF-guarded HMAC-SHA256 webhooks (${[...VALID_WEBHOOK_FORMATS].join(' | ')}): list, save, delete, test.`,
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -916,7 +946,7 @@ export const TOOLS = Object.freeze([
         name: { type: 'string' },
         format: { type: 'string', enum: ['generic', 'slack', 'discord', 'feishu', 'dingtalk', 'telegram'] },
         url: { type: 'string' },
-        secret_env: { type: 'string', description: 'Env variable name (*_SECRET | *_TOKEN | *_KEY) for X-CollabHub-Signature-256 HMAC.' },
+        secret_env: { type: 'string', description: 'Env variable name (*_SECRET | *_TOKEN | *_KEY) for HMAC signature.' },
         events: { type: 'array', items: { type: 'string' } },
         enabled: { type: 'boolean' },
       },
@@ -925,18 +955,22 @@ export const TOOLS = Object.freeze([
   {
     name: 'collab_usage',
     _meta: INLINE_CHAT_STRIP_META,
-    description: 'Real-time cross-agent usage, token burn-rate, cost & MCP client activity ledger across all connected market agents (Claude Code, Codex, Antigravity, Cursor, Windsurf, Cline, OpenCode, Zed, etc.; strictly metadata-only, zero prompts).',
+    description: 'Real-time cross-agent token, cost, cache, MCP audit, and OTLP GenAI traces ledger (metadata-only, zero prompts).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['live', 'summary'] },
-        include_local_scan: { type: 'boolean', description: 'Scan local CLI token telemetry metadata (default true).' },
+        action: { type: 'string', enum: ['live', 'summary', 'audit', 'traces'] },
+        include_local_scan: { type: 'boolean' },
+        batch_id: { type: 'string' },
+        task_id: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        _format: { type: 'string', enum: ['json', 'toon'] },
       },
     },
   },
   {
     name: 'collab_evolve',
-    description: 'Autonomous Self-Evolution & Upgrade Engine: record shortcomings/errors, analyze telemetry bottlenecks, apply empirical router calibration & guardrails, dispatch isolated worktree self-upgrades, verify upgrades into Merge Queue, and resolve items.',
+    description: 'Self-Evolution engine: record issues, analyze bottlenecks, tune router calibration, dispatch/verify worktree upgrades, resolve.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -961,6 +995,137 @@ export const TOOLS = Object.freeze([
         sync_beads: { type: 'boolean' },
         days: { type: 'integer', minimum: 1, maximum: 365 },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
+        approval_id: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'collab_graph',
+    description: 'Dual-Graph engine: scan/rank repo assets, compute blast radius, manage exploration nodes/intents, detect stuck loops, distill bounded context.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['scan_assets', 'upsert_asset', 'link_assets', 'list_assets', 'rank_assets', 'blast_radius', 'stuck_check', 'upsert_node', 'link_nodes', 'anchor', 'claim_intent', 'complete_intent', 'graph', 'coverage', 'distill'] },
+        project_dir: { type: 'string' },
+        project: { type: 'string' },
+        max_files: { type: 'integer', minimum: 1, maximum: 1000 },
+        asset_id: { type: 'string' },
+        from_asset_id: { type: 'string' },
+        to_asset_id: { type: 'string' },
+        focus_assets: { type: 'array', items: { type: 'string' } },
+        focus_files: { type: 'array', items: { type: 'string' } },
+        target_assets: { type: 'array', items: { type: 'string' } },
+        max_depth: { type: 'integer', minimum: 1, maximum: 8 },
+        window_minutes: { type: 'integer', minimum: 5, maximum: 1440 },
+        batch_id: { type: 'string' },
+        kind: { type: 'string', description: `Asset (${ASSET_KINDS.join('|')}) or Node (${EXPLORATION_NODE_KINDS.join('|')}).` },
+        name: { type: 'string' },
+        ref_path: { type: 'string' },
+        parent_asset_id: { type: 'string' },
+        scope_status: { type: 'string', enum: ['in_scope', 'out_of_scope', 'sensitive'] },
+        mission_id: { type: 'string' },
+        node_id: { type: 'string' },
+        from_node_id: { type: 'string' },
+        to_node_id: { type: 'string' },
+        relation: { type: 'string', description: `Asset (${ASSET_EDGE_RELATIONS.join('|')}) or Exploration (${EXPLORATION_EDGE_RELATIONS.join('|')}).` },
+        anchor_role: { type: 'string', enum: [...ANCHOR_ROLES] },
+        title: { type: 'string' },
+        detail: { type: 'string' },
+        status: { type: 'string' },
+        priority: { type: 'integer', minimum: 0, maximum: 100 },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+        owner_agent: { type: 'string' },
+        linked_task_id: { type: 'string' },
+        verified_receipt_id: { type: 'string' },
+        dedupe_key: { type: 'string' },
+        ttl_minutes: { type: 'integer', minimum: 1, maximum: 240 },
+        outcome_summary: { type: 'string' },
+        yielded_nodes: { type: 'array', items: { type: 'object' } },
+        receipt: { type: 'object' },
+        force: { type: 'boolean' },
+        max_chars: { type: 'integer', minimum: 256, maximum: 8000 },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+    },
+  },
+  {
+    name: 'collab_evidence',
+    description: 'Record SHA-256 receipts, proof-gate findings, run deliverable anti-slop quality_audit, or scaffold DESIGN.md / SPEC.md.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['record', 'list', 'get', 'verify_finding', 'quality_audit', 'scaffold_design_md', 'scaffold_vibe_spec'] },
+        receipt_id: { type: 'string' },
+        finding_node_id: { type: 'string' },
+        mission_id: { type: 'string' },
+        project: { type: 'string' },
+        task_id: { type: 'string' },
+        node_id: { type: 'string' },
+        asset_id: { type: 'string' },
+        kind: { type: 'string', enum: [...RECEIPT_KINDS] },
+        actor: { type: 'string' },
+        summary: { type: 'string' },
+        command_or_ref: { type: 'string' },
+        exit_code: { type: 'integer' },
+        payload_text: { type: 'string' },
+        note: { type: 'string' },
+        project_dir: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+        record_receipt: { type: 'boolean' },
+        strict: { type: 'boolean' },
+        preset: { type: 'string', enum: [...Object.keys(DESIGN_PRESETS)] },
+        goal: { type: 'string' },
+        write: { type: 'boolean' },
+        overwrite: { type: 'boolean' },
+        output_path: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+    },
+  },
+  {
+    name: 'collab_approvals',
+    description: 'Execution Brakes & Approval Gates: manage brakes, evaluate dispatches, approve/reject, or approve_and_resume.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['save_brake', 'list_brakes', 'delete_brake', 'evaluate', 'request', 'list', 'approve', 'reject', 'approve_and_resume', 'expire', 'reconcile_merge'] },
+        task_id: { type: 'string' },
+        cleanup: { type: 'boolean' },
+        allow_already_approved: { type: 'boolean' },
+        brake_id: { type: 'string' },
+        name: { type: 'string' },
+        kind: { type: 'string', enum: [...BRAKE_KINDS] },
+        scope_project: { type: 'string' },
+        target_pattern: { type: 'string' },
+        action_types: { type: 'array', items: { type: 'string' } },
+        risk_level: { type: 'string', enum: [...RISK_LEVELS] },
+        threshold: { type: 'integer', minimum: 1, maximum: 500 },
+        effect: { type: 'string', enum: [...BRAKE_EFFECTS] },
+        reason: { type: 'string' },
+        enabled: { type: 'boolean' },
+        approval_id: { type: 'string' },
+        action_type: { type: 'string', enum: [...APPROVAL_ACTION_TYPES] },
+        actor: { type: 'string' },
+        member: { type: 'string' },
+        role: { type: 'string' },
+        project_dir: { type: 'string' },
+        title: { type: 'string' },
+        prompt: { type: 'string' },
+        batch_id: { type: 'string' },
+        reserve_paths: { type: 'array', items: { type: 'string' } },
+        summary: { type: 'string' },
+        payload_sha256: { type: 'string' },
+        payload_preview: { type: 'object' },
+        matched_brake_id: { type: 'string' },
+        ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
+        decided_by: { type: 'string' },
+        note: { type: 'string' },
+        status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired', 'consumed'] },
+        enabled_only: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
     },
   },
@@ -982,7 +1147,7 @@ export const MCP_PROFILES = Object.freeze({
     'collab_triggers', 'collab_webhooks', 'collab_mcp_hub', 'collab_mcp_find_tools',
     'collab_mcp_call_tool', 'collab_skills_hub', 'collab_worktree_comments', 'collab_merge_queue',
     'collab_playbook_run', 'collab_workflow_run', 'collab_self_check', 'collab_self_heal',
-    'collab_evolve',
+    'collab_evolve', 'collab_graph', 'collab_evidence', 'collab_approvals',
   ],
   full: null,
 });
@@ -996,7 +1161,7 @@ export function getToolsForProfile(profile = 'full', allowlist = null) {
     const set = new Set(names);
     list = TOOLS.filter((t) => set.has(t.name));
   }
-  if (Array.isArray(allowlist) && allowlist.length > 0) {
+  if (Array.isArray(allowlist)) {
     const allow = new Set(allowlist.map((s) => String(s).trim()).filter(Boolean));
     list = list.filter((t) => allow.has(t.name));
   }
@@ -1020,6 +1185,9 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
   const webhooks = listWebhooks(db);
   const live_usage = getLiveAgentUsage(db, { includeLocalScan: true });
   const evolution = getEvolutionSummary(db);
+  const dual_graph = computeAssetCoverage(db);
+  const pending_approvals = listApprovalRequests(db, { status: 'pending', limit: 10 }).counts;
+  const stuck_loops = detectStuckPatterns(db);
   return {
     version: APP_VERSION,
     initial_tab: tab || 'radar',
@@ -1035,6 +1203,9 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
     skills_hub,
     self_improve,
     evolution,
+    dual_graph,
+    pending_approvals,
+    stuck_loops,
     rooms,
     artifacts,
     budget_summary,
@@ -1055,23 +1226,49 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     case 'collab_roster': {
       const probed = await probeAllMembers(db, { desktopObservations: args.desktop_observations, signal });
       signal?.throwIfAborted?.();
+      const rawAgents = listAgents(db, { includeDisabled: true });
+      const rawToolkit = getToolkitStatus();
+      const fullMode = args.detail === 'full';
+      const agentsOut = fullMode
+        ? rawAgents
+        : rawAgents.map((a) => (
+          a.builtin
+            ? { id: a.id, name: a.name, driver: a.driver, enabled: a.enabled, builtin: true, roles_count: (a.roles || []).length }
+            : { id: a.id, name: a.name, driver: a.driver, enabled: a.enabled, builtin: false, roles: a.roles, capabilities: a.capabilities }
+        ));
+      let toolkitOut = rawToolkit;
+      if (!fullMode) {
+        const toolEntries = Object.entries(rawToolkit || {}).filter(([k, v]) => k !== 'provenance' && v && typeof v === 'object' && 'installed' in v);
+        const installedNames = toolEntries.filter(([, v]) => v.installed).map(([k]) => k);
+        const missingNames = toolEntries.filter(([, v]) => !v.installed).map(([k]) => k);
+        toolkitOut = {
+          ok_count: installedNames.length,
+          total_count: toolEntries.length,
+          installed: installedNames,
+          missing: missingNames,
+        };
+      }
       return {
         ...probed,
-        agents: listAgents(db, { includeDisabled: true }),
-        toolkit: getToolkitStatus(),
+        detail: fullMode ? 'full' : 'compact',
+        ...(fullMode ? {} : { hint: 'Pass detail="full" for CLI paths, toolkit provenance, and full built-in capability arrays.' }),
+        agents: agentsOut,
+        toolkit: toolkitOut,
         dashboard_url: `http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`,
         mail_ui_url: `${MAIL_BASE_URL}/mail`,
       };
     }
     case 'collab_plan': {
+      const canonicalRole = normalizeRole(args.role);
       const plan = planDispatch(db, {
-        role: args.role,
+        role: canonicalRole,
         prefer: args.prefer,
         exclude: args.exclude,
         prompt: args.prompt || '',
         taskCategory: args.task_category || null,
         complexity: args.complexity || null,
         strategy: args.strategy || 'balanced',
+        projectDir: args.project_dir || null,
         requireLocalFiles: Boolean(args.require_local_files),
         requireLinux: Boolean(args.require_linux),
         requireBackgroundAuto: Boolean(args.require_background_auto),
@@ -1087,6 +1284,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       }
       if (args.decompose_squad) {
         plan.squad = decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal: args.prompt || '' });
+      }
+      if (args.work_order) {
+        plan.work_order = planWorkOrder(getMemberStatuses(db), {
+          goal: args.prompt || '',
+          projectDir: args.project_dir || null,
+          strategy: args.strategy || 'balanced',
+        });
       }
       return plan;
     }
@@ -1113,10 +1317,14 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         autoInjectContext: Boolean(args.auto_inject_context),
         autoFallback: Boolean(args.auto_fallback),
         injectGuardrails: args.inject_guardrails !== false,
+        injectGraphContext: Boolean(args.inject_graph_context),
+        approvalId: args.approval_id || null,
+        intentId: args.intent_id || null,
+        missionId: args.mission_id || null,
         reservePaths: args.reserve_paths || [],
         allowLeaseConflict: Boolean(args.allow_lease_conflict),
         member: args.member,
-        role: args.role || 'researcher',
+        role: normalizeRole(args.role || 'researcher'),
         projectDir: args.project_dir,
         title: args.title,
         prompt: args.prompt,
@@ -1144,7 +1352,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         batchId: args.batch_id,
         parentTaskId: args.parent_task_id,
         member: args.member,
-        role: args.role || 'implementer',
+        role: normalizeRole(args.role || 'implementer'),
         projectDir: args.project_dir,
         title: args.title,
         prompt: args.prompt || '',
@@ -1193,7 +1401,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       return verifyWorktree(db, { taskId: args.task_id, preset: args.preset || 'auto', timeoutSec: args.timeout_sec || 90 });
     case 'collab_worktree_merge': {
       const wtBefore = db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(args.task_id);
-      const merged = mergeWorktree(db, { taskId: args.task_id, confirmed: args.confirmed, cleanup: args.cleanup ?? true });
+      const merged = mergeWorktree(db, { taskId: args.task_id, confirmed: args.confirmed, cleanup: args.cleanup ?? true, approvalId: args.approval_id || null });
       const mail_release = wtBefore ? await releaseMailPaths({ projectDir: wtBefore.repo_dir, member: wtBefore.member }) : { synced: false };
       return { ...merged, mail_release };
     }
@@ -1371,7 +1579,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       if (args.action === 'validate') return validateMergeQueue(db);
       if (args.action === 'process') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
-        return processMergeQueue(db, { confirmed: args.confirmed === true, requireVerified: Boolean(args.require_verified), cleanup: args.cleanup !== false, stopOnFailure: args.stop_on_failure !== false });
+        return processMergeQueue(db, { confirmed: args.confirmed === true, requireVerified: Boolean(args.require_verified), cleanup: args.cleanup !== false, stopOnFailure: args.stop_on_failure !== false, approvalIds: args.approval_ids || null });
       }
       throw new Error(`Unsupported collab_merge_queue action: ${args.action}`);
     }
@@ -1424,6 +1632,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           destRelPath: args.dest_rel_path || null,
           taskScope: args.task_scope || '',
           confirmed: args.confirmed === true,
+          approvalId: args.approval_id || null,
         });
       }
       throw new Error(`Unsupported collab_room action: ${act}`);
@@ -1569,6 +1778,16 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       throw new Error(`Unsupported collab_webhooks action: ${act}`);
     }
     case 'collab_usage': {
+      if (args.action === 'audit') {
+        return auditTokenEfficiency(db, { includeLocalScan: args.include_local_scan !== false });
+      }
+      if (args.action === 'traces') {
+        return exportOtlpGenAiTraces(db, {
+          batchId: args.batch_id || null,
+          taskId: args.task_id || null,
+          limit: args.limit ?? 50,
+        });
+      }
       const snap = getLiveAgentUsage(db, { includeLocalScan: args.include_local_scan !== false });
       return args.action === 'summary' ? { scanned_at: snap.scanned_at, totals: snap.totals, privacy_note: snap.privacy_note } : snap;
     }
@@ -1592,10 +1811,287 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       }
       if (act === 'analyze') return analyzeEvolutionOpportunities(db, { syncBeads: Boolean(args.sync_beads), projectDir: args.project_dir || WORKSPACE_ROOT });
       if (act === 'apply_tuning') return applyEvolutionTuning(db, { days: args.days ?? 30 });
-      if (act === 'dispatch_upgrade') return dispatchUpgradeTask(db, { itemId: args.item_id, projectDir: args.project_dir || WORKSPACE_ROOT, member: args.member || null });
+      if (act === 'dispatch_upgrade') return dispatchUpgradeTask(db, { itemId: args.item_id, projectDir: args.project_dir || null, member: args.member || null, approvalId: args.approval_id || null });
       if (act === 'verify_upgrade') return verifyUpgradeTask(db, { itemId: args.item_id, preset: args.preset || 'auto', enqueue: args.enqueue !== false });
       if (act === 'resolve') return { item: resolveImprovementItem(db, { itemId: args.item_id, status: args.status || 'applied', note: args.note || '' }) };
       throw new Error(`Unsupported collab_evolve action: ${act}`);
+    }
+    case 'collab_graph': {
+      const act = args.action;
+      if (act === 'scan_assets') {
+        return scanProjectAssets(db, {
+          projectDir: args.project_dir || null,
+          project: args.project || null,
+          maxFiles: args.max_files ?? 200,
+        });
+      }
+      if (act === 'upsert_asset') {
+        return {
+          asset: upsertAsset(db, {
+            project: args.project || '*',
+            kind: args.kind,
+            name: args.name,
+            refPath: args.ref_path || '',
+            parentAssetId: args.parent_asset_id || null,
+            scopeStatus: args.scope_status || 'in_scope',
+          }),
+        };
+      }
+      if (act === 'link_assets') {
+        return { edge: linkAssets(db, { fromAssetId: args.from_asset_id, toAssetId: args.to_asset_id, relation: args.relation || 'contains' }) };
+      }
+      if (act === 'list_assets') return listAssets(db, { project: args.project || null, kind: args.kind || null, limit: args.limit ?? 200 });
+      if (act === 'rank_assets') {
+        return rankAssetsPageRank(db, {
+          project: args.project || null,
+          focusAssets: args.focus_assets || args.focus_files || [],
+          limit: args.limit ?? 50,
+        });
+      }
+      if (act === 'blast_radius') {
+        return computeBlastRadius(db, {
+          project: args.project || null,
+          targetAssets: args.target_assets || (args.asset_id ? [args.asset_id] : []),
+          maxDepth: args.max_depth ?? 4,
+        });
+      }
+      if (act === 'stuck_check') {
+        return detectStuckPatterns(db, {
+          windowMinutes: args.window_minutes ?? 120,
+          project: args.project || null,
+          batchId: args.batch_id || null,
+          missionId: args.mission_id || null,
+        });
+      }
+      if (act === 'upsert_node') {
+        return {
+          node: upsertExplorationNode(db, {
+            nodeId: args.node_id || null,
+            missionId: args.mission_id,
+            project: args.project || '*',
+            kind: args.kind,
+            title: args.title,
+            detail: args.detail || '',
+            status: args.status || null,
+            priority: args.priority ?? 50,
+            severity: args.severity || 'info',
+            ownerAgent: args.owner_agent || null,
+            linkedTaskId: args.linked_task_id || null,
+            verifiedReceiptId: args.verified_receipt_id || null,
+            dedupeKey: args.dedupe_key || null,
+          }),
+        };
+      }
+      if (act === 'link_nodes') {
+        return { edge: linkExplorationNodes(db, { missionId: args.mission_id || null, fromNodeId: args.from_node_id, toNodeId: args.to_node_id, relation: args.relation || 'spawns' }) };
+      }
+      if (act === 'anchor') {
+        return { anchor: anchorNodeToAsset(db, { missionId: args.mission_id || null, nodeId: args.node_id, assetId: args.asset_id, anchorRole: args.anchor_role || 'targets' }) };
+      }
+      if (act === 'claim_intent') {
+        return { intent: claimIntent(db, { nodeId: args.node_id, ownerAgent: args.owner_agent, ttlMinutes: args.ttl_minutes ?? 30 }) };
+      }
+      if (act === 'complete_intent') {
+        if (args.force !== undefined && typeof args.force !== 'boolean') {
+          throw new Error('force must be a strict boolean');
+        }
+        return completeIntent(db, {
+          nodeId: args.node_id,
+          ownerAgent: args.owner_agent || null,
+          status: args.status || 'completed',
+          outcomeSummary: args.outcome_summary || '',
+          yieldedNodes: args.yielded_nodes || [],
+          receipt: args.receipt || null,
+          force: args.force === true,
+        });
+      }
+      if (act === 'graph') return getMissionGraph(db, { missionId: args.mission_id || null, project: args.project || null, limit: args.limit ?? 200 });
+      if (act === 'coverage') return computeAssetCoverage(db, { project: args.project || null, missionId: args.mission_id || null });
+      if (act === 'distill') {
+        return {
+          markdown: distillGraphContext(db, {
+            missionId: args.mission_id || null,
+            project: args.project || null,
+            focusFiles: args.focus_files || args.focus_assets || [],
+            maxChars: args.max_chars ?? 1800,
+          }),
+        };
+      }
+      throw new Error(`Unsupported collab_graph action: ${act}`);
+    }
+    case 'collab_evidence': {
+      const act = args.action;
+      if (act === 'record') {
+        return {
+          receipt: recordEvidenceReceipt(db, {
+            missionId: args.mission_id || null,
+            project: args.project || '*',
+            taskId: args.task_id || null,
+            nodeId: args.node_id || null,
+            assetId: args.asset_id || null,
+            kind: args.kind || 'command_output',
+            actor: args.actor || 'collab-hub',
+            summary: args.summary,
+            commandOrRef: args.command_or_ref || '',
+            exitCode: args.exit_code ?? null,
+            payloadText: args.payload_text || '',
+          }),
+        };
+      }
+      if (act === 'list') {
+        return {
+          receipts: listEvidenceReceipts(db, {
+            missionId: args.mission_id || null,
+            project: args.project || null,
+            nodeId: args.node_id || null,
+            assetId: args.asset_id || null,
+            taskId: args.task_id || null,
+            limit: args.limit ?? 50,
+          }),
+        };
+      }
+      if (act === 'get') return { receipt: getEvidenceReceipt(db, args.receipt_id) };
+      if (act === 'verify_finding') {
+        return verifyFindingWithReceipt(db, {
+          findingNodeId: args.finding_node_id,
+          receiptId: args.receipt_id,
+          actor: args.actor || 'collab-hub',
+          note: args.note || '',
+        });
+      }
+      if (act === 'quality_audit') {
+        if (args.strict !== undefined && typeof args.strict !== 'boolean') throw new Error('strict must be a strict boolean');
+        if (args.record_receipt !== undefined && typeof args.record_receipt !== 'boolean') throw new Error('record_receipt must be a strict boolean');
+        return auditDeliverableQuality(db, {
+          projectDir: args.project_dir || WORKSPACE_ROOT,
+          files: args.files ?? null,
+          project: args.project || null,
+          maxFiles: args.limit ?? 160,
+          strict: args.strict === true,
+          recordReceipt: args.record_receipt === true,
+          actor: args.actor || 'collab-hub',
+          taskId: args.task_id || null,
+        });
+      }
+      if (act === 'scaffold_design_md') {
+        if (args.write !== undefined && typeof args.write !== 'boolean') throw new Error('write must be a strict boolean');
+        if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') throw new Error('overwrite must be a strict boolean');
+        return scaffoldDesignSystemMd({
+          projectDir: args.project_dir || null,
+          projectName: args.project || null,
+          preset: args.preset || 'precision-obsidian',
+          write: args.write === true,
+          overwrite: args.overwrite === true,
+          outputPath: args.output_path || 'DESIGN.md',
+        });
+      }
+      if (act === 'scaffold_vibe_spec') {
+        if (args.write !== undefined && typeof args.write !== 'boolean') throw new Error('write must be a strict boolean');
+        if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') throw new Error('overwrite must be a strict boolean');
+        return scaffoldVibeSpecMd({
+          projectDir: args.project_dir || null,
+          projectName: args.project || null,
+          goal: args.goal || args.summary || '',
+          write: args.write === true,
+          overwrite: args.overwrite === true,
+          outputPath: args.output_path || 'SPEC.md',
+        });
+      }
+      throw new Error(`Unsupported collab_evidence action: ${act}`);
+    }
+    case 'collab_approvals': {
+      const act = args.action;
+      const PRIVILEGED_APPROVAL_ACTIONS = new Set(['approve', 'reject', 'approve_and_resume', 'save_brake', 'delete_brake', 'reconcile_merge']);
+      if (PRIVILEGED_APPROVAL_ACTIONS.has(act) && opts?.fromMcpProtocol === true && opts?.allowOperatorMutations !== true) {
+        throw Object.assign(
+          new Error(`OPERATOR_AUTHORITY_REQUIRED: collab_approvals.${act} requires explicit operator authority and cannot be self-authorized by an AI MCP client session (use the HTTP dashboard/CLI or start MCP with --allow-operator-mutations / COLLAB_HUB_MCP_OPERATOR=1).`),
+          { code: 'OPERATOR_AUTHORITY_REQUIRED' },
+        );
+      }
+      const trustedDecider = opts?.fromMcpProtocol === true
+        ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
+        : (args.decided_by || 'operator');
+      if (act === 'save_brake') {
+        return {
+          brake: saveExecutionBrake(db, {
+            brakeId: args.brake_id || null,
+            name: args.name,
+            kind: args.kind,
+            scopeProject: args.scope_project || '*',
+            targetPattern: args.target_pattern || '*',
+            actionTypes: args.action_types || ['*'],
+            riskLevel: args.risk_level || 'high',
+            threshold: args.threshold ?? null,
+            effect: args.effect || null,
+            reason: args.reason || '',
+            enabled: args.enabled !== false,
+          }),
+        };
+      }
+      if (act === 'list_brakes') return { brakes: listExecutionBrakes(db, { enabledOnly: Boolean(args.enabled_only), project: args.project || null }) };
+      if (act === 'delete_brake') return deleteExecutionBrake(db, args.brake_id);
+      if (act === 'evaluate') {
+        return evaluateExecutionGates(db, {
+          actionType: args.action_type || 'task_dispatch',
+          member: args.member || '',
+          role: args.role || '',
+          projectDir: args.project_dir || '',
+          title: args.title || '',
+          prompt: args.prompt || '',
+          batchId: args.batch_id || null,
+          reservePaths: args.reserve_paths || [],
+          approvalId: args.approval_id || null,
+        });
+      }
+      if (act === 'request') {
+        return {
+          approval: createApprovalRequest(db, {
+            actionType: args.action_type || 'task_dispatch',
+            riskLevel: args.risk_level || 'high',
+            actor: args.actor || 'collab-hub',
+            member: args.member || null,
+            projectDir: args.project_dir || '',
+            batchId: args.batch_id || null,
+            summary: args.summary,
+            payloadSha256: args.payload_sha256 || '',
+            payloadPreview: args.payload_preview || {},
+            matchedBrakeId: args.matched_brake_id || null,
+            ttlMinutes: args.ttl_minutes ?? 60,
+          }),
+        };
+      }
+      if (act === 'list') {
+        return {
+          ...listApprovalRequests(db, { status: args.status || null, limit: args.limit ?? 50 }),
+          brakes: listExecutionBrakes(db, { enabledOnly: false }),
+        };
+      }
+      if (act === 'approve') {
+        return { approval: decideApprovalRequest(db, { approvalId: args.approval_id, decision: 'approve', decidedBy: trustedDecider, note: args.note || '' }) };
+      }
+      if (act === 'reject') {
+        return { approval: decideApprovalRequest(db, { approvalId: args.approval_id, decision: 'reject', decidedBy: trustedDecider, note: args.note || '' }) };
+      }
+      if (act === 'approve_and_resume') {
+        return approveAndResumeWithRuntime(db, {
+          approvalId: args.approval_id,
+          decidedBy: trustedDecider,
+          note: args.note || '',
+          allowAlreadyApproved: Boolean(args.allow_already_approved),
+        });
+      }
+      if (act === 'expire') return expireStaleApprovals(db);
+      if (act === 'reconcile_merge') {
+        if (args.cleanup !== undefined && typeof args.cleanup !== 'boolean') {
+          throw new Error('cleanup must be a strict boolean');
+        }
+        return reconcileWorktreeMerge(db, {
+          taskId: args.task_id,
+          approvalId: args.approval_id || null,
+          cleanup: args.cleanup === true,
+        });
+      }
+      throw new Error(`Unsupported collab_approvals action: ${act}`);
     }
     default:
       throw new Error(`Unknown collab-hub tool: ${name}`);
@@ -1603,6 +2099,11 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
 }
 
 const SUPPORTED_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const GATE_ERROR_CODES = new Set([
+  'APPROVAL_REQUIRED', 'EXECUTION_BRAKE_DENIED', 'SCOPE_DENIED', 'OUT_OF_SCOPE',
+  'FANOUT_BRAKE_DENIED', 'RETRY_BRAKE_DENIED', 'STUCK_BRAKE_DENIED', 'RISK_GATE_DENIED',
+  'OPERATOR_AUTHORITY_REQUIRED', 'TOOL_NOT_ALLOWED_IN_PROFILE',
+]);
 
 function inferDesktopMemberFromClientName(clientName) {
   const s = String(clientName || '').toLowerCase();
@@ -1622,6 +2123,8 @@ export async function handleMcpJsonRpcMessage(db, msg, {
   signal = null,
   sessionState = {},
   activeControllers = null,
+  allowOperatorMutations = false,
+  operatorPrincipal = null,
 } = {}) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
@@ -1721,11 +2224,33 @@ export async function handleMcpJsonRpcMessage(db, msg, {
           try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
         }
         const effectiveSignal = signal?.aborted ? signal : ac.signal;
-        const result = await handleToolCall(db, params?.name, params?.arguments || {}, { signal: effectiveSignal });
+        const allowedToolNames = new Set(getToolsForProfile(profile, allowlist).map((t) => t.name));
+        const requestedTool = String(params?.name || '');
+        if (!allowedToolNames.has(requestedTool)) {
+          throw Object.assign(
+            new Error(`TOOL_NOT_ALLOWED_IN_PROFILE: Tool "${requestedTool}" is disabled for profile="${profile}"`),
+            { code: 'TOOL_NOT_ALLOWED_IN_PROFILE' },
+          );
+        }
+        const operatorAuthorized = allowOperatorMutations === true;
+        const rawPrincipal = operatorPrincipal
+          || process.env.COLLAB_HUB_MCP_OPERATOR_PRINCIPAL
+          || (() => { try { return os.userInfo().username; } catch { return ''; } })()
+          || 'local-operator';
+        const cleanPrincipal = String(rawPrincipal).replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 48) || 'local-operator';
+        const trustedActor = `${transport}:${cleanPrincipal}`;
+        const result = await handleToolCall(db, params?.name, params?.arguments || {}, {
+          signal: effectiveSignal,
+          fromMcpProtocol: true,
+          allowOperatorMutations: operatorAuthorized,
+          trustedSessionActor: trustedActor,
+        });
         if (ac.signal.aborted || cancelledIds.delete(reqKey)) return null;
+        const compactJson = process.env.COLLAB_HUB_MCP_PRETTY !== '1';
+        const wantToon = params?.arguments?._format === 'toon' || process.env.COLLAB_HUB_MCP_FORMAT === 'toon';
         const textContent = params?.name === 'collab_cockpit'
           ? `${formatCyberHudCard(result)}\n\nTip: Interactive 60fps MCP App Cockpit attached (${COCKPIT_RESOURCE_URI}).`
-          : JSON.stringify(result, null, 2);
+          : (wantToon ? encodeToon(result) : (compactJson ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
         recordMcpClientActivity(db, {
           clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
           clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
@@ -1748,7 +2273,10 @@ export async function handleMcpJsonRpcMessage(db, msg, {
       } catch (toolErr) {
         if (ac.signal.aborted || cancelledIds.delete(reqKey)) return null;
         const errMsg = String(toolErr.message || toolErr);
-        if (params?.name && params.name !== 'collab_evolve') {
+        const isGateInterrupt = toolErr?.code === 'APPROVAL_REQUIRED'
+          || Boolean(toolErr?.gate)
+          || GATE_ERROR_CODES.has(toolErr?.code);
+        if (params?.name && params.name !== 'collab_evolve' && !GATE_ERROR_CODES.has(toolErr?.code)) {
           try {
             recordImprovementItem(db, {
               source: 'mcp_tool_error',
@@ -1761,6 +2289,16 @@ export async function handleMcpJsonRpcMessage(db, msg, {
             });
           } catch {}
         }
+        const structuredErr = isGateInterrupt
+          ? {
+            ok: false,
+            code: toolErr.code || 'EXECUTION_BRAKE_DENIED',
+            error: errMsg,
+            approval: toolErr.approval || null,
+            gate: toolErr.gate || null,
+          }
+          : null;
+        const errText = structuredErr ? JSON.stringify(structuredErr, null, 2) : errMsg;
         recordMcpClientActivity(db, {
           clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
           clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
@@ -1769,7 +2307,7 @@ export async function handleMcpJsonRpcMessage(db, msg, {
           profile,
           toolName: params?.name || 'unknown',
           bytesIn,
-          bytesOut: Buffer.byteLength(errMsg, 'utf8'),
+          bytesOut: Buffer.byteLength(errText, 'utf8'),
           isError: true,
         });
         return {
@@ -1777,7 +2315,8 @@ export async function handleMcpJsonRpcMessage(db, msg, {
           id,
           result: {
             isError: true,
-            content: [{ type: 'text', text: errMsg }],
+            content: [{ type: 'text', text: errText }],
+            ...(structuredErr ? { structuredContent: structuredErr } : {}),
           },
         };
       } finally {
@@ -1791,21 +2330,43 @@ export async function handleMcpJsonRpcMessage(db, msg, {
   }
 }
 
-export function startMcpStdioServer({ profile = null, allowlist = null } = {}) {
+export function startMcpStdioServer({ profile = null, allowlist = null, allowOperatorMutations = false, operatorPrincipal = null } = {}) {
   ensureRuntimeDirs();
   const argv = process.argv.slice(2);
   let resolvedProfile = profile;
   let resolvedAllow = allowlist;
+  let resolvedAllowOperator = Boolean(allowOperatorMutations || process.env.COLLAB_HUB_MCP_OPERATOR === '1');
+  let resolvedPrincipal = operatorPrincipal;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--profile' && argv[i + 1]) {
-      resolvedProfile = argv[i + 1];
-      i += 1;
-    } else if (argv[i] === '--tools' && argv[i + 1]) {
-      resolvedAllow = argv[i + 1].split(',').map((s) => s.trim()).filter(Boolean);
-      i += 1;
+    const arg = argv[i];
+    if (arg === '--profile' && i + 1 < argv.length) {
+      resolvedProfile = argv[++i] || null;
+    } else if (arg.startsWith('--profile=')) {
+      resolvedProfile = arg.slice('--profile='.length) || null;
+    } else if (arg === '--tools' && i + 1 < argv.length) {
+      resolvedAllow = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg.startsWith('--tools=')) {
+      resolvedAllow = arg.slice('--tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--allow-operator-mutations') {
+      resolvedAllowOperator = true;
+    } else if (arg === '--operator-principal' && i + 1 < argv.length) {
+      resolvedPrincipal = argv[++i];
+    } else if (arg.startsWith('--operator-principal=')) {
+      resolvedPrincipal = arg.slice('--operator-principal='.length);
     }
   }
   resolvedProfile = resolvedProfile || process.env.COLLAB_HUB_MCP_PROFILE || 'full';
+  const envTools = process.env.COLLAB_HUB_MCP_TOOLS !== undefined
+    ? process.env.COLLAB_HUB_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
+  if (Array.isArray(envTools)) {
+    if (!Array.isArray(resolvedAllow)) {
+      resolvedAllow = [...envTools];
+    } else {
+      const envSet = new Set(envTools);
+      resolvedAllow = resolvedAllow.filter((t) => envSet.has(t));
+    }
+  }
 
   const db = openHubDb();
   const sessionState = { detectedHostMember: null, detectedClientName: '', cancelledIds: new Set() };
@@ -1837,6 +2398,8 @@ export function startMcpStdioServer({ profile = null, allowlist = null } = {}) {
       allowlist: resolvedAllow,
       sessionState,
       activeControllers,
+      allowOperatorMutations: resolvedAllowOperator,
+      operatorPrincipal: resolvedPrincipal,
     });
     if (resp !== null && resp !== undefined) send(resp);
   });

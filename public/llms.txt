@@ -1,6 +1,6 @@
-# CollabHub v3.1.0 — LLM & Agent Index
+# CollabHub v3.2.0 — LLM & Agent Index
 
-> Local-first, zero-npm-dependency multi-agent Mission Control, Autonomous Self-Evolution Engine, 4-Lane Strength Router with First-Principles & Adversarial Review, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
+> Local-first, zero-npm-dependency multi-agent Mission Control: Dual-Graph Engineering Map (`asset_nodes` + Intent Frontier + Personalized PageRank + Blast Radius), OpenHands Stuck-Loop Radar, Proof-Gated Verifiable Evidence Receipts, LangGraph Interrupt-Resume Execution Brakes, Autonomous Self-Evolution Engine, 5-Lane Strength Router, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
 
 - Homepage / Live Demo: https://mortal7520.github.io/collab-hub/
 - Standalone Cockpit Demo: https://mortal7520.github.io/collab-hub/cockpit.html
@@ -10,15 +10,24 @@
 
 ## Quick CLI Commands
 
-- `npx collab-hub setup --profile cockpit --confirm` — Detect 14 AI clients & install zero-secret MCP + Claude Code `statusLine` HUD (with `.bak` backups)
+- `npx collab-hub setup --profile cockpit --bootstrap --confirm` — Detect 14 AI clients, install zero-secret MCP + StatusLine + Session Hooks, and hydrate workspace
+- `npx collab-hub bootstrap [--dir D --max-repos 6]` — Scan repos into Dual-Graph assets, seed 20 Superpowers/Gstack/GSD/Anti-Slop recipes, default brakes & triggers
+- `npx collab-hub brief [--dir D --client C --format toon]` — Build concise metadata-only Session Brief
+- `npx collab-hub quality [--dir D --files a,b --strict --record --format toon]` — 4-dimension deliverable quality & anti-slop gate with Goldfish review brief
+- `npx collab-hub design-md [--dir D --preset precision-obsidian --write]` — Scaffold DESIGN.md visual identity contract (`editorial-broadsheet`, `precision-obsidian`, `swiss-grid`, `warm-craft`)
+- `npx collab-hub vibe-spec [--dir D --goal "..." --write]` — Scaffold OpenSpec-style SPEC.md engineering contract
+- `npx collab-hub hook session-start|post-tool|stop [--client antigravity|claude]` — Fail-open host lifecycle hook handler
 - `npx collab-hub install-plugins --confirm` — Install sticky Always-On native extension into VS Code, Cursor, Windsurf, Antigravity IDE, and Kiro
 - `npx collab-hub cockpit --dock` — Launch floating frameless Resident HUD window
 - `npx collab-hub autostart install --confirm` — Install zero-admin LaunchAgent / systemd user unit / Task Scheduler daemon
-- `npx collab-hub usage` — Live cross-agent token, burn-rate & cost report (strictly metadata-only, zero prompt text)
-- `npx collab-hub plan --prompt "..." --strategy balanced|quality|cost|speed` — Model-strength intelligent agent routing
+- `npx collab-hub usage [--audit|--traces --format json|toon]` — Live cross-agent tokens, efficiency audit & OTLP GenAI trace export (strictly metadata-only)
+- `npx collab-hub plan --prompt "..." [--work-order --format toon] --strategy balanced|quality|cost|speed` — Model-strength routing & selective work-order blueprints
+- `npx collab-hub a2a-card` — Print A2A v1.0 discovery Agent Card JSON
+- `npx collab-hub graph scan|coverage|rank|impact|distill|stuck` — Dual-Graph assets, PageRank Repo Map, Blast Radius & Stuck-Loop Radar
+- `npx collab-hub approvals list|brakes|approve|reject|resume|expire` — Runtime Execution Brakes & HITL Interrupt-Resume Gates
 - `npx collab-hub tui` — 24-bit TrueColor animated terminal cockpit
-- `npx collab-hub hud --format statusline` — Sub-30ms terminal StatusLine HUD
-- `npx collab-hub mcp --profile core|cockpit|full` — Stdio MCP server (16 / 33 / 54 tools)
+- `npx collab-hub hud --format statusline|card|json` — Sub-30ms terminal StatusLine & Cyber-HUD
+- `npx collab-hub mcp --profile core|cockpit|full` — Stdio MCP server (16 / 36 / 57 tools)
 - `npx collab-hub evolve analyze|tune|list` — Self-evolution error mining, Bayesian skill calibration & verified worktree upgrades
 - `npx collab-hub start` — Start Web Workbench (`http://127.0.0.1:5290`), SSE & Streamable HTTP `/mcp`
 
@@ -28,15 +37,21 @@ antigravity, codex, claude-code, claude-desktop, cursor, windsurf, vscode, gemin
 
 ## MCP Tool Profiles
 
-- `core` (16 tools): collab_cockpit, collab_roster, collab_plan, collab_dispatch, collab_poll, collab_cancel, collab_tasks, collab_record_handoff, collab_room, collab_handoff_pack, collab_worktree_create, collab_worktree_review, collab_worktree_verify, collab_worktree_merge, collab_usage, collab_doctor
-- `cockpit` (33 tools): core + collab_cockpit_state, collab_evolve, collab_consensus, collab_artifacts, collab_budget, collab_triggers, collab_webhooks, collab_mcp_hub, collab_mcp_find_tools, collab_mcp_call_tool, collab_skills_hub, collab_worktree_comments, collab_merge_queue, collab_self_check, collab_self_heal
-- `full` (54 tools): All coordination, self-evolution, memory FTS5, toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), `team-sprint` playbooks, DAG workflows, Mail Hub & Agent Registry tools.
+- `core` (16 tools): collab_cockpit, collab_roster, collab_plan, collab_dispatch, collab_poll, collab_poll_batch, collab_record_handoff, collab_cancel, collab_tasks, collab_room, collab_handoff_pack, collab_worktree_create, collab_worktree_review, collab_worktree_verify, collab_worktree_merge, collab_usage
+- `cockpit` (36 tools): core + collab_cockpit_state, collab_consensus, collab_artifacts, collab_budget, collab_triggers, collab_webhooks, collab_mcp_hub, collab_mcp_find_tools, collab_mcp_call_tool, collab_skills_hub, collab_worktree_comments, collab_merge_queue, collab_playbook_run, collab_workflow_run, collab_self_check, collab_self_heal, collab_evolve, collab_graph, collab_evidence, collab_approvals
+- `full` (57 tools): All Dual-Graph & Approval Gate tools, coordination, self-evolution, memory FTS5, toolkit (`ast-grep`, `repomix`, `markitdown`, `beads`, `cass`), `team-sprint` / `dual-graph-mission` playbooks, DAG workflows, Mail Hub & Agent Registry tools.
 
 ## Key HTTP Endpoints (Loopback Only)
 
+- `GET /.well-known/agent-card.json` & `GET /.well-known/agent.json` — A2A v1.0 Agent Card discovery
+- `GET /api/session/brief`, `POST /api/system/bootstrap` — Concise Session Brief & 1-call workspace Dual-Graph/brake/trigger/recipe hydration
 - `POST/GET/DELETE /mcp?profile=core|cockpit|full` — Streamable HTTP MCP endpoint
-- `GET /api/usage/live` — Live cross-agent tokens, burn rate & cost ledger
-- `GET /api/route/matrix`, `POST /api/route/recommend`, `POST /api/route/squad` — 4-Lane strength router & First-Principles squad decomposition
+- `GET /api/graph/overview|coverage|distill|rank|stuck`, `POST /api/graph/blast-radius|scan-assets|assets|nodes` — Dual-Graph PageRank, Blast Radius & Stuck Radar
+- `GET/POST /api/evidence` — Proof-gated SHA-256 verifiable evidence receipts
+- `POST /api/quality/audit`, `POST /api/quality/scaffold` — 4-dimension deliverable quality/anti-slop gate (JSON & `?format=toon`) and path-jailed `DESIGN.md` / `SPEC.md` scaffolders
+- `GET /api/approvals`, `POST /api/approvals/brakes|brakes/delete|request|decide|resume|expire` — Execution Brakes & Interrupt-Resume Gates
+- `GET /api/usage/live`, `GET /api/usage/audit`, `GET /api/traces/otlp` — Live usage, token/cache efficiency audit & OTLP GenAI spans (supports `?format=toon`)
+- `GET /api/route/matrix`, `POST /api/route/recommend`, `POST /api/route/squad`, `GET/POST /api/route/work-order` — 5-Lane strength router (12 sub-lanes), selective work-orders & First-Principles squad decomposition
 - `GET/POST /api/system/evolve` — Self-evolution shortcomings, Bayesian calibration & verified worktree upgrades
 - `GET /api/plugins/plan`, `POST /api/plugins/install` — Cross-IDE native plugin installer
 - `GET /api/setup/plan`, `POST /api/setup/apply` — Guided multi-client onboarding wizard

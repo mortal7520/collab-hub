@@ -5,6 +5,7 @@ import { APP_ROOT, DB_PATH, WORKTREE_DIR } from './config.mjs';
 import { getMemberStatuses, isProcessAlive, logEvent, pruneRetentionTables } from './db.mjs';
 import { sweepOrphanTasks } from './executors.mjs';
 import { writeMemoryNote } from './memory.mjs';
+import { detectStuckPatterns } from './stuck-detector.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 import { listWorktrees } from './worktree.mjs';
 
@@ -217,18 +218,20 @@ function listRecentRuns(db, limit = 10) {
 /**
  * Run 7 concrete runtime anomaly detectors and compute an operational health score (0..100).
  */
-export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR } = {}) {
+export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false } = {}) {
   const findings = [];
   let score = 100;
 
-  // 1. Dead-owner local orphan tasks (safe auto-heal -> conservative `uncertain`)
-  const orphanCandidates = db.prepare(`
-    SELECT task_id, member, owner_pid
-    FROM tasks
-    WHERE state IN ('dispatching', 'running')
-      AND owner_pid IS NOT NULL
-      AND channel IN ('generic-cli', 'openai-http')
-  `).all().filter((r) => r.owner_pid !== process.pid && !isProcessAlive(r.owner_pid));
+  // 1. Dead-owner local orphan tasks (safe auto-heal -> conservative `uncertain`; skipped in sqlOnly HUD mode)
+  const orphanCandidates = sqlOnly
+    ? []
+    : db.prepare(`
+        SELECT task_id, member, owner_pid
+        FROM tasks
+        WHERE state IN ('dispatching', 'running')
+          AND owner_pid IS NOT NULL
+          AND channel IN ('generic-cli', 'openai-http')
+      `).all().filter((r) => r.owner_pid !== process.pid && !isProcessAlive(r.owner_pid));
   if (orphanCandidates.length > 0) {
     score -= Math.min(25, orphanCandidates.length * 12);
     findings.push({
@@ -287,12 +290,14 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
   }
 
   // 4. Active worktree records missing on disk (only when mount root exists & NO non-terminal task uses the worktree)
-  const mountHealthy = !worktreeDir || fs.existsSync(worktreeDir);
-  const openTaskWts = new Set(
-    db.prepare("SELECT worktree_path FROM tasks WHERE state NOT IN ('completed', 'failed', 'rerouted', 'cancelled') AND worktree_path IS NOT NULL")
-      .all()
-      .map((r) => String(r.worktree_path).toLowerCase()),
-  );
+  const mountHealthy = !sqlOnly && (!worktreeDir || fs.existsSync(worktreeDir));
+  const openTaskWts = mountHealthy
+    ? new Set(
+        db.prepare("SELECT worktree_path FROM tasks WHERE state NOT IN ('completed', 'failed', 'rerouted', 'cancelled') AND worktree_path IS NOT NULL")
+          .all()
+          .map((r) => String(r.worktree_path).toLowerCase()),
+      )
+    : new Set();
   const missingWts = mountHealthy
     ? listWorktrees(db, { state: 'active' }).filter((w) => !fs.existsSync(w.worktree_path) && !openTaskWts.has(String(w.worktree_path || '').toLowerCase()))
     : [];
@@ -363,10 +368,12 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
   const evCount = Number(db.prepare('SELECT COUNT(*) AS c FROM events').get()?.c || 0);
   const logCount = Number(db.prepare('SELECT COUNT(*) AS c FROM task_logs').get()?.c || 0);
   let walBytes = 0;
-  try {
-    const walPath = `${dbPath}-wal`;
-    if (fs.existsSync(walPath)) walBytes = fs.statSync(walPath).size;
-  } catch {}
+  if (!sqlOnly) {
+    try {
+      const walPath = `${dbPath}-wal`;
+      if (fs.existsSync(walPath)) walBytes = fs.statSync(walPath).size;
+    } catch {}
+  }
   if (evCount > 8000 || logCount > 16000 || walBytes > 2 * 1024 * 1024) {
     score -= 6;
     findings.push({
@@ -396,6 +403,25 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
     });
   }
 
+  // 9. OpenHands-inspired Stuck-Loop Detection across tasks & intents
+  let stuckLoops = { checked_at: new Date().toISOString(), stuck: false, count: 0, critical_count: 0, high_count: 0, patterns: [] };
+  try {
+    stuckLoops = detectStuckPatterns(db);
+    if (stuckLoops.count > 0) {
+      score -= Math.min(20, stuckLoops.count * 6);
+      findings.push({
+        id: 'stuck_loops',
+        severity: stuckLoops.critical_count > 0 ? 'high' : 'medium',
+        category: 'autonomy',
+        title: `${stuckLoops.count} stuck / looping agent pattern(s) detected`,
+        detail: stuckLoops.patterns.slice(0, 3).map((p) => p.summary).join('; '),
+        auto_healable: false,
+        recommended_action: 'Inspect Graph & Gates -> Stuck Radar, apply a stuck_brake, or reassign stuck intents.',
+        target_ids: stuckLoops.patterns.flatMap((p) => p.task_ids || (p.task_id ? [p.task_id] : [])).slice(0, 10),
+      });
+    }
+  } catch { /* stuck check best-effort */ }
+
   const clampedScore = Math.max(0, Math.min(100, Math.round(score)));
   const overall = clampedScore >= 85 && !findings.some((f) => f.severity === 'high')
     ? 'healthy'
@@ -412,12 +438,14 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
       ? 'All runtime invariants healthy; zero anomalies detected.'
       : `${findings.length} finding(s) detected (${healableCount} safe to auto-heal).`,
     findings,
+    stuck_loops: stuckLoops,
     lessons,
     recent_runs: recentRuns,
     counts: {
       findings: findings.length,
       healable: healableCount,
       active_lessons: lessons.filter((l) => l.active).length,
+      stuck_loops: stuckLoops.count,
       worktree_dir: worktreeDir,
     },
   };
@@ -426,14 +454,15 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
 /**
  * Compact overview badge payload (fast, zero disk writes).
  */
-export function getSelfImproveSummary(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR } = {}) {
-  const diag = diagnoseSystem(db, { dbPath, worktreeDir });
+export function getSelfImproveSummary(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false } = {}) {
+  const diag = diagnoseSystem(db, { dbPath, worktreeDir, sqlOnly });
   return {
     health_score: diag.health_score,
     overall: diag.overall,
     findings_count: diag.counts.findings,
     healable_count: diag.counts.healable,
     active_lessons: diag.counts.active_lessons,
+    stuck_loops_count: diag.counts.stuck_loops || 0,
     last_heal_at: diag.recent_runs[0]?.created_at || null,
   };
 }
