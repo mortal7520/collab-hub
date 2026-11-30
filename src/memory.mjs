@@ -38,8 +38,20 @@ function memoryNotePendingExportKey(project, slug) {
   return `memory_note_pending_export:${memoryNoteKeyHash(project, slug)}`;
 }
 
+export const MEMORY_TRUST_TIERS = Object.freeze(['speculative', 'observed', 'verified']);
+const TRUST_TIER_RANK = Object.freeze({ speculative: 1, observed: 2, verified: 3 });
+
+function normalizeTrustTier(value, fallback = 'observed') {
+  if (value === undefined || value === null || value === '') return fallback;
+  const norm = String(value).trim().toLowerCase();
+  if (!Object.hasOwn(TRUST_TIER_RANK, norm)) {
+    throw new Error(`Invalid trust_tier "${value}". Expected: ${MEMORY_TRUST_TIERS.join(', ')}`);
+  }
+  return norm;
+}
+
 export function writeMemoryNote(db, {
-  project, slug, title, content, tags = [], author = 'coordinator', memoryDir = undefined,
+  project, slug, title, content, tags = [], author = 'coordinator', trustTier = 'observed', supersedesSlug = null, memoryDir = undefined,
 }) {
   if (!project || !String(project).trim()) throw new Error('project is required');
   if (!title || !String(title).trim()) throw new Error('title is required');
@@ -47,6 +59,13 @@ export function writeMemoryNote(db, {
 
   const safeProject = sanitizeSegment(project, 'workspace');
   const safeSlug = sanitizeSegment(slug || title, `note-${Date.now()}`);
+  const safeTrustTier = normalizeTrustTier(trustTier, 'observed');
+  const safeSupersedes = (supersedesSlug !== undefined && supersedesSlug !== null && String(supersedesSlug).trim())
+    ? sanitizeSegment(supersedesSlug, '')
+    : null;
+  if (safeSupersedes && safeSupersedes === safeSlug) {
+    throw new Error(`Memory note "${safeSlug}" cannot supersede itself`);
+  }
   const normTitle = String(title).trim();
   const tagStr = Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).join(', ') : String(tags || '');
   const normAuthor = String(author || 'coordinator');
@@ -89,18 +108,31 @@ export function writeMemoryNote(db, {
     rawExec(`SAVEPOINT ${spName};`);
     activeSavepoint = true;
   }
+  let supersededTargetFound = false;
   try {
     db.prepare(`
-      INSERT INTO memory_notes (project, slug, title, tags, author, file_path, content, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO memory_notes (project, slug, title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, superseded_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
       ON CONFLICT(project, slug) DO UPDATE SET
         title = excluded.title,
         tags = excluded.tags,
         author = excluded.author,
         file_path = excluded.file_path,
         content = excluded.content,
+        trust_tier = excluded.trust_tier,
+        supersedes_slug = excluded.supersedes_slug,
+        superseded_by = NULL,
+        superseded_at = NULL,
         updated_at = excluded.updated_at
-    `).run(safeProject, safeSlug, normTitle, tagStr, normAuthor, filePath, normContent, now);
+    `).run(safeProject, safeSlug, normTitle, tagStr, normAuthor, filePath, normContent, safeTrustTier, safeSupersedes, now);
+    if (safeSupersedes) {
+      const supRes = db.prepare(`
+        UPDATE memory_notes
+        SET superseded_by = ?, superseded_at = ?
+        WHERE project = ? AND slug = ?
+      `).run(safeSlug, now, safeProject, safeSupersedes);
+      supersededTargetFound = Number(supRes?.changes || 0) > 0;
+    }
     const hasHubMeta = Boolean(
       rawPrepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_meta'").get(),
     );
@@ -116,9 +148,28 @@ export function writeMemoryNote(db, {
         JSON.stringify({ project: safeProject, slug: safeSlug, rev: noteRev, owner_db_path: ownerDbPath }),
         now,
       );
+      if (supersededTargetFound) {
+        const supRev = randomUUID().replaceAll('-', '').slice(0, 16);
+        upsertMetaStmt.run(memoryNoteRevKey(safeProject, safeSupersedes), supRev, now);
+        upsertMetaStmt.run(
+          memoryNotePendingExportKey(safeProject, safeSupersedes),
+          JSON.stringify({ project: safeProject, slug: safeSupersedes, rev: supRev, owner_db_path: ownerDbPath }),
+          now,
+        );
+      }
       recordedRev = true;
     }
-    logEvent(db, { eventType: 'memory.write', actor: normAuthor, payload: { project: safeProject, slug: safeSlug, title: normTitle } });
+    logEvent(db, {
+      eventType: 'memory.write',
+      actor: normAuthor,
+      payload: {
+        project: safeProject,
+        slug: safeSlug,
+        title: normTitle,
+        trust_tier: safeTrustTier,
+        supersedes_slug: safeSupersedes,
+      },
+    });
     if (startedTx) {
       db.exec('COMMIT;');
       startedTx = false;
@@ -148,7 +199,7 @@ export function writeMemoryNote(db, {
       rawExec('BEGIN IMMEDIATE;');
       startedExportTx = true;
       const committed = rawPrepare(`
-        SELECT title, tags, author, file_path, content, updated_at
+        SELECT title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, updated_at
         FROM memory_notes WHERE project = ? AND slug = ?
       `).get(safeProject, safeSlug);
       if (!committed) {
@@ -178,6 +229,9 @@ export function writeMemoryNote(db, {
         author: committed.author,
         updatedAt: committed.updated_at,
         content: committed.content,
+        trustTier: committed.trust_tier || 'observed',
+        supersedesSlug: committed.supersedes_slug || null,
+        supersededBy: committed.superseded_by || null,
       });
       fs.mkdirSync(committedDir, { recursive: true });
       try {
@@ -223,41 +277,69 @@ export function writeMemoryNote(db, {
     });
   }
 
-  return { project: safeProject, slug: safeSlug, title: normTitle, tags: tagStr, author: normAuthor, file_path: filePath, updated_at: now };
+  return {
+    project: safeProject,
+    slug: safeSlug,
+    title: normTitle,
+    tags: tagStr,
+    author: normAuthor,
+    trust_tier: safeTrustTier,
+    supersedes_slug: safeSupersedes,
+    superseded_target_found: supersededTargetFound,
+    file_path: filePath,
+    updated_at: now,
+  };
 }
 
-export function listMemoryNotes(db, { project = null, limit = 30 } = {}) {
+export function listMemoryNotes(db, { project = null, limit = 30, includeSuperseded = false, minTrustTier = null } = {}) {
   if (db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
     flushPendingMemoryExports(db, { bestEffort: true });
   }
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 30));
+  const minTier = normalizeTrustTier(minTrustTier, null);
+  const clauses = [];
+  const params = [];
   if (project) {
-    const safeProject = sanitizeSegment(project);
-    return db.prepare(`
-      SELECT id, project, slug, title, tags, author, file_path, substr(content, 1, 240) AS preview, updated_at
-      FROM memory_notes WHERE project = ? ORDER BY updated_at DESC LIMIT ?
-    `).all(safeProject, safeLimit);
+    clauses.push('project = ?');
+    params.push(sanitizeSegment(project));
   }
+  if (!includeSuperseded) {
+    clauses.push('superseded_by IS NULL');
+  }
+  if (minTier) {
+    const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= TRUST_TIER_RANK[minTier]);
+    clauses.push(`COALESCE(trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
+    params.push(...allowed);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
   return db.prepare(`
-    SELECT id, project, slug, title, tags, author, file_path, substr(content, 1, 240) AS preview, updated_at
-    FROM memory_notes ORDER BY updated_at DESC LIMIT ?
-  `).all(safeLimit);
+    SELECT id, project, slug, title, tags, author, file_path, substr(content, 1, 240) AS preview,
+           COALESCE(trust_tier, 'observed') AS trust_tier, supersedes_slug, superseded_by, superseded_at, updated_at
+    FROM memory_notes ${where} ORDER BY updated_at DESC LIMIT ?
+  `).all(...params, safeLimit);
 }
 
 /**
  * Hybrid search: SQLite FTS5 + SQL-side LIKE filter (supports CJK substrings without scanning full table in JS).
  */
-export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}) {
+export function searchMemoryNotes(db, { query, project = null, limit = 15, includeSuperseded = false, minTrustTier = null } = {}) {
   const q = String(query || '').trim();
-  if (!q) return listMemoryNotes(db, { project, limit });
+  const minTier = normalizeTrustTier(minTrustTier, null);
+  if (!q) return listMemoryNotes(db, { project, limit, includeSuperseded, minTrustTier: minTier });
   if (db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
     flushPendingMemoryExports(db, { bestEffort: true });
   }
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const safeProject = project ? sanitizeSegment(project) : null;
+  const minRank = minTier ? TRUST_TIER_RANK[minTier] : 0;
 
   const scores = new Map();
   const rowsById = new Map();
+  const isEligible = (row) => {
+    if (!includeSuperseded && row.superseded_by) return false;
+    const t = row.trust_tier || 'observed';
+    return (TRUST_TIER_RANK[t] || 2) >= minRank;
+  };
 
   // 1. FTS5 query (sanitize operators & reserved keywords so URLs/colons/hyphens never break MATCH)
   const ftsKeywords = new Set(['AND', 'OR', 'NOT', 'NEAR']);
@@ -269,13 +351,22 @@ export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}
   if (ftsTokens.length > 0) {
     const ftsExpr = ftsTokens.map((t) => `"${t.replaceAll('"', '')}"*`).join(' OR ');
     try {
-      const ftsSql = safeProject
-        ? `SELECT m.*, bm25(memory_notes_fts) AS rank FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE memory_notes_fts MATCH ? AND m.project = ? ORDER BY rank LIMIT ?`
-        : `SELECT m.*, bm25(memory_notes_fts) AS rank FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE memory_notes_fts MATCH ? ORDER BY rank LIMIT ?`;
-      const ftsRows = safeProject
-        ? db.prepare(ftsSql).all(ftsExpr, safeProject, safeLimit * 2)
-        : db.prepare(ftsSql).all(ftsExpr, safeLimit * 2);
+      const ftsWhere = ['memory_notes_fts MATCH ?'];
+      const ftsParams = [ftsExpr];
+      if (safeProject) {
+        ftsWhere.push('m.project = ?');
+        ftsParams.push(safeProject);
+      }
+      if (!includeSuperseded) ftsWhere.push('m.superseded_by IS NULL');
+      if (minTier) {
+        const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= minRank);
+        ftsWhere.push(`COALESCE(m.trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
+        ftsParams.push(...allowed);
+      }
+      const ftsSql = `SELECT m.*, bm25(memory_notes_fts) AS rank FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE ${ftsWhere.join(' AND ')} ORDER BY rank LIMIT ?`;
+      const ftsRows = db.prepare(ftsSql).all(...ftsParams, safeLimit * 2);
       for (const r of ftsRows) {
+        if (!isEligible(r)) continue;
         rowsById.set(r.id, r);
         scores.set(r.id, (scores.get(r.id) || 0) + 10 - Math.min(9, Math.abs(Number(r.rank) || 0)));
       }
@@ -292,6 +383,12 @@ export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}
     likeClauses.push('project = ?');
     params.push(safeProject);
   }
+  if (!includeSuperseded) likeClauses.push('superseded_by IS NULL');
+  if (minTier) {
+    const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= minRank);
+    likeClauses.push(`COALESCE(trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
+    params.push(...allowed);
+  }
   const termOr = [];
   for (const term of terms) {
     const pat = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
@@ -304,6 +401,7 @@ export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}
 
   const lowerQ = q.toLowerCase();
   for (const row of sqlRows) {
+    if (!isEligible(row)) continue;
     const hayTitle = `${row.title} ${row.slug}`.toLowerCase();
     const hayTags = (row.tags || '').toLowerCase();
     const hayContent = (row.content || '').toLowerCase();
@@ -323,6 +421,13 @@ export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}
     }
   }
 
+  for (const [id, baseScore] of scores.entries()) {
+    const r = rowsById.get(id);
+    const tier = r?.trust_tier || 'observed';
+    const boost = tier === 'verified' ? 3 : (tier === 'observed' ? 1 : 0);
+    scores.set(id, baseScore + boost);
+  }
+
   return [...scores.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, safeLimit)
@@ -335,6 +440,10 @@ export function searchMemoryNotes(db, { query, project = null, limit = 15 } = {}
         title: r.title,
         tags: r.tags,
         author: r.author,
+        trust_tier: r.trust_tier || 'observed',
+        supersedes_slug: r.supersedes_slug || null,
+        superseded_by: r.superseded_by || null,
+        superseded_at: r.superseded_at || null,
         file_path: r.file_path,
         content: r.content,
         updated_at: r.updated_at,

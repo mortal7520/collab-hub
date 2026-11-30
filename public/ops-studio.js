@@ -1,5 +1,5 @@
 /**
- * CollabHub v3.2 — Always-On Live Usage HUD, Real-Time Connected Agent Usage Panel & Rooms & Ops Studio
+ * CollabHub v3.3 - Always-On Live Usage HUD, Real-Time Connected Agent Usage Panel & Rooms & Ops Studio
  * Zero runtime dependencies; bilingual EN/中文; full interactive GitHub Pages static demo parity.
  */
 'use strict';
@@ -12,7 +12,7 @@ const OPS_I18N = {
     'view.rooms.sub': 'Living Shared Rooms, Consensus, Artifacts, Budgets, Triggers, Webhooks & 60s Setup',
     'bento.roomsTitle': 'Rooms, Webhooks & Setup',
     'bento.roomsSub': '{rooms} rooms · {hooks} webhooks · {clients} AI clients supported',
-    'bento.roomsBadge': 'Always-On v3.2',
+    'bento.roomsBadge': 'Always-On v3.3',
     'dock.live': 'LIVE',
     'dock.connected': 'Connected AI Agents',
     'dock.todayTok': 'Today',
@@ -53,7 +53,7 @@ const OPS_I18N = {
     'view.rooms.sub': '共享协作室租约、多端共识、产物库、预算护栏、Webhook 通知与 60 秒向导',
     'bento.roomsTitle': '协作室 · Webhook · 接入向导',
     'bento.roomsSub': '{rooms} 协作室 · {hooks} Webhooks · 原生支持 {clients} 款主流客户端',
-    'bento.roomsBadge': '常驻 v3.2',
+    'bento.roomsBadge': '常驻 v3.3',
     'dock.live': '实时常驻',
     'dock.connected': '已接入 Agent',
     'dock.todayTok': '今日用量',
@@ -460,7 +460,7 @@ export function createOpsStudioController(ctx) {
     } else if (activeOpsTab === 'consensus') {
       body = `
         <div class="field-row" style="margin-bottom:10px">
-          <input class="input grow" id="opsConTopic" placeholder="Decision topic (e.g. Ship v3.2 quality gate default?)" />
+          <input class="input grow" id="opsConTopic" placeholder="Decision topic (e.g. Ship v3.3 quality & arch gate default?)" />
           <input class="input" id="opsConMembers" value="agy,codex,claude" />
           <button type="button" class="btn primary sm" id="btnOpsConCreate">+ Start Consensus Round</button>
         </div>
@@ -655,6 +655,7 @@ collab-hub cockpit --split
             <button type="button" class="btn primary sm" id="btnOpsQualityAudit">Run Quality Audit</button>
             <button type="button" class="btn cyan sm" id="btnOpsPreviewDesign">Preview DESIGN.md</button>
             <button type="button" class="btn sm" id="btnOpsPreviewSpec">Preview SPEC.md</button>
+            <button type="button" class="btn sm" id="btnOpsArchHealth">Arch Health</button>
           </div>
           ${opsState.qualityResult ? `
             <div class="panel-head" style="margin-bottom:4px">
@@ -671,6 +672,20 @@ collab-hub cockpit --split
               <div class="meta mono" style="padding:2px 0;border-top:1px solid var(--border)">[${esc(f.severity)}] ${esc(f.file)}:${esc(String(f.line))} (${esc(f.rule)})</div>
             `).join('')}</div>` : ''}
           ` : '<div class="meta">Specify a workspace subdir or leave empty for workspace scan, or preview DESIGN.md / SPEC.md templates above.</div>'}
+          ${opsState.archHealthResult ? `
+            <div class="wt-card" style="margin-top:8px;border-color:var(--border)">
+              <div class="panel-head" style="margin-bottom:4px">
+                <strong>Architecture Graph Health: ${esc(String(opsState.archHealthResult.health_score))}/100 (Grade ${esc(opsState.archHealthResult.grade || 'A')})</strong>
+                <span class="pill ${opsState.archHealthResult.circular_count === 0 ? 'ok' : 'demo'}">${esc(String(opsState.archHealthResult.scanned_files || 0))} files</span>
+              </div>
+              <div class="meta" style="margin-bottom:4px">
+                <span class="pill subtle">Cycles: ${esc(String(opsState.archHealthResult.circular_count ?? 0))}</span>
+                <span class="pill subtle">Hotspots: ${esc(String(opsState.archHealthResult.hotspot_count ?? 0))}</span>
+                <span class="pill subtle">Duplicates: ${esc(String(opsState.archHealthResult.duplicate_count ?? 0))}</span>
+              </div>
+              <div class="meta mono">${esc((opsState.archHealthResult.recommendations || [])[0] || '')}</div>
+            </div>
+          ` : ''}
           ${opsState.qualityScaffold ? `
             <details open style="margin-top:8px">
               <summary class="meta mono">${esc(opsState.qualityScaffold.kind === 'vibe_spec' ? 'SPEC.md' : 'DESIGN.md')} Preview (${esc(opsState.qualityScaffold.preset || 'openspec')}, ${esc(String(opsState.qualityScaffold.bytes || 0))} bytes)</summary>
@@ -734,6 +749,7 @@ collab-hub cockpit --split
           && id !== 'btnOpsQualityAudit'
           && id !== 'btnOpsPreviewDesign'
           && id !== 'btnOpsPreviewSpec'
+          && id !== 'btnOpsArchHealth'
         ) {
           toast('Interactive static demo preview: mutations run against your local CollabHub daemon (`collab-hub start`).');
           return;
@@ -960,6 +976,29 @@ collab-hub cockpit --split
             project_dir: dir || undefined,
             write: false,
           });
+          renderOpsView();
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      if (target.closest('#btnOpsArchHealth')) {
+        const dir = ($('#opsQualityDir')?.value || '').trim();
+        opsState.qualityDir = dir;
+        if (state.demo) {
+          opsState.archHealthResult = {
+            project: dir ? dir.split(/[\\/]/).filter(Boolean).pop() : 'collab-hub-demo',
+            scanned_files: 48,
+            health_score: 98,
+            grade: 'A',
+            circular_count: 0,
+            hotspot_count: 0,
+            duplicate_count: 0,
+            recommendations: ['Architecture graph is acyclic with zero complexity or duplication hotspots detected.'],
+          };
+          renderOpsView();
+          return;
+        }
+        try {
+          opsState.archHealthResult = await apiPost('/api/graph/arch-health', dir ? { project_dir: dir } : {});
           renderOpsView();
         } catch (err) { toast(err.message); }
         return;

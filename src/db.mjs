@@ -1201,6 +1201,10 @@ function initSchema(db) {
       author TEXT NOT NULL DEFAULT 'coordinator',
       file_path TEXT NOT NULL,
       content TEXT NOT NULL,
+      trust_tier TEXT NOT NULL DEFAULT 'observed',
+      supersedes_slug TEXT,
+      superseded_by TEXT,
+      superseded_at TEXT,
       updated_at TEXT NOT NULL,
       UNIQUE(project, slug)
     );
@@ -1763,6 +1767,11 @@ function initSchema(db) {
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_worktrees_active_port ON worktrees(isolated_port) WHERE state = 'active' AND isolated_port IS NOT NULL;");
   ensureColumn(db, 'workflow_plans', 'plan_sha256', 'TEXT');
   ensureColumn(db, 'room_claims', 'task_scope', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'memory_notes', 'trust_tier', "TEXT NOT NULL DEFAULT 'observed'");
+  ensureColumn(db, 'memory_notes', 'supersedes_slug', 'TEXT');
+  ensureColumn(db, 'memory_notes', 'superseded_by', 'TEXT');
+  ensureColumn(db, 'memory_notes', 'superseded_at', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memory_notes_active ON memory_notes(project, superseded_by, updated_at DESC);');
   ensureColumn(db, 'collab_rooms', 'claims_file_dirty', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'collab_rooms', 'room_log_reconcile_needed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'collab_rooms', 'room_log_last_size', 'INTEGER NOT NULL DEFAULT 0');
@@ -2316,20 +2325,29 @@ export function memoryNoteKeyHash(project, slug) {
   return createHash('sha256').update(`${project}\0${slug}`).digest('hex').slice(0, 24);
 }
 
-export function formatMemoryMarkdown({ project, slug, title, tags, author, updatedAt, content }) {
-  return [
+export function formatMemoryMarkdown({
+  project, slug, title, tags, author, updatedAt, content,
+  trustTier = 'observed', supersedesSlug = null, supersededBy = null,
+}) {
+  const lines = [
     '---',
     `project: ${project}`,
     `slug: ${slug}`,
     `title: ${JSON.stringify(String(title || '').trim())}`,
     `tags: ${JSON.stringify(String(tags || ''))}`,
     `author: ${JSON.stringify(String(author || 'coordinator'))}`,
-    `updated_at: ${updatedAt}`,
-    '---',
-    '',
-    String(content || '').trim(),
-    '',
-  ].join('\n');
+  ];
+  if (trustTier && trustTier !== 'observed') {
+    lines.push(`trust_tier: ${JSON.stringify(String(trustTier))}`);
+  }
+  if (supersedesSlug) {
+    lines.push(`supersedes_slug: ${JSON.stringify(String(supersedesSlug))}`);
+  }
+  if (supersededBy) {
+    lines.push(`superseded_by: ${JSON.stringify(String(supersededBy))}`);
+  }
+  lines.push(`updated_at: ${updatedAt}`, '---', '', String(content || '').trim(), '');
+  return lines.join('\n');
 }
 
 /**
@@ -2406,7 +2424,7 @@ export function flushPendingMemoryExports(db, { project = null, slug = null, bes
     const readPendingStmt = rawPrepare('SELECT value FROM hub_meta WHERE key = ?');
     const delExactStmt = rawPrepare('DELETE FROM hub_meta WHERE key = ? AND value = ?');
     const readNoteStmt = rawPrepare(`
-      SELECT project, slug, title, tags, author, file_path, content, updated_at
+      SELECT project, slug, title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, updated_at
       FROM memory_notes WHERE project = ? AND slug = ?
     `);
 
@@ -2591,6 +2609,9 @@ export function flushPendingMemoryExports(db, { project = null, slug = null, bes
           author: committed.author,
           updatedAt: committed.updated_at,
           content: committed.content,
+          trustTier: committed.trust_tier || 'observed',
+          supersedesSlug: committed.supersedes_slug || null,
+          supersededBy: committed.superseded_by || null,
         });
         tmp = `${committedPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}.tmp`;
         fs.writeFileSync(tmp, md, 'utf8');

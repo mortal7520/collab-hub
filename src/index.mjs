@@ -54,11 +54,13 @@ export {
   ASSET_KINDS, ASSET_EDGE_RELATIONS, ASSET_SCOPE_STATUSES,
   EXPLORATION_NODE_KINDS, EXPLORATION_EDGE_RELATIONS, ANCHOR_ROLES, RECEIPT_KINDS,
   canonicalAssetKey, upsertAsset, linkAssets, listAssets, scanProjectAssets,
-  rankAssetsPageRank, computeBlastRadius, rollupGoalProgress,
+  rankAssetsPageRank, computeBlastRadius, analyzeArchitectureHealth, rollupGoalProgress,
   upsertExplorationNode, linkExplorationNodes, anchorNodeToAsset, expireStaleIntentLeases,
   claimIntent, completeIntent, recordEvidenceReceipt, getEvidenceReceipt,
   listEvidenceReceipts, verifyFindingWithReceipt, computeAssetCoverage, getMissionGraph, distillGraphContext,
 } from './dual-graph.mjs';
+export { compressContextPayload, compressLogLines } from './context-compressor.mjs';
+export { MEMORY_TRUST_TIERS, writeMemoryNote, listMemoryNotes, searchMemoryNotes } from './memory.mjs';
 export {
   BRAKE_KINDS, BRAKE_EFFECTS, APPROVAL_STATUSES, APPROVAL_ACTION_TYPES, RISK_LEVELS,
   matchSafeWildcard, computeApprovalPayloadHash, saveExecutionBrake, listExecutionBrakes,

@@ -18,12 +18,13 @@ import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import {
   ANCHOR_ROLES, ASSET_EDGE_RELATIONS, ASSET_KINDS, EXPLORATION_EDGE_RELATIONS,
-  EXPLORATION_NODE_KINDS, RECEIPT_KINDS, anchorNodeToAsset, claimIntent,
+  EXPLORATION_NODE_KINDS, RECEIPT_KINDS, analyzeArchitectureHealth, anchorNodeToAsset, claimIntent,
   completeIntent, computeAssetCoverage, computeBlastRadius, distillGraphContext, getEvidenceReceipt,
   getMissionGraph, linkAssets, linkExplorationNodes, listAssets, listEvidenceReceipts,
   rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset, upsertExplorationNode,
   verifyFindingWithReceipt,
 } from './dual-graph.mjs';
+import { compressContextPayload } from './context-compressor.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import {
@@ -408,7 +409,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_memory_write',
-    description: 'Atomically write or update a shared project memory note (Markdown + SQLite FTS5) and broadcast summary to mcp-agent-mail.',
+    description: 'Atomically write or update a governed project memory note (trust_tier + supersedes_slug lineage + FTS5 + Markdown) and broadcast summary to mcp-agent-mail.',
     inputSchema: {
       type: 'object',
       required: ['project', 'title', 'content'],
@@ -419,12 +420,14 @@ export const TOOLS = Object.freeze([
         content: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
         author: { type: 'string' },
+        trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
+        supersedes_slug: { type: 'string', description: 'Optional prior note slug cleanly superseded by this decision.' },
       },
     },
   },
   {
     name: 'collab_memory_search',
-    description: 'Search shared project memory notes in Chinese or English.',
+    description: 'Search governed shared project memory notes in Chinese or English (excludes superseded notes by default).',
     inputSchema: {
       type: 'object',
       required: ['query'],
@@ -432,17 +435,21 @@ export const TOOLS = Object.freeze([
         query: { type: 'string' },
         project: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
+        include_superseded: { type: 'boolean' },
+        min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
       },
     },
   },
   {
     name: 'collab_memory_list',
-    description: 'List recent shared project memory notes.',
+    description: 'List active governed project memory notes (excludes superseded notes by default).',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
+        include_superseded: { type: 'boolean' },
+        min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
       },
     },
   },
@@ -837,7 +844,7 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_handoff_pack',
-    description: 'Build sanitized Markdown context handoff pack (git state, tasks, claims, notes) with optional Artifact Vault save.',
+    description: 'Build sanitized Markdown or TOON context handoff pack (with optional Headroom compression and Artifact Vault save).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -845,6 +852,8 @@ export const TOOLS = Object.freeze([
         room_id: { type: 'string' },
         target_member: { type: 'string' },
         save_artifact: { type: 'boolean' },
+        format: { type: 'string', enum: ['markdown', 'toon'] },
+        compress: { type: 'boolean' },
         max_bytes: { type: 'integer', minimum: 2048, maximum: 128000 },
       },
     },
@@ -955,14 +964,18 @@ export const TOOLS = Object.freeze([
   {
     name: 'collab_usage',
     _meta: INLINE_CHAT_STRIP_META,
-    description: 'Real-time cross-agent token, cost, cache, MCP audit, and OTLP GenAI traces ledger (metadata-only, zero prompts).',
+    description: 'Real-time cross-agent token, cost, cache, MCP audit, OTLP GenAI traces, or local Headroom context compression (metadata-only, zero prompts).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['live', 'summary', 'audit', 'traces'] },
+        action: { type: 'string', enum: ['live', 'summary', 'audit', 'traces', 'compress_context'] },
         include_local_scan: { type: 'boolean' },
         batch_id: { type: 'string' },
         task_id: { type: 'string' },
+        text: { type: 'string' },
+        payload: { description: 'Optional JSON object or array to compress when action="compress_context".' },
+        mode: { type: 'string', enum: ['auto', 'json', 'logs', 'diff', 'text'] },
+        max_chars: { type: 'integer', minimum: 256, maximum: 200000 },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
         _format: { type: 'string', enum: ['json', 'toon'] },
       },
@@ -1001,12 +1014,12 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_graph',
-    description: 'Dual-Graph engine: scan/rank repo assets, compute blast radius, manage exploration nodes/intents, detect stuck loops, distill bounded context.',
+    description: 'Dual-Graph engine: scan/rank repo assets, compute blast radius, run arch_health checks, manage exploration nodes/intents, detect stuck loops, distill bounded context.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['scan_assets', 'upsert_asset', 'link_assets', 'list_assets', 'rank_assets', 'blast_radius', 'stuck_check', 'upsert_node', 'link_nodes', 'anchor', 'claim_intent', 'complete_intent', 'graph', 'coverage', 'distill'] },
+        action: { type: 'string', enum: ['scan_assets', 'upsert_asset', 'link_assets', 'list_assets', 'rank_assets', 'blast_radius', 'arch_health', 'stuck_check', 'upsert_node', 'link_nodes', 'anchor', 'claim_intent', 'complete_intent', 'graph', 'coverage', 'distill'] },
         project_dir: { type: 'string' },
         project: { type: 'string' },
         max_files: { type: 'integer', minimum: 1, maximum: 1000 },
@@ -1074,6 +1087,7 @@ export const TOOLS = Object.freeze([
         project_dir: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
         record_receipt: { type: 'boolean' },
+        include_arch_health: { type: 'boolean' },
         strict: { type: 'boolean' },
         preset: { type: 'string', enum: [...Object.keys(DESIGN_PRESETS)] },
         goal: { type: 'string' },
@@ -1415,20 +1429,37 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       const note = writeMemoryNote(db, {
         project: args.project, slug: args.slug, title: args.title, content: args.content,
         tags: args.tags || [], author: args.author || 'coordinator',
+        trustTier: args.trust_tier || 'observed',
+        supersedesSlug: args.supersedes_slug || null,
       });
       const mail_notice = await postMailUpdate({
         projectDir: WORKSPACE_ROOT,
         fromMember: args.author || 'agy',
         threadId: `memory-${note.project}`,
         subject: `[Memory] ${note.title}`,
-        bodyMd: `Shared memory updated (${note.project}/${note.slug}):\n\n${String(args.content).slice(0, 1200)}`,
+        bodyMd: `Shared memory updated (${note.project}/${note.slug}, trust=${note.trust_tier}):\n\n${String(args.content).slice(0, 1200)}`,
       });
       return { ...note, mail_notice };
     }
     case 'collab_memory_search':
-      return { results: searchMemoryNotes(db, { query: args.query, project: args.project, limit: args.limit || 15 }) };
+      return {
+        results: searchMemoryNotes(db, {
+          query: args.query,
+          project: args.project,
+          limit: args.limit || 15,
+          includeSuperseded: Boolean(args.include_superseded),
+          minTrustTier: args.min_trust_tier || null,
+        }),
+      };
     case 'collab_memory_list':
-      return { notes: listMemoryNotes(db, { project: args.project, limit: args.limit || 30 }) };
+      return {
+        notes: listMemoryNotes(db, {
+          project: args.project,
+          limit: args.limit || 30,
+          includeSuperseded: Boolean(args.include_superseded),
+          minTrustTier: args.min_trust_tier || null,
+        }),
+      };
     case 'collab_session_search':
       return searchSessionsCass({ query: args.query, limit: args.limit || 10, agent: args.agent || null });
     case 'collab_repo_pack':
@@ -1643,6 +1674,8 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         roomId: args.room_id || null,
         targetMember: args.target_member || null,
         saveArtifact: Boolean(args.save_artifact),
+        format: args.format || 'markdown',
+        compress: Boolean(args.compress),
         maxBytes: args.max_bytes ?? 24000,
       });
     case 'collab_consensus': {
@@ -1778,6 +1811,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       throw new Error(`Unsupported collab_webhooks action: ${act}`);
     }
     case 'collab_usage': {
+      if (args.action === 'compress_context') {
+        const target = args.payload !== undefined ? args.payload : (args.text ?? '');
+        return compressContextPayload(target, {
+          mode: args.mode || 'auto',
+          maxChars: args.max_chars ?? 12000,
+        });
+      }
       if (args.action === 'audit') {
         return auditTokenEfficiency(db, { includeLocalScan: args.include_local_scan !== false });
       }
@@ -1853,6 +1893,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           project: args.project || null,
           targetAssets: args.target_assets || (args.asset_id ? [args.asset_id] : []),
           maxDepth: args.max_depth ?? 4,
+        });
+      }
+      if (act === 'arch_health') {
+        return analyzeArchitectureHealth(db, {
+          projectDir: args.project_dir || null,
+          project: args.project || null,
+          maxFiles: args.max_files ?? 200,
         });
       }
       if (act === 'stuck_check') {
@@ -1969,6 +2016,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           maxFiles: args.limit ?? 160,
           strict: args.strict === true,
           recordReceipt: args.record_receipt === true,
+          includeArchHealth: Boolean(args.include_arch_health),
           actor: args.actor || 'collab-hub',
           taskId: args.task_id || null,
         });

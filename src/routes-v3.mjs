@@ -13,11 +13,12 @@ import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy
 import { APP_VERSION, normalizeRole } from './config.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import {
-  anchorNodeToAsset, claimIntent, completeIntent, computeAssetCoverage,
+  analyzeArchitectureHealth, anchorNodeToAsset, claimIntent, completeIntent, computeAssetCoverage,
   computeBlastRadius, distillGraphContext, getMissionGraph, linkAssets, linkExplorationNodes,
   listEvidenceReceipts, rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset,
   upsertExplorationNode, verifyFindingWithReceipt,
 } from './dual-graph.mjs';
+import { compressContextPayload } from './context-compressor.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import { handleMcpJsonRpcMessage } from './mcp-server.mjs';
@@ -1218,6 +1219,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
         maxFiles: parsed.max_files ?? parsed.limit ?? 160,
         strict: parsed.strict === true,
         recordReceipt: parsed.record_receipt === true,
+        includeArchHealth: Boolean(parsed.include_arch_health),
         actor: parsed.actor || 'http',
         taskId: parsed.task_id || null,
       });
@@ -1262,6 +1264,37 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
         throw new Error(`Unsupported scaffold kind "${parsed.kind}". Use: design_md | vibe_spec`);
       }
       sendJson(res, 200, { ok: true, presets: Object.keys(DESIGN_PRESETS), ...result });
+    } catch (err) {
+      sendJson(res, 400, { error: String(err.message || err) });
+    }
+    return true;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/graph/arch-health') {
+    const parsed = await readBoundedJson(req);
+    try {
+      const report = analyzeArchitectureHealth(db, {
+        projectDir: parsed.project_dir || null,
+        project: parsed.project || null,
+        maxFiles: parsed.max_files ?? 200,
+        workspaceRoot: dispatchDeps?.workspaceRoot || undefined,
+        extraRoots: dispatchDeps?.extraRoots || undefined,
+      });
+      sendToonOrJson(report);
+    } catch (err) {
+      sendJson(res, 400, { error: String(err.message || err) });
+    }
+    return true;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/context/compress') {
+    const parsed = await readBoundedJson(req);
+    try {
+      const target = parsed.payload !== undefined ? parsed.payload : (parsed.text ?? '');
+      const result = compressContextPayload(target, {
+        mode: parsed.mode || 'auto',
+        maxChars: parsed.max_chars ?? 12000,
+      });
+      sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 400, { error: String(err.message || err) });
     }

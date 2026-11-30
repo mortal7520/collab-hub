@@ -1918,3 +1918,356 @@ export function distillGraphContext(db, { missionId = null, project = null, focu
   if (clean.length <= cap) return clean;
   return `${clean.slice(0, Math.max(0, cap - 16))}\n... [truncated]`;
 }
+
+const ARCH_COMPLEXITY_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.py']);
+const ARCH_TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__)\/|(?:\.test|\.spec)\.[^.]+$/i;
+const ARCH_DECISION_TOKEN_RE = /\b(?:if|for|while|case|catch)\b|\belse\s+if\b|&&|\|\||\?/g;
+const ARCH_JS_FN_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>)/;
+
+function findCyclesKosaraju(nodesMap, adjMap) {
+  const nodes = [...nodesMap.keys()].sort();
+  if (nodes.length === 0) return [];
+
+  const visited = new Set();
+  const order = [];
+  for (const start of nodes) {
+    if (visited.has(start)) continue;
+    const stack = [[start, 0]];
+    visited.add(start);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const neighbors = adjMap.get(top[0]) || [];
+      if (top[1] < neighbors.length) {
+        const nxt = neighbors[top[1]];
+        top[1] += 1;
+        if (!visited.has(nxt) && nodesMap.has(nxt)) {
+          visited.add(nxt);
+          stack.push([nxt, 0]);
+        }
+      } else {
+        order.push(top[0]);
+        stack.pop();
+      }
+    }
+  }
+
+  const revAdj = new Map();
+  for (const [u, outs] of adjMap.entries()) {
+    for (const v of outs) {
+      if (!revAdj.has(v)) revAdj.set(v, []);
+      revAdj.get(v).push(u);
+    }
+  }
+
+  const visited2 = new Set();
+  const cycles = [];
+  for (let i = order.length - 1; i >= 0; i -= 1) {
+    const start = order[i];
+    if (visited2.has(start)) continue;
+    const comp = [];
+    const stack = [start];
+    visited2.add(start);
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      comp.push(cur);
+      for (const prev of (revAdj.get(cur) || [])) {
+        if (!visited2.has(prev)) {
+          visited2.add(prev);
+          stack.push(prev);
+        }
+      }
+    }
+    const selfLoop = comp.length === 1 && (adjMap.get(comp[0]) || []).includes(comp[0]);
+    if (comp.length >= 2 || selfLoop) {
+      const labels = comp.map((id) => nodesMap.get(id) || id).sort();
+      cycles.push({ files: labels, length: labels.length });
+    }
+  }
+  return cycles.sort((a, b) => b.length - a.length || a.files[0].localeCompare(b.files[0])).slice(0, 20);
+}
+
+function collectArchSourceFiles(rootDir, maxFiles = 200) {
+  const results = [];
+  const cap = Math.max(1, Math.min(800, Number(maxFiles) || 200));
+
+  function walk(dir) {
+    if (results.length >= cap) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch { return; }
+    for (const ent of entries) {
+      if (results.length >= cap) return;
+      if (ent.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, ent.name);
+      const relPosix = path.relative(rootDir, fullPath).replaceAll('\\', '/');
+      if (ent.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(ent.name) || ent.name.startsWith('.') || ARCH_TEST_PATH_RE.test(`${relPosix}/`)) continue;
+        walk(fullPath);
+        continue;
+      }
+      if (!ent.isFile() || ARCH_TEST_PATH_RE.test(relPosix)) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!ARCH_COMPLEXITY_EXTS.has(ext)) continue;
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.size > 256 * 1024) continue;
+        const text = fs.readFileSync(fullPath, 'utf8');
+        if (text.includes('\0')) continue;
+        results.push({ fullPath, relPosix, ext, text });
+      } catch { /* skip unreadable file */ }
+    }
+  }
+
+  walk(rootDir);
+  return results;
+}
+
+function countBraceDelta(line) {
+  let open = 0;
+  let close = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTick = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (escaped) { escaped = false; continue; }
+    if (c === '\\') { escaped = true; continue; }
+    if (!inDouble && !inTick && c === '\'') { inSingle = !inSingle; continue; }
+    if (!inSingle && !inTick && c === '"') { inDouble = !inDouble; continue; }
+    if (!inSingle && !inDouble && c === '`') { inTick = !inTick; continue; }
+    if (inSingle || inDouble || inTick) continue;
+    if (c === '/' && line[i + 1] === '/') break;
+    if (c === '{') open += 1;
+    else if (c === '}') close += 1;
+  }
+  return open - close;
+}
+
+function scanFunctionHotspots(fileObj, complexityThreshold, maxFunctionLines) {
+  const hotspots = [];
+  const lines = fileObj.text.split(/\r?\n/);
+  if (fileObj.ext === '.py') {
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(lines[i]);
+      if (!m) continue;
+      const baseIndent = m[1].length;
+      let endIdx = i;
+      let decisions = 0;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const trimmed = lines[j].trim();
+        if (!trimmed || trimmed.startsWith('#')) { endIdx = j; continue; }
+        const curIndent = (lines[j].match(/^([ \t]*)/) || ['', ''])[1].length;
+        if (curIndent <= baseIndent) break;
+        endIdx = j;
+        const hits = lines[j].match(/\b(?:if|elif|for|while|except|and|or)\b/g);
+        if (hits) decisions += hits.length;
+      }
+      const span = endIdx - i + 1;
+      const cyclomatic = 1 + decisions;
+      if (cyclomatic >= complexityThreshold || span >= maxFunctionLines) {
+        hotspots.push({ file: fileObj.relPosix, name: m[2], start_line: i + 1, lines: span, cyclomatic });
+      }
+    }
+    return hotspots;
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = ARCH_JS_FN_RE.exec(lines[i]);
+    if (!m) continue;
+    const fnName = m[1] || m[2] || 'anonymous';
+    let depth = countBraceDelta(lines[i]);
+    let seenOpen = lines[i].includes('{');
+    let endIdx = i;
+    let decisions = (lines[i].match(ARCH_DECISION_TOKEN_RE) || []).length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const delta = countBraceDelta(lines[j]);
+      if (lines[j].includes('{')) seenOpen = true;
+      depth += delta;
+      decisions += (lines[j].match(ARCH_DECISION_TOKEN_RE) || []).length;
+      endIdx = j;
+      if (seenOpen && depth <= 0) break;
+      if (!seenOpen && j - i > 6) break;
+    }
+    const span = endIdx - i + 1;
+    const cyclomatic = 1 + decisions;
+    if (cyclomatic >= complexityThreshold || span >= maxFunctionLines) {
+      hotspots.push({ file: fileObj.relPosix, name: fnName, start_line: i + 1, lines: span, cyclomatic });
+    }
+    if (endIdx > i) i = endIdx;
+  }
+  return hotspots;
+}
+
+function detectDuplicateBlocks(files, dupBlockLines = 8) {
+  const windowSize = Math.max(4, Math.min(20, Number(dupBlockLines) || 8));
+  const seen = new Map();
+  for (const f of files) {
+    const rawLines = f.text.split(/\r?\n/);
+    const normLines = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const norm = rawLines[i].trim().replace(/\s+/g, ' ');
+      if (!norm || norm.length <= 2) continue;
+      if (/^(?:\/\/|\/\*|\*|#|\{|\}|\);|\]|import\s+|from\s+|export\s+\{)/.test(norm)) continue;
+      normLines.push({ line: i + 1, norm });
+    }
+    if (normLines.length < windowSize) continue;
+    for (let idx = 0; idx <= normLines.length - windowSize; idx += 1) {
+      const slice = normLines.slice(idx, idx + windowSize);
+      const joined = slice.map((s) => s.norm).join('\n');
+      if (joined.length < 160) continue;
+      const hash = sha256Hex(joined).slice(0, 16);
+      if (!seen.has(hash)) {
+        seen.set(hash, { sample: slice[0].norm.slice(0, 90), occurrences: [] });
+      }
+      const bucket = seen.get(hash);
+      const last = bucket.occurrences[bucket.occurrences.length - 1];
+      const lineNum = slice[0].line;
+      if (!last || last.file !== f.relPosix || (lineNum - last.line) >= windowSize) {
+        bucket.occurrences.push({ file: f.relPosix, line: lineNum });
+      }
+    }
+  }
+  const duplicates = [];
+  for (const [hash, info] of seen.entries()) {
+    if (info.occurrences.length < 2) continue;
+    duplicates.push({
+      hash,
+      block_lines: windowSize,
+      occurrences_count: info.occurrences.length,
+      locations: info.occurrences.slice(0, 5),
+      sample: info.sample,
+    });
+  }
+  return duplicates.sort((a, b) => b.occurrences_count - a.occurrences_count || a.hash.localeCompare(b.hash)).slice(0, 15);
+}
+
+/**
+ * Analyze structural codebase health (circular imports, cyclomatic complexity hotspots,
+ * duplicated code blocks, and high fan-out god modules) with zero runtime dependencies.
+ */
+export function analyzeArchitectureHealth(db = null, {
+  project = null,
+  projectDir = null,
+  workspaceRoot = WORKSPACE_ROOT,
+  extraRoots = undefined,
+  maxFiles = 200,
+  complexityThreshold = 18,
+  maxFunctionLines = 120,
+  dupBlockLines = 8,
+  persistScan = true,
+} = {}) {
+  let resolvedDir = null;
+  if (projectDir) {
+    resolvedDir = resolveProjectDir(projectDir, { requireSubdir: false, workspaceRoot, extraRoots }).windows;
+  }
+  const projName = normalizeProjectKey(project || (resolvedDir ? path.basename(resolvedDir) : 'workspace'));
+  const nodesMap = new Map();
+  const adjMap = new Map();
+  let scannedFilesList = [];
+
+  if (db && (persistScan !== false || !resolvedDir)) {
+    const existing = listAssets(db, { project: projName, limit: 500 });
+    if (existing.assets.length === 0 && resolvedDir && persistScan && !db.__collabHubSnapshot) {
+      scanProjectAssets(db, { projectDir: resolvedDir, project: projName, maxFiles, workspaceRoot, extraRoots });
+    }
+    const graphSnap = listAssets(db, { project: projName, limit: 500 });
+    for (const a of graphSnap.assets) {
+      nodesMap.set(a.asset_id, a.ref_path || a.name);
+      adjMap.set(a.asset_id, []);
+    }
+    for (const e of graphSnap.edges) {
+      if (e.relation !== 'depends_on') continue;
+      if (nodesMap.has(e.from_asset_id) && nodesMap.has(e.to_asset_id)) {
+        adjMap.get(e.from_asset_id).push(e.to_asset_id);
+      }
+    }
+  }
+
+  if (resolvedDir) {
+    scannedFilesList = collectArchSourceFiles(resolvedDir, maxFiles);
+    if (nodesMap.size === 0 || persistScan === false) {
+      const memMap = new Map();
+      const pending = [];
+      for (const f of scannedFilesList) {
+        const fakeId = f.relPosix;
+        nodesMap.set(fakeId, f.relPosix);
+        adjMap.set(fakeId, []);
+        memMap.set(f.relPosix.toLowerCase(), { asset_id: fakeId, ref_path: f.relPosix, kind: 'module' });
+        const extd = extractCodeAssets(f.text);
+        if (extd.relativeImports.length > 0) {
+          pending.push({ relPosix: f.relPosix, asset_id: fakeId, relativeImports: extd.relativeImports });
+        }
+      }
+      for (const p of pending) {
+        for (const spec of p.relativeImports) {
+          const target = resolveRelativeImportAsset(p.relPosix, spec, memMap);
+          if (target && target.asset_id !== p.asset_id) {
+            adjMap.get(p.asset_id).push(target.asset_id);
+          }
+        }
+      }
+    }
+  }
+
+  const circularDependencies = findCyclesKosaraju(nodesMap, adjMap);
+  const highFanOutModules = [];
+  for (const [id, outs] of adjMap.entries()) {
+    const uniqOuts = new Set(outs);
+    if (uniqOuts.size >= 12) {
+      highFanOutModules.push({ file: nodesMap.get(id) || id, out_degree: uniqOuts.size });
+    }
+  }
+  highFanOutModules.sort((a, b) => b.out_degree - a.out_degree || a.file.localeCompare(b.file));
+
+  const hotspots = scannedFilesList
+    .flatMap((f) => scanFunctionHotspots(f, complexityThreshold, maxFunctionLines))
+    .sort((a, b) => b.cyclomatic - a.cyclomatic || b.lines - a.lines)
+    .slice(0, 15);
+  const duplicates = scannedFilesList.length >= 2
+    ? detectDuplicateBlocks(scannedFilesList, dupBlockLines)
+    : [];
+
+  let penalty = 0;
+  penalty += Math.min(36, circularDependencies.length * 12);
+  penalty += Math.min(25, hotspots.length * 6);
+  penalty += Math.min(18, duplicates.length * 5);
+  penalty += Math.min(12, highFanOutModules.length * 4);
+  const healthScore = Math.max(0, 100 - penalty);
+  const grade = healthScore >= 90 ? 'A' : healthScore >= 80 ? 'B' : healthScore >= 70 ? 'C' : healthScore >= 55 ? 'D' : 'F';
+
+  const recommendations = [];
+  if (circularDependencies.length > 0) {
+    recommendations.push(`Break ${circularDependencies.length} circular module dependency cycle(s) via shared interface/helper extraction.`);
+  }
+  if (hotspots.length > 0) {
+    recommendations.push(`Split ${hotspots.length} high-complexity/long function(s) (top: ${hotspots[0].file}:${hotspots[0].start_line} ${hotspots[0].name}(), cyclomatic=${hotspots[0].cyclomatic}).`);
+  }
+  if (duplicates.length > 0) {
+    recommendations.push(`Deduplicate ${duplicates.length} repeated ${dupBlockLines}+ line code block(s) into shared helpers.`);
+  }
+  if (highFanOutModules.length > 0) {
+    recommendations.push(`Reduce high outgoing coupling on ${highFanOutModules.slice(0, 3).map((m) => `${m.file}(${m.out_degree})`).join(', ')}.`);
+  }
+  if (recommendations.length === 0) {
+    recommendations.push('Architecture graph is acyclic with zero complexity or duplication hotspots detected.');
+  }
+
+  return {
+    project: projName,
+    project_dir: resolvedDir,
+    scanned_files: scannedFilesList.length || nodesMap.size,
+    health_score: healthScore,
+    grade,
+    circular_count: circularDependencies.length,
+    hotspot_count: hotspots.length,
+    duplicate_count: duplicates.length,
+    high_fanout_count: highFanOutModules.length,
+    circular_dependencies: circularDependencies,
+    hotspots,
+    duplicates,
+    high_fanout_modules: highFanOutModules.slice(0, 10),
+    recommendations,
+  };
+}

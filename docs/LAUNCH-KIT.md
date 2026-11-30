@@ -1,6 +1,6 @@
-# CollabHub v3.2 — Launch Kit & Star-Growth Playbook
+# CollabHub v3.3 — Launch Kit & Star-Growth Playbook
 
-High-signal, honest, developer-first launch drafts written directly for technical audiences, paired with directory submission checklists. Every claim below maps 1:1 to verified `v3.2.0` features (zero npm runtime deps, 57 MCP tools across 3 profiles, Streamable HTTP `/mcp`, 14 market clients, Sticky IDE/Desktop/Terminal resident plugins, metadata-only live usage, Dual-Graph Blast Radius, Deliverable Quality/Anti-Slop Gate, and model-strength smart routing).
+High-signal, honest, developer-first launch drafts written directly for technical audiences, paired with directory submission checklists. Every claim below maps 1:1 to verified `v3.3.0` features (zero npm runtime deps, 57 MCP tools across 3 profiles, Streamable HTTP `/mcp`, 14 market clients, Sticky IDE/Desktop/Terminal resident plugins, metadata-only live usage, Dual-Graph Blast Radius & Architecture Health Gate, Headroom-style local context compression, Caura-style governed memory lineage, Deliverable Quality/Anti-Slop Gate, and model-strength smart routing).
 
 ---
 
@@ -17,7 +17,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 ## 2. Show HN (Hacker News)
 
 **Title**:
-`Show HN: CollabHub v3.2 – Zero-dep Mission Control, Dual-Graph, Anti-Slop Quality Gate & sticky native plugins across 14 AI coding agents`
+`Show HN: CollabHub v3.3 – Zero-dep Mission Control, Dual-Graph & Arch Health, Headroom Compression, Anti-Slop Gate & sticky plugins across 14 agents`
 
 **Body**:
 > Hey HN — I run Claude Code, Codex, Cursor, and local Ollama models side by side across repositories, and hit two daily frustrations:
@@ -56,7 +56,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 
 ## 4. X / Twitter Thread (5 Posts)
 
-1. **Hook**: Running Claude Code + Codex + Cursor + Ollama side by side usually means 4 scattered configs, no unified token meter, and web dashboards you forget to open. Meet **CollabHub v3.2** — local-first, 0 npm deps, MIT. 🧵👇 (Attach `docs/assets/social-preview.svg`)
+1. **Hook**: Running Claude Code + Codex + Cursor + Ollama side by side usually means 4 scattered configs, bloated logs, no unified token meter, and web dashboards you forget to open. Meet **CollabHub v3.3** — local-first, 0 npm deps, MIT. 🧵👇 (Attach `docs/assets/social-preview.svg`)
 2. **Always-On Inside Every Agent**: One `npx collab-hub install-plugins --confirm` drops a sticky live StatusBar + Sidebar directly inside VS Code, Cursor, Windsurf, Antigravity & Kiro — plus SEP-1865 MCP App in Claude/Codex Desktop and `<30ms` terminal `statusLine` + 24-bit TUI. (Attach `docs/assets/cockpit-v3-showcase.svg`)
 3. **Real-Time Usage (No Prompt Leaks)**: Watch live `tok/min`, today's tokens, API-equivalent cost (`$0` for Ollama), and MCP calls across 14 clients in one sticky bar — strictly metadata-only.
 4. **Smart Model-Strength Routing**: Why send a quick lint summary to Opus or a security audit to a small fast model? CollabHub's deterministic router picks the right model per task (`balanced | quality | cost | speed`) with transparent reasons.
@@ -83,7 +83,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 ## 6. MCP Directory & Ecosystem Submission Checklist
 
 - [ ] **GitHub Repo Settings**: Upload `docs/assets/social-preview.svg` PNG export as Social Preview image; verify About description, website URL (`https://mortal7520.github.io/collab-hub/`), Topics, and Discussions enabled.
-- [ ] **Official MCP Registry**: Publish `server.json` (`io.github.mortal7520/collab-hub` v3.2.0) via `mcp-publisher`.
+- [ ] **Official MCP Registry**: Publish `server.json` (`io.github.mortal7520/collab-hub` v3.3.0) via `mcp-publisher`.
 - [ ] **Smithery**: Submit repo with `smithery.yaml` (`core | cockpit | full` profile selector).
 - [ ] **PulseMCP / Glama / mcp.so / awesome-mcp-servers**: Submit PR / listing pointing to `https://github.com/mortal7520/collab-hub` and `server.json`.
-- [ ] **npm Publish (`collab-hub@3.2.0`)**: Run `npm publish --dry-run` first to confirm clean tarball (`bin/`, `extensions/`, `public/`, `src/`, `server.json`, `README*.md`, `LICENSE`), then publish when ready for global `npx collab-hub`.
+- [ ] **npm Publish (`collab-hub@3.3.0`)**: Run `npm publish --dry-run` first to confirm clean tarball (`bin/`, `extensions/`, `public/`, `src/`, `server.json`, `README*.md`, `LICENSE`), then publish when ready for global `npx collab-hub`.

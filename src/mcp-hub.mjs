@@ -27,6 +27,8 @@ const SAFE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const SHELL_META_RE = /[;&|`$<>()^\r\n\0]/;
 const MAX_PROBE_RESPONSE_BYTES = 1024 * 1024;
 const MAX_STORED_TOOLS = 80;
+// Bare Codex TOML server keys use [A-Za-z0-9_-]+ (dotted names must be quoted) so `.env`/`.headers` attach as sub-tables.
+const CODEX_MCP_HEADER_RE = /^mcp_servers\.("([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))(?:\.(.+))?$/;
 
 // Inline secret signature heuristics (strictly blocks accidental secret sync / persistence)
 const INLINE_SECRET_PATTERNS = [
@@ -416,7 +418,7 @@ export function parseCodexTomlMcpServers(tomlText) {
     const sec = /^\[([^\]]+)\]$/.exec(line);
     if (sec) {
       const header = sec[1].trim();
-      const mcpMatch = /^mcp_servers\.("([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.(.+))?$/.exec(header);
+      const mcpMatch = CODEX_MCP_HEADER_RE.exec(header);
       if (mcpMatch) {
         curId = mcpMatch[2] || mcpMatch[3] || mcpMatch[4];
         const sub = (mcpMatch[5] || '').trim().toLowerCase();
@@ -1254,7 +1256,7 @@ function upsertTomlMcpServers(existingText, serversToWrite) {
     const sec = /^\[([^\]]+)\]$/.exec(trimmed);
     if (sec) {
       const header = sec[1].trim();
-      const mcpMatch = /^mcp_servers\.("([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.(.+))?$/.exec(header);
+      const mcpMatch = CODEX_MCP_HEADER_RE.exec(header);
       if (mcpMatch) {
         const id = mcpMatch[2] || mcpMatch[3] || mcpMatch[4];
         skipping = idSet.has(id);

@@ -2,6 +2,14 @@
 
 CollabHub adheres to a strict **zero-npm-runtime-dependency** core (`node >= 22.13.0` built-ins only) while standing on the shoulders of verified, maintained open-source projects. Every reused design or ported core algorithm is recorded below with its exact upstream repository, commit SHA / version, license, and local adaptation rationale.
 
+## Context Compression, Architecture Health Graph & Governed Memory (`v3.3.0`)
+
+| CollabHub Module | Upstream Inspiration | Scope & Adaptation Rationale |
+| :--- | :--- | :--- |
+| [`src/context-compressor.mjs`](../src/context-compressor.mjs), [`src/handoff-pack.mjs`](../src/handoff-pack.mjs), [`src/routes-v3.mjs`](../src/routes-v3.mjs) | **[headroomlabs-ai/headroom](https://github.com/headroomlabs-ai/headroom)** (Apache-2.0) | Adapted Headroom's local zero-API structural compression principles into a zero-dep compressor: uniform JSON array schema-table folding, ANSI stripping, repetitive log line deduplication while retaining error/warning lines, unified diff unchanged-context trimming, and bounded head/tail clamping (`collab_usage compress_context`, `collab-hub compress`, `/api/context/compress`, `buildHandoffPack(..., { compress: true })`). |
+| [`src/dual-graph.mjs`](../src/dual-graph.mjs) (`analyzeArchitectureHealth`), [`src/quality-gate.mjs`](../src/quality-gate.mjs) | **[fallow-rs/fallow](https://github.com/fallow-rs/fallow)** (MIT) & **[tirth8205/code-review-graph](https://github.com/tirth8205/code-review-graph)** (MIT) | Added zero-dep codebase structural health metrics on top of CollabHub's asset graph: iterative Kosaraju SCC circular-import cycle detection, per-function cyclomatic complexity & line-span hotspots, normalized 8+ line code duplication detection, and high-fanout warnings (`collab_graph arch_health`, `collab-hub arch-health`, `/api/graph/arch-health`, and opt-in `quality_audit` `include_arch_health` checks). |
+| [`src/db.mjs`](../src/db.mjs), [`src/memory.mjs`](../src/memory.mjs), [`src/session-hooks.mjs`](../src/session-hooks.mjs) | **[caura-ai/caura](https://github.com/caura-ai/caura)** (Apache-2.0) & **[syncable-dev/memtrace-public](https://github.com/syncable-dev/memtrace-public)** | Adapted trust-tiered memory (`speculative` / `observed` / `verified`) and deterministic `supersedes_slug` / `superseded_by` lineage inside atomic SQLite transactions so outdated decisions are filtered from active `listMemoryNotes`, `searchMemoryNotes`, `Session Brief`, and `Handoff Pack`. |
+
 ## Dual-Graph Orchestration, Proof-Gated Receipts & Runtime Approval Gates (`v3.2.0`)
 
 | CollabHub Module | Upstream Inspiration | Scope & Adaptation Rationale |

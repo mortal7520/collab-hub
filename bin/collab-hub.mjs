@@ -19,8 +19,9 @@ import { approveAndResumeWithRuntime } from '../src/approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from '../src/budget.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from '../src/consensus.mjs';
 import {
-  computeAssetCoverage, computeBlastRadius, distillGraphContext, rankAssetsPageRank, scanProjectAssets,
+  analyzeArchitectureHealth, computeAssetCoverage, computeBlastRadius, distillGraphContext, rankAssetsPageRank, scanProjectAssets,
 } from '../src/dual-graph.mjs';
+import { compressContextPayload } from '../src/context-compressor.mjs';
 import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, sweepOrphanTasks } from '../src/executors.mjs';
 import { buildHandoffPack } from '../src/handoff-pack.mjs';
 import { runHudCli } from '../src/hud.mjs';
@@ -819,6 +820,29 @@ if (cmd === 'mcp') {
         overwrite: flags.overwrite === true,
       });
       console.log(JSON.stringify(res, null, 2));
+    } else if (cmd === 'arch-health') {
+      const res = analyzeArchitectureHealth(db, {
+        projectDir: flag('dir') || WORKSPACE_ROOT,
+        project: flag('project') || null,
+        maxFiles: Number(flag('max', '200')),
+      });
+      console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
+    } else if (cmd === 'compress') {
+      const targetFile = flag('file', '');
+      let rawInput = flag('text', positionals.join(' '));
+      if (targetFile) {
+        const absFile = path.resolve(targetFile);
+        const st = fs.statSync(absFile);
+        if (st.size > 5 * 1024 * 1024) throw new Error('Input file exceeds 5MB limit');
+        rawInput = fs.readFileSync(absFile, 'utf8');
+      } else if (!rawInput && flags.stdin === true) {
+        rawInput = fs.readFileSync(0, 'utf8');
+      }
+      const res = compressContextPayload(rawInput, {
+        mode: flag('mode', 'auto'),
+        maxChars: Number(flag('max-chars', '12000')),
+      });
+      console.log(JSON.stringify(res, null, 2));
     } else {
       console.log([
         `CollabHub v${APP_VERSION} — Zero-Dependency Host-Native Multi-Agent Mission Control`,
@@ -827,6 +851,8 @@ if (cmd === 'mcp') {
         '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',
         '  brief [--dir D --client C --format toon]     Build concise metadata-only Session Brief',
         '  quality [--dir D --files a,b --strict --record --format toon]  4-dimension anti-slop & quality gate audit',
+        '  arch-health [--dir D --project P --max 200 --format toon]      Check circular imports, complexity hotspots & duplication',
+        '  compress [--file F|--text T|--stdin] [--mode auto|json|logs|diff|text]  Local Headroom-style context compression',
         '  design-md [--dir D --preset precision-obsidian --name N --out DESIGN.md --write --overwrite]  Scaffold DESIGN.md contract',
         '  vibe-spec [--dir D --goal G --name N --out SPEC.md --write --overwrite]  Scaffold OpenSpec-style SPEC.md contract',
         '  hook session-start|post-tool|stop [--client antigravity|claude]  Execute fail-open lifecycle hook',

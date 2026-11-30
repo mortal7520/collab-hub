@@ -1,6 +1,6 @@
-# CollabHub v3.2.0 — LLM & Agent Index
+# CollabHub v3.3.0 — LLM & Agent Index
 
-> Local-first, zero-npm-dependency multi-agent Mission Control: Dual-Graph Engineering Map (`asset_nodes` + Intent Frontier + Personalized PageRank + Blast Radius), OpenHands Stuck-Loop Radar, Proof-Gated Verifiable Evidence Receipts, LangGraph Interrupt-Resume Execution Brakes, Autonomous Self-Evolution Engine, 5-Lane Strength Router, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
+> Local-first, zero-npm-dependency multi-agent Mission Control: Dual-Graph Engineering Map (`asset_nodes` + Intent Frontier + Personalized PageRank + Blast Radius + Architecture Graph Health), Headroom-inspired Context Compressor, Caura-inspired Governed Shared Memory (`trust_tier` + `supersedes_slug`), Proof-Gated Verifiable Evidence Receipts, Interrupt-Resume Execution Brakes, 5-Lane Strength Router, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
 
 - Homepage / Live Demo: https://mortal7520.github.io/collab-hub/
 - Standalone Cockpit Demo: https://mortal7520.github.io/collab-hub/cockpit.html
@@ -13,7 +13,9 @@
 - `npx collab-hub setup --profile cockpit --bootstrap --confirm` — Detect 14 AI clients, install zero-secret MCP + StatusLine + Session Hooks, and hydrate workspace
 - `npx collab-hub bootstrap [--dir D --max-repos 6]` — Scan repos into Dual-Graph assets, seed 20 Superpowers/Gstack/GSD/Anti-Slop recipes, default brakes & triggers
 - `npx collab-hub brief [--dir D --client C --format toon]` — Build concise metadata-only Session Brief
-- `npx collab-hub quality [--dir D --files a,b --strict --record --format toon]` — 4-dimension deliverable quality & anti-slop gate with Goldfish review brief
+- `npx collab-hub quality [--dir D --files a,b --strict --record --format toon]` — 4-dimension deliverable quality, arch health & anti-slop gate with Goldfish review brief
+- `npx collab-hub arch-health [--dir D --project P --max 200 --format toon]` — Detect circular module imports, complexity hotspots & duplicate code blocks
+- `npx collab-hub compress [--file F|--text T|--stdin] [--mode auto|json|logs|diff|text]` — Headroom-style local context compression for JSON, logs, diffs & text
 - `npx collab-hub design-md [--dir D --preset precision-obsidian --write]` — Scaffold DESIGN.md visual identity contract (`editorial-broadsheet`, `precision-obsidian`, `swiss-grid`, `warm-craft`)
 - `npx collab-hub vibe-spec [--dir D --goal "..." --write]` — Scaffold OpenSpec-style SPEC.md engineering contract
 - `npx collab-hub hook session-start|post-tool|stop [--client antigravity|claude]` — Fail-open host lifecycle hook handler

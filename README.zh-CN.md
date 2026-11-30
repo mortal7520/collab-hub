@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ CollabHub v3.2
+# ⚡ CollabHub v3.3
 
 **一套本地优先、可自我进化的全端常驻多 Agent 统一大脑 —— 借鉴 ARTEX 的双图工程覆盖拓扑、SHA-256 证据收据验证与运行时人工审批刹车闸门，集成 5 路 12 子域强弱分工与 `spec-kit` 选择性工作单、`toon-format/toon` 紧凑序列化、A2A v1.0 服务发现卡与 OTLP GenAI Trace 导出、跨 Agent 实时用量与 Token/缓存效率审计、以及 14 款主流客户端 MCP 中枢。**
 
@@ -15,22 +15,22 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.2 架构与旗舰功能总览" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 架构与旗舰功能总览" width="100%" />
 
 </div>
 
 ---
 
-## 为什么做 CollabHub v3.2？
+## 为什么做 CollabHub v3.3？
 
 当你同时使用 **Claude Code**、**Codex**、**Antigravity**、**Cursor**、**Windsurf**、**Cline**、**Ollama** 协作开发时，最痛的往往是这四件事：
 
 1. **看不到真实消耗与实时速率**：各客户端各自为战，今日烧了多少 Tokens、当前速率 (`tok/min`)、哪个客户端最活跃全是一笔糊涂账。
 2. **控制面板如果不“常驻在工作流里”，做了等于白做**：关掉网页就忘了看；真正好用的界面应该像原生插件一样，**直接嵌进你的 IDE 侧边栏与底部状态栏、Desktop 边栏与终端提示行里，跟着滚动始终可见**。
 3. **配置重复、上下文灾难与“同错再犯”**：14 款工具各自维护一套配置且偶发泄漏明文密钥；系统报错和历史摩擦没有沉淀为路由权重校正、防护教训与可验证的代码自升级闭环。
-4. **“精细分工”、“新会话零门槛激活”、“交付物防敷衍质量门禁”与“跨框架标准互通”**：后端/并发/安全由 Codex 把关、前端审美由 Claude 负责、双语文档与提示词文案由 AGY 承担、杂活与 Linux 测试由 AGY-hy 与 WSL DSH 处理、独立调研由 Muse 负责——v3.2 在双图证据与审批刹车闸门之上，新增 **Antigravity / Claude 原生生命周期 Hooks（每次新开对话自动注入 PageRank 核心文件 + 记忆 + 经验教训 + `DESIGN.md`/`SPEC.md` 契约简报）、一键工作区注水 (`collab-hub bootstrap`) 与 20 套 Superpowers/Gstack/GSD/Anti-Slop 高频工程配方、4 维确定性交付物防敷衍质量门禁（`collab_evidence quality_audit` + `DESIGN.md`/`SPEC.md` 脚手架 + Goldfish 无偏见复核简报）、5 路 12 子域选择性工作单、`TOON` 紧凑编码、Token/缓存效率审计、A2A 发现卡（`/.well-known/agent-card.json`）、OTLP GenAI Trace 导出与静态资源 `ETag/gzip` 缓存**。
+4. **“精细分工”、“零膨胀上下文压缩”、“架构图健康门禁”与“受控记忆覆盖谱系”**：v3.3 在 `v3.2` 双图证据、审批刹车闸门、Lifecycle Hooks、20 套工程配方与 4 维防敷衍质量门禁之上，新增 **Headroom 式零依赖结构化上下文压缩（JSON 表格折叠 / 日志去重保错 / Diff 裁剪，支持 `collab_usage compress_context` 与 `handoff compress`）、Fallow 式代码图循环依赖/复杂度热点/重复块检测（`collab_graph arch_health` 与可选 `quality_audit include_arch_health=true` 联动）、Caura 式受控记忆分级（`trust_tier`）与决策覆盖谱系（`supersedes_slug` / `superseded_by`），并修复 Codex `.env` 子表误解析**。
 
-**CollabHub v3.2 用纯原生 Node.js (>=22.13，`0` npm 运行时依赖) 一次性解决，并通过 `collab_evolve` 与双图证据系统持续演进：**
+**CollabHub v3.3 用纯原生 Node.js (>=22.13，`0` npm 运行时依赖) 一次性解决，并通过 `collab_evolve` 与双图证据系统持续演进：**
 
 ---
 
@@ -70,7 +70,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 
 ## 一、真正嵌进各大 Agent 内部的“常驻可见 UI”
 
-<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.2 原生 IDE 侧边栏 + SEP-1865 Cockpit + 智能路由" width="100%" />
+<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.3 原生 IDE 侧边栏 + SEP-1865 Cockpit + 智能路由" width="100%" />
 
 | 常驻与贴边交互形态 | 覆盖宿主 | 嵌进聊天框旁 / 对话内能力 |
 | :--- | :--- | :--- |
@@ -81,7 +81,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
 | **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 全 9 大视图顶部常驻 Live Usage & Fleet 吸顶栏、明暗 Obsidian/Alabaster 双主题、中英文切换、`Ctrl+K` 命令面板。 |
 
-<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.2 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
+<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 
 ---
 

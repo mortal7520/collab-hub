@@ -2209,7 +2209,11 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       if (req.method === 'GET' && url.pathname === '/api/memory') {
         const q = url.searchParams.get('q') || '';
         const project = url.searchParams.get('project') || null;
-        const results = q ? searchMemoryNotes(db, { query: q, project }) : listMemoryNotes(db, { project, limit: 20 });
+        const includeSuperseded = url.searchParams.get('include_superseded') === 'true';
+        const minTrustTier = url.searchParams.get('min_trust_tier') || null;
+        const results = q
+          ? searchMemoryNotes(db, { query: q, project, includeSuperseded, minTrustTier })
+          : listMemoryNotes(db, { project, limit: 20, includeSuperseded, minTrustTier });
         sendJson(res, 200, { query: q, results });
         return;
       }
@@ -2228,7 +2232,10 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           sendJson(res, 200, {
             note: writeMemoryNote(db, {
               project: parsed.project, slug: parsed.slug, title: parsed.title, content: parsed.content,
-              tags: parsed.tags || [], author: parsed.author || 'cockpit', memoryDir: dispatchDeps.memoryDir,
+              tags: parsed.tags || [], author: parsed.author || 'cockpit',
+              trustTier: parsed.trust_tier || 'observed',
+              supersedesSlug: parsed.supersedes_slug || null,
+              memoryDir: dispatchDeps.memoryDir,
             }),
           });
         } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }

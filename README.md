@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ CollabHub v3.2
+# ⚡ CollabHub v3.3
 
 **One Always-On Self-Evolving Brain for Every AI Coding Agent — Dual-Graph Asset/Exploration Map, Verifiable Evidence Receipts, Runtime Approval Gates, Live Usage HUD, 5-Lane Strength Routing, TOON Compression, A2A Discovery & OTLP GenAI Trace Export across 14 Clients.**
 
@@ -15,7 +15,7 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.2 — One Always-On Brain for Every AI Coding Agent" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 — One Always-On Brain for Every AI Coding Agent" width="100%" />
 
 </div>
 
@@ -30,16 +30,18 @@ If you code with **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Wind
 3. **Every client repeats the same mistakes** — duplicated `mcpServers` JSON/TOML configs with accidental plaintext API keys, drifting `SKILL.md` / `AGENTS.md` / `CLAUDE.md` rules, and parallel agents stomping on the same files.
 4. **Weak models get flagship tasks (and vice versa)** — nothing checks whether a task needs Codex/Claude/Gemini-Pro vs a fast free local Ollama model.
 
-**CollabHub v3.2 fixes all four (and enforces proof-gated engineering rigor) in one local-first, zero-npm-dependency SQLite hub:**
+**CollabHub v3.3 fixes all four (and enforces proof-gated engineering rigor) in one local-first, zero-npm-dependency SQLite hub:**
 
 - **Always-On Resident UI Inside Every Major Agent** — sticky StatusBar + Sidebar Webview extension inside **VS Code / Cursor / Windsurf / Antigravity IDE / Kiro**, sticky SEP-1865 MCP App (`position: sticky`) inside **Antigravity (`aux_pane` + `global`) / Claude Desktop / Codex Desktop**, plus sub-30ms **Claude Code `statusLine`**, **tmux**, **Zsh/PowerShell** HUD hooks, **24-bit TUI**, and an installable floating **Dock Window** (`collab-hub cockpit --dock`).
-- **Dual-Graph Engineering Map & Verifiable Receipts (`collab_graph`, `collab_evidence`, `dual-graph-mission`)** — ARTEX-inspired **Shared Asset Graph** (deterministic modules, endpoints, tables, tests & coverage %) linked via anchors to a **Per-Mission Exploration Graph** (`goal → intent → fact/hint/finding` with TTL-leased intents and proof-gated `evidence_receipts`).
+- **Dual-Graph Engineering Map, Architecture Health & Verifiable Receipts (`collab_graph`, `collab_evidence`, `dual-graph-mission`)** — ARTEX-inspired **Shared Asset Graph** (deterministic modules, endpoints, tables, tests, PageRank, Blast Radius, plus zero-dep **Fallow-inspired** circular dependency, cyclomatic complexity hotspot & duplicate-block detection via `arch_health` / `collab-hub arch-health`) linked via anchors to a **Per-Mission Exploration Graph** (`goal -> intent -> fact/hint/finding`) and proof-gated `evidence_receipts`.
+- **Headroom-Inspired Structural Context Compression (`src/context-compressor.mjs`)** — compress repetitive uniform JSON arrays, duplicate log lines (preserving errors), and verbose diffs locally (`collab_usage(action="compress_context")`, `collab-hub compress`, `POST /api/context/compress`, optional `collab_handoff_pack(compress=true)`).
+- **Caura-Inspired Governed Shared Memory & Codex TOML Fix (`src/memory.mjs`, `src/mcp-hub.mjs`)** — trust-tiered memory notes (`speculative`, `observed`, `verified`) with atomic `supersedes_slug` / `superseded_by` lineage so superseded decisions stay out of active recall and `Session Brief`, plus clean `[mcp_servers.<id>.env]` TOML sub-table parsing.
 - **Runtime Execution Brakes & Approval Gates (`collab_approvals`)** — hard non-LLM runtime guardrails (`scope_allow`, `scope_deny`, `risk_gate`, `fanout_brake`, `retry_brake`) paired with a one-time `payload_sha256`-bound human approval queue enforced inside SQLite transactions.
 - **Real-Time Cross-Agent Usage & Cost Ledger (Metadata-Only)** — tracks every stdio and Streamable HTTP `/mcp` client in real time plus read-only token/cost counters from local CLI sessions. **Zero prompts, code, or secrets are ever extracted or stored.**
 - **5-Lane / 12-Sub-Lane Strength Router, Selective Work-Orders & Adversarial Review** — bilingual (EN + 中文) classifier across 10 categories + 5 specialty lanes (`Codex` backend/security, `Claude` UI/aesthetics, `AGY` bilingual copy/docs, `DSH + AGY-hy` grunt ops/tests, `Muse` research/critique), selective `planWorkOrder` blueprints with `spec-kit` execution waves, Bayesian calibration, and cross-family adversarial review.
 - **TOON Token Compression, Token Efficiency Audit, A2A Card & OTLP GenAI Traces** — zero-dep `toon-format/toon` compact encoding (`_format="toon"` / `?format=toon`), `collab_usage(action="audit")` & `/api/usage/audit`, `/.well-known/agent-card.json`, OTLP/JSON GenAI `invoke_agent` spans (`/api/traces/otlp`), compact `collab_roster` default payloads, and `ETag` + `gzip` static asset caching.
-- **5-Lane / 12-Sub-Lane Work-Orders, Every-Session Lifecycle Hooks & Bootstrap (`src/session-hooks.mjs`, `src/bootstrap.mjs`, `src/recipes.mjs`)** — fail-open `SessionStart`/`PostToolUse`/`Stop` hooks for Antigravity & Claude Code (`collab-hub hook`) auto-injecting PageRank core files, memory notes, active gotchas & `SPEC.md`/`DESIGN.md` contract status into every fresh chat; 1-command `collab-hub bootstrap` workspace hydration + 20 built-in Superpowers/Gstack/GSD/Anti-Slop engineering recipes.
-- **Deliverable Quality & Anti-Slop Gate (`src/quality-gate.mjs`, `collab_evidence`, `POST /api/quality/audit`)** — zero-dep 4-dimension audit (`engineering_completeness`, `ui_anti_slop`, `copy_humanizer`, `proof_and_review`) + `DESIGN.md` (`design-md`) and `OpenSpec`-style `SPEC.md` (`vibe-spec`) contract scaffolders + Goldfish fresh-context zero-bias review briefs + `verifyWorktree` quality overlay.
+- **Every-Session Lifecycle Hooks, Bootstrap & 20 Recipes (`src/session-hooks.mjs`, `src/bootstrap.mjs`, `src/recipes.mjs`)** — fail-open `SessionStart`/`PostToolUse`/`Stop` hooks auto-injecting PageRank core files, governed active memory, active gotchas & `SPEC.md`/`DESIGN.md` status; 1-command `collab-hub bootstrap` + 20 built-in Superpowers/Gstack/GSD/Anti-Slop recipes.
+- **Deliverable Quality & Anti-Slop Gate (`src/quality-gate.mjs`, `collab_evidence`, `POST /api/quality/audit`)** — zero-dep 4-dimension audit (`engineering_completeness`, `ui_anti_slop`, `copy_humanizer`, `proof_and_review`) with `arch_health` findings + `DESIGN.md` (`design-md`) and `OpenSpec`-style `SPEC.md` (`vibe-spec`) contract scaffolders + Goldfish fresh-context review briefs + `verifyWorktree` quality overlay.
 - **Autonomous Self-Evolution Engine (`collab_evolve`)** — captures failures, MCP errors, consensus blockers & conflicts into `improvement_items`, calibrates routing deltas, and dispatches verified worktree upgrades (`dispatch_upgrade` -> `verify_upgrade` -> Merge Queue -> `applied`).
 - **57 MCP Tools (`core` 16 / `cockpit` 36 / `full` 57) + Streamable HTTP `/mcp`** — plug in without blowing your LLM context window.
 
@@ -81,7 +83,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 
 ## 1. Always-On Resident UI Inside Every Agent
 
-<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.2 Native IDE Sidebar, SEP-1865 Cockpit & Smart Router" width="100%" />
+<img src="./docs/assets/cockpit-v3-showcase.svg" alt="CollabHub v3.3 Native IDE Sidebar, SEP-1865 Cockpit & Smart Router" width="100%" />
 
 | Surface | Host Agents Supported | Always-On & Chat-Adjacent Behavior |
 | :--- | :--- | :--- |
@@ -92,7 +94,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **Pinned Floating Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS, Windows, Linux Desktops** | Frameless always-on-top compact dock (`collab-hub cockpit --dock --pin`) sitting cleanly beside Claude/Codex Desktop + installable PWA. |
 | **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | Sticky Live Usage Dock Bar across all 9 views, Light/Dark themes, EN/中文 toggle, `Ctrl+K` Command Palette. |
 
-<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.2 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
+<img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
 
 ---
 
@@ -170,7 +172,7 @@ Connect over **stdio** (`npx collab-hub mcp --profile cockpit`) OR **Streamable 
 
 ## Comparison
 
-| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v3.2** |
+| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v3.3** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero runtime npm dependencies (local-first)** | Rarely | No | N/A | **Yes (Node 22+ built-ins)** |
 | **Sticky Always-On UI *inside* IDE / Desktop / CLI** | IDE-locked | Web only | No | **Yes (VS Code/Cursor/Windsurf/AGY/Kiro/Claude/Codex/TUI/Dock)** |

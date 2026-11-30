@@ -4,9 +4,9 @@
 /* I18N-TABLE-BEGIN — every CJK literal in this file lives inside this block. */
 export const I18N = {
   en: {
-    'app.title': 'CollabHub v3.2 · Host-Native Multi-Agent Mission Control',
-    'app.titleDemo': 'CollabHub v3.2 · Interactive Demo Preview',
-    'app.titleStatic': 'CollabHub v3.2 · Interactive Demo · GitHub Pages',
+    'app.title': 'CollabHub v3.3 | Host-Native Multi-Agent Mission Control',
+    'app.titleDemo': 'CollabHub v3.3 | Interactive Demo Preview',
+    'app.titleStatic': 'CollabHub v3.3 | Interactive Demo | GitHub Pages',
 
     'lang.glyphZh': '中',
     'lang.switch': 'Switch language / 切换语言',
@@ -22,7 +22,7 @@ export const I18N = {
     'common.copyFail': 'Copy failed: the browser denied clipboard access.',
     'common.dismiss': 'Dismiss',
 
-    'brand.foot': 'CollabHub v3.2',
+    'brand.foot': 'CollabHub v3.3',
     'brand.deps': '0 npm deps',
     'brand.upgrade': 'Resident IDE + MCP App + TUI · 57 MCP tools',
 
@@ -847,9 +847,9 @@ export const I18N = {
   },
 
   zh: {
-    'app.title': 'CollabHub v3.2 · 全端原生常驻多 Agent 指挥舱',
-    'app.titleDemo': 'CollabHub v3.2 · 交互式演示预览',
-    'app.titleStatic': 'CollabHub v3.2 · 静态交互式演示 · GitHub Pages',
+    'app.title': 'CollabHub v3.3 | 全端原生常驻多 Agent 指挥舱',
+    'app.titleDemo': 'CollabHub v3.3 | 交互式演示预览',
+    'app.titleStatic': 'CollabHub v3.3 | 静态交互式演示 | GitHub Pages',
 
     'lang.glyphZh': '中',
     'lang.switch': '切换语言 / Switch language',
@@ -865,7 +865,7 @@ export const I18N = {
     'common.copyFail': '复制失败：浏览器未授予剪贴板权限。',
     'common.dismiss': '关闭提示',
 
-    'brand.foot': 'CollabHub v3.2',
+    'brand.foot': 'CollabHub v3.3',
     'brand.deps': '0 个 npm 依赖',
     'brand.upgrade': '全端原生常驻插件 · 57 个 MCP 工具',
 

@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { WORKSPACE_ROOT, WORKTREE_DIR, resolveProjectDir } from './config.mjs';
-import { listEvidenceReceipts, recordEvidenceReceipt } from './dual-graph.mjs';
+import { analyzeArchitectureHealth, listEvidenceReceipts, recordEvidenceReceipt } from './dual-graph.mjs';
 
 const SKIP_DIRS = new Set([
   'node_modules', '.git', 'dist', 'build', 'coverage',
@@ -390,6 +390,7 @@ export function auditDeliverableQuality(db = null, {
   taskId = null,
   workspaceRoot = null,
   extraRoots = [WORKTREE_DIR],
+  includeArchHealth = false,
 } = {}) {
   const resolved = resolveProjectDir(projectDir || WORKSPACE_ROOT, {
     requireSubdir: false,
@@ -757,6 +758,65 @@ export function auditDeliverableQuality(db = null, {
     });
   }
 
+  let archHealth = null;
+  if (includeArchHealth === true && !auditWarning && targets.length >= 2) {
+    try {
+      archHealth = analyzeArchitectureHealth(db, {
+        project: projName,
+        projectDir: rootDir,
+        workspaceRoot,
+        extraRoots,
+        maxFiles,
+        complexityThreshold: 22,
+        maxFunctionLines: 160,
+        dupBlockLines: 8,
+        persistScan: false,
+      });
+      for (const cyc of archHealth.circular_dependencies.slice(0, 2)) {
+        addFinding({
+          rule: 'circular-dependency',
+          dimension: 'engineering_completeness',
+          severity: 'high',
+          weight: 10,
+          cap: 20,
+          file: cyc.files[0] || '.',
+          line: 1,
+          message: `Circular module import cycle detected (${cyc.files.join(' -> ')}).`,
+          fix: 'Extract shared types/helpers into a neutral leaf module to make dependency graph acyclic.',
+        });
+      }
+      for (const hs of archHealth.hotspots.slice(0, 2)) {
+        addFinding({
+          rule: 'complexity-hotspot',
+          dimension: 'engineering_completeness',
+          severity: 'medium',
+          weight: 5,
+          cap: 10,
+          file: hs.file,
+          line: hs.start_line,
+          message: `Complexity hotspot in ${hs.name}() (cyclomatic=${hs.cyclomatic}, lines=${hs.lines}).`,
+          fix: 'Decompose deep branches into small, single-purpose helpers with early returns.',
+        });
+      }
+      for (const dup of archHealth.duplicates.slice(0, 2)) {
+        const firstLoc = dup.locations[0] || { file: '.', line: 1 };
+        addFinding({
+          rule: 'duplicate-code-block',
+          dimension: 'engineering_completeness',
+          severity: 'medium',
+          weight: 4,
+          cap: 8,
+          file: firstLoc.file,
+          line: firstLoc.line,
+          message: `Repeated ${dup.block_lines}+ line code block appears ${dup.occurrences_count} times.`,
+          fix: 'Consolidate duplicate logic into one parameterized helper function.',
+        });
+      }
+    } catch {
+      archHealth = null;
+    }
+  }
+
   let recentReceiptsCount = 0;
   if (db) {
     try {
@@ -849,6 +909,18 @@ export function auditDeliverableQuality(db = null, {
     truncated: findings.length > 80,
     has_tests: hasTests,
     recent_receipts_count: recentReceiptsCount,
+    arch_health: archHealth
+      ? {
+        health_score: archHealth.health_score,
+        grade: archHealth.grade,
+        circular_count: archHealth.circular_count,
+        hotspot_count: archHealth.hotspot_count,
+        duplicate_count: archHealth.duplicate_count,
+        circular_dependencies: archHealth.circular_dependencies,
+        hotspots: archHealth.hotspots,
+        duplicates: archHealth.duplicates,
+      }
+      : null,
     receipt_id: receiptId,
     warning: auditWarning,
     summary,

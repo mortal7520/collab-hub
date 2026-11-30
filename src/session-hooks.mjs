@@ -128,12 +128,13 @@ export function buildSessionBrief(db, {
     const memSummary = memories
       .slice(0, 2)
       .map((m) => {
-        const title = String(m.title || '').replace(/\s+/g, ' ').trim().slice(0, 36);
-        const preview = String(m.preview ?? m.content ?? m.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 44);
-        return preview ? `${title}: ${preview}` : title;
+        const tierBadge = m.trust_tier === 'verified' ? '[verified] ' : '';
+        const title = String(m.title || '').replace(/\s+/g, ' ').trim().slice(0, 34);
+        const preview = String(m.preview ?? m.content ?? m.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+        return preview ? `${tierBadge}${title}: ${preview}` : `${tierBadge}${title}`;
       })
       .join(' ; ');
-    lines.push(clampText(`Project Memory: ${memSummary}`, 190));
+    lines.push(clampText(`Project Memory: ${memSummary}`, 195));
   }
 
   if (lessons.length > 0) {

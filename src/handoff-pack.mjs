@@ -12,6 +12,7 @@ import path from 'node:path';
 import { listApprovalRequests } from './approval-gates.mjs';
 import { putArtifact, redactArtifactSecrets } from './artifacts.mjs';
 import { WORKSPACE_ROOT, WORKTREE_DIR, resolveProjectDir } from './config.mjs';
+import { compressContextPayload } from './context-compressor.mjs';
 import { parseTaskRow } from './db.mjs';
 import { computeAssetCoverage, distillGraphContext } from './dual-graph.mjs';
 import { listMemoryNotes } from './memory.mjs';
@@ -56,6 +57,7 @@ export function buildHandoffPack(db, {
   targetMember = null,
   saveArtifact = false,
   format = 'markdown',
+  compress = false,
   maxBytes = 24000,
   workspaceRoot = WORKSPACE_ROOT,
   extraRoots = [WORKTREE_DIR],
@@ -207,6 +209,7 @@ export function buildHandoffPack(db, {
   let stablePrefixTokens = 0;
   let cachePrefixSha256 = '';
   let toonSavings = null;
+  let compressionMeta = null;
 
   if (outFormat === 'toon') {
     const structuredStable = {
@@ -248,6 +251,18 @@ export function buildHandoffPack(db, {
     const { text: redStable } = redactArtifactSecrets(encodedStable);
     redacted = wasRedacted;
     finalText = truncateUtf8Bytes(redFull, cap);
+    if (compress) {
+      const comp = compressContextPayload(finalText, { mode: 'text', maxChars: cap });
+      finalText = comp.text;
+      compressionMeta = {
+        original_chars: comp.original_chars,
+        compressed_chars: comp.compressed_chars,
+        saved_chars: comp.saved_chars,
+        saved_pct: comp.saved_pct,
+        saved_tokens_est: comp.saved_tokens_est,
+        techniques: comp.techniques,
+      };
+    }
     byteLen = Buffer.byteLength(finalText, 'utf8');
     estimatedTokens = Math.ceil(byteLen / 4);
     const retainedStable = truncateUtf8Bytes(redStable, byteLen);
@@ -255,7 +270,23 @@ export function buildHandoffPack(db, {
     cachePrefixSha256 = createHash('sha256').update(retainedStable, 'utf8').digest('hex');
     toonSavings = estimateToonSavings(structuredFull);
   } else {
-    const boundedRaw = truncateUtf8Bytes(`${stablePrefix}\n${volatileLines.join('\n')}`, cap);
+    let volatileBody = volatileLines.join('\n');
+    if (compress) {
+      const comp = compressContextPayload(volatileBody, {
+        mode: 'auto',
+        maxChars: Math.max(1024, cap - Buffer.byteLength(stablePrefix, 'utf8') - 32),
+      });
+      volatileBody = comp.text;
+      compressionMeta = {
+        original_chars: comp.original_chars,
+        compressed_chars: comp.compressed_chars,
+        saved_chars: comp.saved_chars,
+        saved_pct: comp.saved_pct,
+        saved_tokens_est: comp.saved_tokens_est,
+        techniques: comp.techniques,
+      };
+    }
+    const boundedRaw = truncateUtf8Bytes(`${stablePrefix}\n${volatileBody}`, cap);
     const { text: redactedMd, redacted: wasRedacted } = redactArtifactSecrets(boundedRaw);
     redacted = wasRedacted;
     finalText = Buffer.byteLength(redactedMd, 'utf8') > cap ? truncateUtf8Bytes(redactedMd, cap) : redactedMd;
@@ -293,6 +324,7 @@ export function buildHandoffPack(db, {
     cache_prefix_sha256: cachePrefixSha256,
     deduped_items: dedupedItems,
     ...(toonSavings ? { toon_savings: toonSavings } : {}),
+    ...(compressionMeta ? { compression: compressionMeta } : {}),
     markdown: finalText,
     artifact,
     summary: {
