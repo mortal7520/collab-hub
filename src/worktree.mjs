@@ -616,8 +616,17 @@ export function mergeWorktree(db, { taskId, confirmed = false, cleanup = true, r
 
     let mergeOutput;
     try {
+      const mergeConfigArgs = [];
+      try {
+        const nameSt = gitStatus(row.repo_dir, ['config', '--get', 'user.name']);
+        if (nameSt.status !== 0 || !nameSt.stdout) mergeConfigArgs.push('-c', 'user.name=CollabHub');
+      } catch { /* ignore */ }
+      try {
+        const emailSt = gitStatus(row.repo_dir, ['config', '--get', 'user.email']);
+        if (emailSt.status !== 0 || !emailSt.stdout) mergeConfigArgs.push('-c', 'user.email=collab-hub@local');
+      } catch { /* ignore */ }
       // Merge the exact reviewed/verified commit SHA (eliminates TOCTOU against mutable branch refs)
-      mergeOutput = git(row.repo_dir, ['merge', '--no-ff', wtHead, '-m', `Merge collab worktree ${row.task_id} (${row.member})`]);
+      mergeOutput = git(row.repo_dir, [...mergeConfigArgs, 'merge', '--no-ff', wtHead, '-m', `Merge collab worktree ${row.task_id} (${row.member})`]);
     } catch (gitErr) {
       if (claimedApproval) {
         let headUnchangedAndNotMerged = false;

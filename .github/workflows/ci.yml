@@ -21,6 +21,10 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Syntax check CLI & modules
         run: node --check bin/collab-hub.mjs && node --check extensions/collab-hub-vscode/extension.js && node --check src/dual-graph.mjs && node --check src/approval-gates.mjs && node --check public/graph-studio.js && node --check src/toon.mjs && node --check src/interop.mjs && node --check src/session-hooks.mjs && node --check src/bootstrap.mjs && node --check src/quality-gate.mjs
+      - name: Configure git identity for test repositories
+        run: |
+          git config --global user.name "CollabHub CI"
+          git config --global user.email "ci@collab-hub.local"
       - name: Run zero-dependency test suite
         run: node --test test/*.test.mjs
       - name: Verify MCP stdio handshake (57 tools + core/cockpit profiles + SEP-1865 MCP App resource)

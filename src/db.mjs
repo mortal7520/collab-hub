@@ -1096,6 +1096,16 @@ export function isProcessAlive(pid) {
   if (!Number.isInteger(n) || n <= 0) return false;
   try {
     process.kill(n, 0);
+    if (process.platform === 'linux') {
+      try {
+        const stat = fs.readFileSync(`/proc/${n}/stat`, 'utf8');
+        const closeIdx = stat.lastIndexOf(')');
+        if (closeIdx >= 0) {
+          const state = stat.slice(closeIdx + 1).trim().charAt(0);
+          if (state === 'Z' || state === 'X') return false;
+        }
+      } catch { /* ignore /proc unavailable or exit race */ }
+    }
     return true;
   } catch (err) {
     return err?.code === 'EPERM';
