@@ -23,11 +23,12 @@
 
 ## What Changed in v4.0
 
-1. **10-View Visual Workbench + 5 Lazy-Loaded GitHub Engines (`web/` -> `public/dist/`)**
-   - **Review Inbox & Gantt Timeline (`overview`)**: P0 blocking gates (`approval`, `rejected_handoff`, `budget_paused`, `needs_input`), P1 recovery items, P2 quiet completions, `@antv/infographic` visual summary cards, and interactive Apache `echarts` parallel Gantt bars.
-   - **Interactive DAG & Code Star Graph (`dag`, `graph`)**: Draggable `@xyflow/react` workflow nodes with wire-level handoff validation badges, plus `@antv/g6` v5 code dependency star graphs sized by PageRank with semantic collision halos.
-   - **Cost Flow & Offline Whiteboard (`analytics`, `rooms`, `mcphub`, `skills`, `worktrees`, `system`)**: `echarts` Token Sankey, 4-week activity heatmap, per-MCP schema token breakdown (`30-tool` option-paralysis alert), `markmap` collapsible skill/memory mindmaps, and offline `@excalidraw/excalidraw` whiteboards persisted into Artifact Vault.
-   - Zero-latency `Ctrl+K` Command Palette (`cmdk`), `1`..`0` keyboard view shortcuts, EN / ZH bilingual UI, and Light/Dark theme twins.
+1. **Warm Ivory Editorial 4-Workspace Frontend (`web/` -> `public/dist/`)**
+   - **Today (`today`)**: Surfaces P0 decisions first ("Waiting for your decision": merge approvals, manual sign-in takeovers, budget halts, rejected handoffs), a calm 5-agent activity feed, and collapsible P1 advisories — Warm Ivory (`#FAF9F5`) Light and Warm Espresso (`#161513`) Dark twins with `#CC785C` terracotta accent.
+   - **Tasks & Flow (`tasks`)**: Searchable task table with slide-over `TaskDrawer` (mid-flight steering queue, causal trace replay, handoff validation, collapsible diff test-tampering scan), interactive `@xyflow/react` workflow graph, and offline `@excalidraw/excalidraw` architecture whiteboard.
+   - **Code & Branches (`code`)**: Active isolated git worktrees and ports, read-only conflict preview (`merge-queue`), and `@antv/g6` v5 rectangular module dependency graph with 1-click blast-radius inspection and semantic collision halos.
+   - **Usage & Settings (`studio`)**: 7-day cache savings and Apache `echarts` Token Sankey, per-batch cost guardrails, on-demand MCP tool search & client drift audit, `markmap` skills/rules map, and memory freshness / doctor checks.
+   - Pre-bundled with zero runtime CDN calls (`cmdk` `Ctrl+K` palette, `1`..`4` keyboard shortcuts, EN / ZH bilingual UI, mobile bottom navigation, and `/?legacy=1` fallback).
 2. **8 Multi-Agent Failure-Proofing Core Engines (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
    - **Mid-Flight Steering Queue** (`POST /api/tasks/steer`, `collab-hub steer`) injects priority constraints into running tasks without killing progress.
    - **Typed Handoff Contracts** (`POST /api/v4/handoffs/validate`, `collab-hub handoffs`) block unverified handoffs when test exit codes fail without declared open risks or modified files disagree with git state.
@@ -104,7 +105,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **Native IDE Extension** (`extensions/collab-hub-vscode/`) | **VS Code, Cursor, Windsurf, Antigravity IDE, Kiro** | Pinned StatusBar + Activity Bar & Panel views (`retainContextWhenHidden`) + **`@collabhub`** Chat Participant (`/route`, `/usage`, `/roster`) + `Pin Beside Chat` (`Ctrl+Alt+C`) & `Copy Ctx`. |
 | **Terminal Native HUD & Split** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`), Codex CLI, Gemini CLI, OpenCode, tmux, Zsh, PowerShell, WSL** | `<30ms` SQLite `statusLine`, 36-col tmux/Windows Terminal side split (`collab-hub cockpit --split`), and 24-bit TUI (`collab-hub tui`). |
 | **Pinned Floating Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS, Windows, Linux Desktops** | Frameless always-on-top compact dock (`collab-hub cockpit --dock --pin`) sitting cleanly beside Claude/Codex Desktop + installable PWA. |
-| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | 10-view React 19 workbench (`?legacy=1` fallback), 5 lazy visual engines (`echarts`, `@xyflow/react`, `@antv/g6`, `@antv/infographic`/`markmap`, `@excalidraw/excalidraw`), `Ctrl+K` palette, Light/Dark & EN/ZH UI. |
+| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | 4-workspace Warm Ivory React 19 workbench (`Today` / `Tasks` / `Code` / `Studio`, `?legacy=1` fallback), offline visual engines (`@xyflow/react`, `@antv/g6`, `echarts`, `markmap`, `@excalidraw/excalidraw`), `Ctrl+K` palette, Light/Dark & EN/ZH UI. |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
 

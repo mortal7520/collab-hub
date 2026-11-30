@@ -30,7 +30,7 @@ export function DetailDrawer({ open, title, subtitle, onClose, children }: Detai
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onClick={onClose}
-            className="fixed inset-0 bg-black/45 pointer-events-auto"
+            className="fixed inset-0 bg-black/35 backdrop-blur-[1px] pointer-events-auto"
           />
           <motion.aside
             role="dialog"
@@ -39,23 +39,24 @@ export function DetailDrawer({ open, title, subtitle, onClose, children }: Detai
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ duration: 0.22, ease: [0.32, 0.72, 0, 1] }}
-            className="relative z-10 w-full max-w-[560px] h-full bg-[var(--bg-surface)] hairline-l shadow-2xl flex flex-col pointer-events-auto"
+            className="relative z-10 w-full max-w-[520px] h-full bg-[var(--bg-surface)] hairline-l flex flex-col pointer-events-auto"
+            style={{ boxShadow: 'var(--shadow-modal)' }}
           >
-            <header className="px-5 py-3.5 hairline-b flex items-start justify-between gap-3">
+            <header className="px-6 py-4 hairline-b flex items-start justify-between gap-4">
               <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-[var(--text-primary)] truncate">{title}</h3>
+                <h3 className="text-[15px] font-semibold text-[var(--text-primary)] truncate">{title}</h3>
                 {subtitle && <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate font-mono">{subtitle}</p>}
               </div>
               <button
                 type="button"
                 onClick={onClose}
                 aria-label="Close drawer"
-                className="btn-press p-1.5 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="btn-press p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               >
                 <X className="w-4 h-4" />
               </button>
             </header>
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
               {children}
             </div>
           </motion.aside>

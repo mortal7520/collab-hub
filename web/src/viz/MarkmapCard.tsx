@@ -35,8 +35,12 @@ export default function MarkmapCard({ markdown, height = '280px' }: MarkmapCardP
   }, [markdown]);
 
   return (
-    <div style={{ height }} className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] overflow-hidden">
-      <svg ref={svgRef} className="w-full h-full text-xs" />
+    <div style={{ height }} className="w-full rounded-2xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] overflow-hidden">
+      <svg
+        ref={svgRef}
+        style={{ color: 'var(--text-primary)' }}
+        className="w-full h-full text-xs [&_div]:text-[var(--text-primary)]"
+      />
     </div>
   );
 }

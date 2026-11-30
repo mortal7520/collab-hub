@@ -8,7 +8,7 @@ interface EChartsPanelProps {
   onPointClick?: (params: unknown) => void;
 }
 
-export default function EChartsPanel({ option, theme, height = '300px', onPointClick }: EChartsPanelProps) {
+export default function EChartsPanel({ option, theme, height = '280px', onPointClick }: EChartsPanelProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
 
@@ -34,15 +34,18 @@ export default function EChartsPanel({ option, theme, height = '300px', onPointC
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const textColor = theme === 'dark' ? '#a1a1aa' : '#52525b';
-    const splitLine = theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(9,9,11,0.08)';
+    const textColor = theme === 'dark' ? '#c7c1b6' : '#4d4b46';
+    const borderCol = theme === 'dark' ? '#2e2a24' : '#e6e1d7';
     chart.setOption({
       backgroundColor: 'transparent',
-      textStyle: { color: textColor, fontFamily: 'Inter, system-ui, sans-serif' },
+      textStyle: {
+        color: textColor,
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+      },
       tooltip: {
-        backgroundColor: theme === 'dark' ? '#18181c' : '#ffffff',
-        borderColor: splitLine,
-        textStyle: { color: theme === 'dark' ? '#f4f4f5' : '#09090b', fontSize: 12 },
+        backgroundColor: theme === 'dark' ? '#24211e' : '#ffffff',
+        borderColor: borderCol,
+        textStyle: { color: theme === 'dark' ? '#f4f1ea' : '#141413', fontSize: 12 },
       },
       ...option,
     }, true);

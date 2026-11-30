@@ -50,7 +50,13 @@ function canonicalDir(p) {
   if (!raw) return '';
   let resolved = raw;
   try {
-    resolved = fs.existsSync(raw) ? fs.realpathSync(raw) : path.resolve(raw);
+    if (fs.existsSync(raw)) {
+      resolved = typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(raw)
+        : fs.realpathSync(raw);
+    } else {
+      resolved = path.resolve(raw);
+    }
   } catch {
     resolved = path.resolve(raw);
   }

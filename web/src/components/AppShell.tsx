@@ -1,35 +1,22 @@
 import {
   Activity,
-  BarChart3,
-  CheckCircle2,
-  FolderGit2,
+  FolderOpen,
   GitBranch,
-  Inbox,
-  Layers,
-  LayoutPanelLeft,
-  MessagesSquare,
+  Home,
+  LayoutList,
   Moon,
-  Network,
-  Play,
-  Plug,
+  Plus,
   Search,
-  Settings2,
+  SlidersHorizontal,
   Sun,
-  Workflow,
 } from 'lucide-react';
-import { Lang, NAV_GROUPS, tr, VIEW_META, ViewId } from '../lib/i18n';
+import { Lang, tr, VIEW_META, VIEW_ORDER, ViewId } from '../lib/i18n';
 
 const VIEW_ICON: Record<ViewId, React.ComponentType<{ className?: string }>> = {
-  overview: Inbox,
-  tasks: CheckCircle2,
-  dag: Workflow,
-  rooms: MessagesSquare,
-  graph: Network,
-  analytics: BarChart3,
-  mcphub: Plug,
-  skills: Layers,
-  worktrees: GitBranch,
-  system: Settings2,
+  today: Home,
+  tasks: LayoutList,
+  code: GitBranch,
+  studio: SlidersHorizontal,
 };
 
 interface AppShellProps {
@@ -40,7 +27,7 @@ interface AppShellProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
   isDemo: boolean;
-  p0Count: number;
+  blockingCount: number;
   projectFilter: string;
   onProjectFilterChange: (p: string) => void;
   workspaces: Array<{ name: string; path: string }>;
@@ -57,7 +44,7 @@ export function AppShell({
   theme,
   onToggleTheme,
   isDemo,
-  p0Count,
+  blockingCount,
   projectFilter,
   onProjectFilterChange,
   workspaces,
@@ -65,125 +52,69 @@ export function AppShell({
   onOpenDispatch,
   children,
 }: AppShellProps) {
-  const meta = VIEW_META[activeView];
-
   return (
-    <div className="h-screen w-full flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Left Navigation Rail */}
-      <aside className="w-60 shrink-0 hidden md:flex flex-col bg-[var(--bg-surface)] hairline-r">
-        <div className="h-12 px-4 hairline-b flex items-center justify-between">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2.5 h-2.5 rounded-sm bg-[var(--status-ok)] shrink-0" />
-            <span className="text-sm font-semibold tracking-tight truncate">CollabHub</span>
-            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-              v4.0
-            </span>
-          </div>
-        </div>
-
-        <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5" aria-label="Primary Navigation">
-          {NAV_GROUPS.map((grp) => (
-            <div key={grp.id}>
-              <div className="px-2.5 mb-1.5 text-[11px] font-medium text-[var(--text-muted)] tracking-wide">
-                {lang === 'zh' ? grp.labelZh : grp.labelEn}
-              </div>
-              <div className="space-y-0.5">
-                {grp.items.map((vid) => {
-                  const Icon = VIEW_ICON[vid];
-                  const active = activeView === vid;
-                  return (
-                    <button
-                      key={vid}
-                      type="button"
-                      data-nav-view={vid}
-                      onClick={() => onSelectView(vid)}
-                      className={`btn-press w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs transition-colors ${
-                        active
-                          ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-medium'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 truncate">
-                        <Icon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{lang === 'zh' ? VIEW_META[vid].zh : VIEW_META[vid].en}</span>
-                      </span>
-                      <span className="flex items-center gap-1.5 shrink-0">
-                        {vid === 'overview' && p0Count > 0 && (
-                          <span className="font-mono text-[10px] px-1.5 rounded-full bg-red-500/20 text-[var(--status-err)]">
-                            {p0Count}
-                          </span>
-                        )}
-                        <kbd className="font-mono text-[10px] text-[var(--text-muted)]">{VIEW_META[vid].shortcut}</kbd>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </nav>
-
-        <div className="p-3 hairline-t space-y-2 text-[11px]">
-          <div className="flex items-center justify-between text-[var(--text-secondary)]">
-            <span className="flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-[var(--status-ok)]" />
-              {isDemo ? tr(lang, 'Demo Preview', '离线演示') : tr(lang, 'Live Local Hub', '本地实机运行中')}
-            </span>
-            <a
-              href={isDemo ? './cockpit.html' : '/cockpit'}
-              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center gap-1"
+    <div className="min-h-screen w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Sticky Minimal Top Navigation Bar */}
+      <header className="sticky top-0 z-30 bg-[var(--bg-canvas)]/92 backdrop-blur-md hairline-b">
+        <div className="max-w-[1160px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-6 min-w-0">
+            <button
+              type="button"
+              onClick={() => onSelectView('today')}
+              className="flex items-center gap-2.5 shrink-0 text-left"
             >
-              <LayoutPanelLeft className="w-3 h-3" />
-              Cockpit
-            </a>
-          </div>
-          {!isDemo && (
-            <div className="text-[10px] text-[var(--text-muted)] flex items-center justify-between">
-              <span>Port 5290</span>
-              <a href="/?legacy=1" className="hover:text-[var(--text-primary)] underline">v3 legacy</a>
-            </div>
-          )}
-        </div>
-      </aside>
+              <span className="w-7 h-7 rounded-lg accent-btn flex items-center justify-center shadow-sm">
+                <svg viewBox="0 0 16 16" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+                  <circle cx="8" cy="8" r="2.1" fill="currentColor" stroke="none" />
+                  <circle cx="3.2" cy="3.5" r="1.4" />
+                  <circle cx="12.8" cy="3.5" r="1.4" />
+                  <circle cx="8" cy="13.2" r="1.4" />
+                  <path d="M6.4 6.5 4.3 4.6M9.6 6.5l2.1-1.9M8 10.1v1.7" />
+                </svg>
+              </span>
+              <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">CollabHub</span>
+            </button>
 
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top 48px Minimal Command Strip */}
-        <header className="h-12 shrink-0 px-4 sm:px-6 hairline-b bg-[var(--bg-canvas)] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="md:hidden">
-              <select
-                aria-label="Navigate view"
-                value={activeView}
-                onChange={(e) => onSelectView(e.target.value as ViewId)}
-                className="px-2 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs"
-              >
-                {(Object.keys(VIEW_META) as ViewId[]).map((vid) => (
-                  <option key={vid} value={vid}>{lang === 'zh' ? VIEW_META[vid].zh : VIEW_META[vid].en}</option>
-                ))}
-              </select>
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-sm font-semibold tracking-tight truncate">
-                {lang === 'zh' ? meta.zh : meta.en}
-              </h1>
-              <p className="text-[11px] text-[var(--text-muted)] truncate hidden sm:block">
-                {lang === 'zh' ? meta.subZh : meta.subEn}
-              </p>
-            </div>
+            <nav className="hidden md:flex items-center gap-1" aria-label="Primary Navigation">
+              {VIEW_ORDER.map((vid) => {
+                const Icon = VIEW_ICON[vid];
+                const active = activeView === vid;
+                return (
+                  <button
+                    key={vid}
+                    type="button"
+                    data-nav-view={vid}
+                    onClick={() => onSelectView(vid)}
+                    className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[13px] transition-colors ${
+                      active
+                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-medium'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{lang === 'zh' ? VIEW_META[vid].zh : VIEW_META[vid].en}</span>
+                    {vid === 'today' && blockingCount > 0 && (
+                      <span className="ml-0.5 min-w-[18px] h-[18px] px-1 inline-flex items-center justify-center rounded-full text-[11px] font-mono bg-[var(--status-err-bg)] text-[var(--status-err)]">
+                        {blockingCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             {workspaces.length > 0 && (
-              <label className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs">
-                <FolderGit2 className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+              <label className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ghost-btn text-xs">
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 <select
-                  aria-label="Filter workspace project"
+                  aria-label={tr(lang, 'Workspace scope', '项目范围')}
                   value={projectFilter}
                   onChange={(e) => onProjectFilterChange(e.target.value)}
-                  className="bg-transparent outline-none text-xs max-w-[140px]"
+                  className="bg-transparent outline-none text-xs max-w-[140px] cursor-pointer text-[var(--text-primary)]"
                 >
-                  <option value="">{tr(lang, 'All Projects', '全部项目')}</option>
+                  <option value="">{tr(lang, 'All projects', '全部项目')}</option>
                   {workspaces.map((w) => (
                     <option key={w.path} value={w.path}>{w.name}</option>
                   ))}
@@ -193,22 +124,22 @@ export function AppShell({
 
             <button
               type="button"
-              id="btnCommandPalette"
               onClick={onOpenCommand}
-              className="btn-press flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] text-xs text-[var(--text-secondary)]"
+              title={tr(lang, 'Quick Search (Ctrl+K)', '快速跳转或搜索 (Ctrl+K)')}
+              aria-label="Quick Search"
+              className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ghost-btn text-xs"
             >
               <Search className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{tr(lang, 'Search', '命令搜索')}</span>
-              <kbd className="font-mono text-[10px] px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)]">Ctrl K</kbd>
+              <span className="hidden xl:inline text-[var(--text-muted)] font-mono text-[11px]">Ctrl K</span>
             </button>
 
             <button
               type="button"
               id="btnThemeToggle"
               onClick={onToggleTheme}
-              title={tr(lang, 'Toggle theme', '切换深浅主题')}
-              aria-label={tr(lang, 'Toggle theme', '切换深浅主题')}
-              className="btn-press p-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+              title={tr(lang, 'Switch color theme', '切换暖白 / 深色界面')}
+              aria-label="Toggle color theme"
+              className="btn-press p-2 rounded-lg ghost-btn"
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
@@ -217,30 +148,65 @@ export function AppShell({
               type="button"
               id="btnLangToggle"
               onClick={onToggleLang}
-              className="btn-press px-2 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-mono text-[var(--text-secondary)]"
+              className="btn-press px-2.5 py-1.5 rounded-lg ghost-btn text-xs font-medium"
             >
               {lang === 'zh' ? 'EN' : '中文'}
             </button>
 
             <button
               type="button"
-              id="btnTopDispatch"
               onClick={onOpenDispatch}
-              className="btn-press flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90"
+              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[13px] font-medium accent-btn shadow-sm"
             >
-              <Play className="w-3 h-3" />
-              <span>{tr(lang, 'Dispatch', '派发')}</span>
+              <Plus className="w-3.5 h-3.5" />
+              <span>{tr(lang, 'New Task', '派发任务')}</span>
             </button>
           </div>
-        </header>
+        </div>
 
-        {/* Main Scroll Container */}
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="max-w-[1440px] mx-auto space-y-5">
-            {children}
-          </div>
-        </main>
-      </div>
+        {/* Clean mobile 4-tab bar */}
+        <div className="md:hidden px-4 pb-2.5 flex items-center gap-1.5 overflow-x-auto">
+          {VIEW_ORDER.map((vid) => {
+            const active = activeView === vid;
+            return (
+              <button
+                key={vid}
+                type="button"
+                data-mobile-nav={vid}
+                onClick={() => onSelectView(vid)}
+                className={`btn-press shrink-0 px-3 py-1 rounded-lg text-xs ${
+                  active
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-medium'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {lang === 'zh' ? VIEW_META[vid].zh : VIEW_META[vid].en}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Spacious Centered Main Content */}
+      <main className="flex-1 w-full max-w-[1160px] mx-auto px-5 sm:px-8 py-8 sm:py-10">
+        {children}
+      </main>
+
+      {/* Quiet Footer */}
+      <footer className="max-w-[1160px] w-full mx-auto px-5 sm:px-8 py-5 hairline-t flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+        <span className="inline-flex items-center gap-2">
+          <Activity className="w-3.5 h-3.5 text-[var(--status-ok)]" />
+          {isDemo ? tr(lang, 'Interactive Demo Preview', '静态示例预览模式') : tr(lang, 'Local Service Connected (Port 5290)', '本机服务运行中 (端口 5290)')}
+        </span>
+        <div className="flex items-center gap-4">
+          <a href={isDemo ? './cockpit.html' : '/cockpit'} className="hover:text-[var(--text-primary)] transition-colors">
+            {tr(lang, 'Compact Cockpit', '迷你驾驶舱')}
+          </a>
+          <a href={isDemo ? './legacy.html' : '/?legacy=1'} className="hover:text-[var(--text-primary)] transition-colors">
+            {tr(lang, 'Classic Layout', '经典旧版界面')}
+          </a>
+        </div>
+      </footer>
     </div>
   );
 }

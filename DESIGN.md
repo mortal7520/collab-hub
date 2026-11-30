@@ -1,62 +1,62 @@
 ---
 name: "CollabHub v4.0 Design System"
-preset: "linear-monochrome-obsidian"
+preset: "warm-ivory-editorial"
 colors:
-  background: "#09090B"
-  surface: "#111114"
-  surface-elevated: "#18181C"
-  primary: "#F4F4F5"
-  on-primary: "#09090B"
-  secondary: "#A1A1AA"
-  tertiary: "#71717A"
-  accent: "#5E6AD2"
-  status-working: "#F59E0B"
-  status-ok: "#10B981"
-  status-urgent: "#EF4444"
-  status-info: "#38BDF8"
-  border: "rgba(255, 255, 255, 0.085)"
-  light-background: "#FFFFFF"
-  light-surface: "#FAFAFA"
-  light-primary: "#09090B"
+  background: "#FAF9F5"
+  surface: "#FFFFFF"
+  surface-subtle: "#F3F0E8"
+  surface-elevated: "#FFFFFF"
+  ink: "#141413"
+  secondary: "#4D4B46"
+  muted: "#6E6B64"
+  accent: "#CC785C"
+  accent-active: "#B35F44"
+  on-accent: "#FFFFFF"
+  status-ok: "#2E7D5B"
+  status-warn: "#B8731E"
+  status-err: "#C0453E"
+  status-info: "#3B6E8C"
+  border: "#E6E1D7"
+  border-strong: "#D5CEC0"
+  dark-background: "#161513"
+  dark-surface: "#1F1D1A"
+  dark-surface-subtle: "#282521"
+  dark-ink: "#F4F1EA"
+  dark-muted: "#9A9488"
+  dark-accent: "#D98566"
+  dark-border: "#2E2A24"
 typography:
-  display: "Inter"
-  body: "Inter"
-  mono: "JetBrains Mono"
+  display: "-apple-system, BlinkMacSystemFont, Inter, PingFang SC, Microsoft YaHei UI, sans-serif"
+  body: "-apple-system, BlinkMacSystemFont, Inter, PingFang SC, Microsoft YaHei UI, sans-serif"
+  mono: "JetBrains Mono, Cascadia Mono, ui-monospace, monospace"
 rounded:
-  sm: "4px"
-  md: "6px"
-  lg: "10px"
-  xl: "12px"
+  sm: "6px"
+  md: "10px"
+  lg: "14px"
+  xl: "18px"
 spacing:
-  xs: "4px"
-  sm: "8px"
-  md: "16px"
-  lg: "24px"
-  xl: "36px"
+  xs: "6px"
+  sm: "12px"
+  md: "20px"
+  lg: "32px"
+  xl: "48px"
 ---
 
-# DESIGN.md - CollabHub v4.0 (Monochrome Spatial Workbench)
+# DESIGN.md - CollabHub v4.0 (Warm Ivory Editorial Workbench)
 
-## Overview
+## Visual Direction
 
-CollabHub v4.0 pairs a neutral monochrome Obsidian dark surface (`#09090B` / `#111114` / `#18181C`) and Alabaster light twin (`#FFFFFF` / `#FAFAFA`) with lazy-loaded visual diagrams built on React 19, Vite 6, and Tailwind CSS v4. Chromatic color is reserved strictly for operational states (emerald pass/idle, amber active, red blocking gate/collision) and data encoding inside charts.
+CollabHub v4.0 uses a calm Warm Ivory Editorial surface (`#FAF9F5` canvas, `#FFFFFF` crisp paper cards, `#F3F0E8` warm stone bands, `#141413` charcoal ink, and `#CC785C` terracotta accent) paired with a balanced Warm Espresso dark twin (`#161513` / `#1F1D1A` / `#F4F1EA` / `#D98566`). Every screen targets 40% or more breathing whitespace, single-layer paper elevation instead of box-in-box borders, readable 13px to 15px UI copy, and plain human labels over raw internal error codes.
 
-## Visual Architecture & 5 Rendering Engines
+## Simplified 4-Workspace Information Architecture
 
-1. **Summary & Mindmaps**: `@antv/infographic` (structural fleet summary cards with instant text fallback) and `markmap-lib` + `markmap-view` (collapsible knowledge and skills mindmaps).
-2. **Telemetry & Budgets**: Apache `echarts` (Token & Cache Flow Sankey, 4-week calendar activity heatmap, parallel execution Gantt timeline, agent reliability bars, per-server MCP schema budget bars).
-3. **Interactive DAG Workflow Canvas**: `@xyflow/react` (zoomable/draggable multi-agent task graph with live typed handoff validation badges directly on edges).
-4. **Code Star Graph**: `@antv/g6` v5 (Obsidian-style asset dependency topology sized by PageRank, Blast Radius neighbor inspector, and red halos on cross-worktree semantic collisions).
-5. **Local Architecture Whiteboard & Declarative Cards**: Offline `@excalidraw/excalidraw` serving fonts and icons strictly from local `/excalidraw-assets/` and persisting scenes to Artifact Vault, plus an allowlisted `GenerativeCard` JSON renderer.
+1. **Today (`today`)**: Answers two immediate questions — what genuinely blocks on user sign-off right now (`等你拍板`) and what each connected assistant is doing (`团队正在做什么`), plus a quiet 3-item footer summary.
+2. **Tasks (`tasks`)**: Segmented task view (`清单` list | `流程图` React Flow DAG | `白板` offline Excalidraw & room notes) with slide-over `TaskDrawer` for live logs, mid-flight steering, handoff verification, causal trace replay, and test-tampering checks.
+3. **Code (`code`)**: Safe isolated Git worktrees, speculative merge queue with strict test verification (`require_verified: true`), and a crisp `@antv/g6` v5 card-style dependency map paired with Blast Radius impact inspection.
+4. **Studio (`studio`)**: Clean sub-tabs for Cost & Token Flow (Apache `echarts` with balanced token units and zero fabricated numbers), MCP Tool Footprint (`<=30` tools threshold), Skills & Rules Parity (`markmap-view` with escaped HTML safety), and Project-Scoped Governed Memory & System Doctor.
 
-## Motion & Interaction Rules
+## Quality & Security Rules
 
-- Global `Ctrl+K` / `Cmd+K` command menu (`cmdk`) snaps open at `0ms`; slide-over task drawers (`TaskDrawer` / `DetailDrawer`) use clean easing under `220ms`; numeric counters interpolate smoothly without layout shift.
-- Theme swaps wrap root changes with `.theme-switching` across two animation frames so theme toggles never flash mismatched transitions.
-- Full support for `@media (prefers-reduced-motion: reduce)`.
-
-## Accessibility & Anti-Slop Constraints
-
-- Zero external font/script CDNs at runtime (`script-src 'self'`, `base-uri 'none'`, `frame-ancestors 'none'`).
-- Zero middle-dot (`\u00b7`) separators across navigation, headers, cards, diagrams, or copy.
-- Destructive worktree merges and running task cancellations require an explicit `ConfirmModal` confirmation dialog before calling write endpoints.
+- Strict CSP (`script-src 'self'`, `base-uri 'none'`, `frame-ancestors 'none'`) with zero external font or script CDN calls.
+- Zero middle-dot (`\u00b7`) separators anywhere in UI, copy, diagrams, or documentation.
+- Theme switches wrap DOM updates in `.theme-switching` across two animation frames; destructive merges and running task cancellations require explicit confirmation via `ConfirmModal`.

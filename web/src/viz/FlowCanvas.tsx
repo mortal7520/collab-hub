@@ -15,15 +15,18 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { formatStateLabel, type Lang, tr } from '../lib/i18n';
 import type { TaskRow } from '../lib/types';
 
 interface TaskNodeData extends Record<string, unknown> {
   task: TaskRow;
   label: string;
+  lang: Lang;
 }
 
 function AgentTaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
   const t = data.task;
+  const lang = data.lang || 'zh';
   const dotColor =
     t.state === 'running' || t.state === 'dispatched'
       ? 'bg-[var(--status-warn)]'
@@ -34,28 +37,31 @@ function AgentTaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
           : 'bg-[var(--text-muted)]';
   const activeBorder =
     t.state === 'running'
-      ? 'border-amber-400/70'
+      ? 'border-[var(--accent-primary)]'
       : ['failed', 'needs_input'].includes(t.state)
-        ? 'border-red-500/70'
-        : 'border-[var(--border-strong)]';
+        ? 'border-[var(--status-err)]'
+        : 'border-[var(--border-hairline)]';
 
   return (
-    <div className={`min-w-[205px] max-w-[240px] rounded-lg px-3 py-2 bg-[var(--bg-surface)] border ${activeBorder} shadow-md`}>
-      <Handle type="target" position={Position.Left} className="!w-2 !h-2 !bg-[var(--text-secondary)]" />
+    <div
+      className={`min-w-[235px] max-w-[270px] rounded-2xl px-4 py-3 bg-[var(--bg-surface)] border ${activeBorder}`}
+      style={{ boxShadow: 'var(--shadow-paper)' }}
+    >
+      <Handle type="target" position={Position.Left} className="!w-2.5 !h-2.5 !bg-[var(--accent-primary)] !border-2 !border-[var(--bg-surface)]" />
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 text-[11px] font-mono text-[var(--text-secondary)]">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
           <span className={`w-2 h-2 rounded-full ${dotColor}`} />
           {t.member}
         </span>
-        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)]">
-          {t.state}
+        <span className="text-[11px] px-2 py-0.5 rounded-full subtle-band text-[var(--text-secondary)]">
+          {formatStateLabel(lang, t.state)}
         </span>
       </div>
-      <div className="text-xs font-medium text-[var(--text-primary)] truncate mt-1">{t.title || t.task_id}</div>
+      <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate mt-1.5">{t.title || t.task_id}</div>
       {t.branch_name && (
-        <div className="text-[10px] font-mono text-[var(--text-muted)] truncate mt-0.5">{t.branch_name}</div>
+        <div className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-1">{t.branch_name}</div>
       )}
-      <Handle type="source" position={Position.Right} className="!w-2 !h-2 !bg-[var(--text-secondary)]" />
+      <Handle type="source" position={Position.Right} className="!w-2.5 !h-2.5 !bg-[var(--accent-primary)] !border-2 !border-[var(--bg-surface)]" />
     </div>
   );
 }
@@ -66,10 +72,11 @@ interface FlowCanvasProps {
   tasks: TaskRow[];
   handoffs?: Array<{ from_task_id: string; to_task_id?: string | null; validation_status: string }>;
   theme: 'dark' | 'light';
+  lang?: Lang;
   onSelectTask?: (task: TaskRow) => void;
 }
 
-export default function FlowCanvas({ tasks, handoffs = [], theme, onSelectTask }: FlowCanvasProps) {
+export default function FlowCanvas({ tasks, handoffs = [], theme, lang = 'zh', onSelectTask }: FlowCanvasProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<TaskNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
@@ -106,12 +113,17 @@ export default function FlowCanvas({ tasks, handoffs = [], theme, onSelectTask }
       return {
         id: t.task_id,
         type: 'agentTask',
-        position: { x: 40 + col * 290, y: 40 + row * 125 },
-        data: { task: t, label: t.title || t.task_id },
+        position: { x: 48 + col * 340, y: 48 + row * 150 },
+        data: { task: t, label: t.title || t.task_id, lang },
       };
     });
 
     const builtEdges: Edge[] = [];
+    const surfaceBg = theme === 'dark' ? '#1f1d1a' : '#ffffff';
+    const okColor = theme === 'dark' ? '#52a882' : '#2e7d5b';
+    const errColor = theme === 'dark' ? '#e06c65' : '#c0453e';
+    const idleColor = theme === 'dark' ? '#6e685e' : '#b8b1a3';
+
     for (const t of ordered) {
       const deps = Array.isArray(t.depends_on) && t.depends_on.length > 0
         ? t.depends_on
@@ -125,30 +137,39 @@ export default function FlowCanvas({ tasks, handoffs = [], theme, onSelectTask }
           id: `${dep}->${t.task_id}`,
           source: dep,
           target: t.task_id,
+          type: 'smoothstep',
           animated: t.state === 'running' || t.state === 'dispatched',
-          label: isGood ? 'handoff ok' : (isBad ? 'handoff rejected' : undefined),
-          labelBgStyle: { fill: theme === 'dark' ? '#111114' : '#ffffff', fillOpacity: 0.92 },
-          labelBgPadding: [4, 2] as [number, number],
+          label: isGood
+            ? tr(lang, 'Handoff OK', '交接已验')
+            : (isBad ? tr(lang, 'Rejected', '交接未过') : undefined),
+          labelBgStyle: {
+            fill: surfaceBg,
+            fillOpacity: 0.96,
+            stroke: isBad ? errColor : okColor,
+            strokeWidth: 0.75,
+          },
+          labelBgPadding: [8, 4] as [number, number],
+          labelBgBorderRadius: 6,
           style: {
-            stroke: isBad ? '#ef4444' : (isGood ? '#10b981' : (theme === 'dark' ? '#71717a' : '#a1a1aa')),
+            stroke: isBad ? errColor : (isGood ? okColor : idleColor),
             strokeWidth: isBad || isGood ? 2 : 1.5,
           },
-          labelStyle: { fill: isBad ? '#ef4444' : '#10b981', fontSize: 10 },
+          labelStyle: { fill: isBad ? errColor : okColor, fontSize: 11, fontWeight: 500 },
         });
       }
     }
 
     setNodes(builtNodes);
     setEdges(builtEdges);
-  }, [tasks, handoffs, theme, setNodes, setEdges]);
+  }, [tasks, handoffs, theme, lang, setNodes, setEdges]);
 
   const onConnect = useCallback(
-    (conn: Connection) => setEdges((eds) => addEdge({ ...conn, animated: true }, eds)),
+    (conn: Connection) => setEdges((eds) => addEdge({ ...conn, type: 'smoothstep', animated: true }, eds)),
     [setEdges],
   );
 
   return (
-    <div className="h-[460px] w-full rounded-xl overflow-hidden border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+    <div className="h-[480px] w-full rounded-2xl overflow-hidden paper-card bg-[var(--bg-subtle)]">
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -162,9 +183,14 @@ export default function FlowCanvas({ tasks, handoffs = [], theme, onSelectTask }
         }}
         colorMode={theme}
         fitView
+        fitViewOptions={{ padding: 0.25, maxZoom: 1.05 }}
       >
-        <Background gap={18} size={1} />
-        <Controls />
+        <Background
+          gap={22}
+          size={1.2}
+          color={theme === 'dark' ? 'rgba(244,241,234,0.1)' : 'rgba(20,20,19,0.1)'}
+        />
+        <Controls showInteractive={false} />
         <MiniMap pannable zoomable />
       </ReactFlow>
     </div>

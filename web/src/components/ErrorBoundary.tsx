@@ -19,9 +19,9 @@ export class ErrorBoundary extends React.Component<Props, State> {
   render() {
     if (this.state.error) {
       return (
-        <div className="surface-panel rounded-lg p-4 text-xs text-[var(--status-err)]">
-          <div className="font-semibold mb-1">{this.props.fallbackLabel || 'Panel render failed'}</div>
-          <div className="font-mono text-[var(--text-secondary)] break-all">{this.state.error.message}</div>
+        <div className="paper-card rounded-2xl p-5 text-[13px] text-[var(--status-err)]">
+          <div className="font-semibold mb-1">{this.props.fallbackLabel || '模块加载失败'}</div>
+          <div className="font-mono text-xs text-[var(--text-secondary)] break-all">{this.state.error.message}</div>
         </div>
       );
     }
@@ -33,9 +33,9 @@ export function PanelSkeleton({ height = '240px' }: { height?: string }) {
   return (
     <div
       style={{ height }}
-      className="surface-panel rounded-lg w-full animate-pulse flex items-center justify-center text-xs text-[var(--text-muted)]"
+      className="subtle-band rounded-2xl w-full animate-pulse flex items-center justify-center text-xs text-[var(--text-muted)]"
     >
-      Loading visualization engine...
+      正在准备画布...
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Check,
+  ChevronDown,
   FileWarning,
   GitCommitHorizontal,
   Navigation,
@@ -14,7 +15,7 @@ import { toast } from 'sonner';
 import { ConfirmModal } from './ConfirmModal';
 import { DetailDrawer } from './DetailDrawer';
 import { apiGet, apiPost } from '../lib/api';
-import { Lang, tr } from '../lib/i18n';
+import { formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
 import type { TaskRow } from '../lib/types';
 
 interface TaskDrawerProps {
@@ -110,7 +111,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
         priority: steerPriority,
         instruction: steerText.trim(),
       });
-      toast.success(tr(lang, 'Mid-flight steering note queued', '中途纠偏指令已写入队列'));
+      toast.success(tr(lang, 'Mid-flight instruction queued', '已递出补充要求'));
       setSteerText('');
       steerQuery.refetch();
       traceQuery.refetch();
@@ -124,7 +125,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
   const ackSteer = async (steeringId: string) => {
     try {
       await apiPost('/api/v4/steering/ack', { steering_id: steeringId });
-      toast.success(tr(lang, 'Steering note acknowledged', '已标记纠偏送达'));
+      toast.success(tr(lang, 'Marked as seen', '已标记收到'));
       steerQuery.refetch();
     } catch (err) {
       toast.error(String((err as Error).message || err));
@@ -132,9 +133,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
   };
 
   const runTamperScan = async () => {
-    const sample =
-      diffText.trim() ||
-      '--- a/src/handler.mjs\n+++ b/src/handler.mjs\n+ return { ok: true };';
+    const sample = diffText.trim() || '+++ b/test/sample.test.mjs\n+assert.equal(ok, true);\n';
     try {
       const res = await apiPost<{
         tampered: boolean;
@@ -155,9 +154,9 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
       await apiPost('/api/tasks/resolve', {
         task_id: task.task_id,
         resolution: task.state === 'needs_input' ? 'completed' : 'acknowledged',
-        note: 'Resolved cleanly from Task Detail Drawer',
+        note: 'Resolved cleanly from TaskDrawer',
       });
-      toast.success(tr(lang, 'Task resolved cleanly', '已处理并结束阻断状态'));
+      toast.success(tr(lang, 'Updated cleanly', '状态已更新'));
       onRefresh();
     } catch (err) {
       toast.error(String((err as Error).message || err));
@@ -173,13 +172,14 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
       await apiPost('/api/tasks/dispatch', {
         member: task.member,
         project_dir: task.project_dir,
-        title: `[Retry] ${task.title}`,
+        title: `${task.title}`,
         prompt: task.prompt,
         batch_id: task.batch_id || undefined,
         async: true,
       });
-      toast.success(tr(lang, `Re-dispatched to ${task.member}`, `已重新派发给 ${task.member}`));
+      toast.success(tr(lang, `Re-dispatched to ${task.member}`, `已重新派给 ${task.member}`));
       onRefresh();
+      onClose();
     } catch (err) {
       toast.error(String((err as Error).message || err));
     } finally {
@@ -191,14 +191,10 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
     if (!task) return;
     setBusy(true);
     try {
-      await apiPost('/api/tasks/cancel', {
-        task_id: task.task_id,
-        reason: 'Cancelled by operator in Task Drawer',
-      });
-      toast.success(tr(lang, 'Task cancelled', '任务已终止'));
+      await apiPost('/api/tasks/cancel', { task_id: task.task_id, reason: 'Cancelled by operator from workbench' });
+      toast.success(tr(lang, 'Cancellation requested', '已发送终止信号'));
       setConfirmCancel(false);
       onRefresh();
-      onClose();
     } catch (err) {
       toast.error(String((err as Error).message || err));
     } finally {
@@ -206,52 +202,50 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
     }
   };
 
-  const resolvable = Boolean(task && ['needs_input', 'stalled', 'uncertain', 'failed'].includes(task.state));
-  const cancellable = Boolean(task && !['completed', 'cancelled', 'rerouted'].includes(task.state));
   const logs = logsQuery.data?.logs || [];
+  const resolvable = task && ['needs_input', 'stalled', 'failed', 'uncertain'].includes(task.state);
+  const cancellable = task && ['running', 'dispatching', 'dispatched', 'created'].includes(task.state);
+  const steerNotes = steerQuery.data?.notes || [];
+  const handoffs = handoffQuery.data?.handoffs || [];
+  const traceSteps = traceQuery.data?.steps || [];
 
   return (
     <>
       <DetailDrawer
         open={open}
-        title={task?.title || taskId || tr(lang, 'Task Detail', '任务详情')}
-        subtitle={task ? `${task.member} | ${task.state} | ${task.task_id}` : taskId || undefined}
+        title={task?.title || taskId || '任务详情'}
+        subtitle={task ? `${task.member}  |  ${formatStateLabel(lang, task.state)}  |  ${formatRelativeTime(lang, task.updated_at || task.created_at)}` : ''}
         onClose={onClose}
       >
-        {/* Status Summary & Actions */}
         {task && (
-          <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5 text-xs">
+          <section className="space-y-3 text-[13px]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[var(--bg-elevated)]">
-                  {task.member}
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                  task.state === 'completed'
+                    ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                    : ['failed', 'needs_input', 'stalled', 'uncertain'].includes(task.state)
+                      ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
+                      : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                }`}>
+                  {formatStateLabel(lang, task.state)}
                 </span>
-                <span
-                  className={`font-mono text-[11px] px-2 py-0.5 rounded ${
-                    task.state === 'completed'
-                      ? 'bg-emerald-500/15 text-[var(--status-ok)]'
-                      : ['failed', 'needs_input', 'stalled'].includes(task.state)
-                        ? 'bg-red-500/15 text-[var(--status-err)]'
-                        : 'bg-amber-500/15 text-[var(--status-warn)]'
-                  }`}
-                >
-                  {task.state}
-                </span>
+                <span className="text-xs font-medium text-[var(--text-secondary)]">{task.member}</span>
               </div>
               {task.branch_name && (
-                <span className="font-mono text-[11px] text-[var(--text-muted)] truncate max-w-[220px]">
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded-md subtle-band text-[var(--text-secondary)]">
                   {task.branch_name}
                 </span>
               )}
             </div>
 
             {task.error_message && (
-              <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] text-[var(--status-err)] font-mono">
+              <div className="p-3 rounded-xl bg-[var(--status-err-bg)] text-xs text-[var(--status-err)] leading-relaxed">
                 {task.error_message}
               </div>
             )}
             {task.result_text && (
-              <div className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px] text-[var(--text-secondary)]">
+              <div className="p-3.5 rounded-xl subtle-band text-xs text-[var(--text-primary)] leading-relaxed">
                 {task.result_text}
               </div>
             )}
@@ -262,92 +256,90 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
                   type="button"
                   disabled={busy}
                   onClick={handleResolve}
-                  className="btn-press flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+                  className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg accent-btn text-xs font-medium"
                 >
-                  <Check className="w-3 h-3" />
+                  <Check className="w-3.5 h-3.5" />
                   {task.state === 'needs_input'
-                    ? tr(lang, 'Take Control Done', '接管完成')
-                    : tr(lang, 'Mark Resolved', '标记已处理')}
+                    ? tr(lang, 'Mark Done', '接管完成')
+                    : tr(lang, 'Acknowledge', '标记已处理')}
                 </button>
               )}
               <button
                 type="button"
                 disabled={busy}
                 onClick={handleRetry}
-                className="btn-press flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                className="btn-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg ghost-btn text-xs"
               >
-                <RotateCcw className="w-3 h-3" />
-                {tr(lang, 'Re-dispatch', '重派同类任务')}
+                <RotateCcw className="w-3.5 h-3.5" />
+                {tr(lang, 'Re-run', '重派同类任务')}
               </button>
               {cancellable && (
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => setConfirmCancel(true)}
-                  className="btn-press flex items-center gap-1 px-2.5 py-1 rounded border border-red-500/40 text-[var(--status-err)] hover:bg-red-500/10 ml-auto"
+                  className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-hairline)] text-xs text-[var(--status-err)] hover:bg-[var(--status-err-bg)] ml-auto"
                 >
-                  <Trash2 className="w-3 h-3" />
-                  {tr(lang, 'Cancel Run', '终止任务')}
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {tr(lang, 'Stop', '终止任务')}
                 </button>
               )}
             </div>
           </section>
         )}
 
-        {/* 1. Mid-Flight Steering Queue */}
-        <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5 text-xs">
-          <h4 className="font-semibold flex items-center gap-1.5">
-            <Navigation className="w-3.5 h-3.5 text-[var(--status-info)]" />
-            {tr(lang, 'Mid-Flight Steering Note', '中途递纸条纠偏（免中断重启）')}
-          </h4>
-          <form onSubmit={sendSteer} className="space-y-2">
-            <div className="flex gap-2">
-              <select
-                aria-label="Steering priority"
-                value={steerPriority}
-                onChange={(e) => setSteerPriority(e.target.value as 'urgent' | 'high' | 'normal')}
-                className="px-2 py-1.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px]"
-              >
-                <option value="urgent">urgent</option>
-                <option value="high">high</option>
-                <option value="normal">normal</option>
-              </select>
-              <input
-                value={steerText}
-                onChange={(e) => setSteerText(e.target.value)}
-                placeholder={tr(lang, 'Inject constraint without killing run...', '直接补充约束条件或修正方向...')}
-                className="flex-1 px-2.5 py-1.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs"
-              />
-              <button
-                type="submit"
-                disabled={busy || !steerText.trim()}
-                className="btn-press px-3 py-1.5 rounded bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
-              >
-                {tr(lang, 'Steer', '发送')}
-              </button>
-            </div>
+        {/* Primary Interaction: Mid-Flight Steering */}
+        <section className="subtle-band rounded-2xl p-4 space-y-3 text-xs">
+          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+            <Navigation className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+            <span>{tr(lang, 'Mid-Flight Note (Steer without restarting)', '中途给助手递纸条（不用停掉重来）')}</span>
+          </div>
+          <form onSubmit={sendSteer} className="flex gap-2">
+            <select
+              aria-label="Steering priority"
+              value={steerPriority}
+              onChange={(e) => setSteerPriority(e.target.value as 'urgent' | 'high' | 'normal')}
+              className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs"
+            >
+              <option value="urgent">{tr(lang, 'Urgent', '加急')}</option>
+              <option value="high">{tr(lang, 'High', '优先')}</option>
+              <option value="normal">{tr(lang, 'Normal', '常规')}</option>
+            </select>
+            <input
+              value={steerText}
+              onChange={(e) => setSteerText(e.target.value)}
+              placeholder={tr(lang, 'Add constraint or course-correction...', '补充要求、提醒避坑或调整方向...')}
+              className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs"
+            />
+            <button
+              type="submit"
+              disabled={busy || !steerText.trim()}
+              className="btn-press px-3.5 py-1.5 rounded-lg accent-btn font-medium shrink-0"
+            >
+              {tr(lang, 'Send', '发送')}
+            </button>
           </form>
 
-          {(steerQuery.data?.notes || []).length > 0 && (
-            <div className="space-y-1.5 max-h-32 overflow-y-auto">
-              {(steerQuery.data?.notes || []).map((n) => (
+          {steerNotes.length > 0 && (
+            <div className="space-y-1.5 max-h-36 overflow-y-auto pt-1">
+              {steerNotes.map((n) => (
                 <div
                   key={n.steering_id}
-                  className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] flex items-center justify-between gap-2"
+                  className="p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
-                    <div className="font-mono text-[10px] text-[var(--text-muted)]">
-                      {n.priority} | {n.status} | {n.actor}
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {formatStateLabel(lang, n.status)} | {n.priority}
                     </div>
-                    <div className="text-[11px] truncate">{n.instruction}</div>
+                    <div className="text-xs text-[var(--text-primary)] mt-0.5 break-words">{n.instruction}</div>
                   </div>
                   {n.status === 'pending' && (
                     <button
                       type="button"
                       onClick={() => ackSteer(n.steering_id)}
-                      className="btn-press px-2 py-0.5 rounded border border-[var(--border-hairline)] text-[10px] hover:bg-[var(--bg-hover)] shrink-0"
+                      className="btn-press px-2.5 py-1 rounded-lg ghost-btn text-[11px] shrink-0"
                     >
-                      Ack
+                      {tr(lang, 'Mark Seen', '已读')}
                     </button>
                   )}
                 </div>
@@ -356,114 +348,117 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
           )}
         </section>
 
-        {/* 2. Typed Handoff Contracts */}
-        <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-          <h4 className="font-semibold flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[var(--status-ok)]" />
-            {tr(lang, 'Typed Handoff Contracts', '结构化交接契约校验')}
-          </h4>
-          {(handoffQuery.data?.handoffs || []).length === 0 ? (
-            <div className="text-[11px] text-[var(--text-muted)]">
-              {tr(lang, 'No handoff contract recorded for this task yet.', '该任务暂未绑定下游交接契约。')}
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              {(handoffQuery.data?.handoffs || []).map((h) => (
-                <div key={h.contract_id} className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] space-y-1">
-                  <div className="flex items-center justify-between font-mono text-[10px]">
+        {/* Secondary Collapsible Accordions */}
+        <div className="space-y-2.5 text-xs">
+          <details className="paper-card rounded-xl px-4 py-3 group" open={handoffs.length > 0}>
+            <summary className="cursor-pointer list-none flex items-center justify-between font-medium">
+              <span className="flex items-center gap-2">
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--status-ok)]" />
+                {tr(lang, `Handoff Contracts (${handoffs.length})`, `交接契约校验 (${handoffs.length})`)}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="pt-3 space-y-2">
+              {handoffs.length === 0 ? (
+                <div className="text-[var(--text-muted)]">{tr(lang, 'No handoff record for this run.', '暂未记录交接契约')}</div>
+              ) : handoffs.map((h) => (
+                <div key={h.contract_id} className="p-2.5 rounded-lg subtle-band space-y-1">
+                  <div className="flex items-center justify-between font-mono text-[11px]">
                     <span>{h.from_task_id} {'->'} {h.to_task_id || 'next'}</span>
                     <span className={h.validation_status === 'valid' ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]'}>
-                      {h.validation_status}
+                      {formatStateLabel(lang, h.validation_status)}
                     </span>
                   </div>
                   <div className="text-[11px] text-[var(--text-secondary)]">
-                    files: {h.files_touched.join(', ') || 'none'}
+                    {tr(lang, 'Files', '涉及文件')}: {h.files_touched.join(', ') || tr(lang, 'none', '无')}
                   </div>
                   {Array.isArray(h.validation_errors) && h.validation_errors.length > 0 && (
-                    <div className="text-[10px] text-[var(--status-err)]">{h.validation_errors.join(' | ')}</div>
+                    <div className="text-[11px] text-[var(--status-err)]">{h.validation_errors.join(' | ')}</div>
                   )}
                 </div>
               ))}
             </div>
-          )}
-        </section>
+          </details>
 
-        {/* 3. Causal Trace Replay */}
-        <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-          <h4 className="font-semibold flex items-center gap-1.5">
-            <GitCommitHorizontal className="w-3.5 h-3.5 text-[var(--status-ok)]" />
-            {tr(lang, 'Causal Trace Replay', '因果链时间线回放')}
-          </h4>
-          <div className="space-y-1.5 max-h-40 overflow-y-auto">
-            {(traceQuery.data?.steps || []).map((st, idx) => (
-              <div key={`${st.kind}-${idx}`} className="flex items-start justify-between gap-2 py-1 border-b border-[var(--border-hairline)] last:border-b-0">
-                <div className="min-w-0">
-                  <span className="font-mono text-[10px] text-[var(--text-muted)] mr-1.5">[{st.kind}]</span>
-                  <span className="text-[11px] text-[var(--text-primary)]">{st.label}</span>
+          <details className="paper-card rounded-xl px-4 py-3 group" open={traceSteps.length > 0}>
+            <summary className="cursor-pointer list-none flex items-center justify-between font-medium">
+              <span className="flex items-center gap-2">
+                <GitCommitHorizontal className="w-3.5 h-3.5 text-[var(--status-info)]" />
+                {tr(lang, `Timeline Replay (${traceSteps.length})`, `执行因果轨迹回放 (${traceSteps.length})`)}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="pt-3 space-y-1.5 max-h-44 overflow-y-auto">
+              {traceSteps.length === 0 ? (
+                <div className="text-[var(--text-muted)]">{tr(lang, 'No timeline events yet.', '暂无轨迹事件')}</div>
+              ) : traceSteps.map((st, idx) => (
+                <div key={`${st.kind}-${idx}`} className="flex items-start justify-between gap-2 py-1 hairline-b last:border-b-0">
+                  <div className="min-w-0 text-[var(--text-primary)]">{st.label}</div>
+                  <span className="text-[11px] text-[var(--text-muted)] shrink-0">{formatStateLabel(lang, st.state)}</span>
                 </div>
-                <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">{st.state}</span>
-              </div>
-            ))}
-            {(traceQuery.data?.steps || []).length === 0 && (
-              <div className="text-[11px] text-[var(--text-muted)]">{tr(lang, 'No trace steps yet.', '暂无因果回放记录')}</div>
-            )}
-          </div>
-        </section>
-
-        {/* 4. Test Tampering Guard */}
-        <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-          <div className="flex items-center justify-between">
-            <h4 className="font-semibold flex items-center gap-1.5">
-              <FileWarning className="w-3.5 h-3.5 text-[var(--status-warn)]" />
-              {tr(lang, 'Diff Test-Tampering Guard', '防篡改测试与逃逸扫描')}
-            </h4>
-            <button
-              type="button"
-              onClick={runTamperScan}
-              className="btn-press px-2 py-1 rounded border border-[var(--border-hairline)] text-[11px] hover:bg-[var(--bg-hover)]"
-            >
-              {tr(lang, 'Scan Diff', '扫描 Diff')}
-            </button>
-          </div>
-          <textarea
-            rows={2}
-            value={diffText}
-            onChange={(e) => setDiffText(e.target.value)}
-            placeholder={tr(lang, 'Paste unified diff snippet to check for skipped tests or relaxed assertions...', '粘贴 diff 片段检测是否存在跳过断言或修改测试放行...')}
-            className="w-full px-2 py-1.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-mono text-[11px]"
-          />
-          {tamperReport && (
-            <div className={`p-2 rounded text-[11px] font-mono ${!tamperReport.tampered ? 'bg-emerald-500/10 text-[var(--status-ok)]' : 'bg-red-500/10 text-[var(--status-err)]'}`}>
-              {!tamperReport.tampered
-                ? 'CLEAN: no test-skip / assertion-relaxation markers found'
-                : `FLAGGED (${tamperReport.findings_count}, ${tamperReport.severity}): ${tamperReport.findings.map((f) => `${f.rule}@L${f.line}`).join(' | ')}`}
+              ))}
             </div>
-          )}
-        </section>
+          </details>
 
-        {/* 5. Live Logs */}
-        <section className="p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-          <h4 className="font-semibold flex items-center gap-1.5">
-            <Terminal className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
-            {tr(lang, 'Execution Output Logs', '实时执行日志')}
-          </h4>
-          <pre className="p-2.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] font-mono text-[11px] max-h-48 overflow-auto whitespace-pre-wrap break-all">
-            {logs.length > 0
-              ? logs.map((l) => `[${l.stream || 'out'}] ${l.text}`).join('\n')
-              : tr(lang, 'No log lines recorded yet.', '暂无日志输出')}
-          </pre>
-        </section>
+          <details className="paper-card rounded-xl px-4 py-3 group">
+            <summary className="cursor-pointer list-none flex items-center justify-between font-medium">
+              <span className="flex items-center gap-2">
+                <FileWarning className="w-3.5 h-3.5 text-[var(--status-warn)]" />
+                {tr(lang, 'Diff Test-Tampering Check', '代码 Diff 防改测试放行扫描')}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="pt-3 space-y-2">
+              <textarea
+                rows={2}
+                value={diffText}
+                onChange={(e) => setDiffText(e.target.value)}
+                placeholder={tr(lang, 'Paste git diff here to verify no test skips or weakened assertions...', '粘贴 diff 文本，检查有没有悄悄跳过测试或放宽断言...')}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-[11px]"
+              />
+              <button
+                type="button"
+                onClick={runTamperScan}
+                className="btn-press px-3 py-1.5 rounded-lg ghost-btn text-xs"
+              >
+                {tr(lang, 'Run Diff Scan', '开始扫描 Diff')}
+              </button>
+              {tamperReport && (
+                <div className={`p-2.5 rounded-lg text-[11px] font-mono ${!tamperReport.tampered ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-err-bg)] text-[var(--status-err)]'}`}>
+                  {!tamperReport.tampered
+                    ? 'CLEAN: no test-skip / assertion-relaxation markers found'
+                    : `FLAGGED (${tamperReport.findings_count}, ${tamperReport.severity}): ${tamperReport.findings.map((f) => `${f.rule}@L${f.line}`).join(' | ')}`}
+                </div>
+              )}
+            </div>
+          </details>
+
+          <details className="paper-card rounded-xl px-4 py-3 group" open={logs.length > 0}>
+            <summary className="cursor-pointer list-none flex items-center justify-between font-medium">
+              <span className="flex items-center gap-2">
+                <Terminal className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                {tr(lang, `Run Logs (${logs.length})`, `实时执行日志 (${logs.length})`)}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] transition-transform group-open:rotate-180" />
+            </summary>
+            <pre className="mt-3 p-3 rounded-xl subtle-band font-mono text-[11px] max-h-52 overflow-auto whitespace-pre-wrap break-all">
+              {logs.length > 0
+                ? logs.map((l) => `[${l.stream || 'out'}] ${l.text}`).join('\n')
+                : tr(lang, 'No log lines recorded yet.', '暂无日志输出')}
+            </pre>
+          </details>
+        </div>
       </DetailDrawer>
 
       <ConfirmModal
         open={confirmCancel}
-        title={tr(lang, 'Cancel Background Task', '确认终止当前任务')}
+        title={tr(lang, 'Stop Running Task?', '确认终止当前任务？')}
         description={tr(
           lang,
-          `This sends cancel signal to ${task?.task_id || 'this task'} and releases active run leases.`,
-          `将向任务 ${task?.task_id || ''} 发送终止信号并清理占用的执行状态。`,
+          `This stops ${task?.task_id || 'this task'} and frees any locks held by it.`,
+          `将向任务 ${task?.task_id || ''} 发送停止信号，并清理它占用的分支与资源。`,
         )}
-        confirmLabel={tr(lang, 'Confirm Cancel', '确认终止')}
+        confirmLabel={tr(lang, 'Stop Task', '确认终止')}
         cancelLabel={tr(lang, 'Keep Running', '继续执行')}
         danger
         busy={busy}

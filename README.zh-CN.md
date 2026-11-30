@@ -23,10 +23,12 @@
 
 ## v4.0 重点升级什么？
 
-1. **10 视图现代化重构 + 5 大开源可视化引擎（已预打包进 `public/dist/`）**
-   - **审核收件箱与甘特时间轴 (`overview`)**：P0 阻塞闸门（合并审批、拒收交接、预算超限暂停、人工接管）、P1 碰撞/冷却恢复、P2 安静完工列表；内置 `@antv/infographic` 信息图解卡与 Apache `echarts` 多 Agent 并行耗时甘特图。
-   - **可拖拽 DAG 与代码星图 (`dag`, `graph`)**：用 `@xyflow/react` 拖拽缩放任务流水线并在连线直接显示交接契约通过/驳回；用 `@antv/g6` 绘制 Obsidian 风格代码依赖星图，点节点高亮影响面，工作树共享热核自动泛红预警。
-   - **用量流向、脑图与离线白板 (`analytics`, `rooms`, `mcphub`, `skills`, `worktrees`, `system`)**：`echarts` Token 桑基图与近 4 周日历热力图、MCP 工具数 `30` 个红线提醒与上下文估算、`markmap` 可折叠规范/记忆脑图、纯本地离线 `@excalidraw/excalidraw` 白板直存 Artifact Vault；全局支持 `Ctrl+K` 命令面板、`1`..`0` 数字快捷键、Obsidian 深色 / Alabaster 浅色双主题和中英文切换。
+1. **全新 4 工作区暖白编辑风前端 (`web/` -> `public/dist/`)**
+   - **今日总览 (`today`)**：默认暖白陶土编辑风（`#FAF9F5` + `#CC785C`，一键切换深棕护眼暗色），把需要你拍板的合并审批、登录接管和预算熔断置顶，下面用大留白单行列表一眼看清 5 个助手在忙什么。
+   - **任务与协作流程 (`tasks`)**：带搜索和右侧滑出抽屉的任务清单（可实时递纸条纠偏、看因果轨迹、做 Diff 防改测试扫描）、可拖拽缩放的 `@xyflow/react` 交接流程图，以及零外链离线 `@excalidraw/excalidraw` 架构白板。
+   - **代码分支与依赖影响 (`code`)**：并行 `worktree` 分支和独占测试端口清单、`git merge-tree` 冲突预演与串行合并队列，以及 `@antv/g6` v5 矩形模块依赖图，点选模块即亮下游波及面。
+   - **用量、工具与设置 (`studio`)**：近 7 天缓存节省与 Apache `echarts` Token 流向桑基图、单批成本硬封顶、MCP 工具膨胀检测与客户端对齐视图、`markmap` 技能/规范导图和记忆保鲜巡检。
+   - 全部字体和图表本地预打包（零外链 CDN），支持 `Ctrl+K` 命令面板、`1`..`4` 快捷键、中英文切换、移动端底部导航与 `/?legacy=1` 经典旧版回退。
 2. **8 项多 Agent 协作防翻车后端核心 (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
    - **中途递纸条纠偏 (`POST /api/tasks/steer`)**：不用杀进程重启，运行时直接给某个 Agent 队列注入新约束。
    - **结构化交接契约 (`POST /api/v4/handoffs/validate`)**：上游完工交接必须写清改了什么文件、真实测试命令与退出码，未明示风险的报错交付直接驳回。
@@ -101,7 +103,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **通用 IDE 原生扩展** (`extensions/collab-hub-vscode/`) | **VS Code、Cursor、Windsurf、Antigravity IDE、Kiro** | 底部 StatusBar + 侧边栏/底栏（可拖入右侧 Auxiliary Bar 贴着 Chat 常驻）+ **`@collabhub`** 原生对话参与者（`/route`, `/usage`, `/roster`）+ **`Ctrl+Alt+C` 贴 Chat 分屏**与一键复制上下文。 |
 | **终端侧边分屏 HUD 与 TUI** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`)、Codex CLI、Gemini CLI、OpenCode、tmux、Zsh、PowerShell、WSL** | `<30ms` SQLite `statusLine`、`tmux` 36 列/Windows Terminal 聊天框右侧实时分屏（`collab-hub cockpit --split`）及 24-bit 终端驾驶舱。 |
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
-| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 10 视图 React 19 工作台（支持 `?legacy=1` 回退旧版）、5 大懒加载可视化引擎、`Ctrl+K` 全局命令面板、明暗双主题与中英文切换。 |
+| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 4 工作区暖白 React 19 工作台（`今日` / `任务` / `代码` / `设置`，支持 `?legacy=1` 回退旧版）、纯本地可视化引擎（`@xyflow/react`、`@antv/g6`、`echarts`、`markmap`、`@excalidraw/excalidraw`）、`Ctrl+K` 全局命令面板、明暗双主题与中英文切换。 |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 

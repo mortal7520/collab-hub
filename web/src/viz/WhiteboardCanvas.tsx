@@ -67,22 +67,22 @@ export default function WhiteboardCanvas({ theme, lang, roomId = 'room_default',
   };
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <div className="flex items-center justify-between text-xs">
         <span className="text-[var(--text-secondary)]">
-          {tr(lang, 'Offline Excalidraw canvas — assets loaded strictly from localhost', '离线 Excalidraw 架构白板（零外部 CDN 请求）')}
+          {tr(lang, 'Local whiteboard with offline fonts & assets', '本地手绘白板，全部字体与素材离线加载')}
         </span>
         <button
           type="button"
           disabled={saving || !api}
           onClick={saveSnapshot}
-          className="btn-press flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] font-medium"
+          className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl accent-btn font-medium"
         >
           <Save className="w-3.5 h-3.5" />
-          {saving ? '...' : tr(lang, 'Save to Artifact Vault', '保存白板到仓库')}
+          {saving ? '...' : tr(lang, 'Save Snapshot', '保存白板快照')}
         </button>
       </div>
-      <div className="h-[480px] w-full rounded-xl overflow-hidden border border-[var(--border-hairline)]">
+      <div className="h-[480px] w-full rounded-2xl overflow-hidden paper-card">
         <Excalidraw
           excalidrawAPI={(inst) => setApi(inst as never)}
           theme={theme}
