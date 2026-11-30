@@ -24,7 +24,7 @@ import {
 import { compressContextPayload } from '../src/context-compressor.mjs';
 import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, sweepOrphanTasks } from '../src/executors.mjs';
 import { buildHandoffPack } from '../src/handoff-pack.mjs';
-import { runHudCli } from '../src/hud.mjs';
+import { buildGlanceState, runHudCli } from '../src/hud.mjs';
 import { buildA2AAgentCard, exportOtlpGenAiTraces } from '../src/interop.mjs';
 import { auditTokenEfficiency, getLiveAgentUsageAsync } from '../src/live-usage.mjs';
 import { installNativePlugins, planPluginInstall } from '../src/plugin-installer.mjs';
@@ -43,7 +43,8 @@ import {
   listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
 } from '../src/self-evolution.mjs';
 import { applySelfHeal, diagnoseSystem, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson } from '../src/self-improve.mjs';
-import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from '../src/skills-hub.mjs';
+import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from '../src/skills-hub.mjs';
+import { runDogfoodAudit } from '../src/dogfood.mjs';
 import { detectStuckPatterns } from '../src/stuck-detector.mjs';
 import { computeAgentTelemetry } from '../src/telemetry.mjs';
 import {
@@ -124,10 +125,13 @@ if (cmd === 'mcp') {
     db = openHubDb();
     let client = 'antigravity';
     let event = 'session-start';
+    let mode = process.env.COLLAB_HUB_BRIEF_MODE || undefined;
     for (let i = 0; i < rawArgs.length; i += 1) {
       const a = rawArgs[i];
       if (a === '--client' && i + 1 < rawArgs.length) client = rawArgs[++i] || client;
       else if (a.startsWith('--client=')) client = a.slice('--client='.length) || client;
+      else if (a === '--mode' && i + 1 < rawArgs.length) mode = rawArgs[++i] || mode;
+      else if (a.startsWith('--mode=')) mode = a.slice('--mode='.length) || mode;
       else if (!a.startsWith('-')) event = a;
     }
     let payload = {};
@@ -137,16 +141,19 @@ if (cmd === 'mcp') {
         if (rawStdin && rawStdin.trim()) payload = JSON.parse(rawStdin);
       } catch { /* fail-open on invalid stdin */ }
     }
-    console.log(JSON.stringify(runLifecycleHook(db, { event, client, payload })));
+    console.log(JSON.stringify(runLifecycleHook(db, { event, client, payload, ...(mode ? { mode } : {}) })));
   } catch {
     console.log('{}');
   } finally {
     try { db?.close(); } catch {}
   }
 } else {
-  const isReadOnlyUi = cmd === 'hud' || cmd === 'tui';
-  if (!isReadOnlyUi) ensureRuntimeDirs();
-  const db = isReadOnlyUi ? openHubDbReadOnly() : openHubDb();
+  const RAW_RO_CMDS = new Set(['hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces']);
+  const isReadOnlyCmd = RAW_RO_CMDS.has(cmd)
+    || (cmd === 'quality' && !rawArgs.includes('--record'))
+    || (cmd === 'skills-hub' && rawArgs.includes('guide'));
+  if (!isReadOnlyCmd) ensureRuntimeDirs();
+  const db = isReadOnlyCmd ? openHubDbReadOnly() : openHubDb();
 
   function parseArgs(argv) {
     const positionals = [];
@@ -389,7 +396,15 @@ if (cmd === 'mcp') {
       if (sub === 'snapshot') console.log(JSON.stringify(buildSkillsRulesSnapshot({ projectDir: flag('dir') || WORKSPACE_ROOT }), null, 2));
       else if (sub === 'sync-skill') console.log(JSON.stringify(syncSkillAcrossClients(db, { skillName: flag('skill') || positionals[1], sourceClient: flag('from'), targetClients: flag('to') ? String(flag('to')).split(',') : [], confirmed: flags.confirm === true }), null, 2));
       else if (sub === 'sync-rule') console.log(JSON.stringify(syncRuleAcrossTargets(db, { projectDir: flag('dir') || WORKSPACE_ROOT, sourceRuleId: flag('from', 'agents-md'), targetRuleIds: flag('to') ? String(flag('to')).split(',') : [], confirmed: flags.confirm === true }), null, 2));
-      else throw new Error(`Unknown skills-hub subcommand "${sub}". Use: snapshot | sync-skill | sync-rule`);
+      else if (sub === 'guide') {
+        console.log(JSON.stringify(recommendSkillsAndGuides({
+          query: flag('query', positionals.slice(1).join(' ')),
+          topic: flag('topic', ''),
+          projectDir: flag('dir') || WORKSPACE_ROOT,
+          limit: Number(flag('limit', '10')),
+        }), null, 2));
+      }
+      else throw new Error(`Unknown skills-hub subcommand "${sub}". Use: snapshot | sync-skill | sync-rule | guide`);
     } else if (cmd === 'tui') {
       await startInteractiveTui(db, {
         demo: Boolean(flags.demo),
@@ -784,8 +799,26 @@ if (cmd === 'mcp') {
       const res = buildSessionBrief(db, {
         projectDir: flag('dir') || null,
         client: flag('client', 'cli'),
+        mode: flag('mode', 'standard'),
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
+    } else if (cmd === 'glance') {
+      const res = buildGlanceState(db);
+      if (flags.json === true || flag('format') === 'json') {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.compact_text);
+      }
+    } else if (cmd === 'dogfood') {
+      const res = await runDogfoodAudit(db, {
+        projectDir: flag('dir') || process.cwd(),
+        baseUrl: flag('url') || null,
+        spawnEphemeralServer: flags.ephemeral === true || !flag('url'),
+        recordItems: flags['no-record'] !== true,
+        includeArchHealth: flags['arch-health'] === true,
+      });
+      console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
     } else if (cmd === 'quality') {
       const rawFiles = flag('files', '');
       const files = rawFiles ? String(rawFiles).split(',').map((s) => s.trim()).filter(Boolean) : null;
@@ -825,6 +858,7 @@ if (cmd === 'mcp') {
         projectDir: flag('dir') || WORKSPACE_ROOT,
         project: flag('project') || null,
         maxFiles: Number(flag('max', '200')),
+        persistScan: false,
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
     } else if (cmd === 'compress') {
@@ -849,7 +883,9 @@ if (cmd === 'mcp') {
         'Commands:',
         '  setup [--profile core|cockpit|full --clients a,b --confirm --bootstrap --autostart]  Auto-detect 14 AI clients, HUD & hooks',
         '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',
-        '  brief [--dir D --client C --format toon]     Build concise metadata-only Session Brief',
+        '  brief [--dir D --client C --mode standard|glance --format toon]  Build concise metadata-only Session Brief',
+        '  glance [--json]                              Print low-text live Attention + Agent Herd summary',
+        '  dogfood [--dir D --url U --ephemeral --no-record]  Probe live routes, run quality audit & adversarial brief',
         '  quality [--dir D --files a,b --strict --record --format toon]  4-dimension anti-slop & quality gate audit',
         '  arch-health [--dir D --project P --max 200 --format toon]      Check circular imports, complexity hotspots & duplication',
         '  compress [--file F|--text T|--stdin] [--mode auto|json|logs|diff|text]  Local Headroom-style context compression',
@@ -876,7 +912,7 @@ if (cmd === 'mcp') {
         '  start [--port 5290]                          Start Web Workbench, SSE & Streamable HTTP /mcp server',
         '  mcp [--profile core|cockpit|full --tools ..] Start 57-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
         '  mcp-hub snapshot|import|probe|find-tools|sync  All-Agent MCP Hub (14 clients) & Meta-MCP tool discovery',
-        '  skills-hub snapshot|sync-skill|sync-rule     Cross-Agent Skills & Rules sync hub',
+        '  skills-hub snapshot|sync-skill|sync-rule|guide  Cross-Agent Skills, Rules sync & low-context asset guide',
         '  merge-queue list|enqueue|validate|process    Speculative Git Merge Queue',
         '  init                                         Initialize runtime directories & SQLite ledger',
         '  probe | roster                               Live-probe all agents + Mail Hub + toolkit',

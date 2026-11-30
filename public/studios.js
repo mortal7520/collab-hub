@@ -26,21 +26,21 @@ const STUDIO_I18N = {
     'view.mcphub.sub': 'Multi-client config matrix, zero-secret probe, lazy tool router & Dry-Run .bak sync',
     'view.skills.title': 'Skills & Rules Sync Center',
     'view.skills.sub': 'Unify SKILL.md and AGENTS.md / CLAUDE.md / GEMINI.md / .cursor/rules across agents',
-    'view.worktrees.sub': 'Inline diff comments · targeted rework · speculative merge queue',
+    'view.worktrees.sub': 'Inline diff comments | targeted rework | speculative merge queue',
     'bento.mcpTitle': 'All-Agent MCP Hub',
-    'bento.mcpSub': '{servers} servers · {clients} clients · {tools} cached tools',
+    'bento.mcpSub': '{servers} servers | {clients} clients | {tools} cached tools',
     'bento.mcpDrift': '{n} drifted',
     'bento.mcpClean': 'All aligned',
     'bento.skillsTitle': 'Skills & Rules Sync',
     'bento.skillsSub': 'Unify SKILL.md & AGENTS.md / CLAUDE.md across clients',
     'bento.skillsTag': 'Dry-Run + .bak',
     'bento.mqTitle': 'Agent Merge Queue',
-    'bento.mqSub': '{ready} ready · {conflict} conflict · {comments} open diff comments',
+    'bento.mqSub': '{ready} ready | {conflict} conflict | {comments} open diff comments',
     'bento.open': 'Open Studio →',
-    'radar.title': 'Neural Fleet Constellation & 4-Host Native Cockpits',
-    'radar.sub': '60fps live agent topology — also embedded natively inside Antigravity, Claude Desktop, Codex Desktop (MCP App) and CLI/WSL DSH (24-bit TUI + StatusLine HUD).',
-    'radar.openCockpit': 'Preview MCP App →',
-    'radar.hint': 'Click any orbiting agent node · pauses automatically when tab is hidden',
+    'radar.title': 'Agent Topology & Host Clients',
+    'radar.sub': 'Optional orbital map for IDE side panes, CLI TUI, and desktop apps.',
+    'radar.openCockpit': 'Open Cockpit →',
+    'radar.hint': 'Click a node to inspect or focus | pauses automatically in background tabs',
     'mcp.title': 'All-Agent MCP Hub & Meta-MCP Gateway',
     'mcp.sub': 'Unified zero-secret registry, drift matrix across Antigravity / Codex / Claude / Cursor / VS Code, lazy tool router, and Dry-Run .bak safe sync.',
     'mcp.refresh': 'Scan clients',
@@ -134,21 +134,21 @@ const STUDIO_I18N = {
     'view.mcphub.sub': '跨端配置矩阵、零密钥探活、Meta-MCP 懒加载工具路由与 Dry-Run .bak 安全同步',
     'view.skills.title': '跨 Agent Skills / Rules 同步中心',
     'view.skills.sub': '统一管理并安全同步 SKILL.md、AGENTS.md、CLAUDE.md、GEMINI.md 与 .cursor/rules',
-    'view.worktrees.sub': '行级 Diff 批注返工 · 隔离测试闸门 · 串行预演合并队列',
+    'view.worktrees.sub': '行级 Diff 批注返工 | 隔离测试闸门 | 串行预演合并队列',
     'bento.mcpTitle': '全 Agent MCP 中心',
-    'bento.mcpSub': '{servers} 个服务 · {clients} 个本机端 · {tools} 个缓存工具',
+    'bento.mcpSub': '{servers} 个服务 | {clients} 个本机端 | {tools} 个缓存工具',
     'bento.mcpDrift': '{n} 处漂移',
     'bento.mcpClean': '全部一致',
     'bento.skillsTitle': 'Skills & Rules 同步中心',
     'bento.skillsSub': '跨 Antigravity / Claude / Codex / Cursor 统一技能与规范',
     'bento.skillsTag': '预演 + .bak 备份',
     'bento.mqTitle': '串行合并队列',
-    'bento.mqSub': '{ready} 个就绪 · {conflict} 个冲突 · {comments} 条待处理批注',
+    'bento.mqSub': '{ready} 个就绪 | {conflict} 个冲突 | {comments} 条待处理批注',
     'bento.open': '进入工作台 →',
-    'radar.title': '神经舰队拓扑雷达与四端宿主原生驾驶舱',
-    'radar.sub': '60fps 实时多 Agent 轨道拓扑 —— 已同步内嵌至 Antigravity、Claude Desktop、Codex Desktop（MCP App）与终端/WSL DSH（24-bit 真彩 TUI + StatusLine HUD）。',
-    'radar.openCockpit': '预览 MCP App →',
-    'radar.hint': '点击任意轨道节点查看 Agent · 后台标签自动休眠零耗电',
+    'radar.title': '节点拓扑图与宿主端一览',
+    'radar.sub': '可选扩展视图，对应 IDE 侧边栏 Cockpit 与终端 TUI。',
+    'radar.openCockpit': '打开 Cockpit →',
+    'radar.hint': '点击节点查看对应 Agent | 切到后台自动暂停绘制',
     'mcp.title': '全 Agent MCP 中心与 Meta-MCP 懒加载网关',
     'mcp.sub': '跨 Antigravity / Codex / Claude / Cursor / VS Code 扫描漂移、零明文密钥、Meta-MCP 按需搜调工具、Dry-Run 差异预演 + .bak 备份安全写回。',
     'mcp.refresh': '扫描客户端',
@@ -616,7 +616,7 @@ export function createStudiosController(ctx) {
         <span class="client-chip ${c.exists ? 'detected' : 'missing'}">
           <i class="dot"></i>
           <strong>${esc(c.name)}</strong>
-          <span class="chip-meta">${c.exists ? `${c.servers_count} · ${c.format.toUpperCase()}` : 'not found'}</span>
+          <span class="chip-meta">${c.exists ? `${c.servers_count} | ${c.format.toUpperCase()}` : 'not found'}</span>
           ${c.secret_inline_count ? `<span class="pill warn">⚠ ${c.secret_inline_count} inline secret</span>` : ''}
         </span>`).join('');
     }
@@ -884,7 +884,7 @@ export function createStudiosController(ctx) {
             </div>
             <span class="pill ${cls}">${esc(r.status)}</span>
           </div>
-          <div class="meta">${esc(r.name)} ${r.exists ? `· ${Math.max(1, Math.round(r.bytes / 1024))} KB` : ''}</div>
+          <div class="meta">${esc(r.name)} ${r.exists ? `| ${Math.max(1, Math.round(r.bytes / 1024))} KB` : ''}</div>
           <pre class="rule-preview">${esc(r.preview || '(not present in this project)')}</pre>
           <div class="rule-foot">
             ${r.exists ? `<button type="button" class="btn ghost sm" data-rule-sync="${esc(r.id)}">${esc(t('skills.ruleSyncFrom'))}</button>` : `<span class="meta">Sync from an existing canonical rule</span>`}
@@ -923,11 +923,11 @@ export function createStudiosController(ctx) {
       }
       sState.skillsSyncPending = { kind, params };
       if (panel) panel.hidden = false;
-      if (titleEl) titleEl.textContent = kind === 'skill' ? `Dry-Run Skill Sync · ${params.skill_name}` : `Dry-Run Rule Sync · ${params.source_rule_id}`;
-      if (subEl) subEl.textContent = `${(res.plans || []).length} target(s) prepared · automatic .bak backup before overwrite`;
+      if (titleEl) titleEl.textContent = kind === 'skill' ? `Dry-Run Skill Sync | ${params.skill_name}` : `Dry-Run Rule Sync | ${params.source_rule_id}`;
+      if (subEl) subEl.textContent = `${(res.plans || []).length} target(s) prepared | automatic .bak backup before overwrite`;
       if (metaEl) {
         metaEl.innerHTML = (res.plans || []).map((p) =>
-          `<span class="pill demo">${esc(p.target_name || p.rel_path || p.target_client)} (${p.changed_lines} Δ lines${p.backup_basename ? ` · ${p.backup_basename}` : ''})</span>`,
+          `<span class="pill demo">${esc(p.target_name || p.rel_path || p.target_client)} (${p.changed_lines} Δ lines${p.backup_basename ? ` | ${p.backup_basename}` : ''})</span>`,
         ).join(' ');
       }
       if (diffEl) {
@@ -1153,7 +1153,7 @@ export function createStudiosController(ctx) {
     $('#ovFleetCanvas')?.addEventListener('click', (e) => {
       const rect = e.target.getBoundingClientRect();
       const hit = ovRadarNodes.find((np) => Math.hypot(np.x - (e.clientX - rect.left), np.y - (e.clientY - rect.top)) <= np.r + 6);
-      if (hit) toast(`${hit.m.name || hit.m.member}: ${hit.m.state} · ${hit.m.detail || hit.m.channel}`, 'info', 3000);
+      if (hit) toast(`${hit.m.name || hit.m.member}: ${hit.m.state} | ${hit.m.detail || hit.m.channel}`, 'info', 3000);
     });
 
     // MCP Hub studio buttons & tabs
@@ -1261,7 +1261,7 @@ export function createStudiosController(ctx) {
       const probeBtn = el.closest('[data-mcp-probe]');
       if (probeBtn) {
         const id = probeBtn.getAttribute('data-mcp-probe');
-        if (state.demo) { toast(`Demo probe: ${id} healthy · tools indexed.`, 'success'); return; }
+        if (state.demo) { toast(`Demo probe: ${id} healthy | tools indexed.`, 'success'); return; }
         probeBtn.disabled = true;
         probeBtn.textContent = t('mcp.probing');
         try {

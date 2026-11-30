@@ -4,12 +4,12 @@
  * Security invariant: ONLY strictly allowlisted built-in safe operations can run — never arbitrary shell!
  * Enforces a per-trigger cooldown floor (min 60s on scheduled runs) to prevent event/disk storms.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expireStaleApprovals } from './approval-gates.mjs';
 import { pruneExpiredArtifacts } from './artifacts.mjs';
 import { WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
 import { syncAllOpenConsensusRounds } from './consensus.mjs';
-import { getBusStreamKey, logEvent } from './db.mjs';
+import { clearChannelProjectAuthDenials, getBusStreamKey, logEvent } from './db.mjs';
 import { createHotBackup } from './doctor.mjs';
 import { expireStaleIntentLeases } from './dual-graph.mjs';
 import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
@@ -117,6 +117,55 @@ export function deleteTrigger(db, triggerId) {
   return { deleted: true, trigger_id: String(triggerId) };
 }
 
+function summaryHashOf(status, summary) {
+  return createHash('sha256').update(`${status}:${String(summary || '').trim()}`).digest('hex').slice(0, 16);
+}
+
+/**
+ * Scan member cooldowns that have recently expired and emit clean `cooldown.reset_ready` events
+ * when deferred tasks or agents become ready for resumption.
+ */
+export function checkExpiredCooldowns(db, { nowIso = new Date().toISOString() } = {}) {
+  const ready = [];
+  if (!db) return ready;
+  try {
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const rows = db.prepare(`
+      SELECT member, state, cooldown_until, cooldown_reason
+      FROM member_status
+      WHERE cooldown_until IS NOT NULL
+    `).all();
+    for (const r of rows) {
+      const untilMs = Date.parse(r.cooldown_until);
+      if (!Number.isFinite(untilMs) || untilMs > nowMs) continue;
+      const upd = db.prepare(`
+        UPDATE member_status
+        SET state = CASE WHEN state = 'cooldown' THEN 'unknown' ELSE state END,
+            cooldown_until = NULL,
+            cooldown_reason = NULL,
+            cooldown_channel = NULL,
+            detail = 'Cooldown expired; ready for re-probe',
+            checked_at = ?
+        WHERE member = ? AND cooldown_until = ?
+      `).run(nowIso, r.member, r.cooldown_until);
+      if (Number(upd?.changes || 0) !== 1) continue;
+      try { clearChannelProjectAuthDenials(db, r.member); } catch { /* best-effort */ }
+      logEvent(db, {
+        eventType: 'member.cooldown_cleared',
+        actor: r.member,
+        payload: { expired_at: r.cooldown_until },
+      });
+      logEvent(db, {
+        eventType: 'cooldown.reset_ready',
+        actor: r.member,
+        payload: { member: r.member, previous_reason: r.cooldown_reason || null, ready_at: nowIso },
+      });
+      ready.push({ member: r.member, ready_at: nowIso });
+    }
+  } catch { /* best-effort */ }
+  return ready;
+}
+
 export function runTriggerNow(db, triggerId, deps = {}) {
   const row = db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(String(triggerId || ''));
   if (!row) throw new Error(`Trigger not found: ${triggerId}`);
@@ -133,9 +182,17 @@ export function runTriggerNow(db, triggerId, deps = {}) {
   let status = 'ok';
   let summary = '';
   let detail = {};
+  let configObj = {};
+  try { configObj = JSON.parse(row.config_json || '{}') || {}; } catch { configObj = {}; }
+  const silentIfUnchanged = configObj.silent_if_unchanged !== undefined
+    ? Boolean(configObj.silent_if_unchanged)
+    : row.kind === 'interval';
+  const prevSummary = row.last_summary || null;
+  const prevHash = configObj.last_hash || null;
 
   try {
     try {
+      checkExpiredCooldowns(db, { nowIso: now });
       if (row.action === 'self_check') {
         const res = diagnoseSystem(db, { worktreeDir });
         summary = `Health ${res.health_score}/100 (${res.findings.length} findings)`;
@@ -150,7 +207,7 @@ export function runTriggerNow(db, triggerId, deps = {}) {
         detail = { backup_path: res.backup_path, size_bytes: res.size_bytes };
       } else if (row.action === 'skills_drift_check') {
         const snap = buildSkillsRulesSnapshot({ projectDir: workspaceRoot, workspaceRoot });
-        summary = `${snap.summary.skills_total} skills · ${snap.summary.skill_drift_count} skill drift · ${snap.summary.rules_drifted} rule drift`;
+        summary = `${snap.summary.skills_total} skills | ${snap.summary.skill_drift_count} skill drift | ${snap.summary.rules_drifted} rule drift`;
         detail = snap.summary;
       } else if (row.action === 'prune_artifacts') {
         const res = pruneExpiredArtifacts(db);
@@ -171,7 +228,6 @@ export function runTriggerNow(db, triggerId, deps = {}) {
         summary = `Checked ${res.checked} open consensus round(s), ingested ${res.ingested_votes} vote(s)`;
         detail = res;
       } else if (row.action === 'evolve_analyze') {
-        // Synchronous heuristic summary + async background scan avoided to keep runTriggerNow deterministic
         const res = { note: 'Queued evolution analysis', ts: now };
         Promise.resolve().then(() => analyzeEvolutionOpportunities(db, { projectDir: workspaceRoot })).catch(() => {});
         summary = 'Triggered evolution telemetry analysis';
@@ -211,14 +267,35 @@ export function runTriggerNow(db, triggerId, deps = {}) {
       summary = String(err.message || err).slice(0, 200);
     }
 
+    const nextHash = summaryHashOf(status, summary);
+    const unchanged = silentIfUnchanged && status === 'ok' && Boolean(prevHash) && nextHash === prevHash;
+    const nextConfigJson = JSON.stringify({
+      ...configObj,
+      last_hash: nextHash,
+      last_prev_summary: prevSummary || null,
+    });
+
     db.prepare(`
       UPDATE automation_triggers
-      SET last_run_at = ?, last_status = ?, last_summary = ?, run_count = run_count + 1, updated_at = ?
+      SET last_run_at = ?, last_status = ?, last_summary = ?, config_json = ?, run_count = run_count + 1, updated_at = ?
       WHERE trigger_id = ?
-    `).run(now, status, summary, now, row.trigger_id);
+    `).run(now, unchanged ? 'unchanged' : status, summary, nextConfigJson, now, row.trigger_id);
 
-    logEvent(db, { eventType: 'trigger.executed', actor: 'collab-hub', payload: { trigger_id: row.trigger_id, action: row.action, status, summary } });
-    return { trigger: parseTriggerRow(db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(row.trigger_id)), status, summary, detail };
+    if (!unchanged) {
+      logEvent(db, {
+        eventType: 'trigger.executed',
+        actor: 'collab-hub',
+        payload: { trigger_id: row.trigger_id, action: row.action, status, summary, prev_summary: prevSummary },
+      });
+    }
+    return {
+      trigger: parseTriggerRow(db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(row.trigger_id)),
+      status: unchanged ? 'unchanged' : status,
+      skipped_unchanged: unchanged,
+      prev_summary: prevSummary,
+      summary,
+      detail,
+    };
   } finally {
     IN_FLIGHT_TRIGGERS.delete(row.trigger_id);
   }

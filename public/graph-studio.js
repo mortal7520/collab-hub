@@ -55,7 +55,7 @@ const GRAPH_I18N = {
     'graph.scanBtn': '扫描工程资产',
     'graph.distillBtn': '蒸馏双图上下文',
     'graph.refreshBtn': '刷新视图',
-    'graph.assetLane': '共享资产图 (ASSET GRAPH · 覆盖率与影响面)',
+    'graph.assetLane': '共享资产图 (ASSET GRAPH | 覆盖率与影响面)',
     'graph.expLane': '任务探索图 (GOAL → INTENT → FACT / FINDING)',
     'graph.inspectorIdle': '点击上方双图 SVG 中的任意资产或探索节点，即可查看 PageRank 核心度、导出符号、影响面反推与关联 SHA-256 证据收据。',
     'graph.rankTitle': '核心结构资产榜 (Aider Personalized PageRank Repo Map)',
@@ -397,9 +397,9 @@ export function createGraphStudioController(ctx) {
               <button type="button" class="btn cyan sm" data-gr-blast="${esc(asset.asset_id)}">Analyze Blast Radius</button>
             </div>
           </div>
-          <div class="meta mono" style="margin-top:4px">${esc(asset.asset_id)} · ${esc(asset.ref_path || '.')} · scope=${esc(asset.scope_status)}</div>
+          <div class="meta mono" style="margin-top:4px">${esc(asset.asset_id)} | ${esc(asset.ref_path || '.')} | scope=${esc(asset.scope_status)}</div>
           ${exportsList.length ? `<div class="meta" style="margin-top:6px">Exports: ${exportsList.slice(0, 8).map((s) => `<span class="pill subtle mono">${esc(s)}</span>`).join(' ')}</div>` : ''}
-          <div class="meta" style="margin-top:6px">Anchored Exploration Nodes: ${linkedAnchors.length} · Direct Receipts: ${linkedReceipts.length}</div>
+          <div class="meta" style="margin-top:6px">Anchored Exploration Nodes: ${linkedAnchors.length} | Direct Receipts: ${linkedReceipts.length}</div>
         </div>`;
     }
     const node = gState.nodes.find((n) => n.node_id === selectedId);
@@ -412,9 +412,9 @@ export function createGraphStudioController(ctx) {
           <strong>[${esc(node.kind)}] ${esc(node.title)}</strong>
           <span class="pill ${node.status === 'verified' || node.status === 'completed' || node.status === 'achieved' ? 'ok' : 'demo'}">${esc(node.status)}${node.owner_agent ? ` @ ${esc(node.owner_agent)}` : ''}</span>
         </div>
-        <div class="meta mono" style="margin-top:4px">${esc(node.node_id)} · mission=${esc(node.mission_id)} · p${esc(String(node.priority))} · ${esc(node.severity)}</div>
+        <div class="meta mono" style="margin-top:4px">${esc(node.node_id)} | mission=${esc(node.mission_id)} | p${esc(String(node.priority))} | ${esc(node.severity)}</div>
         ${node.detail ? `<p style="margin:6px 0 0;font-size:12.5px">${esc(node.detail)}</p>` : ''}
-        <div class="meta" style="margin-top:6px">Anchored Assets: ${ancs.length} · Linked Receipts: ${rcps.length}${node.verified_receipt_id ? ` · Verified by <code>${esc(node.verified_receipt_id)}</code>` : ''}</div>
+        <div class="meta" style="margin-top:6px">Anchored Assets: ${ancs.length} | Linked Receipts: ${rcps.length}${node.verified_receipt_id ? ` | Verified by <code>${esc(node.verified_receipt_id)}</code>` : ''}</div>
       </div>`;
   }
 
@@ -424,16 +424,16 @@ export function createGraphStudioController(ctx) {
       <div class="graph-inspector" style="border-color:color-mix(in srgb, var(--amber, #f59e0b) 45%, transparent)">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
           <strong>Blast Radius Impact (${esc((blastResult.targets || []).map((x) => x.ref_path || x.name).join(', '))})</strong>
-          <span class="pill ${blastResult.blast_risk_level === 'critical' || blastResult.blast_risk_level === 'high' ? 'err' : 'demo'}">risk=${esc(blastResult.blast_risk_level)} · impacted=${esc(String(blastResult.total_impacted))}</span>
+          <span class="pill ${blastResult.blast_risk_level === 'critical' || blastResult.blast_risk_level === 'high' ? 'err' : 'demo'}">risk=${esc(blastResult.blast_risk_level)} | impacted=${esc(String(blastResult.total_impacted))}</span>
         </div>
         <div class="meta" style="margin-top:6px">
           Direct Dependents (${(blastResult.direct_dependents || []).length}): ${(blastResult.direct_dependents || []).map((a) => `<code>${esc(a.ref_path || a.name)}</code>`).join(', ') || 'none'}
-          · Transitive (${(blastResult.transitive_dependents || []).length})
+          | Transitive (${(blastResult.transitive_dependents || []).length})
         </div>
         <div class="meta" style="margin-top:4px">
           Endpoints (${(blastResult.affected_endpoints || []).length}): ${(blastResult.affected_endpoints || []).map((a) => `<code>${esc(a.name)}</code>`).join(', ') || 'none'}
-          · Tables (${(blastResult.affected_tables || []).length}): ${(blastResult.affected_tables || []).map((a) => `<code>${esc(a.name)}</code>`).join(', ') || 'none'}
-          · Required Tests (${(blastResult.required_tests || []).length}): ${(blastResult.required_tests || []).map((a) => `<code>${esc(a.ref_path || a.name)}</code>`).join(', ') || 'none'}
+          | Tables (${(blastResult.affected_tables || []).length}): ${(blastResult.affected_tables || []).map((a) => `<code>${esc(a.name)}</code>`).join(', ') || 'none'}
+          | Required Tests (${(blastResult.required_tests || []).length}): ${(blastResult.required_tests || []).map((a) => `<code>${esc(a.ref_path || a.name)}</code>`).join(', ') || 'none'}
         </div>
       </div>`;
   }
@@ -454,7 +454,7 @@ export function createGraphStudioController(ctx) {
       body = `
         <div class="stuck-banner ${stuck.stuck ? 'err' : 'ok'}">
           <strong>${stuck.stuck ? `⚠ Stuck-Loop Radar: ${stuck.count} loop pattern(s) active` : esc(t('graph.stuckOk'))}</strong>
-          ${stuck.stuck ? `<span class="meta">${stuck.patterns.slice(0, 2).map((p) => esc(p.summary)).join(' · ')}</span>` : ''}
+          ${stuck.stuck ? `<span class="meta">${stuck.patterns.slice(0, 2).map((p) => esc(p.summary)).join(' | ')}</span>` : ''}
         </div>
         <div class="panel-tools" style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" id="grScanDir" class="compact-input" list="wsProjects" placeholder="Workspace / project dir…" style="min-width:240px" />
@@ -466,7 +466,7 @@ export function createGraphStudioController(ctx) {
         <div class="coverage-bar-wrap" style="margin-bottom:10px">
           <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
             <span>Coverage: <strong>${esc(String(cov.coverage_pct || 0))}%</strong></span>
-            <span class="meta">covered ${cov.covered_assets || 0} · flagged ${cov.flagged_assets || 0} · in_progress ${cov.in_progress_assets || 0} · unexplored ${cov.unexplored_assets || 0}</span>
+            <span class="meta">covered ${cov.covered_assets || 0} | flagged ${cov.flagged_assets || 0} | in_progress ${cov.in_progress_assets || 0} | unexplored ${cov.unexplored_assets || 0}</span>
           </div>
           <div class="coverage-bar"><div class="coverage-bar-fill" style="width:${Math.min(100, Number(cov.coverage_pct) || 0)}%"></div></div>
         </div>
@@ -481,7 +481,7 @@ export function createGraphStudioController(ctx) {
                 <div class="brake-row">
                   <div>
                     <strong>[${esc(ra.kind)}] ${esc(ra.ref_path || ra.name)}</strong>
-                    <div class="meta mono">rank=${esc(String(ra.rank_score))} · in=${ra.in_degree} · out=${ra.out_degree}${ra.exports?.length ? ` · exports: ${esc(ra.exports.slice(0, 4).join(', '))}` : ''}</div>
+                    <div class="meta mono">rank=${esc(String(ra.rank_score))} | in=${ra.in_degree} | out=${ra.out_degree}${ra.exports?.length ? ` | exports: ${esc(ra.exports.slice(0, 4).join(', '))}` : ''}</div>
                   </div>
                   <button type="button" class="btn ghost sm" data-gr-blast="${esc(ra.asset_id)}">Blast Radius</button>
                 </div>`).join('')}
@@ -514,7 +514,7 @@ export function createGraphStudioController(ctx) {
                 <div class="brake-row">
                   <div>
                     <strong>${esc(it.title)}</strong>
-                    <div class="meta mono">${esc(it.node_id)} · status=${esc(it.status)}${it.owner_agent ? ` · owner=${esc(it.owner_agent)}` : ''}</div>
+                    <div class="meta mono">${esc(it.node_id)} | status=${esc(it.status)}${it.owner_agent ? ` | owner=${esc(it.owner_agent)}` : ''}</div>
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap">
                     ${it.status === 'open' ? `<button type="button" class="btn ghost sm" data-gr-claim="${esc(it.node_id)}">Claim</button>` : ''}
@@ -551,12 +551,12 @@ export function createGraphStudioController(ctx) {
                 <div class="brake-row">
                   <div>
                     <strong>[${esc(fn.kind)}] ${esc(fn.title)}</strong>
-                    <div class="meta mono">${esc(fn.node_id)} · ${esc(fn.status)}${fn.verified_receipt_id ? ` · receipt=${esc(fn.verified_receipt_id)}` : ''}</div>
+                    <div class="meta mono">${esc(fn.node_id)} | ${esc(fn.status)}${fn.verified_receipt_id ? ` | receipt=${esc(fn.verified_receipt_id)}` : ''}</div>
                   </div>
                   ${fn.kind === 'finding' && fn.status !== 'verified' && compatRcp.length
                     ? `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
                         <select class="compact-input" data-gr-rcp-select="${esc(fn.node_id)}" aria-label="Evidence receipt for finding">
-                          ${compatRcp.map((r) => `<option value="${esc(r.receipt_id)}">${esc(r.receipt_id)} · ${esc(r.kind)} · ${esc(String(r.summary || '').slice(0, 36))}</option>`).join('')}
+                          ${compatRcp.map((r) => `<option value="${esc(r.receipt_id)}">${esc(r.receipt_id)} | ${esc(r.kind)} | ${esc(String(r.summary || '').slice(0, 36))}</option>`).join('')}
                         </select>
                         <button type="button" class="btn ok sm" data-gr-verify="${esc(fn.node_id)}" data-gr-rcp="${esc(compatRcp[0].receipt_id)}">Verify</button>
                       </div>`
@@ -566,7 +566,7 @@ export function createGraphStudioController(ctx) {
               ${gState.receipts.slice(0, 6).map((r) => `
                 <div class="receipt-chip">
                   <strong>${esc(r.summary)}</strong>
-                  <div class="meta mono">${esc(r.receipt_id)} · ${esc(r.kind)} · sha256:${esc(String(r.payload_sha256 || '').slice(0, 12))}</div>
+                  <div class="meta mono">${esc(r.receipt_id)} | ${esc(r.kind)} | sha256:${esc(String(r.payload_sha256 || '').slice(0, 12))}</div>
                 </div>`).join('')}
             </div>
           </div>
@@ -581,9 +581,9 @@ export function createGraphStudioController(ctx) {
                 <div class="approval-card">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                     <strong>${esc(ap.summary)}</strong>
-                    <span class="pill ${ap.status === 'pending' ? 'err' : (ap.status === 'approved' || ap.status === 'consumed' ? 'ok' : 'subtle')}">${esc(ap.status)} · ${esc(ap.risk_level)}</span>
+                    <span class="pill ${ap.status === 'pending' ? 'err' : (ap.status === 'approved' || ap.status === 'consumed' ? 'ok' : 'subtle')}">${esc(ap.status)} | ${esc(ap.risk_level)}</span>
                   </div>
-                  <div class="meta mono" style="margin:4px 0">${esc(ap.approval_id)} · ${esc(ap.action_type)} · sha256:${esc(String(ap.payload_sha256 || '').slice(0, 12))}</div>
+                  <div class="meta mono" style="margin:4px 0">${esc(ap.approval_id)} | ${esc(ap.action_type)} | sha256:${esc(String(ap.payload_sha256 || '').slice(0, 12))}</div>
                   ${ap.status === 'pending' ? `
                     <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
                       ${ap.can_resume ? `<button type="button" class="btn cyan sm" data-gr-resume="${esc(ap.approval_id)}">Approve &amp; Resume</button>` : ''}
@@ -626,7 +626,7 @@ export function createGraphStudioController(ctx) {
                 <div class="brake-row">
                   <div>
                     <strong>${esc(b.name)}</strong> <span class="pill subtle">${esc(b.kind)} → ${esc(b.effect)}</span>
-                    <div class="meta mono">${esc(b.brake_id)} · pattern="${esc(b.target_pattern)}"${b.threshold ? ` · threshold=${b.threshold}` : ''}</div>
+                    <div class="meta mono">${esc(b.brake_id)} | pattern="${esc(b.target_pattern)}"${b.threshold ? ` | threshold=${b.threshold}` : ''}</div>
                   </div>
                   <button type="button" class="btn ghost sm" data-gr-del-brake="${esc(b.brake_id)}">Delete</button>
                 </div>`).join('') : '<div class="meta">No execution brakes configured (all dispatches open by default).</div>'}

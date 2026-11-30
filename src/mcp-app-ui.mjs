@@ -11,7 +11,7 @@
  * Zero external runtime dependencies, zero CDN calls, CSP-safe (`default-src 'none'` + inline script/style),
  * bidirectional JSON-RPC 2.0 `postMessage` bridge implementing SEP-1865 (`2026-01-26` / `modelcontextprotocol/ext-apps`).
  */
-import { APP_VERSION } from './config.mjs';
+import { APP_VERSION, checkVersionDrift } from './config.mjs';
 
 export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
 export const CHAT_STRIP_RESOURCE_URI = 'ui://collab-hub/chat-strip.html';
@@ -34,24 +34,29 @@ export function formatCyberHudCard(snap = {}) {
   const covPct = snap.dual_graph?.coverage_pct ?? 0;
   const pendApr = snap.pending_approvals?.pending ?? 0;
   const stuckCnt = snap.stuck_loops?.count ?? 0;
+  const drift = checkVersionDrift();
   const filled = Math.max(0, Math.min(10, Math.round(health / 10)));
   const bar = '█'.repeat(filled) + '░'.repeat(10 - filled);
   const fleet = members.slice(0, 6).map((m) => {
     const icon = m.state === 'online' ? '●' : (m.state === 'idle' ? '◐' : (m.state === 'cooldown' ? '▲' : '○'));
-    return `${String(m.member || '').toUpperCase().slice(0, 5)} ${icon}`;
+    return `${String(m.member || '').toUpperCase().slice(0, 6)} ${icon}`;
   }).join('  ');
 
-  return [
-    `╔══════════════════════════════════════════════════════════════╗`,
-    `║ ⚡ CollabHub v${APP_VERSION} · Mission Control HUD     Health [${bar}] ${String(health).padStart(3)} ║`,
-    `╠══════════════════════════════════════════════════════════════╣`,
-    `║ Fleet (${online}/${members.length}) : ${fleet || 'no agents'}`.slice(0, 63).padEnd(63) + '║',
-    `║ Tasks : ${running} running · ${stalled} attention · ${tasks.length} total`.slice(0, 63).padEnd(63) + '║',
-    `║ MCP   : ${mcpSum.servers_count ?? 0} servers · ${mcpSum.clients_detected ?? 0} clients · ${mcpSum.drift_count ?? 0} drift`.slice(0, 63).padEnd(63) + '║',
-    `║ Queue : ${mq.length} queued (${readyQ} ready · ${conflictQ} conflict)`.slice(0, 63).padEnd(63) + '║',
-    `║ Graph : ${covPct}% cov · ${pendApr} approvals · ${stuckCnt} stuck`.slice(0, 63).padEnd(63) + '║',
-    `╚══════════════════════════════════════════════════════════════╝`,
-  ].join('\n');
+  const lines = [
+    `+--------------------------------------------------------------+`,
+    `| CollabHub v${APP_VERSION} | Live HUD         Health [${bar}] ${String(health).padStart(3)} |`.slice(0, 63).padEnd(63) + '|',
+    `+--------------------------------------------------------------+`,
+    `| Fleet (${online}/${members.length}) : ${fleet || 'no agents'}`.slice(0, 63).padEnd(63) + '|',
+    `| Tasks : ${running} running | ${stalled} attention | ${tasks.length} total`.slice(0, 63).padEnd(63) + '|',
+    `| MCP   : ${mcpSum.servers_count ?? 0} servers | ${mcpSum.clients_detected ?? 0} clients | ${mcpSum.drift_count ?? 0} drift`.slice(0, 63).padEnd(63) + '|',
+    `| Queue : ${mq.length} queued (${readyQ} ready | ${conflictQ} conflict)`.slice(0, 63).padEnd(63) + '|',
+    `| Graph : ${covPct}% cov | ${pendApr} approvals | ${stuckCnt} stuck`.slice(0, 63).padEnd(63) + '|',
+  ];
+  if (drift.drifted) {
+    lines.push(`| WARN  : process v${drift.loaded_version} vs disk v${drift.disk_version} (reload MCP) |`.slice(0, 63).padEnd(63) + '|');
+  }
+  lines.push(`+--------------------------------------------------------------+`);
+  return lines.join('\n');
 }
 
 /**
@@ -65,52 +70,54 @@ export function buildCockpitAppHtml() {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CollabHub v${APP_VERSION} · Neural Mission Cockpit</title>
+<title>CollabHub v${APP_VERSION} | Glance Cockpit</title>
 <style>
 :root, :root[data-theme="dark"] {
-  --bg: var(--color-background-primary, #070910);
-  --bg2: var(--color-background-secondary, #0d111c);
-  --bg3: var(--color-background-tertiary, #141a2b);
-  --fg: var(--color-text-primary, #eef2ff);
-  --fg2: var(--color-text-secondary, #94a3b8);
-  --fg3: var(--color-text-tertiary, #64748b);
-  --bd: var(--color-border-primary, rgba(148, 163, 184, 0.16));
-  --bd2: var(--color-border-secondary, rgba(129, 140, 248, 0.34));
-  --accent: #818cf8;
-  --accent2: #6366f1;
-  --cyan: #38bdf8;
-  --emerald: #34d399;
-  --amber: #fbbf24;
-  --rose: #fb7185;
-  --glass: rgba(13, 17, 28, 0.78);
+  --bg: var(--color-background-primary, #09090b);
+  --bg2: var(--color-background-secondary, #111114);
+  --bg3: var(--color-background-tertiary, #16161a);
+  --fg: var(--color-text-primary, #f7f8f8);
+  --fg2: var(--color-text-secondary, #8a8f98);
+  --fg3: var(--color-text-tertiary, #62666d);
+  --bd: var(--color-border-primary, rgba(255, 255, 255, 0.08));
+  --bd2: var(--color-border-secondary, rgba(255, 255, 255, 0.16));
+  --cta-bg: #f7f8f8;
+  --cta-fg: #09090b;
+  --accent: #5e6ad2;
+  --accent2: #5e6ad2;
+  --cyan: #d4d7dd;
+  --emerald: #22c55e;
+  --amber: #f59e0b;
+  --rose: #ef4444;
+  --glass: rgba(17, 17, 20, 0.92);
   --font: var(--font-sans, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif);
   --mono: ui-monospace, "Cascadia Code", Consolas, "SF Mono", monospace;
 }
 :root[data-theme="light"] {
-  --bg: var(--color-background-primary, #f8fafc);
+  --bg: var(--color-background-primary, #ffffff);
   --bg2: var(--color-background-secondary, #ffffff);
-  --bg3: var(--color-background-tertiary, #f1f5f9);
-  --fg: var(--color-text-primary, #0f172a);
-  --fg2: var(--color-text-secondary, #475569);
-  --fg3: var(--color-text-tertiary, #64748b);
-  --bd: var(--color-border-primary, rgba(15, 23, 42, 0.12));
-  --bd2: var(--color-border-secondary, rgba(79, 70, 229, 0.32));
-  --accent: #4f46e5;
-  --accent2: #4338ca;
-  --cyan: #0284c7;
-  --emerald: #059669;
+  --bg3: var(--color-background-tertiary, #fafafa);
+  --fg: var(--color-text-primary, #111113);
+  --fg2: var(--color-text-secondary, #52525b);
+  --fg3: var(--color-text-tertiary, #71717a);
+  --bd: var(--color-border-primary, rgba(17, 17, 19, 0.09));
+  --bd2: var(--color-border-secondary, rgba(17, 17, 19, 0.18));
+  --cta-bg: #111113;
+  --cta-fg: #ffffff;
+  --accent: #4350b8;
+  --accent2: #4350b8;
+  --cyan: #27272a;
+  --emerald: #16a34a;
   --amber: #d97706;
-  --rose: #e11d48;
-  --glass: rgba(255, 255, 255, 0.84);
+  --rose: #dc2626;
+  --glass: rgba(255, 255, 255, 0.94);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
+.theme-switching, .theme-switching * { transition: none !important; }
 [hidden] { display: none !important; }
 html, body {
   min-height: 100%;
-  background:
-    radial-gradient(620px 260px at 85% -10%, rgba(99, 102, 241, 0.16), transparent 65%),
-    radial-gradient(480px 220px at 12% 0%, rgba(56, 189, 248, 0.10), transparent 60%),
-    var(--bg);
+  background: var(--bg);
   color: var(--fg);
   font-family: var(--font);
   font-size: 12.5px;
@@ -138,7 +145,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   flex-direction: column;
   gap: 6px;
   padding-top: 2px;
-  background: linear-gradient(180deg, var(--bg) 72%, rgba(7, 9, 16, 0));
+  background: var(--bg);
 }
 .hud-bar {
   display: flex;
@@ -146,11 +153,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   justify-content: space-between;
   gap: 10px;
   padding: 9px 12px;
-  border-radius: 12px;
+  border-radius: 10px;
   border: 1px solid var(--bd);
   background: var(--glass);
-  backdrop-filter: blur(14px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 24px -14px rgba(0,0,0,0.6);
+  backdrop-filter: blur(12px);
+  box-shadow: none;
   flex-wrap: wrap;
 }
 .usage-strip {
@@ -159,10 +166,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px;
-  border-radius: 10px;
+  border-radius: 8px;
   border: 1px solid var(--bd);
-  background: var(--glass);
-  backdrop-filter: blur(12px);
+  background: var(--bg2);
   font-size: 11px;
   flex-wrap: wrap;
 }
@@ -174,26 +180,24 @@ button, input, select, textarea { font: inherit; color: inherit; }
   font-size: 10.5px; font-variant-numeric: tabular-nums;
 }
 .u-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--fg3); }
-.u-dot.active { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
-.u-dot.recent { background: var(--cyan); }
+.u-dot.active { background: var(--emerald); }
+.u-dot.recent { background: var(--fg2); }
 body.dock-mode .shell { max-width: 460px; padding: 8px; gap: 8px; }
 body.dock-mode .radar-grid { grid-template-columns: 1fr; }
 body.dock-mode .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .brand { display: flex; align-items: center; gap: 9px; }
 .brand-orb {
-  width: 28px; height: 28px; border-radius: 8px;
+  width: 24px; height: 24px; border-radius: 6px;
   display: grid; place-items: center;
-  background: linear-gradient(135deg, var(--accent2), var(--cyan));
-  color: #fff; font-weight: 800; font-size: 13px;
-  box-shadow: 0 0 18px -4px rgba(99, 102, 241, 0.85);
+  background: var(--bg3); border: 1px solid var(--bd2);
+  color: var(--fg); font-weight: 700; font-size: 12px;
 }
-.brand-title { font-weight: 700; font-size: 13.5px; letter-spacing: -0.01em; }
+.brand-title { font-weight: 600; font-size: 13px; letter-spacing: -0.01em; }
 .brand-sub { font-size: 10.5px; color: var(--fg2); display: flex; align-items: center; gap: 6px; }
 .live-dot {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--emerald);
-  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22);
-  animation: pulse 2s ease-in-out infinite;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--emerald);
+  animation: pulse 2.2s ease-in-out infinite;
 }
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -214,18 +218,17 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .btn {
   display: inline-flex; align-items: center; gap: 5px;
   height: 27px; padding: 0 10px;
-  border-radius: 7px; border: 1px solid var(--bd);
+  border-radius: 6px; border: 1px solid var(--bd);
   background: var(--bg3); color: var(--fg);
-  font-size: 11.5px; font-weight: 550; cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.14s ease, background 0.14s ease, opacity 0.14s;
+  font-size: 11.5px; font-weight: 500; cursor: pointer;
+  transition: transform 0.12s cubic-bezier(0.23, 1, 0.32, 1), border-color 0.14s ease, background 0.14s ease, opacity 0.14s;
 }
-.btn:hover { border-color: var(--bd2); transform: translateY(-1px); }
-.btn:active { transform: translateY(0); }
+.btn:hover { border-color: var(--bd2); }
+.btn:active { transform: scale(0.98); }
 .btn:disabled { opacity: 0.48; cursor: not-allowed; transform: none; }
-.btn.primary { background: linear-gradient(135deg, var(--accent2), #4f46e5); border-color: transparent; color: #fff; box-shadow: 0 6px 16px -8px rgba(99, 102, 241, 0.9); }
-.btn.cyan { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.38); color: var(--cyan); }
-.btn.ok { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.36); color: var(--emerald); }
-.btn.warn { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.36); color: var(--amber); }
+.btn.primary { background: var(--cta-bg); border-color: transparent; color: var(--cta-fg); font-weight: 600; box-shadow: none; }
+.btn.cyan, .btn.ok, .btn.warn { background: var(--bg3); border-color: var(--bd); color: var(--fg); }
+.btn.cyan:hover, .btn.ok:hover, .btn.warn:hover { border-color: var(--bd2); }
 
 /* Tabs */
 .tabs {
@@ -242,7 +245,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   transition: background 0.14s, color 0.14s, border-color 0.14s;
 }
 .tab:hover { color: var(--fg); background: var(--bg3); }
-.tab.active { color: var(--fg); background: rgba(99, 102, 241, 0.18); border-color: var(--bd2); }
+.tab.active { color: var(--fg); background: var(--bg3); border-color: var(--bd2); }
 .badge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;
@@ -282,35 +285,68 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .canvas-box {
   position: relative;
-  border-radius: 11px;
-  border: 1px solid var(--bd2);
-  background:
-    radial-gradient(circle at 50% 50%, rgba(99, 102, 241, 0.16), transparent 64%),
-    var(--bg);
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: var(--bg);
   overflow: hidden;
-  min-height: 235px;
+  min-height: 258px;
 }
-#fleetCanvas { width: 100%; height: 235px; display: block; cursor: pointer; }
+#fleetCanvas { width: 100%; height: 258px; display: block; cursor: pointer; }
 .canvas-overlay {
   position: absolute; left: 10px; bottom: 8px; right: 10px;
   display: flex; align-items: center; justify-content: space-between;
   font-size: 10.5px; color: var(--fg2); pointer-events: none;
 }
 
-.agent-stack { display: flex; flex-direction: column; gap: 7px; max-height: 235px; overflow-y: auto; padding-right: 2px; }
+.agent-stack { display: flex; flex-direction: column; gap: 5px; max-height: 258px; overflow-y: auto; padding-right: 2px; }
 .agent-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 7px 9px; border-radius: 9px;
+  padding: 5.5px 9px; border-radius: 8px;
   border: 1px solid var(--bd); background: var(--bg3);
   cursor: pointer; transition: border-color 0.14s, transform 0.12s;
 }
 .agent-row:hover, .agent-row.selected { border-color: var(--bd2); transform: translateX(2px); }
 .agent-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.status-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--fg3); }
-.status-dot.online { background: var(--emerald); box-shadow: 0 0 10px var(--emerald); }
-.status-dot.idle { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
-.status-dot.cooldown, .status-dot.stale { background: var(--amber); }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--fg3); }
+.status-dot.online, .status-dot.idle, .status-dot.ready, .status-dot.done { background: var(--emerald); }
+.status-dot.working, .status-dot.running { background: var(--amber); }
+.status-dot.cooldown, .status-dot.stale, .status-dot.needs_you, .status-dot.blocked { background: var(--rose); }
 .status-dot.offline, .status-dot.dormant { background: var(--fg3); }
+.pip-bar { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.pip { width: 7px; height: 4px; border-radius: 1.5px; background: var(--bd); }
+.pip.on { background: var(--fg2); }
+.pip.on.working { background: var(--amber); }
+.pip.on.urgent { background: var(--rose); }
+.pip.on.ready { background: var(--emerald); }
+.attn-bar {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 9px 11px; border-radius: 9px;
+  border: 1px solid rgba(239, 68, 68, 0.36);
+  background: rgba(239, 68, 68, 0.06);
+}
+.attn-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.attn-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.attn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--rose); flex: none; }
+.attn-text { font-size: 11.5px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attn-actions { display: flex; align-items: center; gap: 5px; flex: none; }
+.mini-tl { display: flex; flex-direction: column; gap: 6px; }
+.tl-row {
+  display: grid; grid-template-columns: 84px 1fr auto; align-items: center; gap: 8px;
+  padding: 5px 7px; border-radius: 6px; border: 1px solid var(--bd); background: var(--bg3);
+  cursor: pointer; transition: border-color 0.12s;
+}
+.tl-row:hover { border-color: var(--bd2); }
+.tl-agent { font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-track { position: relative; height: 18px; border-radius: 4px; background: var(--bg2); overflow: hidden; display: flex; align-items: center; padding: 0 6px; }
+.tl-fill {
+  position: absolute; top: 2px; bottom: 2px; left: 2px; border-radius: 3px; opacity: 0.28; background: var(--emerald);
+}
+.tl-fill.working { background: var(--amber); opacity: 0.36; }
+.tl-fill.urgent { background: var(--rose); opacity: 0.36; }
+.tl-title { position: relative; z-index: 1; font-size: 10.5px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-state { font-size: 10px; font-family: var(--mono); color: var(--fg2); white-space: nowrap; }
 .agent-name { font-weight: 650; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-detail { font-size: 10.5px; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }
 
@@ -377,10 +413,10 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   <div class="cockpit-sticky">
     <header class="hud-bar">
       <div class="brand">
-        <div class="brand-orb">⚡</div>
+        <div class="brand-orb">CH</div>
         <div>
-          <div class="brand-title">CollabHub <span style="color:var(--accent)">v${APP_VERSION}</span></div>
-          <div class="brand-sub"><span class="live-dot"></span><span id="hostBadge">MCP App · Neural Mission Control</span></div>
+          <div class="brand-title">CollabHub <span class="mono" style="color:var(--fg2)">v${APP_VERSION}</span></div>
+          <div class="brand-sub"><span class="live-dot"></span><span id="hostBadge">MCP App | Local Cockpit</span></div>
         </div>
       </div>
       <div class="hud-right">
@@ -388,17 +424,18 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
           <svg class="ring-svg" viewBox="0 0 20 20"><circle class="ring-track" cx="10" cy="10" r="8"/><circle class="ring-fill" id="healthRing" cx="10" cy="10" r="8"/></svg>
           <span id="healthVal">—</span>
         </div>
-        <button type="button" class="btn cyan" id="btnRefresh">↻ Sync</button>
-        <button type="button" class="btn ok" id="btnProbe">◎ Probe</button>
-        <button type="button" class="btn warn" id="btnHeal">✚ Heal</button>
+        <button type="button" class="btn" id="btnRefresh">↻ Sync</button>
+        <button type="button" class="btn" id="btnProbe">◎ Probe</button>
+        <button type="button" class="btn" id="btnHeal">✚ Heal</button>
+        <button type="button" class="btn" id="btnCockpitTheme" title="Toggle theme" aria-label="Toggle theme">☀</button>
         <button type="button" class="btn" id="btnLang">EN/中</button>
-        <button type="button" class="btn cyan" id="btnAttachCtx" title="Attach fleet state pill into chat box" hidden>📌 Attach</button>
-        <button type="button" class="btn primary" id="btnAskHost" hidden>↗ Send to Chat</button>
+        <button type="button" class="btn" id="btnAttachCtx" title="Attach fleet state pill into chat box" hidden>📌 Attach</button>
+        <button type="button" class="btn primary" id="btnAskHost" hidden>↗ Send</button>
       </div>
     </header>
     <div class="usage-strip" id="cockpitUsageStrip">
       <div class="usage-chips" id="cockpitUsageChips"><span class="card-sub">Live usage initializing…</span></div>
-      <div class="mono" id="cockpitUsageTotals" style="font-size:10.5px;color:var(--cyan)">0 tok · $0.00</div>
+      <div class="mono" id="cockpitUsageTotals" style="font-size:10.5px;color:var(--fg2)">0 tok | $0.00</div>
     </div>
   </div>
 
@@ -411,24 +448,32 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     <button type="button" class="tab" data-tab="rooms"><span data-i18n="tRooms">Rooms &amp; Ops</span> <span class="badge cyan" id="bRooms">0</span></button>
   </nav>
 
-  <!-- TAB 1: FLEET RADAR -->
+  <!-- TAB 1: GLANCE OVERVIEW -->
   <section class="pane active" id="pane-radar">
+    <div class="attn-bar" id="cockpitAttentionBar" hidden></div>
     <div class="kpi-row" id="kpiRow"></div>
     <div class="radar-grid">
       <div class="canvas-box">
         <canvas id="fleetCanvas"></canvas>
         <div class="canvas-overlay">
-          <span id="canvasCaption">Click any orbiting agent node to inspect or dispatch</span>
-          <span class="mono" id="canvasFps">60fps · live</span>
+          <span id="canvasCaption">Click any agent wire or node</span>
+          <span class="mono" id="canvasFps">60fps | active only</span>
         </div>
       </div>
       <div class="card" style="padding:9px">
         <div class="card-head" style="margin-bottom:6px">
-          <div class="card-title" data-i18n="fleetTitle">Live Agent Constellation</div>
-          <span class="badge cyan" id="selectedNodePill">all</span>
+          <div class="card-title" data-i18n="fleetTitle">Agent Herd</div>
+          <span class="badge" id="selectedNodePill">all</span>
         </div>
         <div class="agent-stack" id="agentList"></div>
       </div>
+    </div>
+    <div class="card" id="cockpitTimelineCard" style="padding:9px 11px">
+      <div class="card-head" style="margin-bottom:6px">
+        <div class="card-title" data-i18n="tlTitle">Activity Timeline</div>
+        <span class="card-sub" id="tlMeta"></span>
+      </div>
+      <div class="mini-tl" id="cockpitTimeline"></div>
     </div>
     <div class="card" id="quickDispatchCard">
       <div class="card-head">
@@ -562,23 +607,23 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   let lang = 'zh';
   const STR = {
     en: {
-      tRadar: 'Fleet Radar', tTasks: 'Kanban & Logs', tMcp: 'MCP Hub', tSkills: 'Skills & Rules', tQueue: 'Merge Queue', tRooms: 'Rooms & Ops',
-      fleetTitle: 'Live Agent Constellation', qdTitle: 'In-Host Quick Dispatch',
-      qdSub: 'Dispatch directly to background agents without leaving your IDE.', qdSend: 'Dispatch',
-      mcpTitle: 'All-Agent MCP Hub & Meta-MCP Router', mcpSub: 'Zero-secret drift matrix & lazy tool discovery across AGY / Codex / Claude.',
-      skTitle: 'Cross-Agent Skills & Rules Sync', skSub: 'SKILL.md & AGENTS.md / CLAUDE.md alignment with Dry-Run + .bak backups.',
-      mqTitle: 'Serialized Agent Merge Queue', mqSub: 'Side-effect-free speculative git merge-tree pre-flight validation.',
-      rmTitle: 'Living Shared Rooms & Multi-Agent Ops', rmSub: 'SQLite + CLAIMS.md/ROOM-LOG.md dual-layer rooms, Artifact Vault, Handoff Pack, Budgets & Triggers.',
+      tRadar: 'Glance', tTasks: 'Kanban & Logs', tMcp: 'MCP Hub', tSkills: 'Skills & Rules', tQueue: 'Merge Queue', tRooms: 'Rooms & Ops',
+      fleetTitle: 'Agent Herd', tlTitle: 'Activity Timeline', qdTitle: 'Quick Dispatch',
+      qdSub: 'Send a task directly to any agent without leaving your editor.', qdSend: 'Dispatch',
+      mcpTitle: 'MCP Hub & Tool Router', mcpSub: 'Cross-client config check and on-demand tool search.',
+      skTitle: 'Skills & Rules Sync', skSub: 'Keep SKILL.md and AGENTS.md / CLAUDE.md aligned (.bak backups).',
+      mqTitle: 'Merge Queue', mqSub: 'Dry-run git merge checks before merging branches.',
+      rmTitle: 'Shared Rooms & Ops', rmSub: 'File claims, room logs, budgets, triggers, and handoff packs.',
       kAgents: 'Online Agents', kTasks: 'Active / Total', kMcp: 'MCP Servers', kQueue: 'Merge Queue',
     },
     zh: {
-      tRadar: '舰队雷达', tTasks: '看板与日志', tMcp: 'MCP 中心', tSkills: '技能与规范', tQueue: '合并队列', tRooms: '协作房间',
-      fleetTitle: '实时 Agent 神经拓扑', qdTitle: '宿主内一键派发',
-      qdSub: '无需切去网页，在当前聊天窗口/侧栏直接派发后台任务。', qdSend: '立即派发',
-      mcpTitle: '全 Agent MCP 中心与 Meta-MCP 路由', mcpSub: '跨 AGY / Codex / Claude 零密钥漂移矩阵与按需工具发现。',
-      skTitle: '跨 Agent Skills / Rules 同步中心', skSub: '统一管理 SKILL.md 与 AGENTS.md / CLAUDE.md（预演 + .bak 备份）。',
-      mqTitle: '串行 Agent 合并队列', mqSub: '零副作用 git merge-tree 累计冲突预演，防止并发分支互撞。',
-      rmTitle: '共享协作房间与闭环运维', rmSub: 'SQLite + CLAIMS.md 双层协作房、产物保险库、交接包、预算熔断与触发器。',
+      tRadar: '总览', tTasks: '看板与日志', tMcp: 'MCP 中心', tSkills: '技能与规范', tQueue: '合并队列', tRooms: '协作房间',
+      fleetTitle: 'Agent 实时状态', tlTitle: '并行进度时间轴', qdTitle: '快速派发',
+      qdSub: '不用离开当前窗口，直接把任务发给空闲 Agent。', qdSend: '派发',
+      mcpTitle: 'MCP 中心与按需工具路由', mcpSub: '检查各客户端配置一致性，按关键词按需查工具。',
+      skTitle: '跨端技能与规范同步', skSub: '对齐 SKILL.md 与 AGENTS.md / CLAUDE.md，写前自动做 .bak 备份。',
+      mqTitle: '串行合并队列', mqSub: '合代码前先跑预演检查，提前暴露分支冲突。',
+      rmTitle: '共享协作室与运维', rmSub: '文件认领锁、进度日志、预算检查与交接包。',
       kAgents: '在线 Agent', kTasks: '运行中 / 总任务', kMcp: 'MCP 服务', kQueue: '合并队列',
     },
   };
@@ -630,6 +675,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     if (!ctx || typeof ctx !== 'object') return;
     if (ctx.theme === 'light' || ctx.theme === 'dark') {
       document.documentElement.dataset.theme = ctx.theme;
+      drawFleetCanvas();
     }
     const vars = ctx.styles?.variables;
     if (vars && typeof vars === 'object') {
@@ -645,6 +691,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
   function ingestPayload(sc) {
     if (!sc || typeof sc !== 'object') return;
+    if (sc.glance) appState.data.glance = sc.glance;
     if (Array.isArray(sc.members)) appState.data.members = sc.members;
     if (Array.isArray(sc.tasks)) appState.data.tasks = sc.tasks;
     if (Array.isArray(sc.worktrees)) appState.data.worktrees = sc.worktrees;
@@ -725,6 +772,16 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       };
     }
     // Standalone HTTP fallback when previewed at /cockpit
+    async function postJsonStrict(url, payload) {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' },
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data?.error) throw new Error(data?.error || ('HTTP ' + r.status));
+      return data;
+    }
     if (name === 'collab_cockpit_state' || name === 'collab_roster') {
       const [ov, mcp, sk, ws, rm, art, bud, trg, con] = await Promise.all([
         fetch('/api/overview').then((r) => r.json()),
@@ -750,49 +807,51 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       };
     }
     if (name === 'collab_self_heal') {
-      if (args.action === 'reconcile_stale') {
-        return fetch('/api/tasks/reconcile-stale', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
-      }
-      return fetch('/api/system/self-heal', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
+      if (args.action === 'reconcile_stale') return postJsonStrict('/api/tasks/reconcile-stale', args);
+      return postJsonStrict('/api/system/self-heal', args);
     }
     if (name === 'collab_mcp_find_tools') {
       return fetch('/api/mcp-hub/tools?q=' + encodeURIComponent(args.query || '')).then((r) => r.json());
     }
     if (name === 'collab_mcp_hub' && args.action === 'probe') {
-      return fetch('/api/mcp-hub/probe', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ id: args.id }) }).then((r) => r.json());
+      return postJsonStrict('/api/mcp-hub/probe', { id: args.id });
     }
     if (name === 'collab_mcp_hub' && args.action === 'import') {
-      return fetch('/api/mcp-hub/import', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ id: args.id }) }).then((r) => r.json());
+      return postJsonStrict('/api/mcp-hub/import', { id: args.id });
     }
     if (name === 'collab_merge_queue' && args.action === 'validate') {
-      return fetch('/api/merge-queue/validate', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: '{}' }).then((r) => r.json());
+      return postJsonStrict('/api/merge-queue/validate', {});
     }
     if (name === 'collab_merge_queue' && args.action === 'process') {
-      return fetch('/api/merge-queue/process', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
+      return postJsonStrict('/api/merge-queue/process', args);
     }
     if (name === 'collab_room' && args.action === 'create') {
-      return fetch('/api/rooms/create', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
+      return postJsonStrict('/api/rooms/create', args);
     }
     if (name === 'collab_handoff_pack') {
-      return fetch('/api/handoff-pack', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
+      return postJsonStrict('/api/handoff-pack', args);
     }
     if (name === 'collab_triggers' && args.action === 'run') {
-      return fetch('/api/triggers/run', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify(args) }).then((r) => r.json());
+      return postJsonStrict('/api/triggers/run', args);
     }
     if (name === 'collab_dispatch') {
-      const r = await fetch('/api/tasks/dispatch', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ ...args, async: true }) });
-      const data = await r.json();
-      if (!r.ok || data.error) throw new Error(data.error || ('HTTP ' + r.status));
-      return data;
+      return postJsonStrict('/api/tasks/dispatch', { ...args, async: true });
     }
     if (name === 'collab_poll') {
-      return fetch('/api/tasks/poll', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ task_id: args.task_id, wait_sec: args.wait_sec ?? 0 }) }).then((r) => r.json());
+      return postJsonStrict('/api/tasks/poll', { task_id: args.task_id, wait_sec: args.wait_sec ?? 0 });
     }
     if (name === 'collab_cancel') {
-      return fetch('/api/tasks/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ task_id: args.task_id, reason: args.reason }) }).then((r) => r.json());
+      return postJsonStrict('/api/tasks/cancel', { task_id: args.task_id, reason: args.reason });
     }
     if (name === 'collab_skills_hub' && args.action === 'sync_skill') {
-      return fetch('/api/skills-hub/sync-skill', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' }, body: JSON.stringify({ skill_name: args.skill_name, source_client: args.source_client, confirmed: false }) }).then((r) => r.json());
+      return postJsonStrict('/api/skills-hub/sync-skill', { skill_name: args.skill_name, source_client: args.source_client, confirmed: false });
+    }
+    if (name === 'collab_task_resolve') {
+      return postJsonStrict('/api/tasks/resolve', args);
+    }
+    if (name === 'collab_approvals_decide') {
+      const endpoint = args.decision === 'approve' ? '/api/approvals/resume' : '/api/approvals/decide';
+      return postJsonStrict(endpoint, { approval_id: args.approval_id, decision: args.decision, decided_by: 'operator' });
     }
     throw new Error('Action requires live MCP App host');
   }
@@ -821,7 +880,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
   function syncCanvasBadge() {
     const badge = $('#canvasFps');
-    if (badge) badge.textContent = shouldAnimate() ? '60fps · live' : (reducedMotion ? 'reduced-motion' : 'static · paused');
+    if (badge) badge.textContent = shouldAnimate() ? '60fps | live' : (reducedMotion ? 'reduced-motion' : 'static | paused');
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -830,10 +889,10 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   });
 
   function colorForState(st) {
-    if (st === 'online') return '#34d399';
-    if (st === 'idle') return '#38bdf8';
-    if (st === 'cooldown' || st === 'stale') return '#fbbf24';
-    return '#64748b';
+    if (st === 'online' || st === 'idle') return '#22c55e';
+    if (st === 'busy' || st === 'running') return '#f59e0b';
+    if (st === 'cooldown' || st === 'stale') return '#ef4444';
+    return '#62666d';
   }
 
   function drawFleetCanvas() {
@@ -850,100 +909,103 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const rx = Math.min(w * 0.36, 165);
-    const ry = Math.min(h * 0.34, 78);
-
-    // Subtle concentric orbital radar rings
-    ctx.strokeStyle = 'rgba(129, 140, 248, 0.14)';
-    ctx.lineWidth = 1;
-    for (const s of [0.55, 1.0]) {
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx * s, ry * s, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    const members = appState.data.members || [];
-    const activeByMember = new Set((appState.data.tasks || []).filter((t) => ['running', 'dispatched', 'dispatching'].includes(t.state)).map((t) => t.member));
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const members = (appState.data.members || []).slice(0, 6);
+    const tasks = appState.data.tasks || [];
+    const activeByMember = new Set(tasks.filter((t) => ['running', 'dispatched', 'dispatching'].includes(t.state)).map((t) => t.member));
+    const urgentByMember = new Set(tasks.filter((t) => ['stalled', 'uncertain', 'needs_input'].includes(t.state)).map((t) => t.member));
     nodePositions.length = 0;
 
-    // Draw neural links + travelling energy packets
-    members.forEach((m, i) => {
-      const baseAngle = (Math.PI * 2 * i) / Math.max(1, members.length) - Math.PI / 2;
-      const angle = baseAngle + (reducedMotion ? 0 : Math.sin(animPhase * 0.35 + i) * 0.04);
-      const nx = cx + Math.cos(angle) * rx;
-      const ny = cy + Math.sin(angle) * ry;
-      const col = colorForState(m.state);
-      const isBusy = activeByMember.has(m.member);
-      const isSel = appState.selectedAgent === m.member;
-      nodePositions.push({ m, x: nx, y: ny, r: isSel ? 20 : 16 });
+    // Orthogonal circuit flow layout: Router card on left -> Right-angle traces -> Full-name Agent nodes on right
+    const hubX = Math.max(20, w * 0.08);
+    const hubY = h * 0.48;
+    const hubW = 74;
+    const hubH = 38;
+    const rightX = Math.max(hubX + hubW + 40, w - 186);
+    const boxW = Math.min(168, Math.max(108, w - rightX - 14));
+    const boxH = 26;
+    const count = Math.max(1, members.length);
+    const spanY = Math.min(h - 46, count * 34);
+    const startY = Math.max(18, (h - spanY) * 0.45);
+    const stepY = count > 1 ? (spanY - boxH) / (count - 1) : 0;
 
-      ctx.strokeStyle = isBusy ? 'rgba(56, 189, 248, 0.65)' : (m.state === 'online' || m.state === 'idle' ? 'rgba(129, 140, 248, 0.32)' : 'rgba(100, 116, 139, 0.18)');
-      ctx.lineWidth = isBusy ? 1.8 : 1;
+    members.forEach((m, i) => {
+      const ny = count === 1 ? hubY - boxH / 2 : startY + i * stepY;
+      const midY = ny + boxH / 2;
+      const sx = hubX + hubW;
+      const sy = hubY;
+      const ex = rightX;
+      const cornerX = sx + (ex - sx) * 0.45;
+      const isBusy = activeByMember.has(m.member);
+      const isUrgent = urgentByMember.has(m.member) || m.state === 'cooldown';
+      const isSel = appState.selectedAgent === m.member;
+      const wireCol = isUrgent ? '#ef4444' : (isBusy ? '#f59e0b' : (isSel ? '#5e6ad2' : (isLight ? 'rgba(17,17,19,0.16)' : 'rgba(255,255,255,0.14)')));
+      nodePositions.push({ m, x: rightX + boxW / 2, y: midY, r: Math.max(boxW / 2, 22) });
+
+      ctx.strokeStyle = wireCol;
+      ctx.lineWidth = (isBusy || isUrgent || isSel) ? 1.8 : 1;
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(nx, ny);
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(cornerX, sy);
+      ctx.lineTo(cornerX, midY);
+      ctx.lineTo(ex, midY);
       ctx.stroke();
 
-      // Animated signal pulse travelling along link for active/online agents
-      if (!reducedMotion && (isBusy || m.state === 'online')) {
-        const p = (animPhase * (isBusy ? 0.55 : 0.22) + i * 0.27) % 1;
-        const px = cx + (nx - cx) * p;
-        const py = cy + (ny - cy) * p;
-        ctx.fillStyle = isBusy ? '#38bdf8' : '#34d399';
+      if (!reducedMotion && (isBusy || isUrgent)) {
+        const seg1 = Math.abs(cornerX - sx);
+        const seg2 = Math.abs(midY - sy);
+        const seg3 = Math.abs(ex - cornerX);
+        const total = seg1 + seg2 + seg3 || 1;
+        const d = ((animPhase * 0.52 + i * 0.23) % 1) * total;
+        let px = sx;
+        let py = sy;
+        if (d <= seg1) { px = sx + d; py = sy; }
+        else if (d <= seg1 + seg2) { px = cornerX; py = sy + (midY >= sy ? 1 : -1) * (d - seg1); }
+        else { px = cornerX + (d - seg1 - seg2); py = midY; }
+        ctx.fillStyle = isUrgent ? '#ef4444' : '#f59e0b';
         ctx.beginPath();
-        ctx.arc(px, py, isBusy ? 3.2 : 2.1, 0, Math.PI * 2);
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
         ctx.fill();
       }
-    });
 
-    // Central CollabHub Core Orb
-    const corePulse = reducedMotion ? 1 : 1 + Math.sin(animPhase * 1.4) * 0.08;
-    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, 28 * corePulse);
-    grad.addColorStop(0, 'rgba(129, 140, 248, 0.92)');
-    grad.addColorStop(0.55, 'rgba(99, 102, 241, 0.34)');
-    grad.addColorStop(1, 'rgba(99, 102, 241, 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 28 * corePulse, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#6366f1';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '700 9.5px ui-monospace, Consolas, monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('HUB', cx, cy + 0.5);
-
-    // Draw orbiting agent nodes
-    for (const np of nodePositions) {
-      const col = colorForState(np.m.state);
-      const isBusy = activeByMember.has(np.m.member);
-      const isSel = appState.selectedAgent === np.m.member;
-      if (isBusy || isSel) {
-        const haloR = np.r + (reducedMotion ? 5 : 4 + Math.sin(animPhase * 2.6) * 3);
-        ctx.strokeStyle = isBusy ? 'rgba(56, 189, 248, 0.55)' : 'rgba(129, 140, 248, 0.65)';
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(np.x, np.y, haloR, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.fillStyle = document.documentElement.dataset.theme === 'light' ? '#ffffff' : '#0f1424';
-      ctx.strokeStyle = col;
-      ctx.lineWidth = isSel ? 2.4 : 1.8;
+      // Draw clean hairline card with status dot + FULL agent label (never clipped!)
+      ctx.fillStyle = isLight ? '#fafafa' : '#16161a';
+      ctx.strokeStyle = isSel ? '#5e6ad2' : (isLight ? 'rgba(17,17,19,0.14)' : 'rgba(255,255,255,0.12)');
+      ctx.lineWidth = isSel ? 1.5 : 1;
       ctx.beginPath();
-      ctx.arc(np.x, np.y, np.r, 0, Math.PI * 2);
+      ctx.roundRect(rightX, ny, boxW, boxH, 6);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = document.documentElement.dataset.theme === 'light' ? '#0f172a' : '#eef2ff';
-      ctx.font = '700 9.5px ui-monospace, Consolas, monospace';
-      ctx.fillText(String(np.m.member || '').toUpperCase().slice(0, 5), np.x, np.y + 0.5);
-    }
+      const stCol = isUrgent ? '#ef4444' : (isBusy ? '#f59e0b' : colorForState(m.state));
+      ctx.fillStyle = stCol;
+      ctx.beginPath();
+      ctx.arc(rightX + 12, midY, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = isLight ? '#111113' : '#f7f8f8';
+      ctx.font = '600 11px ui-sans-serif, -apple-system, Segoe UI, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const maxTxtW = Math.max(40, boxW - 28);
+      let label = String(m.name || m.member || '');
+      if (ctx.measureText(label).width > maxTxtW) {
+        while (label.length > 3 && ctx.measureText(label + '...').width > maxTxtW) label = label.slice(0, -1);
+        label += '...';
+      }
+      ctx.fillText(label, rightX + 21, midY + 0.5);
+    });
+
+    // Draw clean monochrome Router Hub card
+    ctx.fillStyle = isLight ? '#111113' : '#f7f8f8';
+    ctx.beginPath();
+    ctx.roundRect(hubX, hubY - hubH / 2, hubW, hubH, 8);
+    ctx.fill();
+    ctx.fillStyle = isLight ? '#ffffff' : '#09090b';
+    ctx.font = '700 10.5px ui-monospace, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ROUTER', hubX + hubW / 2, hubY + 0.5);
 
     syncCanvasBadge();
     if (shouldAnimate()) {
@@ -1016,18 +1078,92 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       ).join('') || '<span class="card-sub">Connect any AI client to stream live usage</span>';
     }
     if ($('#cockpitUsageTotals')) {
-      $('#cockpitUsageTotals').textContent = fmtU(luTot.today_tokens || 0) + ' today · ' + fmtU(luTot.tokens_per_min || 0) + '/m · $' + Number(luTot.est_cost_usd_today || 0).toFixed(2) + ' · ' + (luTot.mcp_calls_total || 0) + ' calls';
+      $('#cockpitUsageTotals').textContent = fmtU(luTot.today_tokens || 0) + ' today | ' + fmtU(luTot.tokens_per_min || 0) + '/m | $' + Number(luTot.est_cost_usd_today || 0).toFixed(2) + ' | ' + (luTot.mcp_calls_total || 0) + ' calls';
     }
 
-    // Agent list + Quick Dispatch dropdown
+    // Sticky Attention Queue + Agent Herd List + Activity Timeline + Quick Dispatch
+    const attnBox = $('#cockpitAttentionBar');
+    if (attnBox) {
+      const queue = Array.isArray(d.glance?.attention_queue) && d.glance.attention_queue.length
+        ? d.glance.attention_queue
+        : tasks.filter((t) => ['stalled', 'uncertain', 'needs_input'].includes(t.state)).map((t) => ({
+            kind: t.state === 'needs_input' ? 'needs_input' : 'stalled_task',
+            id: t.task_id,
+            task_id: t.task_id,
+            agent: t.member,
+            one_liner: t.error_message || t.title || t.task_id,
+          }));
+      if (!queue.length) {
+        attnBox.hidden = true;
+        attnBox.innerHTML = '';
+      } else {
+        attnBox.hidden = false;
+        const top = queue[0];
+        const kind = String(top.kind || '').toLowerCase();
+        const itemId = top.id || top.task_id || '';
+        const targetTaskId = top.task_id || '';
+        let btns = '';
+        if (kind === 'approval') {
+          btns = '<button type="button" class="btn primary" data-ck-attn="approve" data-ck-kind="approval" data-ck-id="' + esc(itemId) + '">' + (lang === 'zh' ? '批准' : 'Approve') + '</button>' +
+            '<button type="button" class="btn" data-ck-attn="reject" data-ck-kind="approval" data-ck-id="' + esc(itemId) + '">' + (lang === 'zh' ? '拒绝' : 'Reject') + '</button>';
+        } else if (kind === 'needs_input') {
+          btns = '<button type="button" class="btn primary" data-ck-attn="resolve" data-ck-kind="needs_input" data-ck-id="' + esc(targetTaskId || itemId) + '">' + (lang === 'zh' ? '接管完成' : 'Done') + '</button>';
+        } else if (kind === 'cooldown_ready') {
+          btns = (targetTaskId ? '<button type="button" class="btn primary" data-ck-inspect="' + esc(targetTaskId) + '">' + (lang === 'zh' ? '查看并重试' : 'Inspect & Retry') + '</button>' : '') +
+            '<button type="button" class="btn" data-ck-attn="resolve" data-ck-kind="cooldown_ready" data-ck-id="' + esc(targetTaskId || itemId) + '">' + (lang === 'zh' ? '忽略' : 'Dismiss') + '</button>';
+        } else {
+          btns = '<button type="button" class="btn" data-ck-attn="resolve" data-ck-kind="' + esc(kind) + '" data-ck-id="' + esc(targetTaskId || itemId) + '">' + (lang === 'zh' ? '忽略' : 'Dismiss') + '</button>';
+        }
+        const inspectBtn = (kind !== 'cooldown_ready' && targetTaskId)
+          ? '<button type="button" class="btn" data-ck-inspect="' + esc(targetTaskId) + '">' + (lang === 'zh' ? '查看' : 'Inspect') + '</button>'
+          : '';
+        attnBox.innerHTML =
+          '<div class="attn-row">' +
+            '<div class="attn-left"><span class="attn-dot"></span><strong>[' + esc(top.agent || 'system') + ']</strong><span class="attn-text">' + esc(top.one_liner || '') + '</span>' +
+            (queue.length > 1 ? '<span class="badge warn">+' + (queue.length - 1) + '</span>' : '') + '</div>' +
+            '<div class="attn-actions">' + btns + inspectBtn + '</div>' +
+          '</div>';
+      }
+    }
+
     const sel = appState.selectedAgent;
+    const herdRows = Array.isArray(d.glance?.herd) ? d.glance.herd : [];
+    const herdByMember = new Map(herdRows.map((h) => [String(h.member || '').toLowerCase(), h]));
     $('#selectedNodePill').textContent = sel || 'all';
-    $('#agentList').innerHTML = members.map((m) =>
-      '<div class="agent-row' + (sel === m.member ? ' selected' : '') + '" data-sel-agent="' + esc(m.member) + '">' +
-        '<div class="agent-left"><span class="status-dot ' + esc(m.state) + '"></span><div style="min-width:0"><div class="agent-name">' + esc(m.name || m.member) + '</div><div class="agent-detail">' + esc(m.detail || m.channel) + '</div></div></div>' +
-        '<span class="badge ' + (m.state === 'online' || m.state === 'idle' ? 'ok' : (m.state === 'cooldown' ? 'warn' : '')) + '">' + esc(m.state) + '</span>' +
-      '</div>'
-    ).join('') || '<div class="card-sub">No agents probed yet.</div>';
+    $('#agentList').innerHTML = members.map((m) => {
+      const h = herdByMember.get(String(m.member || '').toLowerCase());
+      const st = h ? h.status : m.state;
+      const done = h?.step_pips?.done ?? (['online', 'idle'].includes(m.state) ? 5 : 1);
+      const totP = Math.max(1, h?.step_pips?.total ?? 5);
+      const pipCls = st === 'working' ? 'working' : (st === 'needs_you' || st === 'blocked' ? 'urgent' : 'ready');
+      let pips = '<span class="pip-bar" aria-label="' + done + '/' + totP + '">';
+      for (let pi = 0; pi < totP; pi += 1) {
+        pips += '<span class="pip' + (pi < done ? (' on ' + pipCls) : '') + '"></span>';
+      }
+      pips += '</span>';
+      const detail = h ? h.one_liner : (m.detail || m.channel || '');
+      return '<div class="agent-row' + (sel === m.member ? ' selected' : '') + '" data-sel-agent="' + esc(m.member) + '">' +
+        '<div class="agent-left"><span class="status-dot ' + esc(st) + '"></span><div style="min-width:0"><div class="agent-name">' + esc(m.name || m.member) + '</div><div class="agent-detail">' + esc(detail) + '</div></div></div>' +
+        pips +
+      '</div>';
+    }).join('') || '<div class="card-sub">No agents probed yet.</div>';
+
+    const tlBox = $('#cockpitTimeline');
+    if (tlBox) {
+      const tlTasks = tasks.slice(0, 6);
+      if ($('#tlMeta')) $('#tlMeta').textContent = tlTasks.length ? (tlTasks.length + (lang === 'zh' ? ' 条近期记录' : ' recent')) : '';
+      tlBox.innerHTML = tlTasks.map((tItem) => {
+        const isBusy = ['running', 'dispatching', 'dispatched'].includes(tItem.state);
+        const isUrg = ['stalled', 'uncertain', 'needs_input', 'failed'].includes(tItem.state);
+        const cls = isUrg ? 'urgent' : (isBusy ? 'working' : '');
+        const pct = isBusy ? 62 : (isUrg ? 45 : 88);
+        return '<div class="tl-row" data-ck-inspect="' + esc(tItem.task_id) + '">' +
+          '<span class="tl-agent">' + esc(tItem.member || 'auto') + '</span>' +
+          '<div class="tl-track"><div class="tl-fill ' + cls + '" style="width:' + pct + '%"></div><span class="tl-title">' + esc(tItem.title || tItem.task_id) + '</span></div>' +
+          '<span class="tl-state">' + esc(tItem.state) + '</span>' +
+        '</div>';
+      }).join('') || '<div class="card-sub">' + (lang === 'zh' ? '暂无运行中或近期任务。' : 'No recent task timeline.') + '</div>';
+    }
 
     const qdSel = $('#qdMember');
     if (qdSel) {
@@ -1116,7 +1252,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       const trgs = d.triggers || [];
       const cons = d.consensus || [];
       opsBox.innerHTML = [
-        '<div class="row-item"><div><strong>Budget 24h</strong> <span class="badge ' + (bud?.action === 'block' ? 'err' : (bud?.action === 'warn' ? 'warn' : 'ok')) + '">' + esc(bud?.action || 'allow') + '</span></div><span class="mono">calls=' + esc(bud?.usage?.global_calls_24h ?? 0) + ' · tokens=' + esc(bud?.usage?.global_tokens_24h ?? 0) + '</span></div>',
+        '<div class="row-item"><div><strong>Budget 24h</strong> <span class="badge ' + (bud?.action === 'block' ? 'err' : (bud?.action === 'warn' ? 'warn' : 'ok')) + '">' + esc(bud?.action || 'allow') + '</span></div><span class="mono">calls=' + esc(bud?.usage?.global_calls_24h ?? 0) + ' | tokens=' + esc(bud?.usage?.global_tokens_24h ?? 0) + '</span></div>',
         '<div class="row-item"><div><strong>Artifact Vault</strong> <span class="badge cyan">' + arts.length + '</span></div><span class="card-sub">' + esc(arts.slice(0, 3).map((a) => a.name).join(', ') || 'empty') + '</span></div>',
         '<div class="row-item"><div><strong>Consensus Rounds</strong> <span class="badge">' + cons.length + '</span></div><span class="card-sub">' + esc(cons[0] ? (cons[0].topic + ' → ' + (cons[0].verdict?.decision || cons[0].status)) : 'none') + '</span></div>',
         ...trgs.map((t) => '<div class="row-item"><div><strong>Trigger: ' + esc(t.name) + '</strong> <span class="badge">' + esc(t.action) + '</span><div class="card-sub">' + esc(t.last_summary || ('every ' + (t.interval_sec || '-') + 's')) + '</div></div><button type="button" class="btn cyan" data-run-trigger="' + esc(t.trigger_id) + '">Run Now</button></div>'),
@@ -1129,7 +1265,19 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   /* ------------------------------------------------------------------ */
   /* Interactions                                                       */
   /* ------------------------------------------------------------------ */
+  function toggleCockpitTheme() {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.classList.add('theme-switching');
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('collabhub.theme', next); } catch {}
+    const btn = $('#btnCockpitTheme');
+    if (btn) btn.textContent = next === 'light' ? '☾' : '☀';
+    drawFleetCanvas();
+    requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching')));
+  }
+
   $$('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+  $('#btnCockpitTheme')?.addEventListener('click', toggleCockpitTheme);
   $('#btnLang').addEventListener('click', () => { lang = lang === 'zh' ? 'en' : 'zh'; applyI18n(); });
 
   $('#fleetCanvas').addEventListener('click', (e) => {
@@ -1170,7 +1318,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         const res = await callServer('collab_self_heal', { apply: false });
         const count = (res.actions_taken || res.actions || []).length;
         if (count === 0) {
-          showToast('Health ' + (res.before_score ?? '?') + '/100 · No healable issues');
+          showToast('Health ' + (res.before_score ?? '?') + '/100 | No healable issues');
           return;
         }
         healArmed = true;
@@ -1178,7 +1326,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         $('#btnHeal').textContent = 'Confirm Heal?';
         clearTimeout(healArmTimer);
         healArmTimer = setTimeout(() => { healArmed = false; $('#btnHeal').textContent = '✚ Heal'; }, 5000);
-        showToast('Preview: ' + (res.before_score ?? '?') + ' → ' + (res.after_score ?? '?') + ' (' + count + ' healable) · Click again within 5s to apply');
+        showToast('Preview: ' + (res.before_score ?? '?') + ' → ' + (res.after_score ?? '?') + ' (' + count + ' healable) | Click again within 5s to apply');
         return;
       }
       if (Date.now() - healArmedAt < 400) return;
@@ -1303,7 +1451,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         roomArmTimer = setTimeout(() => { roomArmedKey = null; $('#btnRmCreate').textContent = 'Create Room'; }, 6000);
         const out = $('#opsOut');
         if (out) { out.hidden = false; out.textContent = JSON.stringify(dry, null, 2); }
-        showToast((dry.already_exists ? 'Existing dir detected! ' : 'Dry-run ready: ') + (dry.files_to_write?.length ?? 0) + ' file(s) · Click "Confirm Room?"');
+        showToast((dry.already_exists ? 'Existing dir detected! ' : 'Dry-run ready: ') + (dry.files_to_write?.length ?? 0) + ' file(s) | Click "Confirm Room?"');
         return;
       }
       if (Date.now() - roomArmedAt < 400) return;
@@ -1342,7 +1490,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       $('#btnReconcileStale').textContent = 'Confirm Clean?';
       clearTimeout(staleTimer);
       staleTimer = setTimeout(() => { staleCandidateIds = null; $('#btnReconcileStale').textContent = 'Clean Stale'; }, 5000);
-      showToast('Dry-run: ' + ids.length + ' aged stale task(s) · Click again within 5s');
+      showToast('Dry-run: ' + ids.length + ' aged stale task(s) | Click again within 5s');
       return;
     }
     if (Date.now() - staleArmedAt < 400) return;
@@ -1410,6 +1558,56 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       renderAll();
       return;
     }
+    const ckAttn = el.closest('[data-ck-attn]');
+    if (ckAttn) {
+      const act = ckAttn.getAttribute('data-ck-attn');
+      const kind = ckAttn.getAttribute('data-ck-kind') || '';
+      const id = ckAttn.getAttribute('data-ck-id');
+      if (appState.isStaticDemo) { showToast(lang === 'zh' ? '演示预览只读' : 'Static demo is read-only'); return; }
+      if (appState.mode === 'mcp-app') {
+        showToast(lang === 'zh' ? '请在 Web 工作台 (:5290) 或 CLI 执行任务确认与审批' : 'Use Web Workbench (:5290) or CLI to resolve or approve');
+        if (act === 'resolve' && id) {
+          switchTab('tasks');
+          appState.selectedTask = id;
+          const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === id);
+          if (row) {
+            $('#taskDetailCard').hidden = false;
+            $('#tdTitle').textContent = row.title || id;
+            $('#tdMeta').textContent = id + ' | ' + (row.member || '') + ' | ' + (row.state || '');
+            $('#tdBody').textContent = row.result_text || row.error_message || row.prompt || '(no output yet)';
+          }
+        }
+        return;
+      }
+      try {
+        if (act === 'resolve') {
+          const isNeedsInput = kind === 'needs_input';
+          await callServer('collab_task_resolve', {
+            task_id: id,
+            resolution: isNeedsInput ? 'completed' : 'acknowledged',
+            note: isNeedsInput ? 'Take-control completed in Cockpit' : 'Dismissed in Cockpit',
+          });
+          showToast(isNeedsInput ? (lang === 'zh' ? '已标记接管完成' : 'Marked take-control done') : (lang === 'zh' ? '已忽略该告警项' : 'Dismissed'));
+        } else {
+          await callServer('collab_approvals_decide', { approval_id: id, decision: act });
+          showToast(act === 'approve' ? (lang === 'zh' ? '已批准并恢复' : 'Approved') : (lang === 'zh' ? '已拒绝' : 'Rejected'));
+        }
+        await refreshState();
+      } catch (err) { showToast(err.message); }
+      return;
+    }
+    const ckIns = el.closest('[data-ck-inspect]');
+    if (ckIns) {
+      const tid = ckIns.getAttribute('data-ck-inspect');
+      switchTab('tasks');
+      appState.selectedTask = tid;
+      const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === tid);
+      $('#taskDetailCard').hidden = false;
+      $('#tdTitle').textContent = row?.title || tid;
+      $('#tdMeta').textContent = tid + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
+      $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+      return;
+    }
     const tk = el.closest('[data-open-task]');
     if (tk) {
       const id = tk.getAttribute('data-open-task');
@@ -1417,7 +1615,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       const row = (appState.data.tasks || []).find((t) => t.task_id === id);
       $('#taskDetailCard').hidden = false;
       $('#tdTitle').textContent = row?.title || id;
-      $('#tdMeta').textContent = id + ' · ' + (row?.member || '') + ' · ' + (row?.state || '');
+      $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
       $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
       return;
     }
@@ -1471,15 +1669,28 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     appState.isStaticDemo = true;
     ingestPayload({
       members: [
-        { member: 'codex', name: 'Codex', driver: 'desktop-native', channel: 'desktop-native', state: 'online', detail: 'Active · security & coding flagship' },
-        { member: 'claude', name: 'Claude Code', driver: 'claude-dual', channel: 'desktop-native', state: 'online', detail: 'Active · architecture & UX' },
-        { member: 'agy', name: 'Antigravity', driver: 'desktop-native', channel: 'desktop-native', state: 'online', detail: 'Active · long-context & copywriting' },
+        { member: 'codex', name: 'Codex', driver: 'desktop-native', channel: 'desktop-native', state: 'online', detail: 'Active | backend & security' },
+        { member: 'claude', name: 'Claude Code', driver: 'claude-dual', channel: 'desktop-native', state: 'online', detail: 'Active | UI & visual systems' },
+        { member: 'agy', name: 'Antigravity', driver: 'desktop-native', channel: 'desktop-native', state: 'online', detail: 'Active | docs & synthesis' },
         { member: 'cursor', name: 'Cursor IDE', driver: 'generic-cli', channel: 'http', state: 'idle', detail: 'Connected via Streamable /mcp' },
       ],
       tasks: [
         { task_id: 'demo-1', member: 'codex', state: 'running', title: 'Audit SSRF & /mcp origin checks' },
         { task_id: 'demo-2', member: 'claude', state: 'completed', title: 'Verify sticky sidebar Webview UX' },
+        { task_id: 'demo-3', member: 'agy', state: 'stalled', title: 'Waiting on OAuth sign-in check' },
       ],
+      glance: {
+        counts: { needs_you: 1 },
+        attention_queue: [
+          { kind: 'needs_input', id: 'demo-3', task_id: 'demo-3', agent: 'agy', one_liner: 'Waiting on OAuth sign-in check' },
+        ],
+        herd: [
+          { member: 'codex', name: 'Codex', status: 'working', one_liner: 'Audit SSRF & /mcp origin checks', step_pips: { done: 3, total: 5 } },
+          { member: 'claude', name: 'Claude Code', status: 'done', one_liner: 'Verify sticky sidebar Webview UX', step_pips: { done: 5, total: 5 } },
+          { member: 'agy', name: 'Antigravity', status: 'needs_you', one_liner: 'Waiting on OAuth sign-in check', step_pips: { done: 2, total: 5 } },
+          { member: 'cursor', name: 'Cursor IDE', status: 'idle', one_liner: 'Connected via Streamable /mcp', step_pips: { done: 5, total: 5 } },
+        ],
+      },
       workspaces: [{ name: 'collab-hub', path: '/workspace/collab-hub' }],
       project_dir: '/workspace/collab-hub',
       self_improve: { health_score: 96 },
@@ -1516,6 +1727,17 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   async function boot() {
     const qp = new URLSearchParams(location.search);
     if (qp.get('mode') === 'dock') document.body.classList.add('dock-mode');
+    const qLang = (qp.get('lang') || '').toLowerCase();
+    if (qLang.startsWith('en')) lang = 'en';
+    else if (qLang.startsWith('zh')) lang = 'zh';
+    const qTheme = (qp.get('theme') || '').toLowerCase();
+    let initTheme = (qTheme === 'light' || qTheme === 'dark') ? qTheme : null;
+    if (!initTheme) {
+      try { const savedT = localStorage.getItem('collabhub.theme'); if (savedT === 'light' || savedT === 'dark') initTheme = savedT; } catch {}
+    }
+    if (initTheme) document.documentElement.dataset.theme = initTheme;
+    const tBtn = $('#btnCockpitTheme');
+    if (tBtn) tBtn.textContent = document.documentElement.dataset.theme === 'light' ? '☾' : '☀';
     applyI18n();
     drawFleetCanvas();
     if (inIframe) {
@@ -1543,7 +1765,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             showToast(err.message);
           }
         });
-        $('#hostBadge').textContent = 'MCP App · ' + (initRes?.hostInfo?.name || 'Native Host');
+        $('#hostBadge').textContent = 'MCP App | ' + (initRes?.hostInfo?.name || 'Native Host');
         sendRpcNotification('ui/notifications/initialized', {});
         if (typeof ResizeObserver !== 'undefined') {
           let lastSentH = 0;
@@ -1567,10 +1789,10 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       }
     }
     appState.mode = 'standalone';
-    $('#hostBadge').textContent = qp.get('mode') === 'dock' ? 'Resident Dock HUD · Live' : 'Standalone Cockpit Preview';
+    $('#hostBadge').textContent = qp.get('mode') === 'dock' ? 'Resident Dock HUD | Live' : 'Standalone Cockpit Preview';
     const isStaticMeta = document.querySelector('meta[name="collabhub-static-demo"]')?.content === '1';
     if (isStaticMeta) {
-      $('#hostBadge').textContent = 'Interactive Static Demo · GitHub Pages';
+      $('#hostBadge').textContent = 'Interactive Static Demo | GitHub Pages';
       loadStaticDemoCockpit();
       return;
     }
@@ -1681,7 +1903,7 @@ export function buildChatStripAppHtml() {
     <div class="grid">
       <div class="cell"><span class="lbl">Today Tokens</span><span class="val" id="kTok">0</span></div>
       <div class="cell"><span class="lbl">Est. Cost</span><span class="val" id="kCost">$0.00</span></div>
-      <div class="cell"><span class="lbl">Burn / Calls</span><span class="val" id="kCalls">0/m · 0</span></div>
+      <div class="cell"><span class="lbl">Burn / Calls</span><span class="val" id="kCalls">0/m | 0</span></div>
     </div>
     <div class="route-box" id="routeBox" hidden>
       <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
@@ -1736,7 +1958,7 @@ export function buildChatStripAppHtml() {
     const agents = sc.agents || sc.live_usage?.agents || sc.eligible || [];
     $('#kTok').textContent = fmtTok(tot.today_tokens || tot.total_7d_tokens || 0);
     $('#kCost').textContent = '$' + Number(tot.est_cost_usd_today || 0).toFixed(2);
-    $('#kCalls').textContent = fmtTok(tot.tokens_per_min || 0) + '/m · ' + String(tot.mcp_calls_total || 0);
+    $('#kCalls').textContent = fmtTok(tot.tokens_per_min || 0) + '/m | ' + String(tot.mcp_calls_total || 0);
     $('#agentChips').innerHTML = (Array.isArray(agents) ? agents : []).slice(0, 4).map((a) => {
       const lbl = a.name || a.member || a.agent_id || 'agent';
       return '<span class="pill">' + esc(lbl) + (a.today_tokens ? ' ' + esc(fmtTok(a.today_tokens)) : '') + '</span>';
@@ -1744,8 +1966,8 @@ export function buildChatStripAppHtml() {
     if (sc.recommended) {
       $('#routeBox').hidden = false;
       $('#routePick').textContent = 'Recommended: ' + (sc.recommended.name || sc.recommended.member) + ' (' + (sc.recommended.model_tier || 'flagship') + ')';
-      $('#routeScore').textContent = (sc.task_classification?.category || 'route') + ' · ' + String(sc.recommended.score ?? '');
-      $('#routeReasons').textContent = (sc.recommended.routing_reasons || []).join(' · ');
+      $('#routeScore').textContent = (sc.task_classification?.category || 'route') + ' | ' + String(sc.recommended.score ?? '');
+      $('#routeReasons').textContent = (sc.recommended.routing_reasons || []).join(' | ');
     }
   }
 

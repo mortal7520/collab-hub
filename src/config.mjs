@@ -14,6 +14,24 @@ export const APP_VERSION = (() => {
   }
 })();
 
+/**
+ * Compare the booted process version (`APP_VERSION`) against current `package.json` on disk
+ * to detect stale long-lived stdio MCP or HTTP daemon processes after upgrades.
+ */
+export function checkVersionDrift() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    const diskVersion = String(pkg?.version || APP_VERSION);
+    return {
+      loaded_version: APP_VERSION,
+      disk_version: diskVersion,
+      drifted: diskVersion !== APP_VERSION,
+    };
+  } catch {
+    return { loaded_version: APP_VERSION, disk_version: APP_VERSION, drifted: false };
+  }
+}
+
 function loadLocalBootstrap() {
   const localFile = path.join(REPO_ROOT, '.collab-hub.local.json');
   try {
@@ -263,7 +281,13 @@ export function loadPolicy(policyPath = POLICY_PATH) {
     if (fs.existsSync(policyPath)) {
       const parsed = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { ...defaults, ...parsed };
+        const merged = { ...defaults, ...parsed };
+        if (merged.allowedWorkspaceRoot) merged.allowedWorkspaceRoot = normalizeCrossOsPath(merged.allowedWorkspaceRoot);
+        if (merged.allowedWorktreeRoot) merged.allowedWorktreeRoot = normalizeCrossOsPath(merged.allowedWorktreeRoot);
+        if (Array.isArray(merged.claudeCliAllowedRoots)) {
+          merged.claudeCliAllowedRoots = merged.claudeCliAllowedRoots.map(normalizeCrossOsPath);
+        }
+        return merged;
       }
       console.error(`[collab-hub] invalid policy object in ${policyPath}; using defaults`);
     }

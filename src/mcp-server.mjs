@@ -32,6 +32,7 @@ import {
 } from './executors.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
+import { buildGlanceState } from './hud.mjs';
 import { postMailUpdate, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
 import { CHAT_STRIP_RESOURCE_URI, COCKPIT_RESOURCE_URI, MCP_APP_MIME_TYPE, buildChatStripAppHtml, buildCockpitAppHtml, formatCyberHudCard } from './mcp-app-ui.mjs';
 import {
@@ -55,12 +56,13 @@ import {
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
-import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
+import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 import {
   convertDocToMd, getToolkitStatus, packRepoRepomix, runBeads, searchAstGrep, searchSessionsCass,
 } from './toolkit.mjs';
-import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
+import { DESIGN_PRESETS, auditDeliverableQuality, buildAdversarialReviewBrief, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
+import { runDogfoodAudit } from './dogfood.mjs';
 import { exportOtlpGenAiTraces } from './interop.mjs';
 import { auditTokenEfficiency, getLiveAgentUsage, recordMcpClientActivity } from './live-usage.mjs';
 import { encodeToon } from './toon.mjs';
@@ -755,9 +757,12 @@ export const TOOLS = Object.freeze([
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['snapshot', 'sync_skill', 'sync_rule'] },
+        action: { type: 'string', enum: ['snapshot', 'sync_skill', 'sync_rule', 'guide'] },
         project_dir: { type: 'string' },
         skill_name: { type: 'string' },
+        query: { type: 'string', description: 'Optional keyword query for action="guide".' },
+        topic: { type: 'string', description: 'Optional topic filter for action="guide".' },
+        limit: { type: 'integer', minimum: 1, maximum: 40 },
         source_client: { type: 'string' },
         target_clients: { type: 'array', items: { type: 'string' } },
         source_rule_id: { type: 'string' },
@@ -988,7 +993,11 @@ export const TOOLS = Object.freeze([
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve'] },
+        action: { type: 'string', enum: ['record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve', 'dogfood'] },
+        base_url: { type: 'string', description: 'Optional running dashboard base URL for action="dogfood".' },
+        ephemeral: { type: 'boolean', description: 'Boot ephemeral local server on port 0 during action="dogfood".' },
+        record_items: { type: 'boolean', description: 'Record dogfood issues into improvement_items (default true).' },
+        include_arch_health: { type: 'boolean' },
         item_id: { type: 'string' },
         source: { type: 'string' },
         category: { type: 'string' },
@@ -1069,7 +1078,10 @@ export const TOOLS = Object.freeze([
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['record', 'list', 'get', 'verify_finding', 'quality_audit', 'scaffold_design_md', 'scaffold_vibe_spec'] },
+        action: { type: 'string', enum: ['record', 'list', 'get', 'verify_finding', 'quality_audit', 'adversarial_brief', 'scaffold_design_md', 'scaffold_vibe_spec'] },
+        author_family: { type: 'string' },
+        reviewer_family: { type: 'string' },
+        strict_scope: { type: 'string' },
         receipt_id: { type: 'string' },
         finding_node_id: { type: 'string' },
         mission_id: { type: 'string' },
@@ -1202,6 +1214,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
   const dual_graph = computeAssetCoverage(db);
   const pending_approvals = listApprovalRequests(db, { status: 'pending', limit: 10 }).counts;
   const stuck_loops = detectStuckPatterns(db);
+  const glance = buildGlanceState(db);
   return {
     version: APP_VERSION,
     initial_tab: tab || 'radar',
@@ -1220,6 +1233,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
     dual_graph,
     pending_approvals,
     stuck_loops,
+    glance,
     rooms,
     artifacts,
     budget_summary,
@@ -1586,6 +1600,14 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       return callMcpServerTool(db, { serverId: args.server_id, toolName: args.tool_name, toolArgs: args.arguments || {}, timeoutMs: args.timeout_ms || 15000 });
     case 'collab_skills_hub': {
       if (args.action === 'snapshot') return buildSkillsRulesSnapshot({ projectDir: args.project_dir || WORKSPACE_ROOT });
+      if (args.action === 'guide') {
+        return recommendSkillsAndGuides({
+          query: args.query || '',
+          topic: args.topic || '',
+          projectDir: args.project_dir || WORKSPACE_ROOT,
+          limit: args.limit ?? 10,
+        });
+      }
       if (args.action === 'sync_skill') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
         return syncSkillAcrossClients(db, { skillName: args.skill_name, sourceClient: args.source_client, targetClients: args.target_clients || [], confirmed: args.confirmed === true });
@@ -1646,13 +1668,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         return { entry: appendRoomLog(db, { roomId: args.room_id || args.name, actor: args.actor || 'collab-hub', kind: args.kind || 'note', message: args.message }) };
       }
       if (act === 'claim') {
-        return { claim: claimRoomPath(db, { roomId: args.room_id || args.name, pathGlob: args.path_glob, ownerAgent: args.owner_agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' }) };
+        return { claim: claimRoomPath(db, { roomId: args.room_id || args.name, pathGlob: args.path_glob, ownerAgent: args.owner_agent || args.agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' }) };
       }
       if (act === 'renew') {
-        return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || null, taskScope: args.task_scope ?? null, ttlMinutes: args.ttl_minutes ?? 30 }) };
+        return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null, ttlMinutes: args.ttl_minutes ?? 30 }) };
       }
       if (act === 'release') {
-        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || null, taskScope: args.task_scope ?? null }) };
+        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null }) };
       }
       if (act === 'promote') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
@@ -1854,6 +1876,17 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       if (act === 'dispatch_upgrade') return dispatchUpgradeTask(db, { itemId: args.item_id, projectDir: args.project_dir || null, member: args.member || null, approvalId: args.approval_id || null });
       if (act === 'verify_upgrade') return verifyUpgradeTask(db, { itemId: args.item_id, preset: args.preset || 'auto', enqueue: args.enqueue !== false });
       if (act === 'resolve') return { item: resolveImprovementItem(db, { itemId: args.item_id, status: args.status || 'applied', note: args.note || '' }) };
+      if (act === 'dogfood') {
+        return runDogfoodAudit(db, {
+          projectDir: args.project_dir || WORKSPACE_ROOT,
+          baseUrl: args.base_url || null,
+          spawnEphemeralServer: args.ephemeral === true || !args.base_url,
+          recordItems: args.record_items !== false,
+          includeArchHealth: Boolean(args.include_arch_health),
+          authorFamily: args.author_family || 'gemini',
+          reviewerFamily: args.reviewer_family || 'auto',
+        });
+      }
       throw new Error(`Unsupported collab_evolve action: ${act}`);
     }
     case 'collab_graph': {
@@ -2019,6 +2052,16 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           includeArchHealth: Boolean(args.include_arch_health),
           actor: args.actor || 'collab-hub',
           taskId: args.task_id || null,
+        });
+      }
+      if (act === 'adversarial_brief') {
+        return buildAdversarialReviewBrief({
+          projectDir: args.project_dir || WORKSPACE_ROOT,
+          summary: args.summary || '',
+          files: args.files || [],
+          authorFamily: args.author_family || 'gemini',
+          reviewerFamily: args.reviewer_family || 'auto',
+          strictScope: args.strict_scope || 'local-tool',
         });
       }
       if (act === 'scaffold_design_md') {

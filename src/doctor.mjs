@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { APP_ROOT, DB_PATH, INTEGRATIONS, WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
+import { APP_ROOT, DB_PATH, INTEGRATIONS, WORKSPACE_ROOT, WORKTREE_DIR, checkVersionDrift } from './config.mjs';
 import { getMemberStatuses, logEvent } from './db.mjs';
 import { probeMailHub } from './prober.mjs';
 import { getCassStats, getToolkitStatus } from './toolkit.mjs';
@@ -134,6 +134,16 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
     status: hasProv ? 'pass' : 'warn',
     detail: hasProv ? `${Object.keys(tk.provenance.components).length} upstream components tracked with SHA-256` : 'provenance.json incomplete',
   });
+
+  // 8b. Loaded process vs disk version drift (detects stale IDE stdio MCP processes)
+  const drift = checkVersionDrift();
+  if (drift.drifted) {
+    checks.push({
+      id: 'version_drift',
+      status: 'warn',
+      detail: `Running process loaded v${drift.loaded_version} while disk is v${drift.disk_version}; restart/reload host MCP or daemon.`,
+    });
+  }
 
   // 9. Optional host-local custom health probes configured in integrations.json
   for (const probe of INTEGRATIONS.customHealthProbes || []) {

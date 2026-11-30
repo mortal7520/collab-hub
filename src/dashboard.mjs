@@ -9,13 +9,14 @@ import {
   APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DB_PATH,
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
-import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getMemberStatuses, isRegisteredAgent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
+import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getMemberStatuses, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { computeAssetCoverage } from './dual-graph.mjs';
 import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { awaitActiveRuns, cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, reconcileTask, sweepOrphanTasks } from './executors.mjs';
 import { buildA2AAgentCard } from './interop.mjs';
+import { buildGlanceState } from './hud.mjs';
 import { getLiveAgentUsage } from './live-usage.mjs';
 import { releaseMailPaths } from './mail-sync.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
@@ -39,14 +40,14 @@ import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
 import { getEvolutionSummary } from './self-evolution.mjs';
-import { buildSkillsRulesSnapshot, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
+import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
 import {
   convertDocToMd, getCassStats, getToolkitStatus, packRepoRepomix,
   reindexSessionsCass, runBeads, searchAstGrep, searchSessionsCass,
 } from './toolkit.mjs';
-import { startTriggerScheduler } from './triggers.mjs';
+import { checkExpiredCooldowns, startTriggerScheduler } from './triggers.mjs';
 import { startWebhookDispatcher } from './webhooks.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
@@ -65,6 +66,8 @@ const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..',
 const STATIC_ASSETS = new Map([
   ['index.html', 'text/html; charset=utf-8'],
   ['styles.css', 'text/css; charset=utf-8'],
+  ['glance-diagrams.css', 'text/css; charset=utf-8'],
+  ['glance-diagrams.js', 'text/javascript; charset=utf-8'],
   ['i18n.js', 'text/javascript; charset=utf-8'],
   ['app.js', 'text/javascript; charset=utf-8'],
   ['studios.js', 'text/javascript; charset=utf-8'],
@@ -656,6 +659,39 @@ function buildDemoOverview() {
     },
     approvals: { pending: 2, approved: 4, rejected: 0, expired: 0, consumed: 3 },
     stuck_loops: { stuck: false, count: 0, critical_count: 0, high_count: 0 },
+    glance: {
+      generated_at: new Date(nowMs).toISOString(),
+      counts: { needs_you: 2, working: 1, idle: 1, offline: 0, queued_merges: 2, open_improvements: 2 },
+      attention_queue: [
+        {
+          kind: 'approval',
+          id: 'apr_demo_01',
+          task_id: 'demo-review-01',
+          agent: 'atlas',
+          risk: 'medium',
+          one_liner: 'Verify Kanban drag affordances',
+          wait_ms: 19 * 60000,
+          actions: ['approve', 'reject', 'open'],
+        },
+        {
+          kind: 'stalled_task',
+          id: 'demo-stall-01',
+          task_id: 'demo-stall-01',
+          agent: 'delta',
+          risk: 'high',
+          one_liner: 'No heartbeat for 180s on reconnect test',
+          wait_ms: 24 * 60000,
+          actions: ['open', 'resolve'],
+        },
+      ],
+      herd: [
+        { member: 'cipher', name: 'Cipher', channel: 'dsh-baton', status: 'working', status_color: 'amber', current_task_id: 'demo-run-01', branch: 'collab/demo/verify-gate', one_liner: 'Run verify gate and SSE test suite', step_pips: { done: 3, total: 5 }, elapsed_ms: 3 * 60000 },
+        { member: 'beacon', name: 'Beacon', channel: 'generic-cli', status: 'working', status_color: 'amber', current_task_id: 'demo-queue-01', branch: 'collab/demo/stream-router', one_liner: 'Scaffold release notes generator', step_pips: { done: 2, total: 4 }, elapsed_ms: 9 * 60000 },
+        { member: 'atlas', name: 'Atlas', channel: 'openai-http', status: 'needs_you', status_color: 'red', current_task_id: 'demo-review-01', branch: null, one_liner: 'Waiting for approval: Verify Kanban drag affordances', step_pips: { done: 4, total: 5 }, elapsed_ms: 19 * 60000 },
+        { member: 'delta', name: 'Delta', channel: 'muse-tailnet', status: 'blocked', status_color: 'red', current_task_id: 'demo-stall-01', branch: null, one_liner: 'Reconcile flaky SSE reconnect test (stalled)', step_pips: { done: 1, total: 3 }, elapsed_ms: 24 * 60000 },
+      ],
+      compact_text: 'NEEDS YOU: 2 | working 2 | idle 0 | offline 0 | merges 2',
+    },
   };
 }
 
@@ -1610,7 +1646,17 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         }, { compact: true });
         return;
       }
+      if (req.method === 'GET' && url.pathname === '/api/glance') {
+        if (url.searchParams.get('demo') === '1') {
+          sendJson(res, 200, buildDemoOverview().glance);
+          return;
+        }
+        checkExpiredCooldowns(db);
+        sendJson(res, 200, buildGlanceState(db));
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/api/overview') {
+        checkExpiredCooldowns(db);
         const [mail, cassStats] = await Promise.all([getCachedMail(), getCachedCass()]);
         const members = getMemberStatuses(db);
         const tasks = db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 100').all().map(parseTaskRow);
@@ -1629,6 +1675,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         const dualGraph = computeAssetCoverage(db);
         const approvalSummary = listApprovalRequests(db, { limit: 10 }).counts;
         const stuckLoops = detectStuckPatterns(db);
+        const glance = buildGlanceState(db);
         sendJson(res, 200, {
           generated_at: new Date().toISOString(),
           mail_hub: mail,
@@ -1652,6 +1699,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             critical_count: stuckLoops.critical_count,
             high_count: stuckLoops.high_count,
           },
+          glance,
           self_improve: selfImprove,
           evolution,
           mcp_hub_summary: mcpHubSummary,
@@ -1755,6 +1803,12 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
           skillAdapters: dispatchDeps.skillAdapters,
           workspaceRoot: dispatchDeps.workspaceRoot,
         }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/skills/guides') {
+        const query = url.searchParams.get('q') || '';
+        const limit = Math.max(1, Math.min(20, Number(url.searchParams.get('limit') || 8)));
+        sendJson(res, 200, recommendSkillsAndGuides({ query, limit }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/skills-hub/sync-skill') {
@@ -1985,6 +2039,86 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
             force: Boolean(parsed.force),
           }, dispatchDeps));
         } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/tasks/resolve') {
+        const parsed = await readBoundedJson(req);
+        const taskId = String(parsed.task_id || '').trim();
+        if (!taskId) { sendJson(res, 400, { error: 'task_id is required' }); return; }
+        try {
+          assertValidTaskId(taskId);
+          const resolution = String(parsed.resolution || 'completed').trim().toLowerCase();
+          if (!['completed', 'cancelled', 'acknowledged'].includes(resolution)) {
+            sendJson(res, 400, { error: 'resolution must be completed, cancelled, or acknowledged' });
+            return;
+          }
+          const nowIso = new Date().toISOString();
+          const note = String(parsed.note || 'Resolved by operator from workbench').slice(0, 400);
+          const RESOLVABLE_STATES = new Set(['needs_input', 'stalled', 'uncertain', 'failed']);
+          db.exec('BEGIN IMMEDIATE;');
+          let committed = false;
+          try {
+            const existing = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+            if (!existing) {
+              throw Object.assign(new Error(`Task not found: ${taskId}`), { statusCode: 404 });
+            }
+            if (!RESOLVABLE_STATES.has(existing.state)) {
+              throw Object.assign(
+                new Error(`Task ${taskId} in state ${existing.state} cannot be resolved`),
+                { statusCode: 409 },
+              );
+            }
+            if (resolution === 'completed' && existing.state !== 'needs_input') {
+              throw Object.assign(
+                new Error(`Only needs_input tasks can be marked completed via resolve; use acknowledged or cancelled for ${existing.state}`),
+                { statusCode: 409 },
+              );
+            }
+            const nextState = resolution === 'completed' ? 'completed' : 'cancelled';
+            const upd = nextState === 'completed'
+              ? db.prepare(`
+                  UPDATE tasks
+                  SET state = ?,
+                      result_text = COALESCE(NULLIF(TRIM(result_text), ''), ?),
+                      error_code = NULL,
+                      error_message = NULL,
+                      updated_at = ?,
+                      completed_at = COALESCE(completed_at, ?)
+                  WHERE task_id = ? AND state = ?
+                `).run(nextState, note, nowIso, nowIso, taskId, existing.state)
+              : db.prepare(`
+                  UPDATE tasks
+                  SET state = ?,
+                      error_code = NULL,
+                      error_message = ?,
+                      updated_at = ?,
+                      completed_at = COALESCE(completed_at, ?)
+                  WHERE task_id = ? AND state = ?
+                `).run(nextState, note, nowIso, nowIso, taskId, existing.state);
+            if (Number(upd?.changes || 0) !== 1) {
+              throw Object.assign(new Error('Task state changed concurrently'), { statusCode: 409 });
+            }
+            const eventId = logEvent(db, {
+              eventType: 'task.resolved_by_operator',
+              actor: 'operator',
+              taskId,
+              payload: { task_id: taskId, previous_state: existing.state, resolution, state: nextState, note },
+            });
+            if (!eventId) {
+              throw Object.assign(new Error('Failed to persist resolution audit event'), { statusCode: 500 });
+            }
+            db.exec('COMMIT;');
+            committed = true;
+          } finally {
+            if (!committed) {
+              try { db.exec('ROLLBACK;'); } catch {}
+            }
+          }
+          const task = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId));
+          sendJson(res, 200, { ok: true, task, glance: buildGlanceState(db) });
+        } catch (err) {
+          sendJson(res, Number(err?.statusCode) || 400, { error: String(err.message || err) });
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/tasks/dispatch') {

@@ -142,7 +142,9 @@ const state = {
   static: false,
   lang: 'en',
   view: 'overview',
+  visualMode: 'all',
   taskView: 'table',
+  glance: null,
   members: [],
   tasks: [],
   telemetry: {},
@@ -276,7 +278,9 @@ function initTheme() {
 
 function toggleTheme() {
   const now = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.classList.add('theme-switching');
   applyTheme(now);
+  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching')));
   toast(t(now === 'dark' ? 'theme.switchedDark' : 'theme.switchedLight'), 'info', 2400);
 }
 
@@ -506,7 +510,7 @@ function paletteSources() {
     group: t('palette.groupTasks'),
     icon: '▣',
     label: task.title,
-    sub: `${task.task_id} · ${task.member} · ${stateLabelOf(task.state)}`,
+    sub: `${task.task_id} | ${task.member} | ${stateLabelOf(task.state)}`,
     kind: t('palette.kindTask'),
     run: () => openTask(task.task_id),
   }));
@@ -917,22 +921,162 @@ function renderKpis(metrics) {
   const box = $('#kpiBar');
   if (!box) return;
   const m = metrics || {};
-  const cassValue = m.cass_conversations != null ? t('kpi.cassSessions', { n: m.cass_conversations }) : t('kpi.cassNotIndexed');
-  const cassSub = m.cass_messages != null ? t('kpi.cassMessages', { n: fmtTokens(m.cass_messages) }) : t('kpi.cassSub0');
   const cards = [
     { label: t('kpi.agents'), value: `${m.agents_ready ?? 0} / ${m.agents_total ?? 0}`, sub: t('kpi.agentsSub') },
     { label: t('kpi.tasks'), value: `${m.tasks_completed ?? 0} / ${m.tasks_total ?? 0}`, sub: t('kpi.tasksSub') },
     { label: t('kpi.active'), value: `${m.tasks_active ?? 0} / ${m.tasks_stalled ?? 0}`, sub: t('kpi.activeSub') },
     { label: t('kpi.worktrees'), value: String(m.active_worktrees ?? 0), sub: t('kpi.worktreesSub') },
-    { label: t('kpi.notes'), value: String(m.memory_notes ?? 0), sub: t('kpi.notesSub') },
-    { label: t('kpi.cass'), value: cassValue, sub: cassSub },
   ];
+  const existingCards = box.querySelectorAll('.kpi-card');
+  if (existingCards.length === cards.length) {
+    cards.forEach((c, idx) => {
+      const card = existingCards[idx];
+      const lbl = card.querySelector('.kpi-label');
+      const val = card.querySelector('.kpi-value');
+      const sub = card.querySelector('.kpi-sub');
+      if (lbl && lbl.textContent !== c.label) lbl.textContent = c.label;
+      if (sub && sub.textContent !== c.sub) sub.textContent = c.sub;
+      if (val) {
+        if (window.CollabGlanceDiagrams?.animateNumber) window.CollabGlanceDiagrams.animateNumber(val, c.value);
+        else if (val.textContent !== c.value) val.textContent = c.value;
+      }
+    });
+    return;
+  }
   box.innerHTML = cards.map((c) => `
     <div class="kpi-card">
       <div class="kpi-label">${esc(c.label)}</div>
       <div class="kpi-value">${esc(c.value)}</div>
       <div class="kpi-sub">${esc(c.sub)}</div>
     </div>`).join('');
+}
+
+function buildClientFallbackGlance(src) {
+  const d = src || state.overviewRaw || {};
+  const members = Array.isArray(d.members) ? d.members : state.members;
+  const tasks = Array.isArray(d.tasks) ? d.tasks : state.tasks;
+  const attentionQueue = [];
+  for (const task of tasks) {
+    if (!['stalled', 'uncertain', 'needs_input'].includes(task.state)) continue;
+    attentionQueue.push({
+      kind: task.state === 'needs_input' ? 'needs_input' : 'stalled_task',
+      id: task.task_id,
+      task_id: task.task_id,
+      agent: task.member || 'auto',
+      risk: 'high',
+      one_liner: String(task.error_message || task.title || task.task_id).slice(0, 72),
+      wait_ms: Math.max(0, Date.now() - (Date.parse(task.updated_at || task.created_at || '') || Date.now())),
+      actions: ['resolve', 'open'],
+    });
+  }
+  const herd = members.map((m) => {
+    const active = tasks.find((tItem) => tItem.member === m.member && ['running', 'dispatching', 'dispatched'].includes(tItem.state));
+    const latest = active || tasks.find((tItem) => tItem.member === m.member) || null;
+    const urgent = attentionQueue.find((q) => q.agent === m.member);
+    const status = urgent ? 'needs_you' : (active ? 'working' : (['offline', 'error', 'stale'].includes(m.state) ? 'offline' : 'idle'));
+    return {
+      member: m.member,
+      name: m.name || m.member,
+      channel: m.channel || '',
+      status,
+      status_color: status === 'needs_you' ? 'red' : (status === 'working' ? 'amber' : (status === 'offline' ? 'gray' : 'green')),
+      current_task_id: latest?.task_id || null,
+      branch: latest?.branch_name || null,
+      one_liner: String(urgent?.one_liner || latest?.title || m.detail || 'Standing by').slice(0, 56),
+      step_pips: { done: status === 'working' ? 2 : (latest?.state === 'completed' ? 5 : 1), total: 5 },
+      elapsed_ms: Math.max(0, Date.now() - (Date.parse(latest?.updated_at || m.last_seen || '') || Date.now())),
+    };
+  });
+  return { counts: { needs_you: attentionQueue.length }, attention_queue: attentionQueue, herd };
+}
+
+function setVisualMode(mode) {
+  const safe = ['all', 'flow', 'timeline', 'herd'].includes(mode) ? mode : 'all';
+  state.visualMode = safe;
+  $$('[data-visual-mode]').forEach((btn) => btn.classList.toggle('active', btn.getAttribute('data-visual-mode') === safe));
+  const grid = $('#glanceVisualGrid');
+  const circuit = $('#liveCircuitMap');
+  const herd = $('#herdBoard');
+  const lanes = $('#agentSwimlanes');
+  if (grid) grid.hidden = safe === 'timeline';
+  if (circuit) circuit.hidden = safe === 'herd' || safe === 'timeline';
+  if (herd) herd.hidden = safe === 'flow' || safe === 'timeline';
+  if (lanes) lanes.hidden = safe === 'flow' || safe === 'herd';
+  if (grid) grid.style.gridTemplateColumns = (safe === 'flow' || safe === 'herd') ? '1fr' : '';
+}
+
+function renderGlanceOverview() {
+  const api = window.CollabGlanceDiagrams;
+  if (!api) return;
+  const glance = state.glance || buildClientFallbackGlance(state.overviewRaw);
+  const raw = state.overviewRaw || {
+    members: state.members,
+    tasks: state.tasks,
+    merge_queue: [],
+    approvals: { pending: 0 },
+    glance,
+  };
+  setVisualMode(state.visualMode);
+
+  api.renderAttentionQueue($('#attentionQueue'), glance, {
+    lang: LANG,
+    onApprove: async (approvalId) => {
+      if (state.demo) { toast(t('toast.demoReadonly'), 'info'); return; }
+      try {
+        try {
+          await apiPost('/api/approvals/resume', { approval_id: approvalId, decided_by: 'operator' });
+        } catch {
+          await apiPost('/api/approvals/decide', { approval_id: approvalId, decision: 'approve', decided_by: 'operator' });
+        }
+        toast(LANG === 'zh' ? '已批准并推进执行' : 'Approved and resumed', 'success');
+        await loadOverview({ quiet: true });
+      } catch (err) { toast(String(err.message || err), 'error'); }
+    },
+    onReject: async (approvalId) => {
+      if (state.demo) { toast(t('toast.demoReadonly'), 'info'); return; }
+      try {
+        await apiPost('/api/approvals/decide', { approval_id: approvalId, decision: 'reject', decided_by: 'operator' });
+        toast(LANG === 'zh' ? '已拒绝该审批项' : 'Approval rejected', 'info');
+        await loadOverview({ quiet: true });
+      } catch (err) { toast(String(err.message || err), 'error'); }
+    },
+    onResolve: async (item) => {
+      if (state.demo) { toast(t('toast.demoReadonly'), 'info'); return; }
+      const taskId = item?.task_id || item?.id;
+      if (!taskId) return;
+      const isNeedsInput = item?.kind === 'needs_input';
+      try {
+        await apiPost('/api/tasks/resolve', {
+          task_id: taskId,
+          resolution: isNeedsInput ? 'completed' : 'acknowledged',
+          note: isNeedsInput ? 'Human take-control marked done' : 'Dismissed from Glance bar',
+        });
+        toast(isNeedsInput ? (LANG === 'zh' ? '已标记接管完成' : 'Marked take-control done') : (LANG === 'zh' ? '已忽略该告警项' : 'Dismissed attention item'), 'success');
+        await loadOverview({ quiet: true });
+      } catch (err) { toast(String(err.message || err), 'error'); }
+    },
+    onOpenTask: (taskId) => { if (taskId) openTask(taskId); },
+    onOpenApproval: () => setView('graph'),
+  });
+
+  api.renderCircuitMap($('#liveCircuitMap'), raw, {
+    lang: LANG,
+    onSelectAgent: (_member, taskId) => {
+      if (taskId) openTask(taskId);
+      else setView('tasks');
+    },
+  });
+
+  api.renderHerdBoard($('#herdBoard'), glance, {
+    lang: LANG,
+    onOpenTask: (taskId) => { if (taskId) openTask(taskId); },
+    onSelectAgent: () => setView('tasks'),
+  });
+
+  api.renderSwimlaneTimeline($('#agentSwimlanes'), raw, {
+    lang: LANG,
+    onSelectTask: (taskId) => { if (taskId) openTask(taskId); },
+  });
 }
 
 function renderToolkitStrip(toolkit) {
@@ -954,6 +1098,11 @@ function renderToolkitStrip(toolkit) {
 function renderBanner(tasks) {
   const banner = $('#alertBanner');
   if (!banner) return;
+  if (window.CollabGlanceDiagrams && (state.glance?.attention_queue?.length || 0) > 0) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
   const stalled = tasks.filter((task) => task.state === 'stalled' || task.state === 'uncertain');
   if (!stalled.length) {
     banner.hidden = true;
@@ -963,7 +1112,7 @@ function renderBanner(tasks) {
   banner.hidden = false;
   banner.innerHTML = `
     <div><strong>⚠️ ${esc(t('banner.stalled', { n: stalled.length }))}</strong>
-      ${stalled.map((task) => `<code>${esc(task.task_id)}</code> <span class="meta">(${esc(task.member)} · ${esc(task.error_code || task.state)})</span>`).join(' · ')}
+      ${stalled.map((task) => `<code>${esc(task.task_id)}</code> <span class="meta">(${esc(task.member)} | ${esc(task.error_code || task.state)})</span>`).join(' | ')}
     </div>
     <button type="button" class="btn warn sm" data-open-task="${esc(stalled[0].task_id)}">${esc(t('banner.action'))}</button>`;
 }
@@ -1030,7 +1179,7 @@ function renderBatches() {
     ? `<span class="meta">${esc(t('batch.open'))}</span>` + state.batches.map((b) => {
       const badgeCls = b.all_succeeded ? 'st-completed' : (b.has_stalled ? 'st-stalled' : (b.all_terminal ? 'st-failed' : 'st-running'));
       const badgeText = b.all_succeeded ? t('batch.allOk') : (b.has_stalled ? t('batch.stalled') : (b.all_terminal ? t('batch.ended') : t('batch.active')));
-      const stats = Object.entries(b.counts || {}).map(([k, v]) => `${stateLabelOf(k)}:${v}`).join(' · ');
+      const stats = Object.entries(b.counts || {}).map(([k, v]) => `${stateLabelOf(k)}:${v}`).join(' | ');
       return `<button type="button" class="batch-chip" data-open-batch="${esc(b.batch_id)}">
         <strong>${esc(b.batch_id)}</strong><span class="badge ${badgeCls}">${esc(badgeText)}</span><span class="batch-stats">${esc(stats)}</span>
       </button>`;
@@ -1051,7 +1200,7 @@ function renderOverviewRecent() {
     <div class="mini-row" data-open-task="${esc(task.task_id)}">
       <div class="mini-main">
         <div class="mini-title">${esc(task.title)}</div>
-        <div class="mini-sub">${esc(task.task_id)} · ${esc(task.member)} · ${esc(task.role)}</div>
+        <div class="mini-sub">${esc(task.task_id)} | ${esc(task.member)} | ${esc(task.role)}</div>
       </div>
       <div class="mini-right">${badge(task.state)}<span class="mini-time">${esc(relTime(task.updated_at))}</span></div>
     </div>`).join('');
@@ -1065,7 +1214,7 @@ function renderOverviewWorktrees() {
     <div class="mini-row" data-wt-review="${esc(w.task_id)}">
       <div class="mini-main">
         <div class="mini-title">${esc(w.branch_name)}</div>
-        <div class="mini-sub">${esc(w.member)} · ${esc(w.worktree_path)}</div>
+        <div class="mini-sub">${esc(w.member)} | ${esc(w.worktree_path)}</div>
       </div>
       <div class="mini-right">
         <span class="badge st-${esc(w.verify_status === 'passed' ? 'pass' : (w.state === 'active' ? 'running' : 'completed'))}">${esc(w.verify_status || w.state)}</span>
@@ -1076,6 +1225,7 @@ function renderOverviewWorktrees() {
 
 function renderAllQuiet() {
   renderKpis(state.metrics);
+  renderGlanceOverview();
   renderSelfStrip();
   renderToolkitStrip(state.toolkit);
   renderBanner(state.tasks);
@@ -1104,6 +1254,7 @@ function renderAll() {
 
 function applyOverviewData(data) {
   state.overviewRaw = data;
+  state.glance = data.glance || buildClientFallbackGlance(data);
   state.members = data.members || [];
   state.tasks = data.tasks || [];
   state.telemetry = data.telemetry?.agents || {};
@@ -1147,6 +1298,7 @@ function applyDemoFixture(fixture) {
     stuck_loops: fixture.stuck_loops || { stuck: false, count: 0, critical_count: 0, high_count: 0 },
   };
   state.overviewRaw = enriched;
+  state.glance = enriched.glance || buildClientFallbackGlance(enriched);
   state.members = enriched.members || [];
   const simTasks = state.sim.tasks || [];
   state.tasks = [...simTasks, ...(enriched.tasks || [])];
@@ -1189,6 +1341,7 @@ function overviewSignature() {
     /* v1.4: the health pill is part of the overview paint, so its signature
      * fields gate the rebuild too — unchanged polls must mutate nothing. */
     JSON.stringify(state.selfImprove || null),
+    JSON.stringify(state.glance || null),
   ].join('|');
 }
 
@@ -1302,7 +1455,7 @@ function renderTasks() {
                 ${badge(task.state)}
               </div>
               <div class="kb-card-meta">
-                <span>${esc(task.member)}</span><span>·</span><span>${esc(task.role)}</span>
+                <span>${esc(task.member)}</span><span>/</span><span>${esc(task.role)}</span>
                 <code>${esc(String(task.task_id).slice(0, 24))}</code>
               </div>
               <div class="kb-card-meta"><span>${esc(relTime(task.updated_at))}</span>${task.batch_id ? `<span>${esc(task.batch_id)}</span>` : ''}</div>
@@ -1755,10 +1908,10 @@ function renderDagCanvas() {
       'data-dag-node': node.id,
       tabindex: '0',
       role: 'button',
-      'aria-label': liveState ? `Step ${node.id} · ${stateLabelOf(liveState.state)}` : `Step ${node.id}`,
+      'aria-label': liveState ? `Step ${node.id} | ${stateLabelOf(liveState.state)}` : `Step ${node.id}`,
     });
     if (liveState) group.setAttribute('data-dag-task', liveState.task_id);
-    group.append(svgEl('title', {}, `${node.id} · ${node.member || 'auto'} · ${node.role || 'researcher'}${liveState ? ` · ${stateLabelOf(liveState.state)}` : ''}`));
+    group.append(svgEl('title', {}, `${node.id} | ${node.member || 'auto'} | ${node.role || 'researcher'}${liveState ? ` | ${stateLabelOf(liveState.state)}` : ''}`));
 
     if (liveState && isLiveActive(liveState.state)) {
       group.append(svgEl('rect', { class: 'dag-live-ring', x: -5, y: -5, width: NODE_W + 10, height: NODE_H + 10, rx: 13 }));
@@ -1768,14 +1921,14 @@ function renderDagCanvas() {
     group.append(svgEl('circle', { cx: 14, cy: 19, r: 4, class: `dag-role-dot ${roleClass}` }));
     const label = String(node.id).length > 19 ? `${String(node.id).slice(0, 18)}…` : String(node.id);
     group.append(svgEl('text', { x: 25, y: 23, class: 'dag-node-label' }, label));
-    const sub = `${node.member || 'auto'} · ${node.role || 'researcher'}`;
+    const sub = `${node.member || 'auto'} | ${node.role || 'researcher'}`;
     group.append(svgEl('text', { x: 14, y: 45, class: 'dag-node-sub' }, sub.length > 26 ? `${sub.slice(0, 25)}…` : sub));
     const deps = (node.depends_on || []).length ? `${t('dag.legend.deps')}: ${node.depends_on.join(', ')}` : t('dag.edgesHint');
     group.append(svgEl('text', { x: 14, y: 57, class: 'dag-node-role' }, deps.length > 28 ? `${deps.slice(0, 27)}…` : deps));
 
     if (liveState) {
       const badgeLabel = liveState.state === 'completed' && liveState.duration
-        ? `${stateLabelOf(liveState.state)} · ${fmtDuration(liveState.duration)}`
+        ? `${stateLabelOf(liveState.state)} | ${fmtDuration(liveState.duration)}`
         : stateLabelOf(liveState.state);
       const badgeText = svgEl('text', {
         x: NODE_W - 10, y: 20, 'text-anchor': 'end', class: `dag-live-badge live-${liveState.state}`,
@@ -1931,7 +2084,7 @@ function batchSummaryText(batchId) {
   if (!tasks.length) return '';
   const counts = {};
   for (const task of tasks) counts[task.state] = (counts[task.state] || 0) + 1;
-  return Object.entries(counts).map(([key, value]) => `${stateLabelOf(key)} ${value}`).join(' · ');
+  return Object.entries(counts).map(([key, value]) => `${stateLabelOf(key)} ${value}`).join(' | ');
 }
 
 function renderDagBatchSelect() {
@@ -2096,7 +2249,7 @@ function startSimulation() {
     member: pickSimMember(steps.find((s) => s.id === step.id) || {}),
     role: step.role,
     channel: 'sim',
-    title: `${step.id} · ${step.role}`,
+    title: `${step.id} | ${step.role}`,
     prompt: t('sim.prompt', { role: step.role }),
     state: 'dispatched',
     external_id: null,
@@ -2605,7 +2758,7 @@ function renderEvents() {
     <div class="event-row">
       <i class="event-dot"></i>
       <div class="event-main">
-        <div class="event-type">${esc(e.event_type)} <span class="meta">· ${esc(e.actor || 'system')}</span>${e.task_id ? ` <code>${esc(e.task_id)}</code>` : ''}</div>
+        <div class="event-type">${esc(e.event_type)} <span class="meta">| ${esc(e.actor || 'system')}</span>${e.task_id ? ` <code>${esc(e.task_id)}</code>` : ''}</div>
         ${e.payload_json ? `<div class="event-json" title="${esc(e.payload_json)}">${esc(String(e.payload_json).slice(0, 260))}</div>` : ''}
       </div>
       <time class="event-time">${esc(fmtTimeShort(e.created_at))}</time>
@@ -2958,7 +3111,7 @@ function renderEvolutionPanel() {
       const sign = d > 0 ? `+${d}` : String(d);
       return `
         <div class="evolve-cal-row">
-          <div><strong>${esc(c.member)}</strong> · <code>${esc(c.category)}</code> <span class="meta">(${Number(c.completed || 0)}/${Number(c.attempts || 0)})</span></div>
+          <div><strong>${esc(c.member)}</strong> | <code>${esc(c.category)}</code> <span class="meta">(${Number(c.completed || 0)}/${Number(c.attempts || 0)})</span></div>
           <span class="evolve-delta ${cls}">${esc(sign)}</span>
         </div>`;
     }).join('') : `<div class="self-empty">${esc(t('evolve.calEmpty'))}</div>`;
@@ -3063,7 +3216,7 @@ function renderSelfPreview() {
       <span>${esc(a.detail || '')}</span>
     </div>`).join('');
   box.hidden = false;
-  box.innerHTML = `<div class="self-preview-head">${esc(head)} · ${esc(delta)}</div>${rows || `<div class="self-preview-row"><span class="meta">${esc(t('self.previewEmpty'))}</span></div>`}`;
+  box.innerHTML = `<div class="self-preview-head">${esc(head)} | ${esc(delta)}</div>${rows || `<div class="self-preview-row"><span class="meta">${esc(t('self.previewEmpty'))}</span></div>`}`;
 }
 
 function selfFindingCard(finding) {
@@ -3143,7 +3296,7 @@ function selfRunRow(run) {
   const r = run || {};
   const isApply = r.mode === 'apply';
   const actions = Array.isArray(r.actions) ? r.actions : [];
-  const actionText = actions.map((a) => `${a.actionKey ? t(a.actionKey) : (a.action || '')} ×${a.count ?? 0}`).join(' · ');
+  const actionText = actions.map((a) => `${a.actionKey ? t(a.actionKey) : (a.action || '')} ×${a.count ?? 0}`).join(' | ');
   const summary = r.summaryKey ? t(r.summaryKey) : (r.summary || '');
   return `
     <article class="self-run">
@@ -3152,7 +3305,7 @@ function selfRunRow(run) {
         <span class="self-run-score">${esc(String(r.before_score ?? '—'))}</span>
         <span class="self-run-arrow" aria-hidden="true">→</span>
         <span class="self-run-score">${esc(String(r.after_score ?? '—'))}</span>
-        <span class="self-run-meta">${esc(t('self.runHealed', { n: Number(r.healed_count || 0) }))} · ${esc(t('self.runFindings', { n: Number(r.findings_count || 0) }))}</span>
+        <span class="self-run-meta">${esc(t('self.runHealed', { n: Number(r.healed_count || 0) }))} | ${esc(t('self.runFindings', { n: Number(r.findings_count || 0) }))}</span>
         <span class="self-run-time">${esc(fmtTimeShort(r.created_at))}</span>
       </div>
       ${actionText || summary ? `<div class="self-run-actions">${esc(actionText || summary)}</div>` : ''}
@@ -3976,7 +4129,7 @@ async function discoverAgents() {
     const rows = [];
     for (const m of data.local_models || []) {
       const i = state.discovered.push(m.suggested_registration) - 1;
-      rows.push(`<div class="discover-row"><span><strong>${esc(`${m.endpoint} · ${m.model}`)}</strong></span><button type="button" class="btn primary sm" data-fill-discovered="${i}">${esc(t('agent.fill'))}</button></div>`);
+      rows.push(`<div class="discover-row"><span><strong>${esc(`${m.endpoint} | ${m.model}`)}</strong></span><button type="button" class="btn primary sm" data-fill-discovered="${i}">${esc(t('agent.fill'))}</button></div>`);
     }
     for (const c of (data.cli_agents || []).filter((x) => x.found)) {
       const i = state.discovered.push(c.suggested_registration) - 1;
@@ -3988,7 +4141,7 @@ async function discoverAgents() {
     }
     const endpointSummary = (data.local_endpoints || []).map((e) => (e.reachable
       ? t('agent.endpointOn', { label: e.label, n: e.model_count })
-      : t('agent.endpointOff', { label: e.label }))).join(' · ');
+      : t('agent.endpointOff', { label: e.label }))).join(' | ');
     box.innerHTML = `<div class="meta discover-summary">${esc(t('agent.endpoints', { summary: endpointSummary || t('agent.noEndpoint') }))}</div>` +
       (rows.length ? rows.join('') : `<div class="meta">${esc(t('agent.nothing'))}</div>`);
   } catch (err) {
@@ -4095,7 +4248,7 @@ function renderDispatchMembers() {
   if (!sel) return;
   const eligible = state.members.filter((m) => AGENT_DRIVERS.includes(m.driver));
   sel.innerHTML = `<option value="auto">${esc(t('dispatch.auto'))}</option>` + eligible.map((m) => (
-    `<option value="${esc(m.member)}">${esc(m.name || m.member)} (${esc(m.channel)} · ${esc(stateLabelOf(m.state))})</option>`
+    `<option value="${esc(m.member)}">${esc(m.name || m.member)} (${esc(m.channel)} | ${esc(stateLabelOf(m.state))})</option>`
   )).join('');
 }
 
@@ -4529,6 +4682,7 @@ async function handleActionClick(event) {
 
 function bindStaticEvents() {
   $$('.nav-item').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.view)));
+  $$('[data-visual-mode]').forEach((btn) => btn.addEventListener('click', () => setVisualMode(btn.getAttribute('data-visual-mode'))));
 
   $('#btnMobileNav')?.addEventListener('click', () => $('#sidebar')?.classList.toggle('open'));
   $('#btnTheme')?.addEventListener('click', toggleTheme);
@@ -4678,6 +4832,16 @@ function bindStaticEvents() {
       event.preventDefault();
       if ($('#paletteBg')?.classList.contains('open')) closePalette();
       else openPalette();
+      return;
+    }
+    if (event.altKey && !mod && event.key.toLowerCase() === 'j') {
+      const attnTarget = $('#attentionQueue:not([hidden]) button');
+      if (attnTarget) {
+        event.preventDefault();
+        setView('overview');
+        attnTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        attnTarget.focus();
+      }
       return;
     }
     const paletteOpen = $('#paletteBg')?.classList.contains('open');

@@ -9,6 +9,7 @@
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%235e6ad2'/%3E%3Cpath d='M12 12 6.5 7M12 12l5.5-5M12 12v6' stroke='%23fff' stroke-width='1.6' stroke-linecap='round'/%3E%3Ccircle cx='12' cy='12' r='2.2' fill='%23fff'/%3E%3Ccircle cx='6' cy='6.5' r='1.5' fill='%23fff'/%3E%3Ccircle cx='18' cy='6.5' r='1.5' fill='%23fff'/%3E%3Ccircle cx='12' cy='19' r='1.5' fill='%23fff'/%3E%3C/svg%3E" />
 <link rel="stylesheet" href="/assets/styles.css" />
+<link rel="stylesheet" href="/assets/glance-diagrams.css" />
 </head>
 <body>
 <div class="app-shell" id="appShell">
@@ -93,10 +94,10 @@
       </button>
       <div class="side-meta">
         <span data-i18n="brand.foot">CollabHub v3.3</span>
-        <span class="dot-sep">·</span>
+        <span class="dot-sep">/</span>
         <span data-i18n="brand.deps">0 npm deps</span>
       </div>
-      <div class="side-meta side-compat" data-i18n="brand.upgrade">Resident IDE + MCP App + TUI · 57 MCP tools</div>
+      <div class="side-meta side-compat" data-i18n="brand.upgrade">Local IDE + CLI hub | 57 MCP tools</div>
     </div>
   </aside>
 
@@ -105,24 +106,21 @@
       <div class="topbar-left">
         <button type="button" class="icon-btn only-mobile" id="btnMobileNav" data-i18n-aria="topbar.nav" aria-label="Toggle navigation">☰</button>
         <div class="crumb">
-          <div class="crumb-line">
-            <span class="crumb-title" id="viewTitle" data-i18n="view.overview.title">Overview</span>
-            <span class="crumb-badge">v3.3 Mission Control</span>
-          </div>
-          <span class="crumb-sub" id="viewSubtitle" data-i18n="view.overview.sub">Agents, throughput, and live workbench health</span>
+          <span class="crumb-title" id="viewTitle" data-i18n="view.overview.title">Overview</span>
+          <span class="crumb-sub" id="viewSubtitle" data-i18n="view.overview.sub">See who is working, who needs you, and current task flow at a glance.</span>
         </div>
       </div>
       <div class="topbar-right">
         <span class="pill demo-pill" id="demoPill" hidden>Demo</span>
-        <span class="pill subtle" id="updatedAt" data-i18n="topbar.syncPending">Syncing</span>
-        <button type="button" class="pill pill-btn" id="mailPill" data-i18n-title="topbar.mailTitle" title="Mail hub status" data-i18n="topbar.mailChecking">Mail: checking</button>
-        <span class="pill" id="ssePill" data-i18n="topbar.sseConnecting">SSE: connecting</span>
+        <span class="topbar-meta" id="updatedAt" data-i18n="topbar.syncPending">Syncing</span>
+        <button type="button" class="topbar-meta btn-like" id="mailPill" data-i18n-title="topbar.mailTitle" title="Mail hub status" data-i18n="topbar.mailChecking">Mail: checking</button>
+        <span class="topbar-meta" id="ssePill" data-i18n="topbar.sseConnecting">SSE: connecting</span>
         <button type="button" class="cmd-trigger" id="btnPalette" data-i18n-aria="topbar.palette" aria-label="Open command palette">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
           <span data-i18n="topbar.search">Search</span>
           <kbd id="paletteKbd">Ctrl K</kbd>
         </button>
-        <button type="button" class="pill pill-btn lang-btn" id="btnLang" data-i18n-title="lang.switch" title="Switch language" aria-label="Switch language">
+        <button type="button" class="btn ghost sm lang-btn" id="btnLang" data-i18n-title="lang.switch" title="Switch language" aria-label="Switch language">
           <span class="lang-opt" data-lang-opt="en">EN</span><span class="lang-sep">/</span><span class="lang-opt" data-lang-opt="zh" data-i18n="lang.glyphZh">&#20013;</span>
         </button>
         <button type="button" class="icon-btn" id="btnTheme" data-i18n-aria="theme.toggle" aria-label="Toggle theme" title="Toggle theme">☀</button>
@@ -134,76 +132,34 @@
       <!-- ==================== VIEW: OVERVIEW ==================== -->
       <section class="view active" id="view-overview" data-view-panel="overview" aria-labelledby="viewTitle">
         <div class="alert-banner" id="alertBanner" hidden></div>
+        <section id="attentionQueue" hidden></section>
 
-        <div class="quick-row">
-          <button type="button" class="quick-btn" id="btnProbe" data-action="probe"><span class="quick-ico">◎</span><span data-i18n="quick.probe">Probe agents</span></button>
-          <button type="button" class="quick-btn" id="btnOpenAgent" data-action="agent"><span class="quick-ico">＋</span><span data-i18n="quick.agent">Add agent</span></button>
-          <button type="button" class="quick-btn" data-goto-view="mcphub"><span class="quick-ico">⌘</span><span data-i18n="quick.mcphub">MCP Hub</span></button>
-          <button type="button" class="quick-btn" data-goto-view="skills"><span class="quick-ico">❖</span><span data-i18n="quick.skills">Skills &amp; Rules</span></button>
-          <button type="button" class="quick-btn" data-goto-view="worktrees"><span class="quick-ico">⑂</span><span data-i18n="quick.queue">Merge Queue</span></button>
-          <button type="button" class="quick-btn" data-goto-view="rooms"><span class="quick-ico">◈</span><span data-i18n="quick.rooms">Rooms &amp; Ops</span></button>
-          <button type="button" class="quick-btn" data-goto-view="graph"><span class="quick-ico">⬡</span><span data-i18n="quick.graph">Graph &amp; Gates</span></button>
-          <button type="button" class="quick-btn" data-goto-view="dag"><span class="quick-ico">⇄</span><span data-i18n="quick.dag">Run DAG</span></button>
-          <button type="button" class="quick-btn" data-action="memory"><span class="quick-ico">✎</span><span data-i18n="quick.memory">Write memory</span></button>
-          <button type="button" class="quick-btn" data-action="events"><span class="quick-ico">◉</span><span data-i18n="quick.events">Event stream</span></button>
-        </div>
-
-        <section class="kpi-grid" id="kpiBar"></section>
-        <section class="panel neural-radar-panel" id="neuralRadarPanel">
+        <section class="panel visual-mission-panel" id="visualMissionPanel">
           <div class="panel-head">
             <div>
-              <h2 data-i18n="radar.title">Neural Fleet Constellation &amp; 4-Host Native Cockpits</h2>
-              <p data-i18n="radar.sub">60fps live agent topology — also embedded natively inside Antigravity, Claude Desktop, Codex Desktop (MCP App) and CLI/WSL DSH (24-bit TUI + StatusLine HUD).</p>
+              <h2 data-i18n="visual.title">Live Progress &amp; Handoffs</h2>
+              <p data-i18n="visual.sub">Click any node or bar to inspect details. Only active work moves.</p>
             </div>
             <div class="panel-tools">
-              <span class="pill ok">AGY · Claude · Codex · DSH</span>
-              <a class="btn ghost sm" href="/cockpit" target="_blank" rel="noopener" id="btnOpenStandaloneCockpit" data-i18n="radar.openCockpit">Preview MCP App →</a>
+              <div class="segmented" role="group" aria-label="Visual mission mode">
+                <button type="button" class="seg active" data-visual-mode="all" data-i18n="visual.modeAll">All</button>
+                <button type="button" class="seg" data-visual-mode="flow" data-i18n="visual.modeFlow">Flow</button>
+                <button type="button" class="seg" data-visual-mode="timeline" data-i18n="visual.modeTimeline">Timeline</button>
+                <button type="button" class="seg" data-visual-mode="herd" data-i18n="visual.modeHerd">Agents</button>
+              </div>
+              <button type="button" class="btn ghost sm" id="btnProbe" data-action="probe" data-i18n="quick.probe">Probe agents</button>
+              <button type="button" class="btn ghost sm" id="btnOpenAgent" data-action="agent" data-i18n="quick.agent">Add agent</button>
+              <a class="btn ghost sm" href="/cockpit" target="_blank" rel="noopener" id="btnOpenStandaloneCockpit" data-i18n="visual.openCockpit">Open Cockpit →</a>
             </div>
           </div>
-          <div class="neural-radar-grid">
-            <div class="neural-canvas-wrap">
-              <canvas id="ovFleetCanvas"></canvas>
-              <div class="neural-canvas-foot">
-                <span data-i18n="radar.hint">Hover or click any orbiting agent node · pauses automatically when tab is hidden</span>
-                <span class="mono">SEP-1865 · 60fps</span>
-              </div>
-            </div>
-            <div class="host-matrix-cards" id="hostMatrixCards">
-              <div class="host-card">
-                <div class="host-card-top"><strong>Antigravity (AGY)</strong><span class="pill ok">MCP App</span></div>
-                <div class="meta">Inline chat · Side Pane (<code>aux_pane</code>) · Left Sidebar Fullscreen (<code>global</code>). Call <code>collab_cockpit</code>!</div>
-              </div>
-              <div class="host-card">
-                <div class="host-card-top"><strong>Claude Desktop &amp; Code</strong><span class="pill demo">MCP App + HUD</span></div>
-                <div class="meta">Desktop renders <code>ui://collab-hub/cockpit.html</code>; CLI runs <code>collab-hub tui</code> &amp; <code>statusLine</code> HUD.</div>
-              </div>
-              <div class="host-card">
-                <div class="host-card-top"><strong>Codex Desktop &amp; CLI</strong><span class="pill demo">MCP App + TUI</span></div>
-                <div class="meta">Desktop renders SEP-1865 Cockpit; Windows Terminal runs 24-bit animated <code>collab-hub tui</code>.</div>
-              </div>
-              <div class="host-card">
-                <div class="host-card-top"><strong>WSL DSH Terminal</strong><span class="pill ok">24-bit TUI</span></div>
-                <div class="meta">Run <code>collab-hub tui</code> or <code>collab-hub hud --watch</code> inside WSL.</div>
-              </div>
-            </div>
+          <div class="glance-visual-grid" id="glanceVisualGrid">
+            <div id="liveCircuitMap" class="glance-slot"></div>
+            <div id="herdBoard" class="glance-slot"></div>
           </div>
-        </section>
-        <section class="bento-studio-grid" id="studioBento"></section>
-        <section class="self-strip" id="selfStrip" hidden></section>
-        <section class="toolkit-strip" id="toolkitStrip"></section>
-
-        <section class="panel">
-          <div class="panel-head">
-            <div>
-              <h2 data-i18n="roster.title">Agent roster</h2>
-              <p data-i18n="roster.sub">Live state, historical success rate and token usage for built-in and dynamically registered agents.</p>
-            </div>
-            <span class="pill" id="rosterCount">0</span>
-          </div>
-          <div class="roster-grid" id="roster"></div>
+          <div id="agentSwimlanes" class="glance-slot"></div>
         </section>
 
-        <section class="batch-strip" id="batchStrip"></section>
+        <section class="kpi-grid" id="kpiBar"></section>
 
         <div class="grid-2">
           <section class="panel">
@@ -221,6 +177,65 @@
             <div class="mini-list" id="ovWorktrees"></div>
           </section>
         </div>
+
+        <details class="panel collapsible-panel" id="moreOverviewDetails">
+          <summary class="collapsible-summary">
+            <span data-i18n="visual.moreTools">Toolchains, health &amp; studio shortcuts</span>
+            <span class="meta">▾</span>
+          </summary>
+          <div class="collapsible-details-body">
+            <section class="bento-studio-grid" id="studioBento"></section>
+            <section class="self-strip" id="selfStrip" hidden></section>
+            <section class="toolkit-strip" id="toolkitStrip"></section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 data-i18n="roster.title">Agent roster</h2>
+                  <p data-i18n="roster.sub">Live state, historical success rate and token usage for built-in and dynamically registered agents.</p>
+                </div>
+                <span class="pill" id="rosterCount">0</span>
+              </div>
+              <div class="roster-grid" id="roster"></div>
+            </section>
+
+            <section class="batch-strip" id="batchStrip"></section>
+          </div>
+        </details>
+
+        <details class="panel collapsible-panel neural-radar-panel" id="neuralRadarPanel">
+          <summary class="collapsible-summary">
+            <span data-i18n="radar.title">Agent Topology &amp; Host Clients</span>
+            <span class="meta">SEP-1865 | 4 Hosts ▾</span>
+          </summary>
+          <div class="neural-radar-grid">
+            <div class="neural-canvas-wrap">
+              <canvas id="ovFleetCanvas"></canvas>
+              <div class="neural-canvas-foot">
+                <span data-i18n="radar.hint">Click a node to inspect or focus | pauses automatically in background tabs</span>
+                <span class="mono">SEP-1865 | 60fps</span>
+              </div>
+            </div>
+            <div class="host-matrix-cards" id="hostMatrixCards">
+              <div class="host-card">
+                <div class="host-card-top"><strong>Antigravity (AGY)</strong><span class="pill ok">MCP App</span></div>
+                <div class="meta">Inline chat | Side Pane (<code>aux_pane</code>) | Sidebar. Call <code>collab_cockpit</code>.</div>
+              </div>
+              <div class="host-card">
+                <div class="host-card-top"><strong>Claude Desktop &amp; Code</strong><span class="pill demo">MCP App + HUD</span></div>
+                <div class="meta">Desktop renders <code>ui://collab-hub/cockpit.html</code>; CLI runs <code>collab-hub tui</code> &amp; HUD.</div>
+              </div>
+              <div class="host-card">
+                <div class="host-card-top"><strong>Codex Desktop &amp; CLI</strong><span class="pill demo">MCP App + TUI</span></div>
+                <div class="meta">Desktop renders SEP-1865 Cockpit; Windows Terminal runs 24-bit <code>collab-hub tui</code>.</div>
+              </div>
+              <div class="host-card">
+                <div class="host-card-top"><strong>WSL DSH Terminal</strong><span class="pill ok">24-bit TUI</span></div>
+                <div class="meta">Run <code>collab-hub tui</code> or <code>collab-hub glance</code> inside WSL.</div>
+              </div>
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- ==================== VIEW: TASKS & KANBAN ==================== -->
@@ -257,7 +272,7 @@
           </div>
           <div class="table-wrap" id="tasksTableWrap">
             <table>
-              <thead><tr><th data-i18n="th.task">Task / role</th><th data-i18n="th.agent">Agent · channel</th><th data-i18n="th.state">State</th><th data-i18n="th.receipt">Receipt ID</th><th data-i18n="th.summary">Summary / updated</th></tr></thead>
+              <thead><tr><th data-i18n="th.task">Task / role</th><th data-i18n="th.agent">Agent | channel</th><th data-i18n="th.state">State</th><th data-i18n="th.receipt">Receipt ID</th><th data-i18n="th.summary">Summary / updated</th></tr></thead>
               <tbody id="tasksBody"></tbody>
             </table>
           </div>
@@ -306,7 +321,7 @@
 
           <section class="panel canvas-panel">
             <div class="panel-head">
-              <div><h2 data-i18n="dag.canvas.title">Flow Canvas</h2><p data-i18n="dag.canvas.sub">Live dependency graph · click a live node to open its task</p></div>
+              <div><h2 data-i18n="dag.canvas.title">Flow Canvas</h2><p data-i18n="dag.canvas.sub">Live dependency graph | click a live node to open its task</p></div>
               <span class="pill" id="dagNodeCount">0 nodes</span>
             </div>
             <div class="canvas-batch">
@@ -587,7 +602,7 @@
       <section class="view" id="view-toolkit" data-view-panel="toolkit" aria-labelledby="viewTitle">
         <section class="panel">
           <div class="panel-head">
-            <div><h2 data-i18n="tk.title">Open-source engineering toolkit</h2><p data-i18n="tk.sub">ast-grep · repomix · markitdown · beads, every call strictly directory-jailed.</p></div>
+            <div><h2 data-i18n="tk.title">Open-source engineering toolkit</h2><p data-i18n="tk.sub">ast-grep | repomix | markitdown | beads, every call strictly directory-jailed.</p></div>
             <span class="pill" id="tkInstalledCount">0 / 4</span>
           </div>
           <div class="tabs" role="tablist">
@@ -1026,6 +1041,7 @@
 </div>
 
 <noscript><div class="noscript">CollabHub needs JavaScript enabled to render the workbench.</div></noscript>
+<script src="/assets/glance-diagrams.js"></script>
 <script src="/assets/app.js" type="module"></script>
 </body>
 </html>

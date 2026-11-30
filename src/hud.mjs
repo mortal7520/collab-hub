@@ -684,7 +684,7 @@ function renderOneLine(snap, { width, level, frame }) {
 
 function cardTopBorder(width, score, s) {
   const hcolor = healthColor(score);
-  const title = ' COLLAB HUB · MISSION CONTROL ';
+  const title = ' COLLAB HUB | MISSION CONTROL ';
   const right = ` ♥${score === null ? '—' : score} `;
   const fixed = 4; // ╭─ ... ─╮
   let titleText = title;
@@ -743,19 +743,19 @@ function renderCard(snap, { width, level, frame }) {
     ` ${s(pulse, P.emerald)} ${s('FLEET', P.slate)}  ${glyphs}`,
     `${s(`${toInt(agents.online)}/${toInt(agents.total)}`, P.emerald, { bold: true })} `, s));
   rows.push(cardRow(inner,
-    ` ${s('⚡', P.cyan)} ${s('TASKS', P.slate)}  ${s(`active ${toInt(tasks.active)}`, P.cyan)} · ${s(`failed ${toInt(tasks.failed)}`, tasks.failed ? P.rose : P.slate)} · ${s(`stalled ${toInt(tasks.stalled)}`, tasks.stalled ? P.amber : P.slate)} · ${s(`done ${toInt(tasks.completed)}`, P.emerald)}`,
+    ` ${s('⚡', P.cyan)} ${s('TASKS', P.slate)}  ${s(`active ${toInt(tasks.active)}`, P.cyan)} | ${s(`failed ${toInt(tasks.failed)}`, tasks.failed ? P.rose : P.slate)} | ${s(`stalled ${toInt(tasks.stalled)}`, tasks.stalled ? P.amber : P.slate)} | ${s(`done ${toInt(tasks.completed)}`, P.emerald)}`,
     `${s('⏱', P.slate)} ${s(tasks.latest_age_human || '—', P.slate)} `, s));
   rows.push(cardRow(inner,
-    ` ${s('▦', P.indigo)} ${s('WORKTREES', P.slate)} ${s(String(toInt(wt.active)), P.indigo)}   ${s('⧉', P.indigo)} ${s('MERGE', P.slate)} ${s(`${toInt(queue.ready)} ready`, queue.ready ? P.emerald : P.slate)} · ${s(`${toInt(queue.conflict)} conflict`, queue.conflict ? P.rose : P.slate)}`,
+    ` ${s('▦', P.indigo)} ${s('WORKTREES', P.slate)} ${s(String(toInt(wt.active)), P.indigo)}   ${s('⧉', P.indigo)} ${s('MERGE', P.slate)} ${s(`${toInt(queue.ready)} ready`, queue.ready ? P.emerald : P.slate)} | ${s(`${toInt(queue.conflict)} conflict`, queue.conflict ? P.rose : P.slate)}`,
     '', s));
   rows.push(cardRow(inner,
-    ` ${s('⚙', P.indigo)} ${s('MCP', P.slate)} ${s(String(toInt(mcp.registered)), P.indigo)} registered · ${s(`${toInt(mcp.tools)} tools`, P.cyan)}   ${s('▤', P.indigo)} ${s(`${toInt(lessons.active)} lessons`, P.slate)}`,
+    ` ${s('⚙', P.indigo)} ${s('MCP', P.slate)} ${s(String(toInt(mcp.registered)), P.indigo)} registered | ${s(`${toInt(mcp.tools)} tools`, P.cyan)}   ${s('▤', P.indigo)} ${s(`${toInt(lessons.active)} lessons`, P.slate)}`,
     '', s));
 
   const graph = snap.graph || {};
   if (toInt(graph.assets) > 0 || toInt(graph.pending_approvals) > 0 || toInt(graph.stuck_loops) > 0) {
     rows.push(cardRow(inner,
-      ` ${s('⬡', P.cyan)} ${s('GRAPH', P.slate)} ${s(`${toInt(graph.assets)} assets`, P.cyan)} · ${s(`${toInt(graph.pending_approvals)} apr`, graph.pending_approvals ? P.amber : P.slate)} · ${s(`${toInt(graph.stuck_loops)} stuck`, graph.stuck_loops ? P.rose : P.slate)}`,
+      ` ${s('⬡', P.cyan)} ${s('GRAPH', P.slate)} ${s(`${toInt(graph.assets)} assets`, P.cyan)} | ${s(`${toInt(graph.pending_approvals)} apr`, graph.pending_approvals ? P.amber : P.slate)} | ${s(`${toInt(graph.stuck_loops)} stuck`, graph.stuck_loops ? P.rose : P.slate)}`,
       '', s));
   }
 
@@ -1054,8 +1054,249 @@ export async function runHudCli(db, {
   return { snapshot, rendered, stop };
 }
 
+export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
+  const members = db ? (getMemberStatuses(db) || []) : [];
+  let tasks = [];
+  let approvals = [];
+  let mergeQueue = [];
+  let openImprovements = 0;
+
+  let cooldownEvents = [];
+  if (db) {
+    try {
+      const actionable = db.prepare(`
+        SELECT task_id, member, role, title, prompt, state, branch_name, worktree_path, error_code, error_message, updated_at, created_at
+        FROM tasks
+        WHERE state IN ('running', 'dispatching', 'dispatched', 'needs_input', 'stalled', 'uncertain')
+        ORDER BY updated_at DESC
+        LIMIT 200
+      `).all();
+      const recent = db.prepare(`
+        SELECT task_id, member, role, title, prompt, state, branch_name, worktree_path, error_code, error_message, updated_at, created_at
+        FROM tasks
+        ORDER BY updated_at DESC
+        LIMIT 120
+      `).all();
+      const seenTasks = new Set();
+      const merged = [];
+      for (const t of [...actionable, ...recent]) {
+        if (!t?.task_id || seenTasks.has(t.task_id)) continue;
+        seenTasks.add(t.task_id);
+        merged.push(t);
+      }
+      merged.sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+      tasks = merged;
+    } catch { tasks = []; }
+    try {
+      approvals = db.prepare(`
+        SELECT approval_id, member, action_type, summary, risk_level, resume_payload_json, created_at
+        FROM approval_requests
+        WHERE status = 'pending'
+        ORDER BY created_at ASC
+        LIMIT 20
+      `).all();
+    } catch { approvals = []; }
+    try {
+      mergeQueue = db.prepare(`
+        SELECT task_id, branch_name, status
+        FROM merge_queue
+        WHERE status IN ('queued', 'ready', 'conflict')
+        LIMIT 30
+      `).all();
+    } catch { mergeQueue = []; }
+    try {
+      openImprovements = Number(db.prepare("SELECT COUNT(*) AS c FROM improvement_items WHERE status = 'open'").get()?.c || 0);
+    } catch { openImprovements = 0; }
+    try {
+      const cutoffIso = new Date(nowMs - 15 * 60 * 1000).toISOString();
+      cooldownEvents = db.prepare(`
+        SELECT actor, created_at
+        FROM events
+        WHERE event_type = 'cooldown.reset_ready' AND created_at >= ?
+        ORDER BY created_at DESC
+        LIMIT 12
+      `).all(cutoffIso);
+    } catch { cooldownEvents = []; }
+  }
+
+  const latestByMember = new Map();
+  for (const t of tasks) {
+    const mk = String(t.member || '').toLowerCase();
+    if (mk && !latestByMember.has(mk)) latestByMember.set(mk, t);
+  }
+  const cooldownReadyByMember = new Map();
+  for (const ev of cooldownEvents) {
+    const mk = String(ev.actor || '').toLowerCase();
+    if (mk && !cooldownReadyByMember.has(mk)) cooldownReadyByMember.set(mk, ev);
+  }
+  const RECENT_FAIL_WINDOW_MS = 24 * 3600 * 1000;
+
+  const attentionQueue = [];
+  const queuedTaskIds = new Set();
+  for (const ap of approvals) {
+    const createdMs = Date.parse(ap.created_at || '') || nowMs;
+    let resumeObj = null;
+    try { resumeObj = ap.resume_payload_json ? JSON.parse(ap.resume_payload_json) : null; } catch { resumeObj = null; }
+    const linkedTaskId = resumeObj?.task_id || null;
+    if (linkedTaskId) queuedTaskIds.add(linkedTaskId);
+    attentionQueue.push({
+      kind: 'approval',
+      id: ap.approval_id,
+      task_id: linkedTaskId,
+      agent: ap.member || 'system',
+      risk: ap.risk_level || 'medium',
+      one_liner: sanitizeTerminalText(ap.summary || ap.action_type || 'Pending approval').slice(0, 72),
+      wait_ms: Math.max(0, nowMs - createdMs),
+      actions: ['approve', 'reject', 'open'],
+    });
+  }
+  for (const t of tasks) {
+    const isNeedsInput = t.state === 'needs_input';
+    const isStuck = t.state === 'stalled' || t.state === 'uncertain' || isNeedsInput;
+    const updMs = Date.parse(t.updated_at || t.created_at || '') || nowMs;
+    const mk = String(t.member || '').toLowerCase();
+    const isLatestRecentFail = t.state === 'failed'
+      && latestByMember.get(mk)?.task_id === t.task_id
+      && (nowMs - updMs) <= RECENT_FAIL_WINDOW_MS;
+    if (!isStuck && !isLatestRecentFail) continue;
+    const cdEv = cooldownReadyByMember.get(mk);
+    const cdMs = cdEv ? (Date.parse(cdEv.created_at || '') || 0) : 0;
+    if (!isNeedsInput && cdEv && cdMs >= updMs) {
+      queuedTaskIds.add(t.task_id);
+      attentionQueue.push({
+        kind: 'cooldown_ready',
+        id: t.task_id,
+        task_id: t.task_id,
+        agent: t.member || cdEv.actor || 'auto',
+        risk: 'low',
+        one_liner: sanitizeTerminalText(`Cooldown reset: inspect and retry ${t.title || t.task_id}`).slice(0, 72),
+        wait_ms: Math.max(0, nowMs - cdMs),
+        actions: ['open', 'dismiss'],
+      });
+      continue;
+    }
+    const text = t.error_message || t.title || t.prompt || t.error_code || t.state;
+    queuedTaskIds.add(t.task_id);
+    attentionQueue.push({
+      kind: isNeedsInput ? 'needs_input' : (t.state === 'failed' ? 'failed_task' : 'stalled_task'),
+      id: t.task_id,
+      task_id: t.task_id,
+      agent: t.member || 'auto',
+      risk: isNeedsInput || t.state === 'failed' ? 'high' : 'medium',
+      one_liner: sanitizeTerminalText(text).slice(0, 72),
+      wait_ms: Math.max(0, nowMs - updMs),
+      actions: isNeedsInput ? ['resolve', 'open'] : ['open', 'dismiss'],
+    });
+  }
+  for (const ev of cooldownEvents) {
+    const mk = String(ev.actor || '').toLowerCase();
+    const latest = latestByMember.get(mk);
+    if (!latest || queuedTaskIds.has(latest.task_id)) continue;
+    if (!['failed', 'stalled', 'uncertain', 'needs_input'].includes(latest.state)) continue;
+    const evMs = Date.parse(ev.created_at || '') || nowMs;
+    queuedTaskIds.add(latest.task_id);
+    attentionQueue.push({
+      kind: 'cooldown_ready',
+      id: latest.task_id,
+      task_id: latest.task_id,
+      agent: ev.actor,
+      risk: 'low',
+      one_liner: sanitizeTerminalText(`Cooldown reset: inspect and retry ${latest.title || latest.task_id}`).slice(0, 72),
+      wait_ms: Math.max(0, nowMs - evMs),
+      actions: ['open', 'dismiss'],
+    });
+  }
+  attentionQueue.sort((a, b) => b.wait_ms - a.wait_ms);
+
+  const tasksByMember = new Map();
+  for (const t of tasks) {
+    const k = String(t.member || '').toLowerCase();
+    if (!k) continue;
+    if (!tasksByMember.has(k)) tasksByMember.set(k, []);
+    tasksByMember.get(k).push(t);
+  }
+
+  const herd = members.map((m) => {
+    const key = String(m.member || '').toLowerCase();
+    const list = tasksByMember.get(key) || [];
+    const urgent = attentionQueue.find((q) => String(q.agent || '').toLowerCase() === key);
+    const active = list.find((t) => ['running', 'dispatching', 'dispatched'].includes(t.state));
+    const latest = urgent || active || list[0] || null;
+    let status = 'idle';
+    let statusColor = 'green';
+    if (urgent) {
+      status = urgent.kind === 'failed_task' ? 'blocked' : 'needs_you';
+      statusColor = 'red';
+    } else if (active) {
+      status = 'working';
+      statusColor = 'amber';
+    } else if (['offline', 'error', 'stale'].includes(m.state)) {
+      status = 'offline';
+      statusColor = 'gray';
+    } else if (list[0]?.state === 'completed') {
+      status = 'done';
+      statusColor = 'green';
+    }
+
+    const doneCount = list.filter((t) => t.state === 'completed').length;
+    const totalCount = Math.min(5, Math.max(list.length, active ? 1 : 0));
+    const pipTotal = totalCount || 1;
+    const pipDone = status === 'done'
+      ? pipTotal
+      : Math.min(pipTotal, active ? Math.max(1, doneCount % pipTotal) : doneCount);
+
+    let oneLiner = 'Standing by';
+    if (urgent) oneLiner = urgent.one_liner;
+    else if (active) oneLiner = sanitizeTerminalText(active.title || active.prompt || 'Running task').slice(0, 56);
+    else if (latest && latest.title) oneLiner = sanitizeTerminalText(latest.title).slice(0, 56);
+    else if (status === 'offline') oneLiner = 'Offline or not started';
+
+    const refTask = active || list[0] || null;
+    const updMs = Date.parse(refTask?.updated_at || m.last_seen || '') || nowMs;
+    return {
+      member: m.member,
+      name: m.name || m.member,
+      channel: m.channel || '',
+      status,
+      status_color: statusColor,
+      current_task_id: active?.task_id || urgent?.task_id || refTask?.task_id || null,
+      branch: refTask?.branch_name || null,
+      one_liner: oneLiner,
+      step_pips: { done: pipDone, total: pipTotal },
+      elapsed_ms: Math.max(0, nowMs - updMs),
+    };
+  });
+
+  const counts = {
+    needs_you: attentionQueue.length,
+    working: herd.filter((h) => h.status === 'working').length,
+    idle: herd.filter((h) => h.status === 'idle' || h.status === 'done').length,
+    offline: herd.filter((h) => h.status === 'offline').length,
+    queued_merges: mergeQueue.length,
+    open_improvements: openImprovements,
+  };
+
+  const lines = [
+    `${counts.needs_you > 0 ? `NEEDS YOU: ${counts.needs_you}` : 'ALL CLEAR'} | working ${counts.working} | idle ${counts.idle} | offline ${counts.offline} | merges ${counts.queued_merges}`,
+  ];
+  for (const h of herd.slice(0, 8)) {
+    const glyph = h.status_color === 'red' ? '!' : (h.status_color === 'amber' ? '*' : (h.status_color === 'green' ? '+' : '-'));
+    const br = h.branch ? ` | ${h.branch}` : '';
+    lines.push(`[${glyph} ${h.status.padEnd(9)}] ${String(h.member).padEnd(8)}${br} | ${h.one_liner} (${h.step_pips.done}/${h.step_pips.total})`);
+  }
+
+  return {
+    generated_at: new Date(nowMs).toISOString(),
+    counts,
+    attention_queue: attentionQueue.slice(0, 12),
+    herd,
+    compact_text: lines.join('\n'),
+  };
+}
+
 export default {
   collectHudSnapshot,
+  buildGlanceState,
   detectColorSupport,
   renderStatusLine,
   runHudCli,

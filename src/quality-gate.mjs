@@ -165,6 +165,9 @@ const RE_ZH_CLICHES = new RegExp(
 );
 const RE_ZH_OVERUSED = new RegExp(['值得', '一提的是'].join(''), 'g');
 const RE_HYPE_EMOJI = /[\u{1F680}\u{2728}\u{1F4A1}\u{1F525}\u{1F3AF}\u{1F31F}]/gu;
+const RE_MIDDLE_DOT_UI = /[\u00b7]/g;
+const RE_TOPBAR_HEADER = /<(?:header|nav)\b[^>]*class=["'][^"']*(?:topbar|hud-bar|header)[^"']*["'][^>]*>[\s\S]*?<\/(?:header|nav)>/gi;
+const RE_PILL_ELEMENT = /class=["'][^"']*\bpill\b[^"']*["']/gi;
 
 function normalizeCompare(p) {
   return process.platform === 'win32' ? p.toLowerCase() : p;
@@ -689,6 +692,42 @@ export function auditDeliverableQuality(db = null, {
           fix: 'Define keyboard focus-visible rings and responsive @media layout adaptations.',
         });
       }
+
+      if (ext === '.html' || ext === '.htm') {
+        const headers = text.match(RE_TOPBAR_HEADER) || [];
+        for (const hdr of headers) {
+          const pillMatches = hdr.match(RE_PILL_ELEMENT) || [];
+          if (pillMatches.length >= 6) {
+            addFinding({
+              rule: 'slop-topbar-pill-spam',
+              dimension: 'ui_anti_slop',
+              severity: 'low',
+              weight: 3,
+              cap: 6,
+              file: relPath,
+              line: 1,
+              message: `Topbar/header packs ${pillMatches.length} .pill badges; replace decorative pills with quiet text metrics and 1 clear action.`,
+              fix: 'Move secondary metadata out of header pills and use hairline spacing instead of outlined badges.',
+            });
+            break;
+          }
+        }
+      }
+
+      if (isUi && RE_MIDDLE_DOT_UI.test(text)) {
+        RE_MIDDLE_DOT_UI.lastIndex = 0;
+        addFinding({
+          rule: 'slop-middle-dot-ui',
+          dimension: 'ui_anti_slop',
+          severity: 'low',
+          weight: 2,
+          cap: 4,
+          file: relPath,
+          line: 1,
+          message: 'UI source contains middle dot (U+00B7) separator; use spaced pipe |, slash /, or layout gaps.',
+          fix: 'Replace middle dot (U+00B7) characters in UI templates/copy with clean spacing or |.',
+        });
+      }
     }
 
     // Dimension C: Copy Humanizer & Anti-AI-Writing
@@ -1142,5 +1181,62 @@ export function scaffoldVibeSpecMd({
   return {
     kind: 'vibe_spec',
     ...writeRes,
+  };
+}
+
+function pickCrossFamilyReviewer(authorFamily, preferred = 'auto') {
+  const author = String(authorFamily || 'gemini').trim().toLowerCase();
+  const pref = String(preferred || 'auto').trim().toLowerCase();
+  if (pref !== 'auto' && pref !== author) return pref;
+  if (author.includes('gemini') || author === 'agy') return 'codex';
+  if (author.includes('codex') || author.includes('openai')) return 'claude';
+  return 'codex';
+}
+
+/**
+ * Build a fresh-context cross-family Adversarial & Dogfood Review Brief modeled on
+ * pragmatic practitioner red-team rules with an explicit anti-over-defensiveness guardrail.
+ */
+export function buildAdversarialReviewBrief({
+  projectDir = null,
+  summary = '',
+  files = [],
+  authorFamily = 'gemini',
+  reviewerFamily = 'auto',
+  findings = [],
+  strictScope = 'local-tool',
+} = {}) {
+  const project = projectDir ? path.basename(path.resolve(projectDir)) : 'project';
+  const reviewer = pickCrossFamilyReviewer(authorFamily, reviewerFamily);
+  const topFiles = Array.isArray(files) ? files.slice(0, 12) : [];
+  const cleanFindings = Array.isArray(findings) ? findings.slice(0, 10) : [];
+
+  const prompt = [
+    `[Cross-Family Adversarial Review | project=${project} | author=${authorFamily} -> reviewer=${reviewer} | scope=${strictScope}]`,
+    summary ? `Scope Summary: ${String(summary).trim()}` : '',
+    topFiles.length > 0 ? `Target Files:\n${topFiles.map((f) => `- ${f}`).join('\n')}` : '',
+    cleanFindings.length > 0
+      ? `Observed Runtime / Quality Findings:\n${cleanFindings.map((f) => `- [${f.severity || 'medium'}] ${f.file || '.'}:${f.line || 1} ${f.message || f.title || ''}`).join('\n')}`
+      : 'Observed Runtime / Quality Findings: none pre-flagged; inspect fresh.',
+    '',
+    'Review Principles (Strict & Pragmatic):',
+    '1. Look only for REAL blockers: runtime crashes, broken handlers, UTF-8/path bugs, visual/text clutter, UI overflow/overlap, silent catches, or real secret leaks.',
+    '2. Anti-Over-Defensiveness Rule: Respect scope boundaries. For local developer tools, do NOT invent unrealistic multi-tenant network attack scenarios, forced bureaucratic boilerplate, or imaginary nitpicks just to avoid returning PASS.',
+    '3. Keep review scannable and direct; avoid repetitive praise or middle-dot separators.',
+    '',
+    'Required Output Sections:',
+    '## 1. Blockers & Real Bugs',
+    '## 2. Practical UX / Practitioner Blind Spots',
+    '## 3. Exact File Fixes',
+    '## 4. Verdict (PASS / NEEDS_FIXES)',
+  ].filter(Boolean).join('\n');
+
+  return {
+    project,
+    author_family: authorFamily,
+    reviewer_family: reviewer,
+    strict_scope: strictScope,
+    files: topFiles,
+    prompt,
   };
 }

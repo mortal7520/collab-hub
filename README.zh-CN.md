@@ -2,35 +2,41 @@
 
 # ⚡ CollabHub v3.3
 
-**一套本地优先、可自我进化的全端常驻多 Agent 统一大脑 —— 借鉴 ARTEX 的双图工程覆盖拓扑、SHA-256 证据收据验证与运行时人工审批刹车闸门，集成 5 路 12 子域强弱分工与 `spec-kit` 选择性工作单、`toon-format/toon` 紧凑序列化、A2A v1.0 服务发现卡与 OTLP GenAI Trace 导出、跨 Agent 实时用量与 Token/缓存效率审计、以及 14 款主流客户端 MCP 中枢。**
+**本地多 AI 编程助手协调工作台与常驻面板 —— 少废话、看图掌握进度、零 npm 第三方依赖，只靠 Node >= 22.13 内置 SQLite 本地运行。**
 
-[![CI Matrix (Ubuntu + Windows · Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
+[![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/在线互动演示-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
 [![Cockpit Preview](https://img.shields.io/badge/Cockpit_演示-SEP--1865_MCP_App-38bdf8?style=flat)](https://mortal7520.github.io/collab-hub/cockpit.html)
 [![Zero Dependencies](https://img.shields.io/badge/npm_运行时依赖-0-34d399?style=flat)](./package.json)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-34d399?style=flat&logo=nodedotjs)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat)](./LICENSE)
 
-[**English**](./README.md) · 简体中文 · [**在线打开交互式 Workbench →**](https://mortal7520.github.io/collab-hub/) · [**直接体验 6 标签 Cockpit →**](https://mortal7520.github.io/collab-hub/cockpit.html)
+[**English**](./README.md) | 简体中文 | [**在线打开交互式 Workbench →**](https://mortal7520.github.io/collab-hub/) | [**直接体验 6 标签 Cockpit →**](https://mortal7520.github.io/collab-hub/cockpit.html)
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 架构与旗舰功能总览" width="100%" />
+<img src="./docs/assets/social-preview.svg" alt="CollabHub v3.3 架构与可视化工作台" width="100%" />
 
 </div>
 
 ---
 
-## 为什么做 CollabHub v3.3？
+## 为什么做 CollabHub？
 
-当你同时使用 **Claude Code**、**Codex**、**Antigravity**、**Cursor**、**Windsurf**、**Cline**、**Ollama** 协作开发时，最痛的往往是这四件事：
+同时用 **Claude Code**、**Codex**、**Antigravity**、**Cursor**、**Windsurf**、**Cline** 或本地 **Ollama** 写代码时，日常最烦的就是这四件事：
 
-1. **看不到真实消耗与实时速率**：各客户端各自为战，今日烧了多少 Tokens、当前速率 (`tok/min`)、哪个客户端最活跃全是一笔糊涂账。
-2. **控制面板如果不“常驻在工作流里”，做了等于白做**：关掉网页就忘了看；真正好用的界面应该像原生插件一样，**直接嵌进你的 IDE 侧边栏与底部状态栏、Desktop 边栏与终端提示行里，跟着滚动始终可见**。
-3. **配置重复、上下文灾难与“同错再犯”**：14 款工具各自维护一套配置且偶发泄漏明文密钥；系统报错和历史摩擦没有沉淀为路由权重校正、防护教训与可验证的代码自升级闭环。
-4. **“精细分工”、“零膨胀上下文压缩”、“架构图健康门禁”与“受控记忆覆盖谱系”**：v3.3 在 `v3.2` 双图证据、审批刹车闸门、Lifecycle Hooks、20 套工程配方与 4 维防敷衍质量门禁之上，新增 **Headroom 式零依赖结构化上下文压缩（JSON 表格折叠 / 日志去重保错 / Diff 裁剪，支持 `collab_usage compress_context` 与 `handoff compress`）、Fallow 式代码图循环依赖/复杂度热点/重复块检测（`collab_graph arch_health` 与可选 `quality_audit include_arch_health=true` 联动）、Caura 式受控记忆分级（`trust_tier`）与决策覆盖谱系（`supersedes_slug` / `superseded_by`），并修复 Codex `.env` 子表误解析**。
+1. **满屏字和日志，半天看不清谁在干活、谁卡住了**：翻半天命令行才知道某个 Agent 停在登录验证或等审批。
+2. **切个窗口就断连**：控制面板不留在 IDE 侧栏、桌面端聊天框或终端里，一关网页就没用了。
+3. **配置散落、规则各自打架、并发改文件互相覆盖**：14 个工具各有配置容易漏密钥，多 Agent 并发改同一个文件直接冲突。
+4. **简单活烧旗舰模型，改代码前没看清波及面**：缺少自动按活派单、循环依赖检查、防半成品门禁和交叉审查。
 
-**CollabHub v3.3 用纯原生 Node.js (>=22.13，`0` npm 运行时依赖) 一次性解决，并通过 `collab_evolve` 与双图证据系统持续演进：**
+**CollabHub 用纯原生 Node.js（>=22.13，0 个第三方 npm 依赖）直接补齐这些痛点：**
+
+- **一眼看清进度的可视化总台与极简明/暗双主题 (`public/glance-diagrams.js`, `src/mcp-app-ui.mjs`)**：顶部只把等你处理的审批和登录接管置顶（支持一键 `批准` / `拒绝` / `接管完成` / `恢复` 与 `Alt+J` 直达）；下面用**可交互正交路由图**（只对运行中与阻塞连线做微动效）、**单行 Agent 状态列表（含 5 格步骤条）**和**多 Agent 并行时间轴（带虚线依赖连线）**直接看进度，自带 Obsidian 深色与 Alabaster 浅色模式。
+- **把上下文压缩到够用为止，跨项目直接查经验 (`collab-hub glance`, `brief --mode glance`, `skills-hub guide`, `dogfood`)**：Session Hook 支持 <=540 字符精简模式；提供轻量技能/资产检索指引，不用把大段文档塞进上下文；支持定时巡检「无变化静默不打扰」、冷却重置自动提醒恢复、`POST /api/tasks/resolve` 人工接管标记完成，以及一键跑完本机探活 + 质量门禁 + 跨家族对抗审查提示。
+- **双图影响面、架构体检与防敷衍门禁 (`collab_graph`, `collab_evidence`, `collab-hub quality --strict`)**：改代码前先看关联模块、接口、表和测试的影响范围；自带循环依赖、复杂度热点和重复块扫描；提交前自动检查空异常捕获、中圆点/霓虹 UI 堆积、未实现桩代码与真实测试回执。
+- **本地上下文压缩与受控记忆谱系 (`collab_usage`, `collab_memory_write`)**：本地折叠重复 JSON 表格、去重日志并保留报错、裁剪冗长 Diff，记忆支持信任分级（`speculative`/`observed`/`verified`）和版本覆盖谱系（`supersedes_slug`），同时修复 Codex TOML `.env` 子表误识别。
+- **运行闸门、共享锁与串行合并队列 (`collab_approvals`, `collab_room`, `merge-queue`)**：高风险动作进事务审批闸门，多线程开发各占独立 `worktree`，合并前用只读 `git merge-tree` 预演冲突再逐个合入。
 
 ---
 
@@ -89,7 +95,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 
 CollabHub 原生兼容每家不同的配置结构（`mcpServers` TOML/JSON、`servers`、`mcp`、`context_servers`），提供发现、零密钥检测、统一导入与 `.bak` 安全同步：
 
-`Antigravity` · `Claude Code` · `Claude Desktop` · `Codex` · `Cursor` · `Windsurf` · `VS Code Copilot` · `Gemini CLI` · `Cline` · `Roo Code` · `OpenCode` · `Zed` · `Continue` · `Kiro`
+`Antigravity` | `Claude Code` | `Claude Desktop` | `Codex` | `Cursor` | `Windsurf` | `VS Code Copilot` | `Gemini CLI` | `Cline` | `Roo Code` | `OpenCode` | `Zed` | `Continue` | `Kiro`
 
 同时支持自动探测本机 **Ollama**、**LM Studio**、**vLLM**、**Aider**、**Qwen CLI** 以及环境变量就绪的 **OpenAI / DeepSeek / OpenRouter / SiliconFlow**（仅检查布尔存在性，**绝不读取或打印任何密钥值**）。
 
@@ -116,11 +122,21 @@ collab-hub plan --prompt "Fix Docker Linux bash CI failure"
 
 # 简单快速任务 + 成本优先 -> 自动路由给本机免费 Ollama 模型 ($0)
 collab-hub plan --prompt "quick format log summary" --strategy cost
+
+# 一眼看清谁卡住、谁在跑（低文字终端概览 / <=540 字符精简会话简报）
+collab-hub glance
+collab-hub brief --mode glance
+
+# 跨项目轻量查可复用技能与资产索引（不塞长文档）
+collab-hub skills-hub guide --query "ui motion diagrams"
+
+# 自检实机探活、质量门禁与跨家族审查单
+collab-hub dogfood --ephemeral --json
 ```
 
 ---
 
-## 四、57 个 MCP 工具 · 3 档按需 Profile · Streamable HTTP `/mcp`
+## 四、57 个 MCP 工具 | 3 档按需 Profile | Streamable HTTP `/mcp`
 
 不再一次性向大模型塞入几十个工具浪费上下文：
 

@@ -8,7 +8,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { listApprovalRequests } from './approval-gates.mjs';
 import { WORKSPACE_ROOT } from './config.mjs';
 import { getMemberStatuses, logEvent, touchPassiveDesktopHeartbeat } from './db.mjs';
 import { computeAssetCoverage, rankAssetsPageRank } from './dual-graph.mjs';
@@ -17,7 +16,8 @@ import { listMemoryNotes } from './memory.mjs';
 import { listImprovementItems, recordImprovementItem } from './self-evolution.mjs';
 import { listIncidentLessons } from './self-improve.mjs';
 import { detectProjectContracts } from './quality-gate.mjs';
-import { findRoomForProjectDir, getRoomStatus } from './workspace-room.mjs';
+import { DEFAULT_GUIDES_PATH, loadLocalSkillGuides } from './skills-hub.mjs';
+import { findRoomForProjectDir } from './workspace-room.mjs';
 
 function clampText(text, maxChars) {
   const s = String(text || '');
@@ -46,9 +46,12 @@ export function buildSessionBrief(db, {
   workspaceRoot = WORKSPACE_ROOT,
   client = 'antigravity',
   maxChars = 1100,
+  mode = process.env.COLLAB_HUB_BRIEF_MODE || 'standard',
+  guidesPath = DEFAULT_GUIDES_PATH,
 } = {}) {
   const effectiveDir = resolveBriefProjectDir(projectDir, workspaceRoot);
   const projectName = path.basename(effectiveDir) || 'workspace';
+  const safeMode = String(mode || 'standard').trim().toLowerCase() === 'glance' ? 'glance' : 'standard';
 
   let coverage = { total_assets: 0, coverage_pct: 0 };
   let topRanked = [];
@@ -81,7 +84,14 @@ export function buildSessionBrief(db, {
 
     try {
       const normDir = effectiveDir.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
-      const pending = listApprovalRequests(db, { status: 'pending', limit: 20 }).approvals || [];
+      const nowIso = new Date().toISOString();
+      const pending = db.prepare(`
+        SELECT project_dir
+        FROM approval_requests
+        WHERE status = 'pending' AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+        ORDER BY created_at DESC
+        LIMIT 50
+      `).all(nowIso);
       pendingApprovalsCount = pending.filter((a) => {
         if (!a.project_dir) return true;
         const ap = String(a.project_dir).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
@@ -92,8 +102,14 @@ export function buildSessionBrief(db, {
     try {
       const roomMeta = findRoomForProjectDir(db, effectiveDir);
       if (roomMeta?.room_id) {
-        const room = getRoomStatus(db, roomMeta.room_id);
-        activeClaimsCount = Array.isArray(room?.active_claims) ? room.active_claims.length : 0;
+        const nowIso = new Date().toISOString();
+        activeClaimsCount = Number(db.prepare(`
+          SELECT COUNT(*) AS c
+          FROM room_claims
+          WHERE room_id = ?
+            AND status = 'active'
+            AND (lease_expires_at IS NULL OR lease_expires_at = '' OR lease_expires_at > ?)
+        `).get(roomMeta.room_id, nowIso)?.c || 0);
       }
     } catch { activeClaimsCount = 0; }
 
@@ -115,7 +131,53 @@ export function buildSessionBrief(db, {
     .filter((m) => m && ['online', 'idle'].includes(m.state))
     .map((m) => `${m.member}(${m.state})`);
 
+  let guidesTopicLine = '';
+  try {
+    const localGuides = loadLocalSkillGuides({ guidesPath });
+    if (localGuides.exists && localGuides.guides.length > 0) {
+      const topics = [...new Set(localGuides.guides.map((g) => g.topic).filter(Boolean))].slice(0, 6);
+      if (topics.length > 0) {
+        guidesTopicLine = `Guides: ${topics.join(' | ')} (call collab_skills_hub action=guide)`;
+      }
+    }
+  } catch { /* ignore unreadable local guides */ }
+
   const lines = [`[CollabHub Session Brief | project=${projectName} | client=${client}]`];
+
+  if (safeMode === 'glance') {
+    const coreShort = topRanked.length > 0
+      ? topRanked.slice(0, 3).map((a) => a.ref_path || a.name).filter(Boolean).join(', ')
+      : 'unindexed (run collab-hub bootstrap)';
+    const contracts = detectProjectContracts(effectiveDir);
+    const budget = Math.max(200, Math.min(540, Number(maxChars) || 540));
+    lines.push(`State: online=${onlineMembers.length}${onlineMembers.length ? ` (${onlineMembers.slice(0, 4).join(', ')})` : ''} | approvals=${pendingApprovalsCount} | claims=${activeClaimsCount} | issues=${openImprovementsCount}`);
+    lines.push(`Core: ${coreShort}`);
+    lines.push(`Checks: SPEC=${contracts.has_spec_md ? 'yes' : 'no'} | DESIGN=${contracts.has_design_md ? 'yes' : 'no'} | glance: collab-hub glance`);
+    if (guidesTopicLine && lines.join('\n').length + 1 + guidesTopicLine.length <= budget) {
+      lines.push(guidesTopicLine);
+    }
+    const brief = clampText(lines.join('\n').replaceAll('\u00b7', ' | '), budget);
+    const chars = brief.length;
+    return {
+      project: projectName,
+      project_dir: effectiveDir,
+      mode: safeMode,
+      chars,
+      estimated_tokens: Math.ceil(chars / 4),
+      brief,
+      metrics: {
+        assets: coverage.total_assets || 0,
+        coverage_pct: coverage.coverage_pct || 0,
+        memories: memories.length,
+        lessons: lessons.length,
+        pending_approvals: pendingApprovalsCount,
+        active_claims: activeClaimsCount,
+        open_improvements: openImprovementsCount,
+        online_members: onlineMembers.length,
+        contracts,
+      },
+    };
+  }
 
   if (topRanked.length > 0) {
     const coreFiles = topRanked.map((a) => a.ref_path || a.name).filter(Boolean).join(', ');
@@ -151,12 +213,20 @@ export function buildSessionBrief(db, {
   lines.push(`5-Lane Fleet (${onlineMembers.length ? onlineMembers.join(', ') : 'none'}): codex=backend/sec, claude=UI/CSS, agy=copy/docs, dsh/agy-hy=ops/tests, muse=research`);
   lines.push(`Contracts: SPEC=${contracts.has_spec_md ? 'yes' : 'no'}, DESIGN=${contracts.has_design_md ? 'yes' : 'no'}, AGENTS=${contracts.has_agents_md ? 'yes' : 'no'} | Gate: run collab_evidence(action="quality_audit") + fresh-eyes review before delivery`);
   lines.push('Tip: call collab_plan(work_order=true) or collab_graph(action="blast_radius") before edits; save decisions via collab_memory_write.');
+  if (guidesTopicLine) {
+    const currentLen = lines.join('\n').length;
+    const budget = Math.max(200, Number(maxChars) || 1100);
+    if (currentLen + 1 + guidesTopicLine.length <= budget) {
+      lines.push(guidesTopicLine);
+    }
+  }
 
-  const brief = clampText(lines.join('\n'), Math.max(200, Number(maxChars) || 1100));
+  const brief = clampText(lines.join('\n').replaceAll('\u00b7', ' | '), Math.max(200, Number(maxChars) || 1100));
   const chars = brief.length;
   return {
     project: projectName,
     project_dir: effectiveDir,
+    mode: safeMode,
     chars,
     estimated_tokens: Math.ceil(chars / 4),
     brief,
@@ -190,6 +260,7 @@ export function runLifecycleHook(db, {
   client = 'antigravity',
   payload = {},
   workspaceRoot = WORKSPACE_ROOT,
+  mode = undefined,
 } = {}) {
   try {
     const safeEvent = String(event || 'session-start').trim().toLowerCase();
@@ -198,6 +269,7 @@ export function runLifecycleHook(db, {
     const cwd = p.cwd || (Array.isArray(p.workspacePaths) && p.workspacePaths[0]) || workspaceRoot;
     const hostMember = normalizeHostMember(safeClient);
     const projectName = path.basename(resolveBriefProjectDir(cwd, workspaceRoot)) || 'workspace';
+    const briefMode = mode || p.mode || process.env.COLLAB_HUB_BRIEF_MODE || 'standard';
 
     if (safeEvent === 'session-start') {
       if (hostMember && db) {
@@ -216,7 +288,7 @@ export function runLifecycleHook(db, {
           });
         } catch {}
       }
-      const res = buildSessionBrief(db, { projectDir: cwd, workspaceRoot, client: safeClient });
+      const res = buildSessionBrief(db, { projectDir: cwd, workspaceRoot, client: safeClient, mode: briefMode });
       if (safeClient === 'claude') {
         return {
           hookSpecificOutput: {

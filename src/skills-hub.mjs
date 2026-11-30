@@ -13,9 +13,11 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WORKSPACE_ROOT, resolveProjectDir } from './config.mjs';
+import { WORKSPACE_ROOT, DATA_DIR, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { detectInlineSecret } from './mcp-hub.mjs';
+
+export const DEFAULT_GUIDES_PATH = path.join(DATA_DIR, 'skill-guides.json');
 
 const SAFE_SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_SKILL_FILE_BYTES = 512 * 1024;
@@ -589,5 +591,159 @@ export function syncRuleAcrossTargets(db, {
     source_rule_id: sourceRuleId,
     project_name: path.basename(rootDir) || 'workspace',
     plans,
+  };
+}
+
+/**
+ * Load optional machine-local reusable skill & asset pointers from a private overlay JSON
+ * (`DATA_DIR/skill-guides.json`) without exposing personal paths inside the public repo
+ * or dumping verbose Markdown into model context.
+ */
+export function loadLocalSkillGuides({ guidesPath = DEFAULT_GUIDES_PATH } = {}) {
+  const safePath = String(guidesPath || DEFAULT_GUIDES_PATH);
+  try {
+    if (!fs.existsSync(safePath)) {
+      return { exists: false, path: safePath, version: null, guides: [] };
+    }
+    const st = fs.statSync(safePath);
+    if (!st.isFile() || st.size > MAX_SKILL_FILE_BYTES) {
+      return { exists: false, path: safePath, version: null, guides: [] };
+    }
+    const raw = fs.readFileSync(safePath, 'utf8');
+    if (detectInlineSecret(raw)) {
+      throw new Error(`Security rule: inline secret detected inside ${safePath}`);
+    }
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed?.guides) ? parsed.guides : (Array.isArray(parsed) ? parsed : []);
+    const guides = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item.name || '').trim().slice(0, 64);
+      const topic = String(item.topic || 'general').trim().toLowerCase().slice(0, 32) || 'general';
+      const title = String(item.title || id || 'guide').trim().slice(0, 80);
+      const when = String(item.when_to_use || item.description || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const targetPath = String(item.path || '').trim().slice(0, 260);
+      if (!id && !title) continue;
+      guides.push({
+        id: id || title.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48),
+        topic,
+        tags: Array.isArray(item.tags) ? item.tags.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean).slice(0, 10) : [],
+        title,
+        when_to_use: when,
+        path: targetPath,
+        license: item.license ? String(item.license).trim().slice(0, 40) : null,
+        kind: item.kind ? String(item.kind).trim().slice(0, 32) : 'skill',
+      });
+    }
+    return {
+      exists: true,
+      path: safePath,
+      version: parsed?.version ? String(parsed.version) : '1',
+      guides,
+    };
+  } catch (err) {
+    if (String(err?.message || '').includes('Security rule:')) throw err;
+    return { exists: false, path: safePath, version: null, guides: [] };
+  }
+}
+
+/**
+ * Search installed `SKILL.md` skills and optional local cross-project guides, returning
+ * ultra-compact pointers (zero middle dots, zero multi-KB body dumps) so any project can
+ * locate reusable assets on demand without context bloat.
+ */
+export function recommendSkillsAndGuides({
+  query = '',
+  topic = '',
+  projectDir = WORKSPACE_ROOT,
+  skillAdapters = null,
+  guidesPath = DEFAULT_GUIDES_PATH,
+  limit = 10,
+} = {}) {
+  const cap = Math.max(1, Math.min(40, Number(limit) || 10));
+  const cleanQuery = String(query || '').trim().toLowerCase();
+  const cleanTopic = String(topic || '').trim().toLowerCase();
+  const tokens = cleanQuery ? cleanQuery.split(/[\s,/|+_-]+/).filter((t) => t.length >= 2) : [];
+
+  const localReg = loadLocalSkillGuides({ guidesPath });
+  let installedSkills = [];
+  try {
+    const snap = buildSkillsRulesSnapshot({ projectDir, skillAdapters });
+    installedSkills = Array.isArray(snap?.skills) ? snap.skills : [];
+  } catch { installedSkills = []; }
+
+  const candidates = [];
+  for (const g of localReg.guides) {
+    const rawWhen = String(g.when_to_use || '');
+    const gSecret = detectInlineSecret(rawWhen);
+    candidates.push({
+      id: g.id,
+      name: g.title,
+      topic: g.topic,
+      tags: g.tags,
+      when_to_use: gSecret ? '[Redacted: inline secret flagged]' : rawWhen.slice(0, 96),
+      path: g.path,
+      kind: g.kind || 'asset',
+      license: g.license || null,
+      secret_inline: gSecret,
+      source: 'local_guide',
+    });
+  }
+  for (const s of installedSkills) {
+    const rawDesc = String(s.description || '').replace(/\s+/g, ' ').trim();
+    const hasSecret = Boolean(s.secret_inline) || detectInlineSecret(rawDesc);
+    candidates.push({
+      id: s.name,
+      name: s.title || s.name,
+      topic: 'installed-skill',
+      tags: [s.canonical_client].filter(Boolean),
+      when_to_use: hasSecret ? '[Redacted: inline secret flagged in SKILL.md]' : rawDesc.slice(0, 96),
+      path: `skill:${s.name} (${s.canonical_client})`,
+      kind: 'skill',
+      license: null,
+      secret_inline: hasSecret,
+      source: 'installed_skill',
+    });
+  }
+
+  const scored = [];
+  for (const c of candidates) {
+    if (cleanTopic && c.topic !== cleanTopic && !c.tags.includes(cleanTopic)) continue;
+    const hay = `${c.id} ${c.name} ${c.topic} ${c.tags.join(' ')} ${c.when_to_use}`.toLowerCase();
+    let score = c.source === 'local_guide' ? 2 : 1;
+    if (tokens.length > 0) {
+      let hits = 0;
+      for (const tok of tokens) {
+        if (hay.includes(tok)) hits += 1;
+      }
+      if (hits === 0) continue;
+      score += hits * 10;
+      if (c.id.toLowerCase().includes(cleanQuery) || c.topic === cleanQuery) score += 8;
+    }
+    scored.push({ ...c, _score: score });
+  }
+
+  scored.sort((a, b) => b._score - a._score || a.topic.localeCompare(b.topic) || a.id.localeCompare(b.id));
+  const matches = scored.slice(0, cap).map(({ _score, ...rest }) => rest);
+
+  const byTopic = new Map();
+  for (const c of candidates) {
+    const tKey = c.topic || 'general';
+    if (!byTopic.has(tKey)) byTopic.set(tKey, []);
+    byTopic.get(tKey).push(c.id);
+  }
+  const compactIndex = [...byTopic.entries()]
+    .slice(0, 6)
+    .map(([tKey, ids]) => `${tKey}: ${ids.slice(0, 4).join(', ')}`)
+    .join(' | ');
+
+  return {
+    query: cleanQuery || null,
+    topic: cleanTopic || null,
+    local_guides_loaded: localReg.exists,
+    total_candidates: candidates.length,
+    topics: [...byTopic.keys()],
+    compact_index: compactIndex,
+    matches,
   };
 }

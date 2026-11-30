@@ -1,22 +1,31 @@
 ---
 name: "CollabHub Design System"
-preset: "precision-obsidian"
+preset: "linear-monochrome-obsidian"
 colors:
-  background: "#0B0F14"
-  surface: "#131A22"
-  primary: "#E8EDF2"
-  secondary: "#94A3B8"
-  accent: "#10B981"
-  info: "#0EA5E9"
-  border: "#223041"
+  background: "#09090B"
+  surface: "#111114"
+  surface-elevated: "#16161A"
+  primary: "#F7F8F8"
+  on-primary: "#09090B"
+  secondary: "#8A8F98"
+  tertiary: "#62666D"
+  accent: "#5E6AD2"
+  status-working: "#F59E0B"
+  status-ok: "#22C55E"
+  status-urgent: "#EF4444"
+  status-offline: "#52525B"
+  border: "rgba(255, 255, 255, 0.08)"
+  light-background: "#FFFFFF"
+  light-surface: "#FAFAFA"
+  light-primary: "#111113"
 typography:
-  display: "Space Grotesk"
-  body: "IBM Plex Sans"
+  display: "Inter"
+  body: "Inter"
   mono: "JetBrains Mono"
 rounded:
   sm: "4px"
-  md: "8px"
-  lg: "12px"
+  md: "6px"
+  lg: "10px"
 spacing:
   xs: "4px"
   sm: "8px"
@@ -25,31 +34,32 @@ spacing:
   xl: "36px"
 ---
 
-# DESIGN.md - CollabHub (Precision Obsidian)
+# DESIGN.md - CollabHub (Linear / Raycast Monochrome Glance System)
 
 ## Overview
 
-Dense instrument-grade dark cockpit prioritizing crisp legibility, neutral depth layers, and emerald/cyan telemetry signals without neon-purple gradients.
+Neutral carbon-obsidian instrument cockpit (`#09090B -> #111114 -> #16161A`) with pure-white monochrome primary actions (`#F7F8F8` text `#09090B`), hairline borders (`rgba(255, 255, 255, 0.08)`), and a light alabaster twin (`#FFFFFF / #FAFAFA`). Semantic hues are reserved strictly for live state dots, status bars, and urgent alerts so agents and approvals stand out in under one second.
 
-## Visual Hierarchy & Grid
+## Visual Hierarchy & Glanceability
 
-- Define one unmistakable primary action per view; keep secondary navigation and metadata quiet.
-- Bind all spacing, radii, and colors strictly to CSS custom properties derived from the frontmatter tokens above.
-- Preserve readable measure (55ch to 72ch for prose), tabular numerals (`font-variant-numeric: tabular-nums`) for live metrics, and clear above-the-fold composition.
+- Lead the default viewport with spatial diagrams and scannable status rows (Attention Queue + Animated Circuit Flow + Agent Herd Rows + Multi-Agent Swimlanes) instead of verbose paragraphs or duplicated navigation strips.
+- Express hierarchy through brightness steps (`#F7F8F8` primary -> `#8A8F98` secondary -> `#62666D` muted), hairline dividers, and `font-variant-numeric: tabular-nums` rather than card-in-card nesting or rainbow badge borders.
+- Keep headers clean: one unmistakable primary action (`+ Dispatch`), quiet connection status, search, language, and theme switch.
 
-## Interactive States & Motion
+## Motion & Micro-Interactions
 
-- Every button, link, and control must implement real state transitions (no placeholder `href="#"`, empty handlers, or fake alerts).
-- Animate only compositor-friendly properties (`transform`, `opacity`) and honor `@media (prefers-reduced-motion: reduce)`.
+- Follow Emil Kowalski / Rauno Freiberg discipline: GPU-composited `transform`, `opacity`, and SVG `stroke-dashoffset` under `200ms` using `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`.
+- Never flash transitions across elements when switching dark/light themes (`.theme-switching * { transition: none !important; }`).
+- Pause SVG animations when the tab is hidden (`document.hidden`) and satisfy `@media (prefers-reduced-motion: reduce)`.
 
 ## Accessibility Floor
 
-- Provide `<meta name="viewport" content="width=device-width, initial-scale=1.0" />` and responsive `@media` breakpoints.
-- Keep visible `:focus-visible` keyboard rings on every focusable element and non-empty descriptive `alt` text on informative `<img>` tags.
-- Maintain WCAG AA contrast (`>= 4.5:1` body text, `>= 3:1` UI components and large headings).
+- Include `<meta name="viewport" content="width=device-width, initial-scale=1.0" />`, responsive breakpoints, visible `:focus-visible` focus rings (`#5E6AD2`), and keyboard navigation (`Alt+J` / `Ctrl+K`).
+- Maintain WCAG AA contrast (`>= 4.5:1` body copy, `>= 3:1` UI graphics).
 
 ## Anti-Slop Bans (DO NOT)
 
-- DO NOT use generic indigo-to-pink purple hero gradients (`#6366f1` -> `#ec4899`) as decorative filler.
-- DO NOT place tracked-uppercase pill eyebrows above every single heading or wrap simple lists in triple-nested cards.
-- DO NOT ship placeholder filler copy, broken imagery, or unverified UI states without inspecting rendered browser output.
+- DO NOT stack rainbow outlined `.pill` badges in headers, toolbars, or card metadata.
+- DO NOT use purple ambient corner glows, blurry drop-shadow cards, or decorative purple-to-cyan gradients.
+- DO NOT use middle-dot (`\u00b7`) separators anywhere in UI chrome, labels, or diagrams; use clean horizontal gaps, `/` or `|`.
+- DO NOT block the first screen with marketing copy cards when real live agent state belongs there.

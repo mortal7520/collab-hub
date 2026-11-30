@@ -11,7 +11,7 @@ const OPS_I18N = {
     'quick.rooms': 'Rooms & Ops',
     'view.rooms.sub': 'Living Shared Rooms, Consensus, Artifacts, Budgets, Triggers, Webhooks & 60s Setup',
     'bento.roomsTitle': 'Rooms, Webhooks & Setup',
-    'bento.roomsSub': '{rooms} rooms · {hooks} webhooks · {clients} AI clients supported',
+    'bento.roomsSub': '{rooms} rooms | {hooks} webhooks | {clients} AI clients supported',
     'bento.roomsBadge': 'Always-On v3.3',
     'dock.live': 'LIVE',
     'dock.connected': 'Connected AI Agents',
@@ -51,8 +51,8 @@ const OPS_I18N = {
     'nav.roomsAlt': 'Rooms & Ops',
     'quick.rooms': '协作室与运维',
     'view.rooms.sub': '共享协作室租约、多端共识、产物库、预算护栏、Webhook 通知与 60 秒向导',
-    'bento.roomsTitle': '协作室 · Webhook · 接入向导',
-    'bento.roomsSub': '{rooms} 协作室 · {hooks} Webhooks · 原生支持 {clients} 款主流客户端',
+    'bento.roomsTitle': '协作室 | Webhook | 接入向导',
+    'bento.roomsSub': '{rooms} 协作室 | {hooks} Webhooks | 原生支持 {clients} 款主流客户端',
     'bento.roomsBadge': '常驻 v3.3',
     'dock.live': '实时常驻',
     'dock.connected': '已接入 Agent',
@@ -77,14 +77,14 @@ const OPS_I18N = {
     'usage.cacheHit': '缓存命中',
     'usage.saved': '已省',
     'usage.cacheTitle': '提示词前缀缓存命中率与近 7 日估算节省费用',
-    'ops.title': '协作室 · 共识治理 · Webhook · 一键接入',
+    'ops.title': '协作室 | 共识治理 | Webhook | 一键接入',
     'ops.sub': '共享租约防冲突编辑、多 Agent 仲裁共识、脱敏产物库与交接包、预算与定时触发器、SSRF 防护 Webhook，以及 14 款主流客户端 60 秒一键安装。',
     'ops.tabRooms': '共享协作室与租约',
     'ops.tabConsensus': '多端共识决策',
     'ops.tabArtifacts': '产物库与交接包',
     'ops.tabBudgets': '预算与安全触发器',
     'ops.tabWebhooks': '外部通知 Webhook',
-    'ops.tabSetup': '一键接入 · 常驻模式 · Profile',
+    'ops.tabSetup': '一键接入 | 常驻模式 | Profile',
     'ops.tabRouter': '智能能力路由与宿主原生插件',
   },
 };
@@ -229,8 +229,8 @@ export function createOpsStudioController(ctx) {
       const panel = document.createElement('section');
       panel.id = 'liveUsageOverviewPanel';
       panel.className = 'panel live-usage-panel';
-      const selfStrip = $('#selfStrip');
-      if (selfStrip) ov.insertBefore(panel, selfStrip);
+      const anchor = $('#moreOverviewDetails') || $('#selfStrip') || $('#ovRecentTasks')?.closest('.grid-2');
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(panel, anchor);
       else ov.appendChild(panel);
     }
     if (views && !$('#view-rooms')) {
@@ -262,7 +262,7 @@ export function createOpsStudioController(ctx) {
     const tot = usage.totals || {};
     const agents = usage.agents || [];
     const pills = agents.slice(0, 8).map((a) =>
-      `<span class="dock-agent ${a.status === 'active' ? 'active' : ''}" title="${esc(`${a.name} · ${fmtTok(a.today_tokens)} today · ${a.mcp_calls || 0} MCP calls`)}">` +
+      `<span class="dock-agent ${a.status === 'active' ? 'active' : ''}" title="${esc(`${a.name} | ${fmtTok(a.today_tokens)} today | ${a.mcp_calls || 0} MCP calls`)}">` +
         `<span class="dock-dot ${esc(a.status)}"></span>` +
         `<span>${esc(a.name)}</span>` +
         `<span class="mono muted">${esc(fmtTok(a.today_tokens || a.total_7d_tokens || 0))}</span>` +
@@ -321,7 +321,7 @@ export function createOpsStudioController(ctx) {
           <div class="meta mono">${esc(a.agent_id)}</div>
         </td>
         <td><span class="pill ${a.status === 'active' ? 'ok' : (a.status === 'recent' ? 'demo' : 'subtle')}">${esc(a.status)}</span></td>
-        <td class="mono">${esc(a.transport || 'local')}${a.profile ? ` · ${esc(a.profile)}` : ''}</td>
+        <td class="mono">${esc(a.transport || 'local')}${a.profile ? ` | ${esc(a.profile)}` : ''}</td>
         <td class="mono">${esc(a.last_model || '—')}</td>
         <td class="mono"><strong>${esc(fmtTok(a.today_tokens))}</strong></td>
         <td class="mono">${esc(fmtTok(a.total_7d_tokens))}</td>
@@ -473,7 +473,7 @@ export function createOpsStudioController(ctx) {
                 <button type="button" class="btn ghost sm" data-con-synth="${esc(c.round_id)}">Synthesize</button>
               </div>
             </div>
-            <div class="meta">${(c.votes || []).map((v) => `${esc(v.member)}:${esc(v.stance)}`).join(' · ') || 'No votes cast yet.'}</div>
+            <div class="meta">${(c.votes || []).map((v) => `${esc(v.member)}:${esc(v.stance)}`).join(' | ') || 'No votes cast yet.'}</div>
           </div>
         `).join('') || '<div class="meta">No consensus rounds yet.</div>'}</div>`;
     } else if (activeOpsTab === 'artifacts') {
@@ -493,7 +493,7 @@ export function createOpsStudioController(ctx) {
       body = `
         <div class="field-row" style="margin-bottom:10px">
           <span class="pill ${ev?.action === 'block' ? 'err' : 'ok'}">24h Guardrail: ${esc(ev?.action || 'allow')}</span>
-          <span class="meta mono">calls=${esc(String(ev?.usage?.global_calls_24h ?? 0))} · tokens=${esc(fmtTok(ev?.usage?.global_tokens_24h ?? 0))}</span>
+          <span class="meta mono">calls=${esc(String(ev?.usage?.global_calls_24h ?? 0))} | tokens=${esc(fmtTok(ev?.usage?.global_tokens_24h ?? 0))}</span>
         </div>
         <div class="grid-2">
           <div>
@@ -510,7 +510,7 @@ export function createOpsStudioController(ctx) {
                   <strong>${esc(tr.name)}</strong>
                   <button type="button" class="btn sm cyan" data-run-trg="${esc(tr.trigger_id)}">Run</button>
                 </div>
-                <div class="meta mono">${esc(tr.action)} · every ${esc(String(tr.interval_sec || '-'))}s</div>
+                <div class="meta mono">${esc(tr.action)} | every ${esc(String(tr.interval_sec || '-'))}s</div>
               </div>
             `).join('') || '<div class="meta">No periodic triggers configured.</div>'}</div>
           </div>
@@ -540,7 +540,7 @@ export function createOpsStudioController(ctx) {
                 <button type="button" class="btn ghost sm" data-del-whk="${esc(w.webhook_id)}">Delete</button>
               </div>
             </div>
-            <div class="meta mono">${esc(w.url)} · deliveries=${esc(String(w.delivery_count || 0))} ${w.last_status ? `· HTTP ${w.last_status}` : ''}</div>
+            <div class="meta mono">${esc(w.url)} | deliveries=${esc(String(w.delivery_count || 0))} ${w.last_status ? `| HTTP ${w.last_status}` : ''}</div>
           </div>
         `).join('') || '<div class="meta">No outbound webhooks registered yet.</div>'}</div>`;
     } else if (activeOpsTab === 'setup') {
@@ -603,7 +603,7 @@ collab-hub autostart install --confirm</pre>
                   <strong>Recommended: ${esc(rr.recommended.name)} <span class="pill ok">${esc(rr.recommended.model_tier || 'flagship')}</span></strong>
                   <span class="mono">score ${esc(String(rr.recommended.score))}</span>
                 </div>
-                <div class="meta mono">${esc(rr.task_classification?.category || '')} (${esc(rr.task_classification?.complexity || '')}) · ${(rr.recommended.routing_reasons || []).map(esc).join(' · ')}</div>
+                <div class="meta mono">${esc(rr.task_classification?.category || '')} (${esc(rr.task_classification?.complexity || '')}) | ${(rr.recommended.routing_reasons || []).map(esc).join(' | ')}</div>
               </div>` : '<div class="meta">Enter any English or Chinese task above to inspect why CollabHub routes it to a specific agent/model.</div>'}
             ${wo?.work_items ? `
               <div class="wt-card" style="margin-top:8px;border-color:var(--border)">
@@ -697,7 +697,7 @@ collab-hub cockpit --split
           <div class="wt-card" style="padding:9px 11px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
               <strong>${esc(m.name)}</strong>
-              <span class="pill ok">${esc(m.tier)} · ${esc(m.cost_tier)}</span>
+              <span class="pill ok">${esc(m.tier)} | ${esc(m.cost_tier)}</span>
             </div>
             <div class="meta mono" style="margin-bottom:6px">${esc(m.model_hint || m.model_family)}</div>
             <div class="meta">${(m.top_strengths || []).map((s) => `<span class="pill subtle">${esc(s.category)}:${s.score}</span>`).join(' ')}</div>
