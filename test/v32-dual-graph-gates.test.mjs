@@ -35,7 +35,7 @@ import { MEMORY_DIR, WORKSPACE_ROOT, normalizeRole } from '../src/config.mjs';
 import { createDashboardServer } from '../src/dashboard.mjs';
 import {
   bindDbCanonicalPath, clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot,
-  getDbInstanceId, isChannelProjectAuthDenied, logEvent, onDbTransactionSettled,
+  getDbInstanceId, isChannelProjectAuthDenied, isProcessAlive, logEvent, onDbTransactionSettled,
   openHubDb, recordChannelProjectAuthDenied, upsertMemberStatus,
 } from '../src/db.mjs';
 import { createHotBackup } from '../src/doctor.mjs';
@@ -9323,9 +9323,7 @@ test('v3.2 Codex Round 25/26 Adversarial Remediations (4 P2 Fixes)', async () =>
 
     let swappedOnce = false;
     let unlinksAgainstLiveSuccessor = 0;
-    const isAlive = (pid) => {
-      try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
-    };
+    const isAlive = isProcessAlive;
     fs.openSync = (targetPath, flags, mode) => {
       const fd = origOpenSync.call(fs, targetPath, flags, mode);
       if (!swappedOnce && path.resolve(String(targetPath)) === path.resolve(reapLock1) && flags === 'wx') {
@@ -9560,9 +9558,7 @@ test('v3.2 Codex Round 26/27 Adversarial Remediations (3 P2 + 1 P3 Fixes)', asyn
     if (c.exitCode !== null) return resolve();
     c.once('exit', resolve);
   });
-  const isAlive = (pid) => {
-    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
-  };
+  const isAlive = isProcessAlive;
 
   try {
     // ------------------------------------------------------------------
