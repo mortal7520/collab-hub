@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { useShallow } from 'zustand/react/shallow';
 import { AppShell } from './components/AppShell';
 import { CommandPalette } from './components/CommandPalette';
 import { DispatchModal } from './components/DispatchModal';
 import { TaskDrawer } from './components/TaskDrawer';
 import { apiGet, apiPost, isStaticDemoMode } from './lib/api';
 import { Lang, tr, VIEW_ORDER, ViewId } from './lib/i18n';
+import { startWorkbenchSse } from './lib/sseClient';
 import type { MemberStatus, ReviewInbox, TaskRow } from './lib/types';
+import { useWorkbenchStore } from './stores/useWorkbenchStore';
 import { CodeView } from './views/CodeView';
 import { StudioView } from './views/StudioView';
 import { TasksView } from './views/TasksView';
@@ -22,6 +25,7 @@ const SHORTCUT_VIEWS: Record<string, ViewId> = {
 
 const LEGACY_HASH_MAP: Record<string, ViewId> = {
   overview: 'today',
+  workbench: 'today',
   dag: 'tasks',
   rooms: 'tasks',
   graph: 'code',
@@ -66,7 +70,30 @@ export function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const lastSseRefresh = useRef(0);
+
+  const {
+    stageMode,
+    setStageMode,
+    toggleStageMode,
+    sseStatus,
+    sseCursor,
+    bottomOpen,
+    toggleBottomOpen,
+    railCollapsed,
+    setRailCollapsed,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      stageMode: s.stageMode,
+      setStageMode: s.setStageMode,
+      toggleStageMode: s.toggleStageMode,
+      sseStatus: s.sseStatus,
+      sseCursor: s.sseCursor,
+      bottomOpen: s.bottomOpen,
+      toggleBottomOpen: s.toggleBottomOpen,
+      railCollapsed: s.railCollapsed,
+      setRailCollapsed: s.setRailCollapsed,
+    })),
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -113,7 +140,7 @@ export function App() {
   const overviewQuery = useQuery({
     queryKey: ['overview'],
     queryFn: () => apiGet<Record<string, unknown>>('/api/overview'),
-    refetchInterval: demo ? false : 15000,
+    refetchInterval: demo ? false : 30000,
   });
 
   const inboxQuery = useQuery({
@@ -122,7 +149,7 @@ export function App() {
       apiGet<ReviewInbox>(
         projectFilter ? `/api/v4/review-inbox?project_dir=${encodeURIComponent(projectFilter)}` : '/api/v4/review-inbox',
       ),
-    refetchInterval: demo ? false : 12000,
+    refetchInterval: demo ? false : 30000,
   });
 
   const workspacesQuery = useQuery({
@@ -135,31 +162,46 @@ export function App() {
     qc.invalidateQueries({ queryKey: ['overview'] });
     qc.invalidateQueries({ queryKey: ['v4-review-inbox'] });
     qc.invalidateQueries({ queryKey: ['v4-collisions'] });
-    qc.invalidateQueries({ queryKey: ['task-logs'] });
+    qc.invalidateQueries({ queryKey: ['v5-topology'] });
+    qc.invalidateQueries({ queryKey: ['v5-worktree-diff'] });
+    qc.invalidateQueries({ queryKey: ['v5-worktree-file-diff'] });
+    qc.invalidateQueries({ queryKey: ['worktree-comments'] });
     qc.invalidateQueries({ queryKey: ['task-steering'] });
   }, [qc]);
 
   useEffect(() => {
-    if (demo) return;
-    const es = new EventSource('/api/events/stream');
-    const onMessage = () => {
-      const now = Date.now();
-      if (now - lastSseRefresh.current < 800) return;
-      lastSseRefresh.current = now;
-      refreshAll();
-    };
-    es.onmessage = onMessage;
-    return () => {
-      es.close();
-    };
-  }, [demo, refreshAll]);
+    return startWorkbenchSse(qc);
+  }, [qc]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'g') {
+          e.preventDefault();
+          if (activeView !== 'today') {
+            navigateView('today');
+            setStageMode('canvas');
+          } else {
+            toggleStageMode();
+          }
+          return;
+        }
+        if (lower === 'b' && !isEditable) {
+          e.preventDefault();
+          setRailCollapsed(!railCollapsed);
+          return;
+        }
+        if (lower === 'j' && !isEditable) {
+          e.preventDefault();
+          toggleBottomOpen();
+          return;
+        }
+      }
+      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
       if (SHORTCUT_VIEWS[e.key]) {
         e.preventDefault();
         navigateView(SHORTCUT_VIEWS[e.key]);
@@ -167,7 +209,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [navigateView]);
+  }, [activeView, navigateView, railCollapsed, setRailCollapsed, setStageMode, toggleBottomOpen, toggleStageMode]);
 
   const overview = overviewQuery.data || {};
   const members = useMemo(
@@ -200,6 +242,21 @@ export function App() {
     return allTasks.filter((t) => (t.project_dir || '').toLowerCase() === norm);
   }, [allTasks, projectFilter]);
 
+  const activeWorktreeCount = useMemo(() => {
+    const wt = overview.worktrees;
+    if (Array.isArray(wt)) return wt.filter((w) => (w as { state?: string }).state !== 'cleaned').length;
+    return filteredTasks.filter((t) => Boolean(t.branch_name)).length;
+  }, [overview.worktrees, filteredTasks]);
+
+  const tokenSummary = useMemo(() => {
+    const lu = overview.live_usage as { totals?: { cache_hit_rate_pct?: number; est_cost_usd_today?: number } } | undefined;
+    const totals = lu?.totals;
+    if (!totals) return '';
+    const hit = typeof totals.cache_hit_rate_pct === 'number' ? `${totals.cache_hit_rate_pct.toFixed(1)}% cache` : '';
+    const usd = typeof totals.est_cost_usd_today === 'number' ? `$${totals.est_cost_usd_today.toFixed(2)}` : '';
+    return [hit, usd].filter(Boolean).join(' / ');
+  }, [overview.live_usage]);
+
   const handleProbeAll = useCallback(async () => {
     try {
       await apiPost('/api/probe', {});
@@ -209,6 +266,16 @@ export function App() {
       toast.error(String((err as Error).message || err));
     }
   }, [lang, refreshAll]);
+
+  const openTaskOnView = useCallback(
+    (taskId: string) => {
+      useWorkbenchStore.getState().selectEntity({ kind: 'task', id: taskId });
+      if (activeView !== 'today') {
+        setSelectedTaskId(taskId);
+      }
+    },
+    [activeView],
+  );
 
   return (
     <AppShell
@@ -225,14 +292,25 @@ export function App() {
       workspaces={workspaces}
       onOpenCommand={() => setCmdOpen(true)}
       onOpenDispatch={() => setDispatchOpen(true)}
+      docked={activeView === 'today'}
+      stageMode={stageMode}
+      onToggleStageMode={(next) => (next ? setStageMode(next) : toggleStageMode())}
+      sseStatus={sseStatus}
+      sseCursor={sseCursor}
+      activeWorktreeCount={activeWorktreeCount}
+      tokenSummary={tokenSummary}
+      bottomOpen={bottomOpen}
+      onToggleBottomConsole={toggleBottomOpen}
     >
       {activeView === 'today' && (
         <TodayView
           lang={lang}
+          theme={theme}
           overview={overview}
           inbox={inboxQuery.data}
+          projectDir={projectFilter}
           onRefresh={refreshAll}
-          onOpenTask={setSelectedTaskId}
+          onOpenTask={openTaskOnView}
           onOpenDispatch={() => setDispatchOpen(true)}
           onNavigate={navigateView}
         />
@@ -272,7 +350,14 @@ export function App() {
         theme={theme}
         tasks={filteredTasks}
         onNavigate={navigateView}
-        onOpenTask={(t) => setSelectedTaskId(t.task_id)}
+        onOpenTask={(t) => {
+          useWorkbenchStore.getState().selectEntity({ kind: 'task', id: t.task_id });
+          if (activeView === 'today') {
+            navigateView('today');
+          } else {
+            setSelectedTaskId(t.task_id);
+          }
+        }}
         onOpenDispatch={() => setDispatchOpen(true)}
         onProbeAll={handleProbeAll}
         onToggleTheme={toggleTheme}
@@ -289,7 +374,7 @@ export function App() {
       />
 
       <TaskDrawer
-        taskId={selectedTaskId}
+        taskId={activeView === 'today' ? null : selectedTaskId}
         tasks={allTasks}
         lang={lang}
         onClose={() => setSelectedTaskId(null)}

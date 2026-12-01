@@ -1,12 +1,13 @@
 import { lazy, Suspense, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AlertOctagon, CheckCircle2, GitMerge, MessageSquarePlus, Play, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertOctagon, CheckCircle2, FileDiff, GitMerge, Play, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmModal } from '../components/ConfirmModal';
-import { DetailDrawer } from '../components/DetailDrawer';
+import { DiffReviewPane } from '../components/DiffReviewPane';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
 import { apiGet, apiPost } from '../lib/api';
 import { formatStateLabel, Lang, tr } from '../lib/i18n';
+import type { WorktreePreflightResponse } from '../lib/types';
 import type { GraphAssetEdge, GraphAssetNode } from '../viz/CodeStarGraph';
 
 const CodeStarGraph = lazy(() => import('../viz/CodeStarGraph'));
@@ -21,7 +22,6 @@ interface CodeViewProps {
 
 export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeViewProps) {
   const [selectedWt, setSelectedWt] = useState<string | null>(null);
-  const [commentText, setCommentText] = useState('');
   const [mergeTarget, setMergeTarget] = useState<string | null>(null);
   const [queueConfirm, setQueueConfirm] = useState(false);
   const [layoutType, setLayoutType] = useState<'dagre' | 'd3-force' | 'radial'>('dagre');
@@ -59,6 +59,20 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
     }>('/api/approvals'),
   });
 
+  const preflightQuery = useQuery({
+    queryKey: ['v5-worktree-preflight', projectDir],
+    queryFn: () =>
+      apiGet<WorktreePreflightResponse>(
+        projectDir
+          ? `/api/v5/worktrees/preflight?project_dir=${encodeURIComponent(projectDir)}`
+          : '/api/v5/worktrees/preflight',
+      ),
+    staleTime: 25000,
+    retry: false,
+  });
+
+  const preflight = preflightQuery.data;
+
   const mergeQueue = (Array.isArray(overview.merge_queue) ? overview.merge_queue : []) as Array<{ task_id: string; branch_name: string; status: string; check_summary?: string }>;
   const wtList = collisionsQuery.data?.worktrees || [];
   const collisions = collisionsQuery.data?.collisions || [];
@@ -95,19 +109,6 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
       await apiPost('/api/merge-queue/enqueue', { task_id: taskId });
       toast.success(tr(lang, 'Added to merge queue', '已加入合并队列'));
       onRefresh();
-    } catch (err) {
-      toast.error(String((err as Error).message || err));
-    }
-  };
-
-  const postComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedWt || !commentText.trim()) return;
-    try {
-      await apiPost('/api/worktrees/comments/add', { task_id: selectedWt, file_path: 'src/', line_no: 1, body: commentText.trim() });
-      toast.success(tr(lang, 'Diff feedback saved', '修改建议已记录'));
-      setCommentText('');
-      setSelectedWt(null);
     } catch (err) {
       toast.error(String((err as Error).message || err));
     }
@@ -212,7 +213,7 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
                     <td className="py-3 px-5 font-mono text-xs">{w.branch_name}</td>
                     <td className="py-3 px-3 text-xs">{w.member}{w.isolated_port ? ` (:${w.isolated_port})` : ''}</td>
                     <td className="py-3 px-3 text-xs">
-                      <span className={`px-2 py-0.5 rounded-full ${
+                      <span className={`px-2 py-0.5 rounded-md ${
                         w.verify_status === 'passed' || w.verify_status === 'pass'
                           ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                           : 'subtle-band text-[var(--text-secondary)]'
@@ -228,7 +229,7 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
                         <GitMerge className="w-3 h-3" />{tr(lang, 'Enqueue', '入队')}
                       </button>
                       <button type="button" onClick={() => setSelectedWt(w.task_id)} className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ghost-btn text-xs">
-                        <MessageSquarePlus className="w-3 h-3" />{tr(lang, 'Note', '批注')}
+                        <FileDiff className="w-3 h-3" />{tr(lang, 'Diff', '代码审查')}
                       </button>
                     </td>
                   </tr>
@@ -240,11 +241,33 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
 
         <div className="lg:col-span-5 paper-card rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">{tr(lang, 'Merge Queue', '安全合并队列')}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold">{tr(lang, 'Merge Queue', '安全合并队列')}</h2>
+              {preflight && (
+                <span
+                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded uppercase ${
+                    preflight.status === 'conflict'
+                      ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
+                      : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                  }`}
+                >
+                  {preflight.status === 'conflict'
+                    ? tr(lang, `Pre-Flight: ${preflight.total_conflicts} Conflicts`, `预检冲突 ${preflight.total_conflicts} 处`)
+                    : tr(lang, 'Pre-Flight: Clean', '预检无冲突')}
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => apiPost('/api/merge-queue/validate', {}).then(() => toast.success(tr(lang, 'Preflight check passed', '预演检查完成'))).catch((e) => toast.error(e.message))}
+                onClick={() =>
+                  Promise.all([
+                    apiPost('/api/merge-queue/validate', {}),
+                    preflightQuery.refetch(),
+                  ])
+                    .then(() => toast.success(tr(lang, 'Preflight check passed', '预演检查完成')))
+                    .catch((e) => toast.error(e.message))
+                }
                 className="btn-press px-2.5 py-1.5 rounded-lg ghost-btn text-xs"
               >
                 {tr(lang, 'Dry Run', '预演冲突')}
@@ -284,6 +307,21 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
             </div>
           )}
         </div>
+      </section>
+
+      {/* Embedded Line-Level Diff Review Surface */}
+      <section className="paper-card rounded-2xl overflow-hidden h-[560px]">
+        <DiffReviewPane
+          taskId={selectedWt || wtList[0]?.task_id || null}
+          lang={lang}
+          theme={theme}
+          worktrees={wtList}
+          onSelectWorktree={(wtId) => setSelectedWt(wtId)}
+          onRefresh={() => {
+            collisionsQuery.refetch();
+            onRefresh();
+          }}
+        />
       </section>
 
       {/* Module Dependency Cards + Blast Radius */}
@@ -377,21 +415,6 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
           </div>
         </div>
       </section>
-
-      <DetailDrawer open={Boolean(selectedWt)} title={tr(lang, 'Leave Diff Feedback', '提交代码返工批注')} subtitle={selectedWt || ''} onClose={() => setSelectedWt(null)}>
-        <form onSubmit={postComment} className="space-y-4 text-[13px]">
-          <textarea
-            rows={4}
-            value={commentText}
-            onChange={(e) => setCommentText(e.target.value)}
-            placeholder={tr(lang, 'Point out exact fix before merge...', '具体写明哪里需要修改，助手会按要求返工...')}
-            className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
-          />
-          <button type="submit" className="btn-press w-full py-2.5 rounded-xl accent-btn font-medium">
-            {tr(lang, 'Save Feedback', '保存批注')}
-          </button>
-        </form>
-      </DetailDrawer>
 
       <ConfirmModal
         open={Boolean(mergeTarget)}

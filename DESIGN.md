@@ -1,62 +1,63 @@
 ---
-name: "CollabHub v4.0 Design System"
-preset: "warm-ivory-editorial"
+name: "CollabHub v4.1 Design System"
+preset: "spatial-live-canvas"
 colors:
-  background: "#FAF9F5"
-  surface: "#FFFFFF"
-  surface-subtle: "#F3F0E8"
+  background: "#F4F5F7"
+  surface: "rgba(255, 255, 255, 0.90)"
+  surface-subtle: "#EEF1F5"
   surface-elevated: "#FFFFFF"
-  ink: "#141413"
-  secondary: "#4D4B46"
-  muted: "#6E6B64"
-  accent: "#CC785C"
-  accent-active: "#B35F44"
+  ink: "#0F172A"
+  secondary: "#475569"
+  muted: "#64748B"
+  accent: "#0EA5E9"
+  accent-active: "#0284C7"
   on-accent: "#FFFFFF"
-  status-ok: "#2E7D5B"
-  status-warn: "#B8731E"
-  status-err: "#C0453E"
-  status-info: "#3B6E8C"
-  border: "#E6E1D7"
-  border-strong: "#D5CEC0"
-  dark-background: "#161513"
-  dark-surface: "#1F1D1A"
-  dark-surface-subtle: "#282521"
-  dark-ink: "#F4F1EA"
-  dark-muted: "#9A9488"
-  dark-accent: "#D98566"
-  dark-border: "#2E2A24"
+  status-ok: "#10B981"
+  status-warn: "#F59E0B"
+  status-err: "#EF4444"
+  status-info: "#0EA5E9"
+  border: "rgba(15, 23, 42, 0.10)"
+  border-strong: "rgba(15, 23, 42, 0.18)"
+  dark-background: "#0B0E14"
+  dark-surface: "rgba(18, 22, 31, 0.88)"
+  dark-surface-subtle: "#161B26"
+  dark-ink: "#F1F5F9"
+  dark-muted: "#94A3B8"
+  dark-accent: "#38BDF8"
+  dark-border: "rgba(255, 255, 255, 0.10)"
 typography:
   display: "-apple-system, BlinkMacSystemFont, Inter, PingFang SC, Microsoft YaHei UI, sans-serif"
   body: "-apple-system, BlinkMacSystemFont, Inter, PingFang SC, Microsoft YaHei UI, sans-serif"
   mono: "JetBrains Mono, Cascadia Mono, ui-monospace, monospace"
 rounded:
-  sm: "6px"
-  md: "10px"
-  lg: "14px"
-  xl: "18px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+  xl: "24px"
 spacing:
   xs: "6px"
   sm: "12px"
-  md: "20px"
-  lg: "32px"
-  xl: "48px"
+  md: "18px"
+  lg: "28px"
+  xl: "40px"
 ---
 
-# DESIGN.md - CollabHub v4.0 (Warm Ivory Editorial Workbench)
+# DESIGN.md - CollabHub v4.1 (Spatial Live Canvas)
 
 ## Visual Direction
 
-CollabHub v4.0 uses a calm Warm Ivory Editorial surface (`#FAF9F5` canvas, `#FFFFFF` crisp paper cards, `#F3F0E8` warm stone bands, `#141413` charcoal ink, and `#CC785C` terracotta accent) paired with a balanced Warm Espresso dark twin (`#161513` / `#1F1D1A` / `#F4F1EA` / `#D98566`). Every screen targets 40% or more breathing whitespace, single-layer paper elevation instead of box-in-box borders, readable 13px to 15px UI copy, and plain human labels over raw internal error codes.
+CollabHub uses an architectural dot-grid Spatial Live Canvas (`#F4F5F7` canvas with `rgba(15,23,42,0.11)` dots, frosted glass `rgba(255,255,255,0.90)` cards, Sapphire `#0EA5E9` animated signal flow, Emerald `#10B981` verified completions, and Rose `#EF4444` blocking approvals), paired with a Midnight Slate dark twin (`#0B0E14` / `rgba(18,22,31,0.88)` / `#38BDF8`). Instead of dry plain text lists on first paint, users see live animated topology wires connecting the orchestration hub, 5 assistant nodes, and the speculative merge gate, alongside a floating action dock and a live steering inspector.
 
-## Simplified 4-Workspace Information Architecture
+## 4-Workspace Information Architecture
 
-1. **Today (`today`)**: Answers two immediate questions — what genuinely blocks on user sign-off right now (`等你拍板`) and what each connected assistant is doing (`团队正在做什么`), plus a quiet 3-item footer summary.
-2. **Tasks (`tasks`)**: Segmented task view (`清单` list | `流程图` React Flow DAG | `白板` offline Excalidraw & room notes) with slide-over `TaskDrawer` for live logs, mid-flight steering, handoff verification, causal trace replay, and test-tampering checks.
-3. **Code (`code`)**: Safe isolated Git worktrees, speculative merge queue with strict test verification (`require_verified: true`), and a crisp `@antv/g6` v5 card-style dependency map paired with Blast Radius impact inspection.
-4. **Studio (`studio`)**: Clean sub-tabs for Cost & Token Flow (Apache `echarts` with balanced token units and zero fabricated numbers), MCP Tool Footprint (`<=30` tools threshold), Skills & Rules Parity (`markmap-view` with escaped HTML safety), and Project-Scoped Governed Memory & System Doctor.
+1. **Live Canvas (`today`)**: Full-width spatial pipeline topology (`助手实时流`) with instant toggle to 1-hop `模块波及面` dependency impact cards, floating **"等你拍板"** decision dock underneath, and live **"节点实时详情 + 中途递纸条"** inspector panel on the right.
+2. **Tasks (`tasks`)**: Segmented task view (`清单` list | `流程图` React Flow DAG | `白板` offline Excalidraw & room notes) with slide-over `TaskDrawer`.
+3. **Code (`code`)**: Safe isolated Git worktrees, speculative merge queue (`require_verified: true`), and `@antv/g6` v5 module dependency map with Blast Radius inspection.
+4. **Studio (`studio`)**: Cost & Token Flow (`echarts`), MCP Tool Footprint (`<=30` tools threshold), Skills & Rules Parity (`markmap-view`), and Project-Scoped Governed Memory & System Doctor.
 
 ## Quality & Security Rules
 
 - Strict CSP (`script-src 'self'`, `base-uri 'none'`, `frame-ancestors 'none'`) with zero external font or script CDN calls.
-- Zero middle-dot (`\u00b7`) separators anywhere in UI, copy, diagrams, or documentation.
-- Theme switches wrap DOM updates in `.theme-switching` across two animation frames; destructive merges and running task cancellations require explicit confirmation via `ConfirmModal`.
+- Zero middle-dot separators anywhere in UI, copy, diagrams, or documentation.
+- Keep `rounded-full` counts under 6 and inline `style` attributes under 14 per source file for clean typography-first hierarchy (`ui_anti_slop = 100`).
+- Respect `prefers-reduced-motion` across all SVG dash flow, pulse, and shimmer animations.

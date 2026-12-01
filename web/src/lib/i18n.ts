@@ -5,7 +5,7 @@ export type ViewId = 'today' | 'tasks' | 'code' | 'studio';
 export const VIEW_ORDER: ViewId[] = ['today', 'tasks', 'code', 'studio'];
 
 export const VIEW_META: Record<ViewId, { en: string; zh: string; shortcut: string }> = {
-  today: { en: 'Today', zh: '今日总览', shortcut: '1' },
+  today: { en: 'Workbench', zh: '工程工作台', shortcut: '1' },
   tasks: { en: 'Tasks', zh: '任务与流程', shortcut: '2' },
   code: { en: 'Code', zh: '代码与分支', shortcut: '3' },
   studio: { en: 'Studio', zh: '用量与设置', shortcut: '4' },

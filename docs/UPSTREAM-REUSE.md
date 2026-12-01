@@ -2,6 +2,22 @@
 
 CollabHub adheres to a strict **zero-npm-runtime-dependency** core (`node >= 22.13.0` built-ins only) while standing on the shoulders of verified, maintained open-source projects. Every reused design or ported core algorithm is recorded below with its exact upstream repository, commit SHA / version, license, and local adaptation rationale.
 
+## Spatial Workbench, Incremental SSE Plane & Worktree Diff Engine (`v5 Wave 1`)
+
+| CollabHub Module | Upstream Package / Project | Version & License | Scope & Attribution Rationale |
+| :--- | :--- | :--- | :--- |
+| [`web/src/components/DiffReviewPane.tsx`](../web/src/components/DiffReviewPane.tsx) | **[pierrecomputer/pierre](https://github.com/pierrecomputer/pierre)** (`@pierre/diffs`, [`NOTICE` / `LICENSE.md`](../web/node_modules/@pierre/diffs/LICENSE.md)) | `1.7.2`, Apache-2.0 | Bundled offline into Vite `v4-assets/` for virtualized, Shadow DOM split/unified git diff rendering with line-anchored review annotations paired cleanly with CollabHub's risk-ordered manifest, auto tamper-scan, batch rework, and explicit SHA review sign-off. |
+| [`web/src/views/TodayView.tsx`](../web/src/views/TodayView.tsx), [`web/src/components/AppShell.tsx`](../web/src/components/AppShell.tsx) | **[bvaughn/react-resizable-panels](https://github.com/bvaughn/react-resizable-panels)** | `4.27.0`, MIT | Edge-to-edge `100dvh` docked IDE multi-pane workbench (`Group`, `Panel`, `Separator`, `useDefaultLayout` persistence). |
+| [`web/src/stores/useWorkbenchStore.ts`](../web/src/stores/useWorkbenchStore.ts), [`web/src/lib/sseClient.ts`](../web/src/lib/sseClient.ts) | **[pmndrs/zustand](https://github.com/pmndrs/zustand)** | `5.1.0`, MIT | Domain-partitioned client state fed by OpenMausBot-style SSE frame-buffer hydration (zero `invalidateQueries('/api/overview')` storm). |
+| [`web/src/components/LiveConsoleDock.tsx`](../web/src/components/LiveConsoleDock.tsx) | **[TanStack/virtual](https://github.com/TanStack/virtual)** (`@tanstack/react-virtual`) | `3.14.31`, MIT | 60fps virtualized multi-thousand-line live stdout/stderr/system console and event stream viewer. |
+
+## Spatial Topology Lens & Isolated Graph Layout Worker (`v5 Wave 2`)
+
+| CollabHub Module | Upstream Package / Project | Version & License | Scope & Attribution Rationale |
+| :--- | :--- | :--- | :--- |
+| [`web/src/workers/elkLayoutWorker.ts`](../web/src/workers/elkLayoutWorker.ts) | **[kieler/elkjs](https://github.com/kieler/elkjs)** (`elkjs`, [EPL-2.0 License Text](https://www.eclipse.org/legal/epl-2.0/)) | `0.12.2`, `EPL-2.0 OR GPL-3.0-or-later` | Loaded **exclusively unmodified** inside an isolated Vite ES Web Worker chunk (`v4-assets/elk-worker-*.js`) via postMessage to compute layered topology & 1-2 hop blast-radius coordinates without blocking the main thread or bundling into `index-*.js`. Unmodified upstream source available at `https://github.com/kieler/elkjs` and npm `elkjs@0.12.2`. |
+| [`web/src/components/SpatialTopologyLens.tsx`](../web/src/components/SpatialTopologyLens.tsx) | **[xyflow/xyflow](https://github.com/xyflow/xyflow)** (`@xyflow/react`) | `12.12.1`, MIT | Unified 3-tier Semantic Zoom LOD Spatial Topology, 1-2 hop Blast Radius, and persisted DAG edge editor (`onlyRenderVisibleElements={true}`). |
+
 ## Context Compression, Architecture Health Graph & Governed Memory (`v3.3.0`)
 
 | CollabHub Module | Upstream Inspiration | Scope & Adaptation Rationale |

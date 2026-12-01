@@ -10,21 +10,6 @@ const distDir = path.resolve(webDir, '../public/dist');
 const viteCli = path.join(webDir, 'node_modules', 'vite', 'bin', 'vite.js');
 execFileSync(process.execPath, [viteCli, 'build'], { cwd: webDir, stdio: 'inherit' });
 
-const excalidrawProd = path.join(webDir, 'node_modules', '@excalidraw', 'excalidraw', 'dist', 'prod');
-const excalidrawDev = path.join(webDir, 'node_modules', '@excalidraw', 'excalidraw', 'dist', 'dev');
-const srcBase = fs.existsSync(excalidrawProd) ? excalidrawProd : excalidrawDev;
-const targetExcalidrawDir = path.join(distDir, 'excalidraw-assets');
-fs.mkdirSync(targetExcalidrawDir, { recursive: true });
-
-let copiedDirs = 0;
-for (const sub of ['fonts', 'data', 'locales']) {
-  const from = path.join(srcBase, sub);
-  if (fs.existsSync(from)) {
-    fs.cpSync(from, path.join(targetExcalidrawDir, sub), { recursive: true });
-    copiedDirs += 1;
-  }
-}
-
 const htmlPath = path.join(distDir, 'index.html');
 if (fs.existsSync(htmlPath)) {
   const html = fs.readFileSync(htmlPath, 'utf8');
@@ -33,23 +18,48 @@ if (fs.existsSync(htmlPath)) {
   }
 }
 
+let totalFiles = 0;
+let totalBytes = 0;
+let maxFileBytes = 0;
+let maxFileRel = '';
+let elkWorkerCount = 0;
+const hasElkWorkerSrc = fs.existsSync(path.join(webDir, 'src/workers/elkLayoutWorker.ts'));
+
 function scanBundleSafety(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) scanBundleSafety(full);
-    else {
+    if (ent.isDirectory()) {
+      scanBundleSafety(full);
+    } else {
       const sz = fs.statSync(full).size;
-      if (sz > 14 * 1024 * 1024) {
-        throw new Error(`Oversized output artifact (${Math.round(sz / 1024 / 1024)}MB): ${full}`);
+      totalFiles += 1;
+      totalBytes += sz;
+      if (sz > maxFileBytes) {
+        maxFileBytes = sz;
+        maxFileRel = path.relative(distDir, full);
       }
-      if (ent.name.endsWith('.js')) {
+      if (sz > 14 * 1024 * 1024) {
+        throw new Error(`Oversized output artifact (${(sz / 1024 / 1024).toFixed(2)} MB): ${full}`);
+      }
+      if (ent.name.startsWith('elk-worker-') && ent.name.endsWith('.js')) {
+        elkWorkerCount += 1;
+      }
+      if (ent.name.endsWith('.js') || ent.name.endsWith('.mjs')) {
         const txt = fs.readFileSync(full, 'utf8');
         if (txt.includes('https://esm.sh/')) {
           throw new Error(`Unexpected external esm.sh CDN reference in built chunk: ${ent.name}`);
+        }
+        if (ent.name.startsWith('index-') && (txt.includes('org.eclipse.elk') || txt.includes('elk.bundled'))) {
+          throw new Error(`EPL-2.0 isolation breach: elkjs leaked into main entry chunk ${ent.name}`);
         }
       }
     }
   }
 }
 scanBundleSafety(distDir);
-console.log(`[collab-hub web] Built v4 bundle into ${distDir} (excalidraw_asset_dirs=${copiedDirs})`);
+if (hasElkWorkerSrc && elkWorkerCount === 0) {
+  throw new Error('Expected dedicated isolated Worker chunk v4-assets/elk-worker-*.js in public/dist/');
+}
+console.log(
+  `[collab-hub web] Built v5 bundle into ${distDir} (files=${totalFiles}, total_mb=${(totalBytes / 1024 / 1024).toFixed(2)}, elk_workers=${elkWorkerCount}, max_file=${maxFileRel}:${(maxFileBytes / 1024 / 1024).toFixed(2)}MB)`,
+);

@@ -1,8 +1,8 @@
 <div align="center">
 
-# CollabHub v4.0
+# CollabHub v5.0
 
-**多 AI 编程助手本地可视化协作工作台 —— 看图掌握全局、不靠刷屏文字、8 项防翻车协同机制，零运行时 npm 依赖，只靠 Node >= 22.13 内置 SQLite 运行。**
+**以 Diff 审阅为中心的多 Agent 本地工程协作工作台 —— 代码审查、Web Worker ELK 空间拓扑、推测性 `git merge-tree` 冲突预检与因果检查点分叉，零运行时 npm 依赖，基于 Node >= 22.13 内置 SQLite 运行。**
 
 [![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/在线互动演示-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -15,21 +15,41 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v4.0 架构与可视化工作台" width="100%" />
+<img src="./docs/assets/v5-workbench-diff-light.png" alt="CollabHub v5.0 代码审查工程工作台（浅色主题）" width="100%" />
 
 </div>
 
 ---
 
-## v4.0 重点升级什么？
+## v5.0 核心升级
 
-1. **全新 4 工作区暖白编辑风前端 (`web/` -> `public/dist/`)**
-   - **今日总览 (`today`)**：默认暖白陶土编辑风（`#FAF9F5` + `#CC785C`，一键切换深棕护眼暗色），把需要你拍板的合并审批、登录接管和预算熔断置顶，下面用大留白单行列表一眼看清 5 个助手在忙什么。
-   - **任务与协作流程 (`tasks`)**：带搜索和右侧滑出抽屉的任务清单（可实时递纸条纠偏、看因果轨迹、做 Diff 防改测试扫描）、可拖拽缩放的 `@xyflow/react` 交接流程图，以及零外链离线 `@excalidraw/excalidraw` 架构白板。
-   - **代码分支与依赖影响 (`code`)**：并行 `worktree` 分支和独占测试端口清单、`git merge-tree` 冲突预演与串行合并队列，以及 `@antv/g6` v5 矩形模块依赖图，点选模块即亮下游波及面。
-   - **用量、工具与设置 (`studio`)**：近 7 天缓存节省与 Apache `echarts` Token 流向桑基图、单批成本硬封顶、MCP 工具膨胀检测与客户端对齐视图、`markmap` 技能/规范导图和记忆保鲜巡检。
-   - 全部字体和图表本地预打包（零外链 CDN），支持 `Ctrl+K` 命令面板、`1`..`4` 快捷键、中英文切换、移动端底部导航与 `/?legacy=1` 经典旧版回退。
-2. **8 项多 Agent 协作防翻车后端核心 (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
+1. **Diff-First 工程审阅主舞台 (`TodayView`, `DiffReviewPane`, `LiveConsoleDock`)**
+   - **打开即审代码**：默认聚焦隔离工作分支变更清单与 Shiki 语法高亮 Diff（`@pierre/diffs` 双栏/单栏切换、行级批注、返工派发与严格验真合入）。
+   - **真实结构化步骤流 (`src/step-parser.mjs`, `GET /api/v5/tasks/steps`)**：从原始运行日志提取 `tool_call`、`file_edit`、`test_run` 写入 SQLite `task_steps`，驱动底部「执行步骤」时间条与 `step_pips` 进度条，且不触发整页 `/api/overview` 重刷。
+   - **5 态上下文检验与控制栏 (`ContextualInspector`)**：右侧集中承接加塞纠偏、审批放行/拒绝、因果检查点分叉、测试防篡改体检、结构化交接契约与可折叠 SHA-256 验真存证凭据。
+   - **浅/暗双色主题完整对齐**：支持顶部一键切换明暗主题、中英文界面与 `Ctrl+K` 全局命令面板，全静态资源本地预打包。
+
+<details>
+<summary>展开查看 v5.0 暗色工作台与多透镜视图截图</summary>
+
+<p><img src="./docs/assets/v5-workbench-diff-dark.png" alt="CollabHub v5.0 暗色代码审阅工作台" width="100%" /></p>
+<p><img src="./docs/assets/v5-spatial-topology.png" alt="CollabHub v5.0 ELK Web Worker 空间拓扑视图" width="100%" /></p>
+<p><img src="./docs/assets/v5-blast-radius.png" alt="CollabHub v5.0 1-2 跳影响面爆炸半径视图" width="100%" /></p>
+<p><img src="./docs/assets/v5-dsm-preflight.png" alt="CollabHub v5.0 跨分支碰撞矩阵与 git merge-tree 冲突预检" width="100%" /></p>
+
+</details>
+
+2. **Web Worker ELK 空间拓扑、爆炸半径与推测性碰撞矩阵 (`Ctrl+G`)**
+   - **独立隔离 `elkjs@0.12.2` Web Worker (`v4-assets/elk-worker-*.js`)**：在独立线程执行分层图谱排版，支持 3 档 Semantic Zoom LOD 细节层级、拖拽坐标持久化（`GET/PUT /api/v5/ui-layout`）与服务端 DAG 环路拦截（`POST /api/tasks/dependencies` 返回 `409 DAG_CYCLE`）。
+   - **1-2 跳爆炸半径透镜**：改代码前直观查看目标模块波及的下游调用方、HTTP 接口、SQLite 数据表及必跑测试文件。
+   - **碰撞矩阵与推测性 `git merge-tree` 预检 (`BG-6`)**：自动巡检并行分支直接改重、共享上游语义碰撞、循环依赖健康度以及只读 `git merge-tree --write-tree` 三方冲突与未提交交集（`GET/POST /api/v5/worktrees/preflight`），不修改 `main` 主干与各分支工作区。
+   - **工作树 `fs.watch` 实时增量刷新 (`src/worktree-watcher.mjs`)**：防抖监听活跃隔离分支源码保存并仅通过内存 `worktree.changed` SSE 广播刷新 Diff 与预检结果（忽略 `.git/`、`node_modules/` 与临时文件，零 SQLite 膨胀）。
+
+3. **因果检查点分叉与 Studio 质量/自进化/压缩直连 (`src/collab-v5.mjs`, `StudioView`)**
+   - **因果时间线分叉 (`POST /api/v4/trace-replay/fork`)**：基于源分支 commit SHA 创建隐藏 Git 检查点引用（`refs/collabhub/checkpoints/<newTaskId>`），拉起平行隔离分支并可同事务注入高优纠偏约束。
+   - **交付质量门禁与压缩直连**：在「用量、工具与设置」->「记忆与系统体检」页直接运行严格 4 维质量审计（`POST /api/quality/audit`）、自进化机会分析（`GET/POST /api/system/evolve`）与 Headroom 上下文降噪压缩（`POST /api/context/compress`）。
+
+4. **8 项多 Agent 协作防翻车后端核心 (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
    - **中途递纸条纠偏 (`POST /api/tasks/steer`)**：不用杀进程重启，运行时直接给某个 Agent 队列注入新约束。
    - **结构化交接契约 (`POST /api/v4/handoffs/validate`)**：上游完工交接必须写清改了什么文件、真实测试命令与退出码，未明示风险的报错交付直接驳回。
    - **防篡改测试扫描 (`POST /api/v4/diff/tamper-check`)**：自动抓出 diff 里新增的 `test.skip`、注释断言或净删除断言，防止 Agent 靠改测试偷懒过关。
@@ -103,7 +123,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **通用 IDE 原生扩展** (`extensions/collab-hub-vscode/`) | **VS Code、Cursor、Windsurf、Antigravity IDE、Kiro** | 底部 StatusBar + 侧边栏/底栏（可拖入右侧 Auxiliary Bar 贴着 Chat 常驻）+ **`@collabhub`** 原生对话参与者（`/route`, `/usage`, `/roster`）+ **`Ctrl+Alt+C` 贴 Chat 分屏**与一键复制上下文。 |
 | **终端侧边分屏 HUD 与 TUI** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`)、Codex CLI、Gemini CLI、OpenCode、tmux、Zsh、PowerShell、WSL** | `<30ms` SQLite `statusLine`、`tmux` 36 列/Windows Terminal 聊天框右侧实时分屏（`collab-hub cockpit --split`）及 24-bit 终端驾驶舱。 |
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
-| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | 4 工作区暖白 React 19 工作台（`今日` / `任务` / `代码` / `设置`，支持 `?legacy=1` 回退旧版）、纯本地可视化引擎（`@xyflow/react`、`@antv/g6`、`echarts`、`markmap`、`@excalidraw/excalidraw`）、`Ctrl+K` 全局命令面板、明暗双主题与中英文切换。 |
+| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | Diff 优先 4 工作区 React 19 工程工作台（`工程工作台` / `任务` / `代码` / `设置`，支持 `?legacy=1` 回退）、内置 `Ctrl+G` 切换隔离 ELK Web Worker 空间拓扑 / 爆炸半径 / `git merge-tree` 碰撞矩阵、纯本地 `@pierre/diffs`、`@xyflow/react`、`@antv/g6`、`echarts`、`markmap`、`@excalidraw/excalidraw`、`Ctrl+K` 命令面板、明暗双主题与中英文切换。 |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 

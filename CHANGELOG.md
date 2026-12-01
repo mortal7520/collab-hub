@@ -1,5 +1,26 @@
 # Changelog
 
+## v5.0.0 (2026-12-01)
+
+**Diff-First Engineering Workbench, Isolated `elkjs@0.12.2` ES Web Worker Spatial Topology (`Ctrl+G`), Structured Execution Steps, Causal Git Checkpoint Forking, `fs.watch` Live Worktree Sync & Speculative `git merge-tree` Pre-Flight (`SCHEMA_VERSION = 320`, `57` MCP Tools, `0` Runtime Root npm Dependencies).**
+
+### Wave 1 — Foundation, Decoupled Diff Stage & Frame-Buffered SSE
+- **Decoupled Diff Stage (`src/worktree.mjs`, `src/routes-v5.mjs`, `web/src/components/DiffReviewPane.tsx`)**: Replaced whole-file diff dumps with manifest (`GET /api/v5/worktrees/diff`) + single-file lazy diff (`GET /api/v5/worktrees/file-diff`), rendered with offline `@pierre/diffs` and anchored inline review comments.
+- **Unified Topology & Cursor Handshake (`src/collab-v5.mjs`, `GET /api/v5/topology`, `web/src/lib/sseClient.ts`)**: Added `hello` SSE cursor handshake and buffered frame flush; kept `task.log` bursts strictly inside Zustand ring buffers with zero redundant `/api/overview` reloads.
+- **Loopback Origin & Rebinding Hardening (`src/dashboard.mjs`)**: Added strict `Host` (421), `Origin` (403), and `X-CollabHub-CSRF` / `application/json` checks across `POST`, `PUT`, `PATCH`, and `DELETE` API mutations.
+
+### Wave 2 — Isolated ELK Web Worker, Structured Steps & Causal Forking
+- **Isolated `elkjs@0.12.2` Worker Chunk (`web/src/workers/elkLayoutWorker.ts`, `web/vite.config.ts`, `web/scripts/build.mjs`)**: Moved EPL-2.0 `elkjs@0.12.2` strictly into `v4-assets/elk-worker-*.js` (excluded from main `index-*.js` bundle) with build-time size and strict CSP (`worker-src 'self' blob:`) assertions.
+- **3-Lens Spatial Topology (`web/src/components/SpatialTopologyLens.tsx`)**: Added Live Topology (3-tier Semantic Zoom LOD + persisted `GET/PUT /api/v5/ui-layout` pins + draggable DAG edges with `409 DAG_CYCLE` server protection via `POST /api/tasks/dependencies`), 1-2 Hop Blast Radius, and Collision DSM.
+- **Structured Steps & Causal Git Checkpoint Fork (`src/step-parser.mjs`, `forkFromTraceCheckpoint`, `POST /api/v4/trace-replay/fork`)**: Added SQLite `task_steps` step parsing (`GET /api/v5/tasks/steps`, HUD `step_pips`) and atomic counterfactual task branching anchored to hidden Git refs (`refs/collabhub/checkpoints/<newTaskId>`).
+
+### Wave 3 — `fs.watch` Live Sync, Speculative `git merge-tree` Pre-Flight & Dormant Engine Controls
+- **Live Worktree `fs.watch` Broadcaster (`src/worktree-watcher.mjs`)**: Cross-OS recursive/fallback file watching inside active isolated worktrees with debounced in-memory `worktree.changed` SSE broadcasts and zero SQLite `events` growth.
+- **Speculative 3-Way `git merge-tree` Pre-Flight (`computeWorktreePreflightConflicts`, `GET/POST /api/v5/worktrees/preflight`)**: Detects base and cross-worktree 3-way merge conflicts plus uncommitted overlaps inside Collision DSM and Code Merge Queue without mutating branches or `main`.
+- **Dormant Backend Wiring & Static Parity**: Wired collapsible SHA-256 Evidence Receipts into `ContextualInspector`, `POST /api/quality/audit`, `GET/POST /api/system/evolve`, and `POST /api/context/compress` into `StudioView`, unified `5.0.0` manifests across server/extensions/web, refreshed 2x `docs/assets/v5-*.png` screenshots, and synchronized `?demo=1` GitHub Pages fixtures.
+
+---
+
 ## v3.2.0 (2026-11-29)
 
 **ARTEX + Aider + OpenHands + LangGraph + Worktrunk Architectural Upgrade (`SCHEMA_VERSION = 320`, `57` MCP Tools across `core=16` / `cockpit=36` / `full=57`): Dual-Graph PageRank Repo Map & Blast Radius, Stuck-Loop Radar, Proof-Gated Auto-Receipts, Worktree Port Isolation & Interrupt-Resume Approval Gates.**

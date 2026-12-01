@@ -279,7 +279,7 @@ export function removeMergeQueueItem(db, { taskId }) {
  * Side-effect-free speculative merge check using `git merge-tree --write-tree` (Git 2.38+).
  * Tests merging `headSha` onto `baseTreeOrCommit` without touching any files or refs!
  */
-function speculativeMergeTree(repoDir, baseCommit, headSha) {
+export function speculativeMergeTree(repoDir, baseCommit, headSha) {
   try {
     const out = runGit(repoDir, ['merge-tree', '--write-tree', '--name-only', baseCommit, headSha]);
     const treeOid = out.split(/\r?\n/)[0]?.trim() || null;

@@ -1712,6 +1712,27 @@ function initSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_deferred_resumes_status ON deferred_resumes(status, member);
 
+    CREATE TABLE IF NOT EXISTS task_steps (
+      step_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL,
+      log_id INTEGER,
+      kind TEXT NOT NULL,
+      tool_name TEXT,
+      file_path TEXT,
+      summary TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'ok',
+      duration_ms INTEGER,
+      tokens_delta INTEGER,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_steps_task_id ON task_steps(task_id, step_id ASC);
+
+    CREATE TABLE IF NOT EXISTS ui_layouts (
+      scope TEXT PRIMARY KEY,
+      layout_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TRIGGER IF NOT EXISTS trg_collab_rooms_topo_ai AFTER INSERT ON collab_rooms BEGIN
       INSERT INTO hub_meta (key, value, updated_at) VALUES ('room_dir_topology_rev', '1', COALESCE(NEW.updated_at, ''))
       ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(hub_meta.value AS INTEGER) + 1 AS TEXT), updated_at = COALESCE(NEW.updated_at, hub_meta.updated_at);

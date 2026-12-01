@@ -16,6 +16,7 @@
 
 import { getMemberStatuses } from './db.mjs';
 import { getSelfImproveSummary } from './self-improve.mjs';
+import { getTaskStepStats } from './step-parser.mjs';
 
 /* -------------------------------------------------------------------------- */
 /* Palette                                                                    */
@@ -1216,6 +1217,17 @@ export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
     tasksByMember.get(k).push(t);
   }
 
+  const activeIds = members
+    .map((m) => {
+      const k = String(m.member || '').toLowerCase();
+      const list = tasksByMember.get(k) || [];
+      const urgent = attentionQueue.find((q) => String(q.agent || '').toLowerCase() === k);
+      const active = list.find((t) => ['running', 'dispatching', 'dispatched'].includes(t.state));
+      return active?.task_id || urgent?.task_id || list[0]?.task_id || null;
+    })
+    .filter(Boolean);
+  const stepStatsMap = getTaskStepStats(db, activeIds);
+
   const herd = members.map((m) => {
     const key = String(m.member || '').toLowerCase();
     const list = tasksByMember.get(key) || [];
@@ -1252,6 +1264,12 @@ export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
     else if (status === 'offline') oneLiner = 'Offline or not started';
 
     const refTask = active || list[0] || null;
+    const targetTid = active?.task_id || urgent?.task_id || refTask?.task_id || null;
+    const realSteps = targetTid ? stepStatsMap.get(targetTid) : null;
+    const stepPips = realSteps && realSteps.total > 0
+      ? { done: realSteps.done, total: realSteps.total, errors: realSteps.errors, source: 'task_steps' }
+      : { done: pipDone, total: pipTotal, source: 'task_summary' };
+
     const updMs = Date.parse(refTask?.updated_at || m.last_seen || '') || nowMs;
     return {
       member: m.member,
@@ -1259,10 +1277,10 @@ export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
       channel: m.channel || '',
       status,
       status_color: statusColor,
-      current_task_id: active?.task_id || urgent?.task_id || refTask?.task_id || null,
+      current_task_id: targetTid,
       branch: refTask?.branch_name || null,
       one_liner: oneLiner,
-      step_pips: { done: pipDone, total: pipTotal },
+      step_pips: stepPips,
       elapsed_ms: Math.max(0, nowMs - updMs),
     };
   });

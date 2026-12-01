@@ -15,6 +15,8 @@ import {
   type NodeProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { toast } from 'sonner';
+import { apiPost } from '../lib/api';
 import { formatStateLabel, type Lang, tr } from '../lib/i18n';
 import type { TaskRow } from '../lib/types';
 
@@ -50,10 +52,10 @@ function AgentTaskNode({ data }: NodeProps<Node<TaskNodeData>>) {
       <Handle type="target" position={Position.Left} className="!w-2.5 !h-2.5 !bg-[var(--accent-primary)] !border-2 !border-[var(--bg-surface)]" />
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
-          <span className={`w-2 h-2 rounded-full ${dotColor}`} />
+          <span className={`w-2 h-2 rounded-sm ${dotColor}`} />
           {t.member}
         </span>
-        <span className="text-[11px] px-2 py-0.5 rounded-full subtle-band text-[var(--text-secondary)]">
+        <span className="text-[11px] px-2 py-0.5 rounded-md subtle-band text-[var(--text-secondary)]">
           {formatStateLabel(lang, t.state)}
         </span>
       </div>
@@ -119,10 +121,10 @@ export default function FlowCanvas({ tasks, handoffs = [], theme, lang = 'zh', o
     });
 
     const builtEdges: Edge[] = [];
-    const surfaceBg = theme === 'dark' ? '#1f1d1a' : '#ffffff';
-    const okColor = theme === 'dark' ? '#52a882' : '#2e7d5b';
-    const errColor = theme === 'dark' ? '#e06c65' : '#c0453e';
-    const idleColor = theme === 'dark' ? '#6e685e' : '#b8b1a3';
+    const surfaceBg = theme === 'dark' ? '#12161f' : '#ffffff';
+    const okColor = theme === 'dark' ? '#34d399' : '#059669';
+    const errColor = theme === 'dark' ? '#fb7185' : '#e11d48';
+    const idleColor = theme === 'dark' ? '#64748b' : '#94a3b8';
 
     for (const t of ordered) {
       const deps = Array.isArray(t.depends_on) && t.depends_on.length > 0
@@ -164,8 +166,23 @@ export default function FlowCanvas({ tasks, handoffs = [], theme, lang = 'zh', o
   }, [tasks, handoffs, theme, lang, setNodes, setEdges]);
 
   const onConnect = useCallback(
-    (conn: Connection) => setEdges((eds) => addEdge({ ...conn, type: 'smoothstep', animated: true }, eds)),
-    [setEdges],
+    async (conn: Connection) => {
+      if (!conn.source || !conn.target) return;
+      const prevEdges = edges;
+      setEdges((eds) => addEdge({ ...conn, type: 'smoothstep', animated: true }, eds));
+      const existingDeps = prevEdges
+        .filter((e) => e.target === conn.target)
+        .map((e) => e.source);
+      const nextDeps = [...new Set([...existingDeps, conn.source])];
+      try {
+        await apiPost('/api/tasks/dependencies', { task_id: conn.target, depends_on: nextDeps });
+        toast.success(tr(lang, 'Dependency persisted', '任务依赖关系已持久化'));
+      } catch (err) {
+        setEdges(prevEdges);
+        toast.error(String((err as Error).message || err));
+      }
+    },
+    [edges, lang, setEdges],
   );
 
   return (

@@ -221,7 +221,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
           <section className="space-y-3 text-[13px]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                <span className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${
                   task.state === 'completed'
                     ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                     : ['failed', 'needs_input', 'stalled', 'uncertain'].includes(task.state)

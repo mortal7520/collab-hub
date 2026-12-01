@@ -1,8 +1,8 @@
 <div align="center">
 
-# CollabHub v4.0
+# CollabHub v5.0
 
-**Local visual workbench and multi-agent control plane built with zero runtime npm dependencies (Node >= 22.13 SQLite + pre-bundled React 19 / Vite 6 frontend).**
+**Local-first Diff-First engineering workbench and multi-agent control plane with zero runtime npm dependencies (Node >= 22.13 SQLite + pre-bundled React 19 / Vite 6 frontend + isolated ELK Web Worker).**
 
 [![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/Live_Demo-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -15,25 +15,45 @@
 
 <br/>
 
-<img src="./docs/assets/social-preview.svg" alt="CollabHub v4.0 Architecture and Visual Workbench" width="100%" />
+<img src="./docs/assets/v5-workbench-diff-light.png" alt="CollabHub v5.0 Diff-First Review Workbench (Light)" width="100%" />
 
 </div>
 
 ---
 
-## What Changed in v4.0
+## What Changed in v5.0
 
-1. **Warm Ivory Editorial 4-Workspace Frontend (`web/` -> `public/dist/`)**
-   - **Today (`today`)**: Surfaces P0 decisions first ("Waiting for your decision": merge approvals, manual sign-in takeovers, budget halts, rejected handoffs), a calm 5-agent activity feed, and collapsible P1 advisories — Warm Ivory (`#FAF9F5`) Light and Warm Espresso (`#161513`) Dark twins with `#CC785C` terracotta accent.
-   - **Tasks & Flow (`tasks`)**: Searchable task table with slide-over `TaskDrawer` (mid-flight steering queue, causal trace replay, handoff validation, collapsible diff test-tampering scan), interactive `@xyflow/react` workflow graph, and offline `@excalidraw/excalidraw` architecture whiteboard.
-   - **Code & Branches (`code`)**: Active isolated git worktrees and ports, read-only conflict preview (`merge-queue`), and `@antv/g6` v5 rectangular module dependency graph with 1-click blast-radius inspection and semantic collision halos.
-   - **Usage & Settings (`studio`)**: 7-day cache savings and Apache `echarts` Token Sankey, per-batch cost guardrails, on-demand MCP tool search & client drift audit, `markmap` skills/rules map, and memory freshness / doctor checks.
-   - Pre-bundled with zero runtime CDN calls (`cmdk` `Ctrl+K` palette, `1`..`4` keyboard shortcuts, EN / ZH bilingual UI, mobile bottom navigation, and `/?legacy=1` fallback).
-2. **8 Multi-Agent Failure-Proofing Core Engines (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
+1. **Diff-First Engineering Workbench (`TodayView`, `DiffReviewPane`, `LiveConsoleDock`)**
+   - **Code Diff Stage by Default**: Opens directly to changed worktree files rendered via offline `@pierre/diffs` (Shiki syntax highlighting, split/unified view, inline reviewer comments, rework dispatch, and strictly verified merges).
+   - **Real Structured Execution Steps (`src/step-parser.mjs`, `GET /api/v5/tasks/steps`)**: Parses live agent output into `tool_call`, `file_edit`, and `test_run` steps inside SQLite `task_steps`, driving the bottom `Steps` timeline and HUD `step_pips` progress bars without spurious `/api/overview` reloads.
+   - **Contextual 5-State HITL Inspector (`ContextualInspector`)**: Groups mid-flight steering injection, gate approval/resume, causal checkpoint forking, test-tampering scans, typed handoff validation, and collapsible SHA-256 Evidence Receipts in one right-hand pane.
+   - **Full Light & Dark Parity**: Precision Obsidian dark mode and crisp daylight canvas, toggleable from the top bar alongside EN / ZH UI switching and `Ctrl+K` command palette.
+
+<details>
+<summary>View Dark Theme & Spatial Visual Lenses (v5.0 Screenshots)</summary>
+
+<p><img src="./docs/assets/v5-workbench-diff-dark.png" alt="CollabHub v5.0 Diff-First Review Workbench (Dark)" width="100%" /></p>
+<p><img src="./docs/assets/v5-spatial-topology.png" alt="CollabHub v5.0 Spatial Topology with Isolated ELK Web Worker" width="100%" /></p>
+<p><img src="./docs/assets/v5-blast-radius.png" alt="CollabHub v5.0 1-2 Hop Blast Radius Graph" width="100%" /></p>
+<p><img src="./docs/assets/v5-dsm-preflight.png" alt="CollabHub v5.0 Collision DSM and Speculative git merge-tree Pre-Flight" width="100%" /></p>
+
+</details>
+
+2. **Web Worker ELK Spatial Topology, Blast Radius & Collision DSM (`Ctrl+G`)**
+   - **Isolated `elkjs@0.12.2` ES Web Worker (`v4-assets/elk-worker-*.js`)**: Runs layered graph layout off the main thread (`~2-6ms` typical batches) with 3-tier Semantic Zoom LOD and persisted node pins (`GET/PUT /api/v5/ui-layout`), plus draggable DAG dependency edges protected by server-side `409 DAG_CYCLE` checks (`POST /api/tasks/dependencies`).
+   - **1-2 Hop Blast Radius Lens**: Traces affected callers, exposed HTTP endpoints, touched SQL tables, and required test files before editing core modules.
+   - **Collision DSM & Speculative `git merge-tree` Pre-Flight (`BG-6`)**: Detects cross-branch file overlaps, semantic collisions, circular imports (`arch-health`), and live 3-way `git merge-tree --write-tree` / uncommitted overlaps (`GET/POST /api/v5/worktrees/preflight`) without mutating `main` or active worktrees.
+   - **Live `fs.watch` Worktree Sync (`src/worktree-watcher.mjs`)**: Debounces source edits inside active worktrees into in-memory `worktree.changed` SSE events to refresh diffs and preflight state live while ignoring `.git/`, `node_modules/`, and temp files.
+
+3. **Causal Git Checkpoint Forking & Dormant Engine Controls (`src/collab-v5.mjs`, `StudioView`)**
+   - **Causal Trace Fork (`POST /api/v4/trace-replay/fork`)**: Writes a hidden Git ref (`refs/collabhub/checkpoints/<newTaskId>`), checks out a parallel worktree at that exact commit SHA, and records high-priority mid-flight steering in one SQLite WAL transaction.
+   - **Studio Quality, Self-Evolution & Compression**: `StudioView` (`Memory & Health`) directly invokes `POST /api/quality/audit` (`strict: true`), `GET/POST /api/system/evolve`, and `POST /api/context/compress`.
+
+4. **8 Multi-Agent Failure-Proofing Core Engines (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
    - **Mid-Flight Steering Queue** (`POST /api/tasks/steer`, `collab-hub steer`) injects priority constraints into running tasks without killing progress.
    - **Typed Handoff Contracts** (`POST /api/v4/handoffs/validate`, `collab-hub handoffs`) block unverified handoffs when test exit codes fail without declared open risks or modified files disagree with git state.
    - **Diff Test-Tampering Detector** (`POST /api/v4/diff/tamper-check`) catches `test.skip`, commented assertions, and net assertion removals before merge.
-   - **Worktree Semantic Collision & Port Isolation** (`GET /api/v4/worktrees/collisions`, `collab-hub worktree-collisions`) catches 1-hop shared dependency hubs across branches plus tracks isolated port ranges.
+   - **Worktree Semantic Collision & Port Isolation** (`GET /api/v4/worktrees/collisions`, `collab-hub worktree-collisions`) catches 1-hop shared dependency hubs across branches and tracks isolated port ranges.
    - **Causal Trace Replay, Memory Freshness & Rule Parity** (`GET /api/v4/trace-replay`, `/api/v4/memory/freshness`, `/api/v4/rules/parity`) detect stale referenced paths, speculative unverified notes, and drift across `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`.
    - **Batch Token/USD Circuit Breakers & Cooldown Reroutes** (`POST /api/v4/batch-budgets`, `/api/v4/deferred-resumes`, `/api/v4/parallelism/check`) cap infinite loop burn and offer cross-lane reroutes on rate limits.
 
@@ -105,7 +125,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **Native IDE Extension** (`extensions/collab-hub-vscode/`) | **VS Code, Cursor, Windsurf, Antigravity IDE, Kiro** | Pinned StatusBar + Activity Bar & Panel views (`retainContextWhenHidden`) + **`@collabhub`** Chat Participant (`/route`, `/usage`, `/roster`) + `Pin Beside Chat` (`Ctrl+Alt+C`) & `Copy Ctx`. |
 | **Terminal Native HUD & Split** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`), Codex CLI, Gemini CLI, OpenCode, tmux, Zsh, PowerShell, WSL** | `<30ms` SQLite `statusLine`, 36-col tmux/Windows Terminal side split (`collab-hub cockpit --split`), and 24-bit TUI (`collab-hub tui`). |
 | **Pinned Floating Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS, Windows, Linux Desktops** | Frameless always-on-top compact dock (`collab-hub cockpit --dock --pin`) sitting cleanly beside Claude/Codex Desktop + installable PWA. |
-| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | 4-workspace Warm Ivory React 19 workbench (`Today` / `Tasks` / `Code` / `Studio`, `?legacy=1` fallback), offline visual engines (`@xyflow/react`, `@antv/g6`, `echarts`, `markmap`, `@excalidraw/excalidraw`), `Ctrl+K` palette, Light/Dark & EN/ZH UI. |
+| **Web Workbench** (`http://127.0.0.1:5290`) | **Any Browser (+ GitHub Pages Demo)** | Diff-First Review Workbench (`Today` / `Tasks` / `Code` / `Studio`, `?legacy=1` fallback) with `Ctrl+G` ELK Web Worker spatial lenses (`Live Topology` / `Blast Radius` / `Collision DSM`), offline `@pierre/diffs`, `@xyflow/react`, `@antv/g6`, `echarts`, `markmap`, `@excalidraw/excalidraw`, `Ctrl+K` palette, Light/Dark & EN/ZH UI. |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit Command TUI & Live Terminal StatusLine HUD" width="100%" />
 
@@ -197,7 +217,7 @@ Connect over **stdio** (`npx collab-hub mcp --profile cockpit`) OR **Streamable 
 
 ## Comparison
 
-| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v4.0** |
+| Feature | Single-Client Dashboards | Cloud Router Proxies | Raw MCP Config Files | **CollabHub v5.0** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Zero runtime npm dependencies (local-first)** | Rarely | No | N/A | **Yes (Node 22+ built-ins)** |
 | **Sticky Always-On UI *inside* IDE / Desktop / CLI** | IDE-locked | Web only | No | **Yes (VS Code/Cursor/Windsurf/AGY/Kiro/Claude/Codex/TUI/Dock)** |

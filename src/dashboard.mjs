@@ -38,6 +38,7 @@ import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { getAgent, probeCustomAgent, registerAgent, removeAgent } from './registry.mjs';
 import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
+import { handleV5Routes } from './routes-v5.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
@@ -53,6 +54,7 @@ import { checkExpiredCooldowns, startTriggerScheduler } from './triggers.mjs';
 import { startWebhookDispatcher } from './webhooks.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
+import { createWorktreeWatcher } from './worktree-watcher.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const PROBE_MIN_INTERVAL_MS = 15000;
@@ -759,7 +761,12 @@ async function readBoundedJson(req, limitBytes = MAX_BODY_BYTES) {
 // Coordinates remote DB tailing onto shared hubBus across multiple Dashboard instances for one DB stream.
 const STREAM_RELAY_STATE = new Map();
 
-export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBOARD_PORT, dispatchDeps = {} } = {}) {
+export function createDashboardServer(db, {
+  host = DASHBOARD_HOST,
+  port = DASHBOARD_PORT,
+  dispatchDeps = {},
+  enableWorktreeWatcher = true,
+} = {}) {
   let lastProbeAt = 0;
   let cachedCassStats = null;
   let cachedCassAt = 0;
@@ -1340,7 +1347,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
     return h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}` || h === `[::1]:${actualPort}`;
   };
 
-  const isAllowedPostOrigin = (req, actualPort) => {
+  const isAllowedBrowserOrigin = (req, actualPort) => {
     const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
     if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
     const origin = req.headers.origin;
@@ -1348,6 +1355,11 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       const okOrigins = new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`, `http://[::1]:${actualPort}`]);
       if (!okOrigins.has(String(origin).toLowerCase())) return false;
     }
+    return true;
+  };
+
+  const isAllowedPostOrigin = (req, actualPort) => {
+    if (!isAllowedBrowserOrigin(req, actualPort)) return false;
     const ct = String(req.headers['content-type'] || '').toLowerCase();
     if (!ct.includes('application/json')) return false;
     if (req.headers['x-collabhub-csrf'] !== '1') return false;
@@ -1370,7 +1382,12 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
         if (await handleStreamableMcpHttp(req, res, url, db, { actualPort, readBoundedJson, baseHeaders, sendJson })) return;
       }
 
-      if (req.method === 'POST' && !isAllowedPostOrigin(req, actualPort)) {
+      if (url.pathname.startsWith('/api/') && !isAllowedBrowserOrigin(req, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden: cross-origin API or SSE access blocked' });
+        return;
+      }
+
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '') && !isAllowedPostOrigin(req, actualPort)) {
         sendJson(res, 403, { error: 'Forbidden: cross-origin or missing CSRF/JSON headers' });
         return;
       }
@@ -1526,6 +1543,7 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
               cursorsInitialized = true;
             }
             clientMeta.ready = true;
+            res.write(`id: e${tipEventId}-l${tipLogId}\ndata: ${JSON.stringify({ type: 'hello', cursor: `e${tipEventId}-l${tipLogId}`, event_tip: tipEventId, log_tip: tipLogId, at: new Date().toISOString() })}\n\n`);
             startDbRelay();
           } finally {
             handle.close();
@@ -2496,13 +2514,18 @@ export function createDashboardServer(db, { host = DASHBOARD_HOST, port = DASHBO
       }
       if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       if (await handleV4Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
+      if (await handleV5Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders, worktreeWatcher })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });
     }
   });
 
+  const worktreeWatcher = enableWorktreeWatcher === false ? null : createWorktreeWatcher(db);
+  worktreeWatcher?.start();
+
   const cleanupSse = () => {
+    try { worktreeWatcher?.close(); } catch {}
     hubBus.off('hub-event', onHubEvent);
     if (sharedStreamRelay && !relayReleased) {
       relayReleased = true;

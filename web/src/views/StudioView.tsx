@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, AlertTriangle, CheckCircle2, Plus, RefreshCw, Search } from 'lucide-react';
+import { Activity, AlertTriangle, CheckCircle2, Plus, RefreshCw, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { DetailDrawer } from '../components/DetailDrawer';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
 import { apiGet, apiPost } from '../lib/api';
 import { escapeMarkmapText, formatStateLabel, Lang, tr } from '../lib/i18n';
+import type { EvolutionSummaryResponse, QualityAuditReport } from '../lib/types';
 
 const EChartsPanel = lazy(() => import('../viz/EChartsPanel'));
 const MarkmapCard = lazy(() => import('../viz/MarkmapCard'));
@@ -42,6 +43,17 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
   const [memContent, setMemContent] = useState('');
   const [grepPattern, setGrepPattern] = useState('');
   const [toolkitOut, setToolkitOut] = useState('');
+  const [qualityReport, setQualityReport] = useState<QualityAuditReport | null>(null);
+  const [qualityBusy, setQualityBusy] = useState(false);
+  const [compInput, setCompInput] = useState('');
+  const [compResult, setCompResult] = useState<{
+    mode_used: string;
+    original_chars: number;
+    compressed_chars: number;
+    saved_pct: number;
+    text: string;
+  } | null>(null);
+  const [compBusy, setCompBusy] = useState(false);
 
   const activeProject = useMemo(() => {
     const clean = String(projectDir || '').trim().replace(/[\\/]+$/, '');
@@ -132,6 +144,12 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
     queryFn: () => apiGet<{ events: Array<{ id: number; event_type: string; actor: string; created_at: string }> }>('/api/events?limit=15'),
     enabled: subTab === 'system',
   });
+  const evolveQuery = useQuery({
+    queryKey: ['system-evolve'],
+    queryFn: () => apiGet<EvolutionSummaryResponse>('/api/system/evolve?limit=12'),
+    enabled: subTab === 'system',
+    retry: false,
+  });
 
   // Cost Metrics & Charts
   const liveUsage = (overview.live_usage as Record<string, unknown> | undefined) || {};
@@ -210,8 +228,8 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
       ...(uncachedTok > 0 ? [{ source: 'CollabHub Router', target: 'Uncached Billed Tokens', value: uncachedTok }] : []),
     ];
     const nodeColors = theme === 'dark'
-      ? ['#d98566', '#52a882', '#6aa3c2', '#e09f4a']
-      : ['#cc785c', '#2e7d5b', '#3b6e8c', '#b8731e'];
+      ? ['#38bdf8', '#34d399', '#fbbf24', '#fb7185']
+      : ['#0ea5e9', '#10b981', '#f59e0b', '#e11d48'];
 
     return {
       color: nodeColors,
@@ -234,7 +252,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
         data: allNodes,
         links,
         lineStyle: { color: 'gradient', curveness: 0.45, opacity: 0.38 },
-        label: { color: theme === 'dark' ? '#f4f1ea' : '#141413', fontSize: 11 },
+        label: { color: theme === 'dark' ? '#f1f5f9' : '#0f172a', fontSize: 11 },
       }],
     };
   }, [clients, totals, theme, lang]);
@@ -244,7 +262,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
     return {
       grid: { top: 20, right: 16, bottom: 26, left: 42 },
       xAxis: { type: 'category', data: rows.map((a) => a.member) },
-      yAxis: { type: 'value', max: 100, splitLine: { lineStyle: { color: theme === 'dark' ? 'rgba(244,241,234,0.07)' : 'rgba(20,20,19,0.07)' } } },
+      yAxis: { type: 'value', max: 100, splitLine: { lineStyle: { color: theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(15,23,42,0.07)' } } },
       series: [{
         name: 'Success %',
         type: 'bar',
@@ -254,7 +272,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
           if (sr === null || sr === undefined) return 100;
           return sr <= 1 ? Number((sr * 100).toFixed(1)) : Number(sr);
         }),
-        itemStyle: { color: theme === 'dark' ? '#52a882' : '#2e7d5b', borderRadius: [6, 6, 0, 0] },
+        itemStyle: { color: theme === 'dark' ? '#38bdf8' : '#0ea5e9', borderRadius: [6, 6, 0, 0] },
       }],
     };
   }, [agentList, theme]);
@@ -332,6 +350,53 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
       setToolkitOut(JSON.stringify(res, null, 2));
     } catch (err) {
       toast.error(String((err as Error).message || err));
+    }
+  };
+
+  const runQualityAudit = async () => {
+    setQualityBusy(true);
+    try {
+      const res = await apiPost<QualityAuditReport>('/api/quality/audit', {
+        project_dir: projectDir || undefined,
+        strict: true,
+      });
+      setQualityReport(res);
+      toast.success(tr(lang, `Quality Audit: ${res.score}/100 (Grade ${res.grade})`, `严格质量审计完成：${res.score}/100 (${res.grade} 级)`));
+    } catch (err) {
+      toast.error(String((err as Error).message || err));
+    } finally {
+      setQualityBusy(false);
+    }
+  };
+
+  const runSelfAnalysis = async () => {
+    try {
+      await apiPost('/api/system/evolve', { action: 'analyze', project_dir: projectDir || undefined });
+      evolveQuery.refetch();
+      toast.success(tr(lang, 'Self-evolution analysis updated', '自进化分析列表已更新'));
+    } catch (err) {
+      toast.error(String((err as Error).message || err));
+    }
+  };
+
+  const runCompress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = compInput.trim();
+    if (!raw) return;
+    setCompBusy(true);
+    try {
+      const res = await apiPost<{
+        mode_used: string;
+        original_chars: number;
+        compressed_chars: number;
+        saved_pct: number;
+        text: string;
+      }>('/api/context/compress', { text: raw, mode: 'auto' });
+      setCompResult(res);
+    } catch (err) {
+      toast.error(String((err as Error).message || err));
+    } finally {
+      setCompBusy(false);
     }
   };
 
@@ -432,7 +497,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                       {Number(b.spent_tokens || 0).toLocaleString()} / {b.max_tokens ? Number(b.max_tokens).toLocaleString() : tr(lang, 'unlimited', '不限')} tok | ${Number(b.spent_cost_usd || 0).toFixed(2)}
                     </div>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-full font-medium whitespace-nowrap ${b.status === 'paused_budget' ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]' : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'}`}>
+                  <span className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap ${b.status === 'paused_budget' ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]' : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'}`}>
                     {b.status === 'paused_budget' ? tr(lang, 'Paused', '已触发封顶') : tr(lang, 'Active', '监控保护中')}
                   </span>
                 </div>
@@ -519,7 +584,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                         <td className="py-3 px-5 font-mono font-medium">{s.id}</td>
                         <td className="py-3 px-3 font-mono text-[var(--text-secondary)]">{s.transport || 'stdio'}</td>
                         <td className="py-3 px-3">
-                          <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium whitespace-nowrap ${
+                          <span className={`inline-flex px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap ${
                             st === 'error' || st === 'offline'
                               ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
                               : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
@@ -532,7 +597,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                             {entries.length > 0 ? entries.map(([k, v]) => (
                               <span
                                 key={k}
-                                className={`px-2 py-0.5 rounded-full text-[11px] font-mono ${
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-mono ${
                                   v === 'present'
                                     ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                                     : v === 'drifted'
@@ -601,7 +666,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                 <div key={g.id} className="p-3.5 rounded-xl subtle-band space-y-1">
                   <div className="flex items-center justify-between gap-2 font-medium">
                     <span>{g.name}</span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface)] text-[var(--text-muted)]">{g.topic}</span>
+                    <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)]">{g.topic}</span>
                   </div>
                   <p className="text-[var(--text-secondary)] leading-relaxed">{g.when_to_use}</p>
                   <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">{g.path}</div>
@@ -635,7 +700,7 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                       tier={n.trust_tier} {n.missing_paths.length ? `| missing: ${n.missing_paths.join(', ')}` : ''}
                     </div>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-full shrink-0 ${n.freshness_status === 'fresh' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
+                  <span className={`px-2 py-0.5 rounded-md shrink-0 ${n.freshness_status === 'fresh' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
                     {n.freshness_status}
                   </span>
                 </div>
@@ -684,6 +749,109 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                   </div>
                 ))}
               </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <div className="xl:col-span-7 paper-card rounded-2xl p-5 space-y-3 text-xs" data-testid="quality-evolution-panel">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold inline-flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[var(--status-ok)]" />
+                  {tr(lang, 'Deliverable Quality Gate & Self-Evolution', '交付质量门禁与系统自进化')}
+                </h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-action="run-self-analysis"
+                    onClick={runSelfAnalysis}
+                    className="btn-press px-2.5 py-1.5 rounded-lg ghost-btn font-medium"
+                  >
+                    {tr(lang, 'Run Self-Analysis', '运行自省分析')}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="run-quality-audit"
+                    disabled={qualityBusy}
+                    onClick={runQualityAudit}
+                    className="btn-press px-3 py-1.5 rounded-lg accent-btn font-medium"
+                  >
+                    {qualityBusy ? tr(lang, 'Auditing...', '扫描中...') : tr(lang, 'Run Strict Quality Audit', '运行严格质量审计')}
+                  </button>
+                </div>
+              </div>
+
+              {qualityReport && (
+                <div className="p-3 rounded-xl subtle-band space-y-2" data-quality-grade={qualityReport.grade}>
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span className="font-semibold text-[var(--status-ok)]">
+                      {qualityReport.score}/100 (Grade {qualityReport.grade}) | {qualityReport.verdict}
+                    </span>
+                    <span className="text-[var(--text-muted)]">{qualityReport.scanned_files} files</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                    <div className="p-2 rounded bg-[var(--bg-surface)]">
+                      <div className="text-[var(--text-muted)]">Engineering</div>
+                      <div className="font-semibold">{qualityReport.dimensions.engineering_completeness.score}</div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)]">
+                      <div className="text-[var(--text-muted)]">UI Anti-Slop</div>
+                      <div className="font-semibold">{qualityReport.dimensions.ui_anti_slop.score}</div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)]">
+                      <div className="text-[var(--text-muted)]">Copy Craft</div>
+                      <div className="font-semibold">{qualityReport.dimensions.copy_humanizer.score}</div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)]">
+                      <div className="text-[var(--text-muted)]">Receipts</div>
+                      <div className="font-semibold">{qualityReport.dimensions.proof_and_review.recent_receipts_count}</div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                  open={evolveQuery.data?.summary?.open_total || 0} | applied={evolveQuery.data?.summary?.applied_total || 0} | calibrated={evolveQuery.data?.summary?.calibrated_pairs || 0}
+                </div>
+                {(evolveQuery.data?.items || []).slice(0, 5).map((item) => (
+                  <div key={item.item_id} className="p-2.5 rounded-lg subtle-band flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{item.title}</div>
+                      <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">{item.component || item.category}</div>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-md font-mono shrink-0 ${item.status === 'applied' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
+                      {item.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="xl:col-span-5 paper-card rounded-2xl p-5 space-y-3 text-xs" data-testid="headroom-compressor-panel">
+              <h3 className="text-sm font-semibold inline-flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
+                {tr(lang, 'Headroom Context Compressor', '上下文降噪压缩器')}
+              </h3>
+              <form onSubmit={runCompress} className="space-y-2.5">
+                <textarea
+                  rows={4}
+                  value={compInput}
+                  onChange={(e) => setCompInput(e.target.value)}
+                  placeholder={tr(lang, 'Paste noisy build logs or JSON array to fold before prompting...', '粘贴冗长终端日志或 JSON 数据，压降无用重复上下文...')}
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono"
+                />
+                <button type="submit" disabled={compBusy} className="btn-press px-3.5 py-2 rounded-xl accent-btn font-medium">
+                  {compBusy ? tr(lang, 'Compressing...', '压缩中...') : tr(lang, 'Compress Payload', '折叠降噪')}
+                </button>
+              </form>
+              {compResult && (
+                <div className="space-y-1.5">
+                  <div className="font-mono text-[11px] text-[var(--status-ok)]">
+                    mode={compResult.mode_used} | {compResult.original_chars} {'->'} {compResult.compressed_chars} chars ({compResult.saved_pct}% saved)
+                  </div>
+                  <pre className="p-2.5 rounded-xl subtle-band font-mono text-[11px] max-h-36 overflow-auto whitespace-pre-wrap">{compResult.text}</pre>
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -2,7 +2,7 @@
   "name": "collab-hub",
   "displayName": "CollabHub — Always-On Multi-Agent Cockpit & Usage HUD",
   "description": "Always-on sticky StatusBar & Sidebar Cockpit inside VS Code, Cursor, Windsurf, Antigravity, and Kiro: real-time cross-agent token/cost ledger, 60fps fleet radar, Dual-Graph PageRank map, 5-lane smart model router, self-evolution & 57-tool MCP control.",
-  "version": "3.3.0",
+  "version": "5.0.0",
   "publisher": "mortal7520",
   "license": "MIT",
   "repository": {

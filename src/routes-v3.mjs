@@ -1048,8 +1048,9 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     const project = url.searchParams.get('project') || null;
     const nodeId = url.searchParams.get('node_id') || null;
     const assetId = url.searchParams.get('asset_id') || null;
+    const taskId = url.searchParams.get('task_id') || null;
     const limit = Number(url.searchParams.get('limit')) || 50;
-    sendJson(res, 200, { receipts: listEvidenceReceipts(db, { missionId, project, nodeId, assetId, limit }) });
+    sendJson(res, 200, { receipts: listEvidenceReceipts(db, { missionId, project, nodeId, assetId, taskId, limit }) });
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/evidence') {
@@ -1213,7 +1214,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     }
     try {
       const report = auditDeliverableQuality(db, {
-        projectDir: parsed.project_dir || null,
+        projectDir: parsed.project_dir || dispatchDeps.workspaceRoot || null,
         files: parsed.files ?? null,
         project: parsed.project || null,
         maxFiles: parsed.max_files ?? parsed.limit ?? 160,
@@ -1222,6 +1223,8 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
         includeArchHealth: Boolean(parsed.include_arch_health),
         actor: parsed.actor || 'http',
         taskId: parsed.task_id || null,
+        workspaceRoot: dispatchDeps?.workspaceRoot || undefined,
+        extraRoots: dispatchDeps?.extraRoots || undefined,
       });
       sendToonOrJson(report);
     } catch (err) {

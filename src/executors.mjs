@@ -23,6 +23,7 @@ import { findMailReservationsByToken, releaseMailPaths, reserveMailPaths } from 
 import { planDispatch } from './prober.mjs';
 import { getAgent } from './registry.mjs';
 import { recordImprovementItem } from './self-evolution.mjs';
+import { classifyLogLineToStep, recordTaskStep } from './step-parser.mjs';
 import { findRoomForProjectDir, claimRoomPath, releaseRoomClaim, tryLogProjectRoom } from './workspace-room.mjs';
 
 export { callBatonTool, canonicalGoJson, sha256Hex, uuidv5Url };
@@ -1152,6 +1153,11 @@ export function appendTaskLog(taskId, stream, text, db = null) {
     `).run(taskId, entry.stream, entry.text, now);
     if (Number(res?.changes || 0) !== 1) return;
     logId = Number(res.lastInsertRowid || 0);
+    try {
+      recordTaskStep(db, classifyLogLineToStep({ taskId, logId, stream: entry.stream, text: entry.text, createdAt: now }));
+    } catch {
+      /* best-effort structured step classification */
+    }
   } catch {
     return;
   }

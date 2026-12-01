@@ -9,6 +9,7 @@ import {
 } from './approval-gates.mjs';
 import { WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
 import { isProcessAlive, isRegisteredAgent, logEvent } from './db.mjs';
+import { TEST_FILE_RE, scanDiffForTestTampering } from './diff-guards.mjs';
 import { recordEvidenceReceipt } from './dual-graph.mjs';
 import { auditDeliverableQuality } from './quality-gate.mjs';
 import { exportAppliedUpgradeSideEffects, markUpgradesAppliedForWorktreeTx } from './self-evolution.mjs';
@@ -513,6 +514,305 @@ export function reviewWorktree(db, { taskId, maxDiffChars = 12000 }) {
     uncommitted_stat: uncommittedStat,
     diff_preview: diffPreview,
     diff_truncated: truncated,
+  };
+}
+
+function resolveWorktreeMergeBase(wtPath, baseRef) {
+  const mb = gitStatus(wtPath, ['merge-base', baseRef, 'HEAD']);
+  if (mb.status === 0 && mb.stdout.trim()) return mb.stdout.trim();
+  const rev = gitStatus(wtPath, ['rev-parse', baseRef]);
+  if (rev.status === 0 && rev.stdout.trim()) return rev.stdout.trim();
+  return 'HEAD';
+}
+
+function sanitizeWorktreeRelPath(rawPath) {
+  let clean = String(rawPath || '').trim().replaceAll('\\', '/');
+  clean = clean.replace(/^\.\//, '');
+  if (!clean || clean.includes('\0') || path.posix.isAbsolute(clean) || /^[A-Za-z]:/.test(clean)) {
+    throw Object.assign(new Error('Invalid relative file path for worktree diff'), { statusCode: 400 });
+  }
+  const segs = clean.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..') || segs[0].toLowerCase() === '.git') {
+    throw Object.assign(new Error('Path traversal or .git access blocked for worktree diff'), { statusCode: 400 });
+  }
+  return segs.join('/');
+}
+
+function classifyDiffRisk(filePath) {
+  const p = String(filePath || '');
+  if (TEST_FILE_RE.test(p)) {
+    return { risk: 'high', risk_reason: 'test_file' };
+  }
+  if (/(?:^|\/)(?:auth|security|secret|token|permission|approval|worktree|dashboard|migration|schema|routes?-v\d+|db\.m?js)/i.test(p)) {
+    return { risk: 'high', risk_reason: 'security_or_core' };
+  }
+  if (/(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?)$|^public\/dist\/|^docs\/|\.md$/i.test(p)) {
+    return { risk: 'low', risk_reason: 'docs_or_lockfile' };
+  }
+  return { risk: 'medium', risk_reason: 'source_code' };
+}
+
+function buildSyntheticAddedPatch(relPath, content) {
+  const lines = String(content || '').split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const body = lines.map((l) => `+${l}`).join('\n');
+  return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${Math.max(1, lines.length)} @@\n${body}`;
+}
+
+/**
+ * Strictly read-only file-level diff manifest for a task worktree (`BG-3`).
+ * Does NOT mutate `reviewed_head_sha` so inspecting diffs stays decoupled from review sign-off.
+ */
+export function getWorktreeDiffManifest(db, { taskId }) {
+  const safeTask = assertValidTaskId(taskId, 'task_id');
+  const row = db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(safeTask);
+  if (!row) {
+    throw Object.assign(new Error(`Worktree not found for task_id=${safeTask}`), { statusCode: 404 });
+  }
+  if (!fs.existsSync(row.worktree_path)) {
+    return {
+      task_id: safeTask,
+      member: row.member,
+      branch_name: row.branch_name,
+      base_ref: row.base_ref,
+      exists: false,
+      review_status: 'missing',
+      files: [],
+      commits: [],
+      tamper_scan: { tampered: false, severity: 'none', findings_count: 0, findings: [], files_checked: 0 },
+    };
+  }
+
+  const wtPath = row.worktree_path;
+  const baseRef = assertValidGitRef(row.base_ref);
+  const headSha = gitStatus(wtPath, ['rev-parse', 'HEAD']).stdout.trim() || '';
+  const mergeBase = resolveWorktreeMergeBase(wtPath, baseRef);
+  const statusShort = gitStatus(wtPath, ['status', '--short']).stdout.trim();
+  const commitsRes = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'log', '--oneline', `${mergeBase}..HEAD`, '--']);
+  const commits = commitsRes.status === 0 && commitsRes.stdout.trim() ? commitsRes.stdout.trim().split(/\r?\n/) : [];
+
+  const fileMap = new Map();
+  const nsRes = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'diff', '--name-status', '--find-renames', mergeBase, '--']);
+  if (nsRes.status === 0 && nsRes.stdout.trim()) {
+    for (const line of nsRes.stdout.trim().split(/\r?\n/)) {
+      const parts = line.split('\t');
+      if (parts.length < 2) continue;
+      const code = parts[0].trim();
+      const ch = code[0];
+      if ((ch === 'R' || ch === 'C') && parts.length >= 3) {
+        const prevPath = parts[1].trim();
+        const curPath = parts[2].trim();
+        fileMap.set(curPath, { path: curPath, prev_path: prevPath, status: 'renamed', additions: 0, deletions: 0, binary: false });
+      } else {
+        const curPath = parts[1].trim();
+        const status = ch === 'A' ? 'added' : (ch === 'D' ? 'deleted' : 'modified');
+        fileMap.set(curPath, { path: curPath, prev_path: null, status, additions: 0, deletions: 0, binary: false });
+      }
+    }
+  }
+
+  const numRes = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'diff', '--numstat', '--find-renames', mergeBase, '--']);
+  if (numRes.status === 0 && numRes.stdout.trim()) {
+    for (const line of numRes.stdout.trim().split(/\r?\n/)) {
+      const parts = line.split('\t');
+      if (parts.length < 3) continue;
+      const addStr = parts[0].trim();
+      const delStr = parts[1].trim();
+      const curPath = (parts.length >= 4 ? parts[3] : parts[2]).trim();
+      const existing = fileMap.get(curPath) || { path: curPath, prev_path: null, status: 'modified', additions: 0, deletions: 0, binary: false };
+      if (addStr === '-' || delStr === '-') {
+        existing.binary = true;
+      } else {
+        existing.additions = Number(addStr) || 0;
+        existing.deletions = Number(delStr) || 0;
+      }
+      fileMap.set(curPath, existing);
+    }
+  }
+
+  const untrackedRes = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard']);
+  if (untrackedRes.status === 0 && untrackedRes.stdout.trim()) {
+    const realWt = fs.realpathSync(wtPath);
+    for (const line of untrackedRes.stdout.trim().split(/\r?\n/)) {
+      const rel = line.trim().replaceAll('\\', '/');
+      if (!rel || fileMap.has(rel)) continue;
+      let adds = 0;
+      let isBin = false;
+      try {
+        const abs = path.resolve(realWt, rel);
+        if (abs.startsWith(realWt + path.sep) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const buf = fs.readFileSync(abs);
+          isBin = buf.subarray(0, 8192).includes(0);
+          if (!isBin) adds = buf.toString('utf8').split(/\r?\n/).length;
+        }
+      } catch { /* ignore unreadable untracked */ }
+      fileMap.set(rel, { path: rel, prev_path: null, status: 'untracked', additions: adds, deletions: 0, binary: isBin });
+    }
+  }
+
+  const commentCounts = new Map();
+  try {
+    const rows = db.prepare('SELECT file_path, status FROM worktree_comments WHERE task_id = ?').all(safeTask);
+    for (const c of rows) {
+      const cur = commentCounts.get(c.file_path) || { open: 0, sent: 0, resolved: 0 };
+      if (c.status === 'resolved') cur.resolved += 1;
+      else if (c.status === 'sent') cur.sent += 1;
+      else cur.open += 1;
+      commentCounts.set(c.file_path, cur);
+    }
+  } catch { /* ignore comment table errors */ }
+
+  const riskRank = { high: 0, medium: 1, low: 2 };
+  const files = [...fileMap.values()].map((f) => {
+    const { risk, risk_reason } = classifyDiffRisk(f.path);
+    const cc = commentCounts.get(f.path) || { open: 0, sent: 0, resolved: 0 };
+    return {
+      ...f,
+      risk,
+      risk_reason,
+      open_comments: cc.open,
+      sent_comments: cc.sent,
+      resolved_comments: cc.resolved,
+    };
+  }).sort((a, b) => (riskRank[a.risk] - riskRank[b.risk]) || a.path.localeCompare(b.path));
+
+  const testFiles = files.filter((f) => TEST_FILE_RE.test(f.path) && !f.binary);
+  let combinedTestDiff = '';
+  if (testFiles.length > 0) {
+    const trackedTests = testFiles.filter((f) => f.status !== 'untracked').map((f) => f.path).slice(0, 20);
+    if (trackedTests.length > 0) {
+      const td = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'diff', '-U2', mergeBase, '--', ...trackedTests]);
+      if (td.status === 0) combinedTestDiff += td.stdout.slice(0, 200_000);
+    }
+    const realWt = fs.realpathSync(wtPath);
+    for (const uf of testFiles.filter((f) => f.status === 'untracked').slice(0, 10)) {
+      try {
+        const abs = path.resolve(realWt, uf.path);
+        if (abs.startsWith(realWt + path.sep) && fs.existsSync(abs) && fs.statSync(abs).size <= 200_000) {
+          combinedTestDiff += `\n${buildSyntheticAddedPatch(uf.path, fs.readFileSync(abs, 'utf8'))}\n`;
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const tamperRaw = combinedTestDiff ? scanDiffForTestTampering(combinedTestDiff) : { tampered: false, severity: 'none', findings_count: 0, findings: [] };
+
+  let reviewStatus = 'unreviewed';
+  if (row.reviewed_head_sha) {
+    reviewStatus = row.reviewed_head_sha === headSha ? 'reviewed_current' : 'stale_head';
+  }
+
+  return {
+    task_id: safeTask,
+    member: row.member,
+    branch_name: row.branch_name,
+    base_ref: baseRef,
+    merge_base: mergeBase,
+    head_sha: headSha,
+    reviewed_head_sha: row.reviewed_head_sha || null,
+    verified_head_sha: row.verified_head_sha || null,
+    verify_status: row.verify_status || 'pending',
+    review_status: reviewStatus,
+    exists: true,
+    dirty: Boolean(statusShort),
+    commits,
+    files_count: files.length,
+    total_additions: files.reduce((s, f) => s + f.additions, 0),
+    total_deletions: files.reduce((s, f) => s + f.deletions, 0),
+    files,
+    tamper_scan: { ...tamperRaw, files_checked: testFiles.length },
+  };
+}
+
+/**
+ * Read-only single-file diff payload shaped cleanly for `@pierre/diffs` (`BG-3`).
+ */
+export function getWorktreeFileDiff(db, { taskId, filePath, prevPath = null }) {
+  const safeTask = assertValidTaskId(taskId, 'task_id');
+  const relPath = sanitizeWorktreeRelPath(filePath);
+  const relPrev = prevPath ? sanitizeWorktreeRelPath(prevPath) : relPath;
+  const row = db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(safeTask);
+  if (!row) {
+    throw Object.assign(new Error(`Worktree not found for task_id=${safeTask}`), { statusCode: 404 });
+  }
+  if (!fs.existsSync(row.worktree_path)) {
+    throw Object.assign(new Error(`Worktree directory missing for task_id=${safeTask}`), { statusCode: 404 });
+  }
+
+  const wtPath = row.worktree_path;
+  const realWt = fs.realpathSync(wtPath);
+  const baseRef = assertValidGitRef(row.base_ref);
+  const mergeBase = resolveWorktreeMergeBase(wtPath, baseRef);
+
+  let oldContent = '';
+  let oldExists = false;
+  const oldShow = gitStatus(wtPath, ['show', `${mergeBase}:${relPrev}`]);
+  if (oldShow.status === 0) {
+    oldExists = true;
+    oldContent = oldShow.stdout;
+  }
+
+  const targetAbs = path.resolve(realWt, relPath);
+  if (!targetAbs.startsWith(realWt + path.sep)) {
+    throw Object.assign(new Error('Resolved path escapes worktree boundary'), { statusCode: 400 });
+  }
+
+  let newContent = '';
+  let newExists = false;
+  let binary = false;
+  let truncated = false;
+  const MAX_FILE_BYTES = 512 * 1024;
+  if (fs.existsSync(targetAbs)) {
+    const realTarget = fs.realpathSync(targetAbs);
+    if (!realTarget.startsWith(realWt + path.sep)) {
+      throw Object.assign(new Error('Symlink path escapes worktree boundary'), { statusCode: 400 });
+    }
+    const st = fs.statSync(realTarget);
+    if (st.isFile()) {
+      newExists = true;
+      if (st.size > MAX_FILE_BYTES) {
+        truncated = true;
+        newContent = `[File truncated: ${st.size} bytes exceeds 512 KB preview limit]`;
+      } else {
+        const buf = fs.readFileSync(realTarget);
+        if (buf.subarray(0, 8192).includes(0)) {
+          binary = true;
+        } else {
+          newContent = buf.toString('utf8');
+        }
+      }
+    }
+  }
+
+  if (oldContent.length > MAX_FILE_BYTES) {
+    truncated = true;
+    oldContent = oldContent.slice(0, MAX_FILE_BYTES) + '\n[oldContent truncated at 512 KB]';
+  }
+
+  let patch = '';
+  if (!binary && !truncated) {
+    if (!oldExists && newExists) {
+      patch = buildSyntheticAddedPatch(relPath, newContent);
+    } else {
+      const diffRes = gitStatus(wtPath, ['-c', 'core.quotepath=false', 'diff', '-U3', mergeBase, '--', relPath]);
+      patch = diffRes.status === 0 ? diffRes.stdout : '';
+    }
+  }
+
+  const comments = db.prepare(
+    'SELECT * FROM worktree_comments WHERE task_id = ? AND file_path = ? ORDER BY line_no ASC, id ASC',
+  ).all(safeTask, relPath);
+
+  return {
+    task_id: safeTask,
+    path: relPath,
+    prev_path: relPrev !== relPath ? relPrev : null,
+    status: !oldExists && newExists ? 'added' : (oldExists && !newExists ? 'deleted' : 'modified'),
+    binary,
+    truncated,
+    oldContent: binary ? '' : oldContent,
+    newContent: binary ? '' : newContent,
+    patch,
+    comments,
   };
 }
 

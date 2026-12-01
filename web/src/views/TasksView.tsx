@@ -1,6 +1,6 @@
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { GitMerge, LayoutList, PenTool, Play, RotateCcw, Search, Workflow } from 'lucide-react';
+import { GitMerge, LayoutList, Play, RotateCcw, Search, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { DetailDrawer } from '../components/DetailDrawer';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
@@ -9,7 +9,6 @@ import { formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
 import type { TaskRow } from '../lib/types';
 
 const FlowCanvas = lazy(() => import('../viz/FlowCanvas'));
-const WhiteboardCanvas = lazy(() => import('../viz/WhiteboardCanvas'));
 
 interface TasksViewProps {
   lang: Lang;
@@ -21,7 +20,7 @@ interface TasksViewProps {
 }
 
 export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefresh }: TasksViewProps) {
-  const [subMode, setSubMode] = useState<'list' | 'flow' | 'whiteboard'>('list');
+  const [subMode, setSubMode] = useState<'list' | 'flow' | 'rooms'>('list');
   const [query, setQuery] = useState('');
   const [stateFilter, setStateFilter] = useState<'all' | 'active' | 'attention' | 'done'>('all');
   const [playbookDrawer, setPlaybookDrawer] = useState(false);
@@ -47,7 +46,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
       active_claims?: Array<{ claim_id: string; owner_agent: string; path_glob: string; task_scope?: string }>;
       recent_log?: Array<{ id: number; actor: string; kind: string; message: string; created_at: string }>;
     }> }>('/api/rooms'),
-    enabled: subMode === 'whiteboard',
+    enabled: subMode === 'rooms',
   });
   const roomSummary = roomsQuery.data?.rooms?.[0];
   const roomDetailQuery = useQuery({
@@ -59,7 +58,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
       active_claims?: Array<{ claim_id: string; owner_agent: string; path_glob: string; task_scope?: string }>;
       logs?: Array<{ id: number; actor: string; kind: string; message: string; created_at: string }>;
     } }>(`/api/rooms?room_id=${encodeURIComponent(roomSummary!.room_id)}`),
-    enabled: Boolean(subMode === 'whiteboard' && roomSummary?.room_id),
+    enabled: Boolean(subMode === 'rooms' && roomSummary?.room_id),
   });
 
   const filtered = useMemo(() => {
@@ -140,7 +139,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">{tr(lang, 'Tasks & Workflow', '任务与协作流程')}</h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1">
-            {tr(lang, 'Browse runs, inspect the task dependency canvas, or sketch architecture together.', '查看全部任务进度、拖看上下游交接关系，或者切到手绘白板对齐架构。')}
+            {tr(lang, 'Browse runs, inspect the task dependency canvas, or review room leases.', '查看全部任务进度、检查上下游交接关系，或者管理共享房间与文件占用。')}
           </p>
         </div>
 
@@ -149,7 +148,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
             {([
               { id: 'list', icon: LayoutList, label: tr(lang, 'List', '任务清单') },
               { id: 'flow', icon: Workflow, label: tr(lang, 'Flow', '协作流程图') },
-              { id: 'whiteboard', icon: PenTool, label: tr(lang, 'Whiteboard', '架构白板') },
+              { id: 'rooms', icon: GitMerge, label: tr(lang, 'Rooms & Locks', '协作室与文件锁') },
             ] as const).map((tab) => {
               const Icon = tab.icon;
               return (
@@ -197,7 +196,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                   key={f.id}
                   type="button"
                   onClick={() => setStateFilter(f.id)}
-                  className={`btn-press px-3 py-1.5 rounded-full transition-colors ${
+                  className={`btn-press px-3 py-1.5 rounded-md transition-colors ${
                     stateFilter === f.id
                       ? 'accent-btn font-medium'
                       : 'ghost-btn'
@@ -241,7 +240,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                       </td>
                       <td className="py-3.5 px-4 text-xs text-[var(--text-secondary)]">{t.member}</td>
                       <td className="py-3.5 px-4">
-                        <span className={`inline-block text-xs px-2.5 py-0.5 rounded-full ${
+                        <span className={`inline-block text-xs px-2.5 py-0.5 rounded-md ${
                           t.state === 'completed'
                             ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                             : ['failed', 'needs_input', 'stalled', 'uncertain'].includes(t.state)
@@ -323,17 +322,9 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
         </div>
       )}
 
-      {subMode === 'whiteboard' && (
+      {subMode === 'rooms' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          <div className="xl:col-span-8">
-            <ErrorBoundary fallbackLabel="Excalidraw Whiteboard">
-              <Suspense fallback={<PanelSkeleton height="480px" />}>
-                <WhiteboardCanvas theme={theme} lang={lang} roomId={room?.room_id || 'room_default'} />
-              </Suspense>
-            </ErrorBoundary>
-          </div>
-
-          <div className="xl:col-span-4 space-y-4">
+          <div className="xl:col-span-5 space-y-4">
             <div className="paper-card rounded-2xl p-5 space-y-3 text-xs">
               <div className="font-semibold text-[var(--text-primary)]">{room?.name || tr(lang, 'Shared Room', '协作室笔记与文件占用')}</div>
               <p className="text-[var(--text-muted)] leading-relaxed">{room?.goal || tr(lang, 'Keep shared decisions and active file locks visible.', '记录团队共识并查看正在锁定的文件。')}</p>
@@ -361,12 +352,21 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                   ))}
                 </div>
               )}
+            </div>
+          </div>
 
-              {roomLogs.length > 0 && (
-                <div className="space-y-1.5 max-h-56 overflow-y-auto pt-2">
+          <div className="xl:col-span-7">
+            <div className="paper-card rounded-2xl p-5 space-y-3 text-xs">
+              <div className="font-semibold text-[var(--text-primary)]">{tr(lang, 'Room Timeline & Decisions', '房间决策与交接记录')}</div>
+              {roomLogs.length === 0 ? (
+                <div className="py-8 text-center text-[var(--text-muted)] subtle-band rounded-xl">
+                  {tr(lang, 'No room notes posted yet.', '当前暂无房间记录')}
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-96 overflow-y-auto">
                   {roomLogs.map((l) => (
-                    <div key={l.id} className="p-2.5 rounded-lg subtle-band">
-                      <div className="text-[11px] text-[var(--text-muted)]">{l.actor} | {l.kind}</div>
+                    <div key={l.id} className="p-3 rounded-lg subtle-band">
+                      <div className="text-[11px] text-[var(--text-muted)] font-mono">{l.actor} | {l.kind}</div>
                       <div className="text-[var(--text-primary)] mt-0.5">{l.message}</div>
                     </div>
                   ))}

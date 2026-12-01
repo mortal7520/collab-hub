@@ -42,14 +42,14 @@ export default function CodeStarGraph({
     const validIds = new Set(assets.map((a) => a.asset_id));
 
     const isDark = theme === 'dark';
-    const cardBg = isDark ? '#24211e' : '#ffffff';
-    const coreBg = isDark ? '#2c2520' : '#fdf6f2';
-    const errBg = isDark ? '#3a2220' : '#fef2f1';
-    const labelColor = isDark ? '#f4f1ea' : '#141413';
-    const borderIdle = isDark ? '#3e3830' : '#d5cec0';
-    const accent = isDark ? '#d98566' : '#cc785c';
-    const errStroke = isDark ? '#e06c65' : '#c0453e';
-    const edgeColor = isDark ? 'rgba(244,241,234,0.24)' : 'rgba(20,20,19,0.22)';
+    const cardBg = isDark ? '#161b26' : '#ffffff';
+    const coreBg = isDark ? '#0f2334' : '#f0f9ff';
+    const errBg = isDark ? '#34161e' : '#fff1f2';
+    const labelColor = isDark ? '#f1f5f9' : '#0f172a';
+    const borderIdle = isDark ? '#2a3346' : '#cbd5e1';
+    const accent = isDark ? '#38bdf8' : '#0ea5e9';
+    const errStroke = isDark ? '#fb7185' : '#e11d48';
+    const edgeColor = isDark ? 'rgba(241,245,249,0.24)' : 'rgba(15,23,42,0.22)';
 
     const nodes = assets.slice(0, 72).map((a) => {
       const rp = String(a.ref_path || a.name || '').toLowerCase();

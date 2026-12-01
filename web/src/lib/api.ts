@@ -1,3 +1,18 @@
+import {
+  buildDemoArchHealth,
+  buildDemoBlastRadius,
+  buildDemoComments,
+  buildDemoCompressResult,
+  buildDemoEvidenceReceipts,
+  buildDemoEvolution,
+  buildDemoPreflight,
+  buildDemoQualityAudit,
+  buildDemoTaskSteps,
+  buildDemoV5Topology,
+  buildDemoWorktreeFileDiff,
+  buildDemoWorktreeManifest,
+} from './demoV5Fixtures';
+import { useWorkbenchStore } from '../stores/useWorkbenchStore';
 import type { ReviewInbox, TaskRow } from './types';
 
 export function isStaticDemoMode(): boolean {
@@ -13,6 +28,10 @@ export async function apiGet<T = unknown>(url: string): Promise<T> {
   if (isStaticDemoMode()) {
     return resolveDemoGet(url) as T;
   }
+  const pathOnly = url.split('?')[0];
+  if (pathOnly === '/api/overview') {
+    useWorkbenchStore.getState().recordOverviewHttpFetch();
+  }
   const res = await fetch(url, { headers: { Accept: 'application/json' } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data?.error) {
@@ -23,6 +42,26 @@ export async function apiGet<T = unknown>(url: string): Promise<T> {
 
 export async function apiPost<T = unknown>(url: string, body: Record<string, unknown> = {}): Promise<T> {
   if (isStaticDemoMode()) {
+    const pathOnly = url.split('?')[0];
+    if (pathOnly === '/api/graph/blast-radius') {
+      const target = Array.isArray(body.target_assets) ? String(body.target_assets[0] || '') : '';
+      return buildDemoBlastRadius(target) as T;
+    }
+    if (pathOnly === '/api/graph/arch-health') {
+      return buildDemoArchHealth() as T;
+    }
+    if (pathOnly === '/api/v5/worktrees/preflight') {
+      return buildDemoPreflight() as T;
+    }
+    if (pathOnly === '/api/quality/audit') {
+      return buildDemoQualityAudit() as T;
+    }
+    if (pathOnly === '/api/system/evolve') {
+      return buildDemoEvolution() as T;
+    }
+    if (pathOnly === '/api/context/compress') {
+      return buildDemoCompressResult(String(body.payload ?? body.text ?? '')) as T;
+    }
     return {
       ok: true,
       demo_preview: true,
@@ -31,6 +70,31 @@ export async function apiPost<T = unknown>(url: string, body: Record<string, unk
   }
   const res = await fetch(url, {
     method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CollabHub-CSRF': '1',
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export async function apiPut<T = unknown>(url: string, body: Record<string, unknown> = {}): Promise<T> {
+  if (isStaticDemoMode()) {
+    return {
+      ok: true,
+      demo_preview: true,
+      scope: String(body.scope || ''),
+      layout: body.layout || null,
+      updated_at: new Date().toISOString(),
+    } as T;
+  }
+  const res = await fetch(url, {
+    method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
       'X-CollabHub-CSRF': '1',
@@ -157,7 +221,7 @@ function buildRichDemoOverview() {
     { member: 'muse', name: 'Muse (Cloud)', channel: 'muse-tailnet', state: 'idle', detail: 'Independent critique' },
   ];
   return {
-    version: '4.0.0',
+    version: '5.0.0',
     generated_at: at(0),
     mail_hub: { ok: true, version: '0.3.41', url: 'http://127.0.0.1:5291' },
     members,
@@ -217,7 +281,13 @@ function resolveDemoGet(url: string): unknown {
   if (pathOnly === '/api/overview') return ov;
   if (pathOnly === '/api/workspaces') return { projects: ov.workspaces };
   if (pathOnly === '/api/glance') return ov.glance;
-  if (pathOnly === '/api/health') return { ok: true, version: '4.0.0', uptime_sec: 1420, db: 'demo' };
+  if (pathOnly === '/api/health') return { ok: true, version: '5.0.0', uptime_sec: 1420, db: 'demo' };
+  if (pathOnly === '/api/v5/worktrees/preflight') return buildDemoPreflight();
+  if (pathOnly === '/api/evidence') {
+    const taskId = new URLSearchParams(url.split('?')[1] || '').get('task_id') || undefined;
+    return { receipts: buildDemoEvidenceReceipts(taskId) };
+  }
+  if (pathOnly === '/api/system/evolve') return buildDemoEvolution();
   if (pathOnly === '/api/v4/demo-bundle') return resolveDemoV4Fallback();
   if (pathOnly === '/api/v4/review-inbox') return resolveDemoV4Fallback().review_inbox;
   if (pathOnly === '/api/v4/worktrees/collisions') return resolveDemoV4Fallback().worktree_collisions;
@@ -229,6 +299,29 @@ function resolveDemoGet(url: string): unknown {
   if (pathOnly === '/api/v4/batch-budgets') return { budgets: resolveDemoV4Fallback().batch_budgets };
   if (pathOnly === '/api/v4/mcp/token-budget') return resolveDemoV4Fallback().mcp_token_budget;
   if (pathOnly === '/api/v4/deferred-resumes') return { resumes: resolveDemoV4Fallback().deferred_resumes };
+  if (pathOnly === '/api/v5/topology') return buildDemoV5Topology();
+  if (pathOnly === '/api/v5/worktrees/diff') {
+    const taskId = new URLSearchParams(url.split('?')[1] || '').get('task_id') || 'demo-run-01';
+    return buildDemoWorktreeManifest(taskId);
+  }
+  if (pathOnly === '/api/v5/worktrees/file-diff') {
+    const qs = new URLSearchParams(url.split('?')[1] || '');
+    const taskId = qs.get('task_id') || 'demo-run-01';
+    const filePath = qs.get('path') || 'src/routes-v4.mjs';
+    return buildDemoWorktreeFileDiff(taskId, filePath);
+  }
+  if (pathOnly === '/api/worktrees/comments') {
+    const taskId = new URLSearchParams(url.split('?')[1] || '').get('task_id') || 'demo-run-01';
+    return { comments: buildDemoComments(taskId) };
+  }
+  if (pathOnly === '/api/v5/tasks/steps') {
+    const taskId = new URLSearchParams(url.split('?')[1] || '').get('task_id') || 'demo-run-01';
+    return buildDemoTaskSteps(taskId);
+  }
+  if (pathOnly === '/api/v5/ui-layout') {
+    const scope = new URLSearchParams(url.split('?')[1] || '').get('scope') || 'topology:global';
+    return { scope, layout: { pinnedNodes: {} }, updated_at: null };
+  }
   if (pathOnly === '/api/mcp-hub') {
     return {
       servers: [
@@ -300,7 +393,7 @@ function resolveDemoGet(url: string): unknown {
       room_id: 'room_demo',
       name: 'collab-hub-v4',
       room_dir: '/workspace/collab-demo',
-      goal: 'Ship CollabHub v4.0 Visual Workbench & Deep Multi-Agent Core',
+      goal: 'Ship CollabHub v5.0 Engineering Workbench & Deep Multi-Agent Core',
       active_claims: [
         { claim_id: 'clm_demo_1', owner_agent: 'codex', path_glob: 'src/collab-v4.mjs', task_scope: 'rate-limiter', status: 'active' },
         { claim_id: 'clm_demo_2', owner_agent: 'claude', path_glob: 'web/src/views/**', task_scope: 'inbox-drawer', status: 'active' },
@@ -394,7 +487,7 @@ function resolveDemoV4Fallback(): {
     worktree_collisions: {
       active_worktrees: 2,
       worktrees: [
-        { task_id: 'demo-run-01', member: 'codex', branch_name: 'collab/fix/rate-limiter', worktree_path: '/workspace/worktrees/rate-limiter', isolated_port: 18422, verify_status: 'pass', touched_files: ['src/routes-v4.mjs', 'src/collab-v4.mjs'] },
+        { task_id: 'demo-run-01', member: 'codex', branch_name: 'collab/fix/rate-limiter', worktree_path: '/workspace/worktrees/rate-limiter', isolated_port: 18422, verify_status: 'passed', touched_files: ['src/routes-v4.mjs', 'src/collab-v4.mjs'] },
         { task_id: 'demo-ui-02', member: 'claude', branch_name: 'collab/ui/inbox-drawer', worktree_path: '/workspace/worktrees/inbox-drawer', isolated_port: 22194, verify_status: 'pending', touched_files: ['web/src/views/OverviewView.tsx', 'src/dashboard.mjs'] },
       ],
       active_claims: [
