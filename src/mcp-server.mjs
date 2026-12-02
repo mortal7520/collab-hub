@@ -867,12 +867,18 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_consensus',
-    description: 'Multi-Agent Consensus engine: open voting rounds, record/sync votes, and synthesize weighted verdicts.',
+    description: 'Multi-Agent Consensus & v6 Blind-Room Arena engine: voting rounds, blind candidate isolation, 4-tier Truth Ladder verification, review breaker, and falsification.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['create', 'vote', 'sync', 'synthesize', 'list'] },
+        action: {
+          type: 'string',
+          enum: [
+            'create', 'vote', 'sync', 'synthesize', 'list',
+            'arena_create', 'arena_candidate', 'arena_verify', 'arena_review_round', 'arena_falsify', 'arena_list',
+          ],
+        },
         round_id: { type: 'string' },
         room_id: { type: 'string' },
         topic: { type: 'string' },
@@ -886,7 +892,33 @@ export const TOOLS = Object.freeze([
         confidence: { type: 'number', minimum: 0.1, maximum: 1 },
         rationale: { type: 'string' },
         blockers: { type: 'array', items: { type: 'string' } },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        arena_id: { type: 'string' },
+        title: { type: 'string' },
+        spec_summary: { type: 'string' },
+        context_policy: { type: 'string' },
+        risk_level: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+        max_review_rounds: { type: 'integer', minimum: 1, maximum: 5 },
+        budget_cap_usd: { type: 'number', minimum: 0 },
+        candidate_id: { type: 'string' },
+        agent_id: { type: 'string' },
+        model: { type: 'string' },
+        summary: { type: 'string' },
+        patch_ref: { type: 'string' },
+        premises: { type: 'array', items: { type: 'string' } },
+        premise_hashes: { type: 'array', items: { type: 'string' } },
+        cost_usd: { type: 'number', minimum: 0 },
+        verifications: { type: 'array', items: { type: 'object' } },
+        reviewer_actor: { type: 'string' },
+        reviewer_family: { type: 'string' },
+        critical_high_found: { type: 'integer', minimum: 0 },
+        medium_low_found: { type: 'integer', minimum: 0 },
+        notes: { type: 'string' },
+        reason: { type: 'string' },
+        counter_evidence_ref: { type: 'string' },
+        actor: { type: 'string' },
+        status: { type: 'string' },
+        reveal_blind: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
     },
   },
@@ -934,12 +966,20 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_triggers',
-    description: 'Safe local automation triggers (interval/event/manual, 60s min cooldown, strict allowlist).',
+    description: 'Safe local automation triggers plus v6 event-first routines, file-handoff War Rooms, and declarative Outcome Microapps.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['save', 'list', 'delete', 'run'] },
+        action: {
+          type: 'string',
+          enum: [
+            'save', 'list', 'delete', 'run',
+            'routine_save', 'routine_trigger', 'routine_list',
+            'war_room_create', 'war_room_artifact', 'war_room_list',
+            'microapp_save', 'microapp_list',
+          ],
+        },
         trigger_id: { type: 'string' },
         name: { type: 'string' },
         kind: { type: 'string', enum: ['interval', 'event', 'manual'] },
@@ -947,6 +987,34 @@ export const TOOLS = Object.freeze([
         trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze', 'expire_stale_approvals', 'stuck_loop_scan'] },
         interval_sec: { type: 'integer', minimum: 60, maximum: 86400 },
         enabled: { type: 'boolean' },
+        routine_id: { type: 'string' },
+        title: { type: 'string' },
+        trigger_mode: { type: 'string', enum: ['event', 'cron'] },
+        event_filter: { type: 'string' },
+        cron_expr: { type: 'string' },
+        coalesce_window_ms: { type: 'integer', minimum: 0 },
+        budget_cap_usd: { type: 'number', minimum: 0 },
+        action_payload: { type: 'object' },
+        paused: { type: 'boolean' },
+        event_name: { type: 'string' },
+        estimated_cost_usd: { type: 'number', minimum: 0 },
+        force: { type: 'boolean' },
+        war_room_id: { type: 'string' },
+        chief_id: { type: 'string' },
+        governance_tier: { type: 'string' },
+        context_mode: { type: 'string' },
+        participants: { type: 'array', items: { type: 'string' } },
+        slot: { type: 'string', enum: ['spec', 'patch', 'test_report', 'audit', 'decision'] },
+        author: { type: 'string' },
+        file_path: { type: 'string' },
+        summary: { type: 'string' },
+        slug: { type: 'string' },
+        description: { type: 'string' },
+        source_sop: { type: 'string' },
+        schema: { type: 'object' },
+        data: { type: 'array', items: { type: 'object' } },
+        status: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
     },
   },
@@ -971,11 +1039,17 @@ export const TOOLS = Object.freeze([
   {
     name: 'collab_usage',
     _meta: INLINE_CHAT_STRIP_META,
-    description: 'Real-time cross-agent token, cost, cache, MCP audit, OTLP GenAI traces, or local Headroom context compression (metadata-only, zero prompts).',
+    description: 'Real-time cross-agent token, cost, cache, MCP audit, OTLP GenAI traces, Headroom compression, plus v6 cache flamegraph, fleet overview, and protocol convergence.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['live', 'summary', 'audit', 'traces', 'compress_context'] },
+        action: {
+          type: 'string',
+          enum: [
+            'live', 'summary', 'audit', 'traces', 'compress_context',
+            'cache_flamegraph', 'fleet_overview', 'protocols',
+          ],
+        },
         include_local_scan: { type: 'boolean' },
         batch_id: { type: 'string' },
         task_id: { type: 'string' },
@@ -990,12 +1064,18 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_evolve',
-    description: 'Self-Evolution engine: record issues, analyze bottlenecks, tune router calibration, dispatch/verify worktree upgrades, resolve.',
+    description: 'Self-Evolution & v6 Institution Compiler engine: record issues, tune router, dispatch upgrades, dogfood, compile/list/falsify institutions, and audit rule rot.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve', 'dogfood'] },
+        action: {
+          type: 'string',
+          enum: [
+            'record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve', 'dogfood',
+            'compile_institution', 'list_institutions', 'falsify_institution', 'audit_rule_rot',
+          ],
+        },
         base_url: { type: 'string', description: 'Optional running dashboard base URL for action="dogfood".' },
         ephemeral: { type: 'boolean', description: 'Boot ephemeral local server on port 0 during action="dogfood".' },
         record_items: { type: 'boolean', description: 'Record dogfood issues into improvement_items (default true).' },
@@ -1010,7 +1090,7 @@ export const TOOLS = Object.freeze([
         evidence_summary: { type: 'string' },
         root_cause: { type: 'string' },
         proposed_fix: { type: 'string' },
-        status: { type: 'string', enum: ['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed'] },
+        status: { type: 'string', enum: ['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed', 'active', 'falsified', 'all'] },
         note: { type: 'string' },
         project_dir: { type: 'string' },
         member: { type: 'string' },
@@ -1020,6 +1100,16 @@ export const TOOLS = Object.freeze([
         days: { type: 'integer', minimum: 1, maximum: 365 },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
         approval_id: { type: 'string' },
+        institution_id: { type: 'string' },
+        tier: { type: 'string', enum: ['L1_hard_constraint', 'L2_automated_check', 'L3_prose_rule'] },
+        trigger_pattern: { type: 'string' },
+        executable_check: { type: 'string' },
+        rationale: { type: 'string' },
+        source_decision_id: { type: 'string' },
+        reason: { type: 'string' },
+        actor: { type: 'string' },
+        max_fp_rate: { type: 'number', minimum: 0, maximum: 1 },
+        stale_days: { type: 'integer', minimum: 1, maximum: 365 },
       },
     },
   },
@@ -1114,18 +1204,25 @@ export const TOOLS = Object.freeze([
   },
   {
     name: 'collab_approvals',
-    description: 'Execution Brakes & Approval Gates: manage brakes, evaluate dispatches, approve/reject, or approve_and_resume.',
+    description: 'Execution Brakes, Approval Gates & v6 Governance Core: brakes, HITL approvals, constitutional charter, worthiness, CaMeL taint, escalation compression, fleet pause, and revision-bound approval tokens.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['save_brake', 'list_brakes', 'delete_brake', 'evaluate', 'request', 'list', 'approve', 'reject', 'approve_and_resume', 'expire', 'reconcile_merge'] },
+        action: {
+          type: 'string',
+          enum: [
+            'save_brake', 'list_brakes', 'delete_brake', 'evaluate', 'request', 'list', 'approve', 'reject', 'approve_and_resume', 'expire', 'reconcile_merge',
+            'governance_overview', 'worthiness_check', 'taint_check', 'escalation_clusters', 'ingest_escalation',
+            'decide_escalation_cluster', 'toggle_fleet_pause', 'set_governance_tier', 'save_charter_rule', 'approval_bind',
+          ],
+        },
         task_id: { type: 'string' },
         cleanup: { type: 'boolean' },
         allow_already_approved: { type: 'boolean' },
         brake_id: { type: 'string' },
         name: { type: 'string' },
-        kind: { type: 'string', enum: [...BRAKE_KINDS] },
+        kind: { type: 'string', description: `Brake kind (${BRAKE_KINDS.join('|')}) or charter rule kind (never_do|guard).` },
         scope_project: { type: 'string' },
         target_pattern: { type: 'string' },
         action_types: { type: 'array', items: { type: 'string' } },
@@ -1135,7 +1232,7 @@ export const TOOLS = Object.freeze([
         reason: { type: 'string' },
         enabled: { type: 'boolean' },
         approval_id: { type: 'string' },
-        action_type: { type: 'string', enum: [...APPROVAL_ACTION_TYPES] },
+        action_type: { type: 'string', description: `Action type (${APPROVAL_ACTION_TYPES.join('|')} or custom revision-bound action).` },
         actor: { type: 'string' },
         member: { type: 'string' },
         role: { type: 'string' },
@@ -1151,9 +1248,37 @@ export const TOOLS = Object.freeze([
         ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
         decided_by: { type: 'string' },
         note: { type: 'string' },
-        status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired', 'consumed'] },
+        status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired', 'consumed', 'open', 'decided', 'all'] },
         enabled_only: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
+        root_cause: { type: 'string' },
+        counterfactual_value: { type: 'string' },
+        reversibility: { type: 'string', enum: ['reversible', 'partially_reversible', 'irreversible'] },
+        estimated_agents: { type: 'integer', minimum: 1 },
+        content: { type: 'string' },
+        source_kind: { type: 'string', enum: ['trusted', 'workspace_untrusted', 'external_untrusted'] },
+        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+        cluster_key: { type: 'string' },
+        category: { type: 'string' },
+        worker_id: { type: 'string' },
+        chief_id: { type: 'string' },
+        detail: { type: 'string' },
+        items: { type: 'array', items: { type: 'object' } },
+        escalation_ids: { type: 'array', items: { type: 'string' } },
+        decision: { type: 'string', enum: ['approve', 'reject', 'defer', 'escalate', 'dismiss'] },
+        compile_to_institution: { type: 'boolean' },
+        paused: { type: 'boolean' },
+        cascade_workers: { type: 'boolean' },
+        tier: { type: 'string' },
+        rule_id: { type: 'string' },
+        scope: { type: 'string' },
+        enforcement: { type: 'string', enum: ['closed', 'warn', 'audit'] },
+        pattern: { type: 'string' },
+        rationale: { type: 'string' },
+        plan_revision_sha: { type: 'string' },
+        payload: { type: 'object' },
+        requester_actor: { type: 'string' },
+        ttl_ms: { type: 'integer', minimum: 1000 },
       },
     },
   },
@@ -1704,11 +1829,24 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       });
     case 'collab_consensus': {
       const act = args.action;
+      const trustedOperator = opts?.fromMcpProtocol === true
+        ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
+        : (args.actor || 'operator');
+      if (
+        (act === 'arena_falsify' || (act === 'arena_list' && Boolean(args.reveal_blind)))
+        && opts?.fromMcpProtocol === true
+        && opts?.allowOperatorMutations !== true
+      ) {
+        throw Object.assign(
+          new Error(`OPERATOR_AUTHORITY_REQUIRED: collab_consensus.${act} requires explicit operator authority and cannot be self-authorized by an AI MCP client session (use the HTTP dashboard/CLI or start MCP with --allow-operator-mutations / COLLAB_HUB_MCP_OPERATOR=1).`),
+          { code: 'OPERATOR_AUTHORITY_REQUIRED' },
+        );
+      }
       if (act === 'arena_create') return { arena: v6Core.createArenaRun(db, args) };
       if (act === 'arena_candidate') return v6Core.submitBlindCandidate(db, args);
       if (act === 'arena_verify') return v6Core.verifyTruthLadder(db, args);
       if (act === 'arena_review_round') return v6Core.recordReviewRound(db, args);
-      if (act === 'arena_falsify') return v6Core.falsifyArenaConsensus(db, args);
+      if (act === 'arena_falsify') return v6Core.falsifyArenaConsensus(db, { ...args, actor: trustedOperator });
       if (act === 'arena_list') return { runs: v6Core.listArenaRuns(db, { status: args.status || null, limit: args.limit ?? 30, revealBlind: Boolean(args.reveal_blind) }) };
       if (act === 'list') return { rounds: listConsensusRounds(db, { roomId: args.room_id || null, limit: args.limit ?? 20 }) };
       if (act === 'create') {
@@ -1874,9 +2012,22 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_evolve': {
       const act = args.action;
-      if (act === 'compile_institution') return { institution: v6Core.compileJudgment(db, args) };
+      const trustedOperator = opts?.fromMcpProtocol === true
+        ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
+        : (args.actor || 'operator');
+      if (
+        (act === 'compile_institution' || act === 'falsify_institution')
+        && opts?.fromMcpProtocol === true
+        && opts?.allowOperatorMutations !== true
+      ) {
+        throw Object.assign(
+          new Error(`OPERATOR_AUTHORITY_REQUIRED: collab_evolve.${act} requires explicit operator authority and cannot be self-authorized by an AI MCP client session (use the HTTP dashboard/CLI or start MCP with --allow-operator-mutations / COLLAB_HUB_MCP_OPERATOR=1).`),
+          { code: 'OPERATOR_AUTHORITY_REQUIRED' },
+        );
+      }
+      if (act === 'compile_institution') return { institution: v6Core.compileJudgment(db, { ...args, actor: trustedOperator }) };
       if (act === 'list_institutions') return { institutions: v6Core.listInstitutions(db, { status: args.status || null, tier: args.tier || null, limit: args.limit ?? 50 }) };
-      if (act === 'falsify_institution') return { institution: v6Core.falsifyInstitution(db, args) };
+      if (act === 'falsify_institution') return { institution: v6Core.falsifyInstitution(db, { ...args, actor: trustedOperator }) };
       if (act === 'audit_rule_rot') return v6Core.auditRuleRot(db, { maxFpRate: args.max_fp_rate ?? 0.25, staleDays: args.stale_days ?? 30 });
       if (act === 'list') return { items: listImprovementItems(db, { status: args.status || null, category: args.category || null, limit: args.limit ?? 50 }), summary: getEvolutionSummary(db) };
       if (act === 'record') {
@@ -2117,7 +2268,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       const act = args.action;
       const PRIVILEGED_APPROVAL_ACTIONS = new Set([
         'approve', 'reject', 'approve_and_resume', 'save_brake', 'delete_brake', 'reconcile_merge',
-        'decide_escalation_cluster', 'toggle_fleet_pause', 'save_charter_rule', 'set_governance_tier',
+        'decide_escalation_cluster', 'toggle_fleet_pause', 'save_charter_rule', 'set_governance_tier', 'approval_bind',
       ]);
       if (PRIVILEGED_APPROVAL_ACTIONS.has(act) && opts?.fromMcpProtocol === true && opts?.allowOperatorMutations !== true) {
         throw Object.assign(
@@ -2127,17 +2278,29 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       }
       const trustedDecider = opts?.fromMcpProtocol === true
         ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
-        : (args.decided_by || 'operator');
+        : (args.decided_by || args.actor || 'operator');
       if (act === 'governance_overview') return v6Core.getGovernanceOverview(db, { riskLevel: args.risk_level || 'low' });
       if (act === 'worthiness_check') return v6Core.evaluateProblemWorthiness(args);
       if (act === 'taint_check') return v6Core.tagDataTaint(args);
       if (act === 'escalation_clusters') return v6Core.listEscalationClusters(db, { status: args.status || 'open', severity: args.severity || null, limit: args.limit ?? 50 });
       if (act === 'ingest_escalation') return v6Core.ingestEscalation(db, args);
       if (act === 'decide_escalation_cluster') return v6Core.decideEscalationCluster(db, { ...args, decided_by: trustedDecider });
-      if (act === 'toggle_fleet_pause') return v6Core.toggleFleetPause(db, args);
-      if (act === 'set_governance_tier') return v6Core.setGovernanceTierOverride(db, args);
-      if (act === 'save_charter_rule') return { rule: v6Core.saveCharterRule(db, args) };
-      if (act === 'approval_bind') return v6Core.computeRevisionApprovalBinding(args);
+      if (act === 'toggle_fleet_pause') return v6Core.toggleFleetPause(db, { ...args, actor: trustedDecider });
+      if (act === 'set_governance_tier') return v6Core.setGovernanceTierOverride(db, { ...args, actor: trustedDecider });
+      if (act === 'save_charter_rule') return { rule: v6Core.saveCharterRule(db, { ...args, actor: trustedDecider }) };
+      if (act === 'approval_bind') {
+        if (args.mode === 'verify' || args.binding) {
+          return v6Core.verifyRevisionApprovalBinding(args.binding, {
+            db,
+            currentPlanRevisionSha: args.current_plan_revision_sha ?? args.currentPlanRevisionSha ?? '',
+            approverActor: trustedDecider,
+            expectedActionType: args.expected_action_type ?? args.expectedActionType ?? null,
+            expectedPayload: args.expected_payload ?? args.expectedPayload,
+            consume: Boolean(args.consume),
+          });
+        }
+        return v6Core.computeRevisionApprovalBinding(db, args);
+      }
       if (act === 'save_brake') {
         return {
           brake: saveExecutionBrake(db, {
@@ -2225,7 +2388,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
   }
 }
 
-const SUPPORTED_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const SUPPORTED_MCP_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const GATE_ERROR_CODES = new Set([
   'APPROVAL_REQUIRED', 'EXECUTION_BRAKE_DENIED', 'SCOPE_DENIED', 'OUT_OF_SCOPE',
   'FANOUT_BRAKE_DENIED', 'RETRY_BRAKE_DENIED', 'STUCK_BRAKE_DENIED', 'RISK_GATE_DENIED',

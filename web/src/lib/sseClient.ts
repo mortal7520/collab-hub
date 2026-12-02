@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { isStaticDemoMode } from './api';
+import { isStaticDemoMode, seedInitialDemoWorkbenchStore } from './api';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
 
 export interface WorkbenchDebugApi {
@@ -29,43 +29,44 @@ export function attachWorkbenchDebugApi() {
   };
 }
 
+type LeaderBusMessage =
+  | { kind: 'ping'; from: string }
+  | { kind: 'claim'; leaderId: string; ts: number }
+  | { kind: 'heartbeat'; leaderId: string; status: string; cursor: string; ts: number }
+  | { kind: 'resign'; leaderId: string }
+  | { kind: 'hello'; leaderId: string; cursor: string }
+  | { kind: 'frame'; leaderId: string; payload: Record<string, unknown>; lastId: string };
+
+const CHANNEL_NAME = 'collabhub-sse-v6';
+const ELECTION_WINDOW_MS = 120;
+const HEARTBEAT_INTERVAL_MS = 2000;
+const LEADER_TIMEOUT_MS = 5500;
+
 /**
- * OpenMausBot frame-buffer SSE hydration client.
- * Buffers live frames until the server `hello` handshake cursor arrives,
- * writes `task.log` frames directly into Zustand ring buffers (0 `/api/overview`
- * refetches), and debounces structural/diff invalidations.
+ * Single-leader BroadcastChannel + frame-buffer SSE hydration client.
+ * Elects one leader tab to hold the sole EventSource('/api/events/stream') and
+ * relays live frames to follower tabs (preventing N*EventSource and N*applyFrame
+ * duplication), buffers frames until server `hello` cursor arrives, and writes
+ * `task.log` frames directly into Zustand ring buffers (0 /api/overview refetches).
  */
 export function startWorkbenchSse(queryClient: QueryClient): () => void {
   attachWorkbenchDebugApi();
-  const store = useWorkbenchStore.getState();
 
   if (isStaticDemoMode()) {
-    store.setSseStatus('demo');
-    store.markHelloReceived('e12-l24');
-    const now = new Date().toISOString();
-    store.seedTaskLogs('demo-run-01', [
-      { id: 'demo-1', log_id: 1, task_id: 'demo-run-01', stream: 'stdout', text: '[codex] analyzing route guards in src/routes-v4.mjs', at: now },
-      { id: 'demo-2', log_id: 2, task_id: 'demo-run-01', stream: 'stdout', text: '[codex] added HTTP 409 lock state guard + typed schema validation', at: now },
-      { id: 'demo-3', log_id: 3, task_id: 'demo-run-01', stream: 'stdout', text: '[verify] node --test test/v4-collab-core.test.mjs -> 14/14 passed', at: now },
-    ]);
-    store.seedTaskLogs('demo-ui-02', [
-      { id: 'demo-ui-1', log_id: 4, task_id: 'demo-ui-02', stream: 'stdout', text: '[claude] inspecting hairline border tokens across light & dark schemes', at: now },
-      { id: 'demo-ui-2', log_id: 5, task_id: 'demo-ui-02', stream: 'stdout', text: '[claude] aligning DiffReviewPane keyboard focus ring contrast', at: now },
-    ]);
-    store.pushEvent({
-      id: 'demo-evt-1',
-      cursor: 'e12-l24',
-      type: 'handoff.validated',
-      task_id: 'demo-run-01',
-      actor: 'codex',
-      summary: 'Typed handoff contract validated for demo-run-01',
-      at: now,
-    });
+    seedInitialDemoWorkbenchStore();
     return () => {};
   }
 
+  const tabId = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   let closed = false;
   let hydrated = false;
+  let isLeader = false;
+  let currentLeaderId: string | null = null;
+  let es: EventSource | null = null;
+  let helloFallback: ReturnType<typeof setTimeout> | null = null;
+  let electionTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let leaderWatchdog: ReturnType<typeof setTimeout> | null = null;
   let pendingFrames: Array<{ payload: Record<string, unknown>; lastEventId: string }> = [];
   let structuralTimer: ReturnType<typeof setTimeout> | null = null;
   let graphTimer: ReturnType<typeof setTimeout> | null = null;
@@ -203,18 +204,6 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     }
   };
 
-  let bc: BroadcastChannel | null = null;
-  try {
-    if (typeof BroadcastChannel !== 'undefined') {
-      bc = new BroadcastChannel('collabhub-sse-v6');
-      bc.onmessage = (ev) => {
-        if (closed || !ev?.data || typeof ev.data !== 'object') return;
-        const msg = ev.data as { payload?: Record<string, unknown>; lastId?: string };
-        if (msg.payload) applyFrame(msg.payload, String(msg.lastId || ''));
-      };
-    }
-  } catch { /* BroadcastChannel optional */ }
-
   const flushBufferedFrames = () => {
     if (hydrated) return;
     hydrated = true;
@@ -225,62 +214,247 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     }
   };
 
-  store.setSseStatus('connecting');
-  const es = new EventSource('/api/events/stream');
-
-  // Fallback timer so older test streams lacking `hello` still flush cleanly within 800ms.
-  const helloFallback = setTimeout(() => {
-    if (!closed && !hydrated) {
-      flushBufferedFrames();
-      useWorkbenchStore.getState().markHelloReceived(useWorkbenchStore.getState().sseCursor);
-    }
-  }, 800);
-
-  es.onopen = () => {
-    if (closed) return;
-    useWorkbenchStore.getState().setSseStatus('live');
-  };
-
-  es.onmessage = (msg) => {
-    if (closed || !msg?.data) return;
-    let parsed: Record<string, unknown> | null = null;
+  let bc: BroadcastChannel | null = null;
+  const postBus = (msg: LeaderBusMessage) => {
     try {
-      parsed = JSON.parse(msg.data) as Record<string, unknown>;
+      bc?.postMessage(msg);
     } catch {
-      return;
+      /* BroadcastChannel unavailable or closed */
     }
-    if (!parsed) return;
-    const lastId = msg.lastEventId || '';
-    if (parsed.type === 'hello') {
-      clearTimeout(helloFallback);
-      const cursor = typeof parsed.cursor === 'string' ? parsed.cursor : (lastId || 'e0-l0');
-      useWorkbenchStore.getState().markHelloReceived(cursor);
-      flushBufferedFrames();
-      return;
-    }
-    if (!hydrated) {
-      pendingFrames.push({ payload: parsed, lastEventId: lastId });
-      return;
-    }
-    applyFrame(parsed, lastId);
-    try { bc?.postMessage({ payload: parsed, lastId }); } catch { /* ignore cross-tab broadcast errors */ }
   };
 
-  es.onerror = () => {
-    if (closed) return;
-    useWorkbenchStore.getState().setSseStatus('reconnecting');
+  const sendHeartbeat = () => {
+    if (!isLeader || closed) return;
+    const s = useWorkbenchStore.getState();
+    postBus({
+      kind: 'heartbeat',
+      leaderId: tabId,
+      status: s.sseStatus,
+      cursor: s.sseCursor,
+      ts: Date.now(),
+    });
   };
+
+  const closeEventSource = () => {
+    if (helloFallback) {
+      clearTimeout(helloFallback);
+      helloFallback = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (es) {
+      es.close();
+      es = null;
+    }
+  };
+
+  const resetLeaderWatchdog = () => {
+    if (leaderWatchdog) clearTimeout(leaderWatchdog);
+    if (closed || isLeader) return;
+    leaderWatchdog = setTimeout(() => {
+      if (closed || isLeader) return;
+      currentLeaderId = null;
+      claimLeadership();
+    }, LEADER_TIMEOUT_MS);
+  };
+
+  const stepDownToFollower = (leaderId: string) => {
+    if (isLeader) {
+      isLeader = false;
+      closeEventSource();
+    }
+    currentLeaderId = leaderId;
+    if (electionTimer) {
+      clearTimeout(electionTimer);
+      electionTimer = null;
+    }
+    resetLeaderWatchdog();
+  };
+
+  const openLeaderEventSource = () => {
+    if (closed || es) return;
+    useWorkbenchStore.getState().setSseStatus('connecting');
+    const source = new EventSource('/api/events/stream');
+    es = source;
+
+    // Fallback timer so older test streams lacking `hello` still flush cleanly within 800ms.
+    helloFallback = setTimeout(() => {
+      if (!closed && isLeader && !hydrated) {
+        flushBufferedFrames();
+        const cursor = useWorkbenchStore.getState().sseCursor;
+        useWorkbenchStore.getState().markHelloReceived(cursor);
+        postBus({ kind: 'hello', leaderId: tabId, cursor });
+      }
+    }, 800);
+
+    source.onopen = () => {
+      if (closed || !isLeader) return;
+      useWorkbenchStore.getState().setSseStatus('live');
+      sendHeartbeat();
+    };
+
+    source.onmessage = (msg) => {
+      if (closed || !isLeader || !msg?.data) return;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(msg.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!parsed) return;
+      const lastId = msg.lastEventId || '';
+      if (parsed.type === 'hello') {
+        if (helloFallback) {
+          clearTimeout(helloFallback);
+          helloFallback = null;
+        }
+        const cursor = typeof parsed.cursor === 'string' ? parsed.cursor : (lastId || 'e0-l0');
+        useWorkbenchStore.getState().markHelloReceived(cursor);
+        flushBufferedFrames();
+        postBus({ kind: 'hello', leaderId: tabId, cursor });
+        return;
+      }
+      if (!hydrated) {
+        pendingFrames.push({ payload: parsed, lastEventId: lastId });
+        return;
+      }
+      applyFrame(parsed, lastId);
+      postBus({ kind: 'frame', leaderId: tabId, payload: parsed, lastId });
+    };
+
+    source.onerror = () => {
+      if (closed || !isLeader) return;
+      useWorkbenchStore.getState().setSseStatus('reconnecting');
+      sendHeartbeat();
+    };
+  };
+
+  function claimLeadership() {
+    if (closed || isLeader) return;
+    isLeader = true;
+    currentLeaderId = tabId;
+    if (leaderWatchdog) {
+      clearTimeout(leaderWatchdog);
+      leaderWatchdog = null;
+    }
+    postBus({ kind: 'claim', leaderId: tabId, ts: Date.now() });
+    openLeaderEventSource();
+    sendHeartbeat();
+    heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+  }
+
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel(CHANNEL_NAME);
+      bc.onmessage = (ev: MessageEvent<LeaderBusMessage>) => {
+        if (closed || !ev?.data || typeof ev.data !== 'object') return;
+        const msg = ev.data;
+        if (msg.kind === 'ping') {
+          if (isLeader) sendHeartbeat();
+          return;
+        }
+        if (msg.kind === 'claim') {
+          if (msg.leaderId === tabId) return;
+          if (!isLeader || msg.leaderId < tabId) {
+            stepDownToFollower(msg.leaderId);
+          } else {
+            sendHeartbeat();
+          }
+          return;
+        }
+        if (msg.kind === 'heartbeat') {
+          if (msg.leaderId === tabId) return;
+          if (!isLeader || msg.leaderId < tabId) {
+            stepDownToFollower(msg.leaderId);
+            const store = useWorkbenchStore.getState();
+            if (msg.status === 'live') {
+              hydrated = true;
+              store.markHelloReceived(msg.cursor);
+            } else if (msg.status === 'reconnecting' || msg.status === 'connecting') {
+              store.setSseStatus(msg.status);
+            }
+          }
+          return;
+        }
+        if (msg.kind === 'resign') {
+          if (msg.leaderId === currentLeaderId && !isLeader) {
+            currentLeaderId = null;
+            if (leaderWatchdog) clearTimeout(leaderWatchdog);
+            // Tiny deterministic jitter avoids simultaneous thundering herd across many follower tabs
+            electionTimer = setTimeout(() => {
+              if (!closed && !currentLeaderId) claimLeadership();
+            }, 40 + (Math.random() * 80));
+          }
+          return;
+        }
+        if (msg.kind === 'hello') {
+          if (!isLeader) {
+            stepDownToFollower(msg.leaderId);
+            useWorkbenchStore.getState().markHelloReceived(msg.cursor);
+            flushBufferedFrames();
+          }
+          return;
+        }
+        if (msg.kind === 'frame') {
+          // Only followers consume broadcast frames so leader never applies a frame twice.
+          if (!isLeader && msg.payload) {
+            resetLeaderWatchdog();
+            hydrated = true;
+            applyFrame(msg.payload, String(msg.lastId || ''));
+          }
+        }
+      };
+    }
+  } catch {
+    bc = null;
+  }
+
+  const handleBeforeUnload = () => {
+    if (isLeader) {
+      postBus({ kind: 'resign', leaderId: tabId });
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', handleBeforeUnload);
+  }
+
+  useWorkbenchStore.getState().setSseStatus('connecting');
+  if (bc) {
+    postBus({ kind: 'ping', from: tabId });
+    electionTimer = setTimeout(() => {
+      electionTimer = null;
+      if (!closed && !currentLeaderId) {
+        claimLeadership();
+      }
+    }, ELECTION_WINDOW_MS);
+  } else {
+    claimLeadership();
+  }
 
   return () => {
     closed = true;
-    clearTimeout(helloFallback);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    }
+    if (electionTimer) clearTimeout(electionTimer);
+    if (leaderWatchdog) clearTimeout(leaderWatchdog);
     if (structuralTimer) clearTimeout(structuralTimer);
     if (graphTimer) clearTimeout(graphTimer);
     for (const timer of diffTimers.values()) clearTimeout(timer);
     diffTimers.clear();
     for (const timer of stepTimers.values()) clearTimeout(timer);
     stepTimers.clear();
-    try { bc?.close(); } catch { /* ignore */ }
-    es.close();
+    if (isLeader) {
+      postBus({ kind: 'resign', leaderId: tabId });
+      isLeader = false;
+    }
+    closeEventSource();
+    try {
+      bc?.close();
+    } catch {
+      /* ignore */
+    }
   };
 }

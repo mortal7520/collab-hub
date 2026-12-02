@@ -2023,26 +2023,109 @@ function collectArchSourceFiles(rootDir, maxFiles = 200) {
   return results;
 }
 
-function countBraceDelta(line) {
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+  'new', 'else', 'do', 'yield', 'await',
+]);
+const REGEX_PRECEDING_CHARS = new Set(['(', '[', '{', ',', ';', ':', '=', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
+
+function scanJsLineBraces(line, state = { inBlockComment: false }) {
   let open = 0;
   let close = 0;
   let inSingle = false;
   let inDouble = false;
   let inTick = false;
+  let inRegex = false;
+  let inRegexClass = false;
   let escaped = false;
+  let canStartRegex = true;
+
   for (let i = 0; i < line.length; i += 1) {
     const c = line[i];
-    if (escaped) { escaped = false; continue; }
-    if (c === '\\') { escaped = true; continue; }
-    if (!inDouble && !inTick && c === '\'') { inSingle = !inSingle; continue; }
-    if (!inSingle && !inTick && c === '"') { inDouble = !inDouble; continue; }
-    if (!inSingle && !inDouble && c === '`') { inTick = !inTick; continue; }
-    if (inSingle || inDouble || inTick) continue;
-    if (c === '/' && line[i + 1] === '/') break;
-    if (c === '{') open += 1;
-    else if (c === '}') close += 1;
+    const next = line[i + 1];
+
+    if (state.inBlockComment) {
+      if (c === '*' && next === '/') {
+        state.inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inRegex) {
+      if (escaped) { escaped = false; continue; }
+      if (c === '\\') { escaped = true; continue; }
+      if (c === '[') { inRegexClass = true; continue; }
+      if (c === ']' && inRegexClass) { inRegexClass = false; continue; }
+      if (c === '/' && !inRegexClass) {
+        inRegex = false;
+        canStartRegex = false;
+      }
+      continue;
+    }
+
+    if (inSingle || inDouble || inTick) {
+      if (escaped) { escaped = false; continue; }
+      if (c === '\\') { escaped = true; continue; }
+      if (inSingle && c === '\'') { inSingle = false; canStartRegex = false; continue; }
+      if (inDouble && c === '"') { inDouble = false; canStartRegex = false; continue; }
+      if (inTick && c === '`') { inTick = false; canStartRegex = false; continue; }
+      continue;
+    }
+
+    if (c === ' ' || c === '\t' || c === '\r') continue;
+    if (c === '/' && next === '/') break;
+    if (c === '/' && next === '*') {
+      state.inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (c === '\'') { inSingle = true; continue; }
+    if (c === '"') { inDouble = true; continue; }
+    if (c === '`') { inTick = true; continue; }
+    if (c === '/' && canStartRegex) {
+      inRegex = true;
+      inRegexClass = false;
+      escaped = false;
+      continue;
+    }
+    if (c === '{') {
+      open += 1;
+      canStartRegex = true;
+      continue;
+    }
+    if (c === '}') {
+      close += 1;
+      canStartRegex = true;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) j += 1;
+      const word = line.slice(i, j);
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+      i = j - 1;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < line.length && /[0-9a-fA-FxXoObB._eE]/.test(line[j])) j += 1;
+      canStartRegex = false;
+      i = j - 1;
+      continue;
+    }
+    if (c === ')' || c === ']') {
+      canStartRegex = false;
+      continue;
+    }
+    if (REGEX_PRECEDING_CHARS.has(c)) {
+      canStartRegex = true;
+      continue;
+    }
+    canStartRegex = false;
   }
-  return open - close;
+
+  return { delta: open - close, hasOpen: open > 0 };
 }
 
 function scanFunctionHotspots(fileObj, complexityThreshold, maxFunctionLines) {
@@ -2077,14 +2160,16 @@ function scanFunctionHotspots(fileObj, complexityThreshold, maxFunctionLines) {
     const m = ARCH_JS_FN_RE.exec(lines[i]);
     if (!m) continue;
     const fnName = m[1] || m[2] || 'anonymous';
-    let depth = countBraceDelta(lines[i]);
-    let seenOpen = lines[i].includes('{');
+    const braceState = { inBlockComment: false };
+    const firstScan = scanJsLineBraces(lines[i], braceState);
+    let depth = firstScan.delta;
+    let seenOpen = firstScan.hasOpen;
     let endIdx = i;
     let decisions = (lines[i].match(ARCH_DECISION_TOKEN_RE) || []).length;
     for (let j = i + 1; j < lines.length; j += 1) {
-      const delta = countBraceDelta(lines[j]);
-      if (lines[j].includes('{')) seenOpen = true;
-      depth += delta;
+      const step = scanJsLineBraces(lines[j], braceState);
+      if (step.hasOpen) seenOpen = true;
+      depth += step.delta;
       decisions += (lines[j].match(ARCH_DECISION_TOKEN_RE) || []).length;
       endIdx = j;
       if (seenOpen && depth <= 0) break;

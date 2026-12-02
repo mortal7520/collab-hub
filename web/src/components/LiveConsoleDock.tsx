@@ -190,9 +190,11 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
       data-testid="live-console-dock"
     >
       <div className="px-3 py-1.5 hairline-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-[var(--bg-solid)]">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1" role="tablist" aria-label={tr(lang, 'Console views', '控制台视图')}>
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'logs'}
             data-console-tab="logs"
             onClick={() => setBottomTab('logs')}
             className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium ${
@@ -208,6 +210,8 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
 
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'steps'}
             data-console-tab="steps"
             onClick={() => setBottomTab('steps')}
             className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium ${
@@ -225,6 +229,8 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
 
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'trace'}
             data-console-tab="trace"
             onClick={() => setBottomTab('trace')}
             className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium ${
@@ -237,6 +243,8 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
 
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'events'}
             data-console-tab="events"
             onClick={() => setBottomTab('events')}
             className={`btn-press inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium ${
@@ -296,6 +304,7 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
               type="button"
               onClick={onCollapse}
               title={tr(lang, 'Collapse console (Ctrl+J)', '收起控制台 (Ctrl+J)')}
+              aria-label={tr(lang, 'Collapse console', '收起控制台')}
               className="btn-press p-1 rounded ghost-btn"
             >
               <ChevronDown className="w-3.5 h-3.5" />
@@ -462,7 +471,15 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
               traceSteps.map((step, i) => (
                 <div
                   key={`${step.task_id}-${i}`}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => step.task_id && onSelectTask?.(step.task_id)}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && step.task_id) {
+                      e.preventDefault();
+                      onSelectTask?.(step.task_id);
+                    }
+                  }}
                   className="px-3 py-1.5 flex items-center justify-between gap-3 hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -486,7 +503,7 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
                         className="btn-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded ghost-btn text-[10px] text-[var(--sky-accent)]"
                       >
                         <GitFork className="w-3 h-3" />
-                        <span>Fork</span>
+                        <span>{tr(lang, 'Fork', '分叉')}</span>
                       </button>
                     )}
                   </div>
@@ -506,7 +523,15 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
               recentEvents.map((ev) => (
                 <div
                   key={ev.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => ev.task_id && onSelectTask?.(ev.task_id)}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && ev.task_id) {
+                      e.preventDefault();
+                      onSelectTask?.(ev.task_id);
+                    }
+                  }}
                   className="px-3 py-1.5 flex items-center justify-between gap-3 hover:bg-[var(--bg-hover)] cursor-pointer font-mono text-[11px]"
                 >
                   <div className="flex items-center gap-2 min-w-0">

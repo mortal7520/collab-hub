@@ -8,8 +8,9 @@ import { ContextualInspector } from '../components/ContextualInspector';
 import { DiffReviewPane, type DiffWorktreeOption } from '../components/DiffReviewPane';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
 import { LiveConsoleDock } from '../components/LiveConsoleDock';
+import { OnboardingLaunchpad } from '../components/OnboardingLaunchpad';
 import { TelemetryStrip } from '../components/TelemetryStrip';
-import { apiGet } from '../lib/api';
+import { apiGet, isStaticDemoMode } from '../lib/api';
 import { Lang, tr, ViewId } from '../lib/i18n';
 import type { MemberStatus, ReviewInbox, TaskRow, V5TopologyPayload } from '../lib/types';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
@@ -20,6 +21,8 @@ interface TodayViewProps {
   lang: Lang;
   theme: 'dark' | 'light';
   overview: Record<string, unknown>;
+  overviewLoading?: boolean;
+  overviewError?: boolean;
   inbox: ReviewInbox | undefined;
   projectDir: string;
   onRefresh: () => void;
@@ -47,6 +50,8 @@ export function TodayView({
   lang,
   theme,
   overview,
+  overviewLoading = false,
+  overviewError = false,
   inbox,
   projectDir,
   onRefresh,
@@ -177,11 +182,13 @@ export function TodayView({
     return tasks[0]?.task_id || null;
   }, [selectedEntity, worktrees, inbox?.p0, tasks]);
 
+  const isDemo = isStaticDemoMode();
+
   const renderCenterStage = () => {
     if (stageMode === 'canvas') {
       return (
-        <ErrorBoundary fallbackLabel="Spatial Topology Lens">
-          <Suspense fallback={<PanelSkeleton height="100%" />}>
+        <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Spatial Topology Lens', '空间拓扑视图')}>
+          <Suspense fallback={<PanelSkeleton height="100%" lang={lang} />}>
             <SpatialTopologyLens
               lang={lang}
               theme={theme}
@@ -197,6 +204,24 @@ export function TodayView({
             />
           </Suspense>
         </ErrorBoundary>
+      );
+    }
+
+    if (!isDemo && overviewLoading && tasks.length === 0 && worktrees.length === 0) {
+      return <PanelSkeleton height="100%" lang={lang} />;
+    }
+
+    if (!isDemo && !overviewLoading && !overviewError && tasks.length === 0 && worktrees.length === 0) {
+      return (
+        <OnboardingLaunchpad
+          lang={lang}
+          onRefresh={() => {
+            topologyQuery.refetch();
+            onRefresh();
+          }}
+          onOpenDispatch={onOpenDispatch}
+          onOpenTopology={() => setStageMode('canvas')}
+        />
       );
     }
 
@@ -227,11 +252,13 @@ export function TodayView({
       <div className="flex flex-col min-h-[calc(100dvh-100px)] bg-[var(--bg-solid)]">
         <TelemetryStrip lang={lang} overview={overview} topology={topology} />
         <div className="px-2 py-1.5 hairline-b flex items-center justify-between gap-1 overflow-x-auto bg-[var(--bg-solid)]">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1" role="tablist" aria-label={tr(lang, 'Workbench panes', '工作台面板')}>
             {mobileTabs.map((t) => (
               <button
                 key={t.id}
                 type="button"
+                role="tab"
+                aria-selected={mobilePane === t.id}
                 onClick={() => setMobilePane(t.id)}
                 className={`px-2.5 py-1 rounded-md text-xs shrink-0 ${
                   mobilePane === t.id ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-secondary)]'
@@ -296,7 +323,7 @@ export function TodayView({
   }
 
   return (
-    <div className="h-full w-full flex flex-col overflow-hidden" data-testid="docked-workbench">
+    <div className="flex-1 min-h-0 h-full w-full flex flex-col overflow-hidden" data-testid="docked-workbench">
       {railCollapsed && (
         <div className="px-2 py-1 hairline-b bg-[var(--bg-solid)] flex items-center gap-2 text-[11px] shrink-0">
           <button

@@ -10,7 +10,7 @@ import {
   updateTaskDependencies,
 } from './collab-v5.mjs';
 import { assertValidTaskId } from './config.mjs';
-import { getDbSnapshotKey } from './db.mjs';
+import { getBusStreamKey, getDbSnapshotKey } from './db.mjs';
 import { getTaskStepStats, listTaskSteps } from './step-parser.mjs';
 import { getWorktreeDiffManifest, getWorktreeFileDiff } from './worktree.mjs';
 
@@ -150,7 +150,7 @@ export async function handleV5Routes(req, res, url, db, dispatchDeps = {}, { sen
       const maxPairs = url.searchParams.get('max_pairs') ? Number(url.searchParams.get('max_pairs')) : 15;
       const forceFresh = url.searchParams.get('fresh') === '1';
       const dirtyEpoch = worktreeWatcher?.getDirtyEpoch ? worktreeWatcher.getDirtyEpoch() : 0;
-      const cacheKey = `${getDbSnapshotKey(db)}|${dirtyEpoch}|${projectDir || '*'}|${maxWorktrees}|${maxPairs}`;
+      const cacheKey = `${getBusStreamKey(db) || 'default'}|${getDbSnapshotKey(db)}|${dirtyEpoch}|${projectDir || '*'}|${maxWorktrees}|${maxPairs}`;
       const hit = !forceFresh ? preflightCache.get(cacheKey) : null;
       if (hit && (Date.now() - hit.at) < PREFLIGHT_TTL_MS) {
         sendJson(res, 200, { ...hit.data, cache_hit: true });

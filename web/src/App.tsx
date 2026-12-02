@@ -1,12 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { AppShell } from './components/AppShell';
 import { CommandPalette } from './components/CommandPalette';
 import { DispatchModal } from './components/DispatchModal';
 import { TaskDrawer } from './components/TaskDrawer';
-import { apiGet, apiPost, isStaticDemoMode } from './lib/api';
+import { apiGet, apiPost, isStaticDemoMode, resetDemoSandbox } from './lib/api';
 import { Lang, tr, VIEW_ORDER, ViewId } from './lib/i18n';
 import { startWorkbenchSse } from './lib/sseClient';
 import type { MemberStatus, ReviewInbox, TaskRow } from './lib/types';
@@ -57,7 +58,7 @@ export function App() {
   const [lang, setLang] = useState<Lang>(() => {
     try {
       if (typeof window !== 'undefined') {
-        const qp = new URLSearchParams(window.location.search).get('lang');
+        const qp = new URLSearchParams(window.location.search).get('lang')?.toLowerCase();
         if (qp === 'en' || qp === 'zh') return qp;
       }
       const saved = localStorage.getItem('collabhub-lang');
@@ -65,7 +66,10 @@ export function App() {
     } catch {
       /* storage unavailable */
     }
-    return 'zh';
+    if (typeof navigator !== 'undefined' && navigator.language?.toLowerCase().startsWith('zh')) {
+      return 'zh';
+    }
+    return 'en';
   });
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -120,17 +124,29 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
-    try {
-      localStorage.setItem('collabhub-lang', lang);
-    } catch {
-      /* storage unavailable */
-    }
+    document.title =
+      lang === 'zh'
+        ? 'CollabHub | 多 Agent 实时协同工作台'
+        : 'CollabHub | Multi-Agent Engineering Workbench';
   }, [lang]);
+
+  useEffect(() => {
+    const syncFromHash = () => setActiveView(readInitialView());
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
+  }, []);
 
   const navigateView = useCallback((vid: ViewId) => {
     setActiveView(vid);
     try {
-      window.history.replaceState(null, '', `#${vid}`);
+      const targetHash = `#${vid}`;
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, '', targetHash);
+      }
     } catch {
       /* history unavailable */
     }
@@ -148,7 +164,15 @@ export function App() {
   }, []);
 
   const toggleLang = useCallback(() => {
-    setLang((prev) => (prev === 'zh' ? 'en' : 'zh'));
+    setLang((prev) => {
+      const next: Lang = prev === 'zh' ? 'en' : 'zh';
+      try {
+        localStorage.setItem('collabhub-lang', next);
+      } catch {
+        /* storage unavailable */
+      }
+      return next;
+    });
   }, []);
 
   const overviewQuery = useQuery({
@@ -266,10 +290,19 @@ export function App() {
     const lu = overview.live_usage as { totals?: { cache_hit_rate_pct?: number; est_cost_usd_today?: number } } | undefined;
     const totals = lu?.totals;
     if (!totals) return '';
-    const hit = typeof totals.cache_hit_rate_pct === 'number' ? `${totals.cache_hit_rate_pct.toFixed(1)}% cache` : '';
+    const hit = typeof totals.cache_hit_rate_pct === 'number'
+      ? `${totals.cache_hit_rate_pct.toFixed(1)}% ${tr(lang, 'cache', '缓存')}`
+      : '';
     const usd = typeof totals.est_cost_usd_today === 'number' ? `$${totals.est_cost_usd_today.toFixed(2)}` : '';
     return [hit, usd].filter(Boolean).join(' / ');
-  }, [overview.live_usage]);
+  }, [overview.live_usage, lang]);
+
+  const handleResetDemo = useCallback(() => {
+    resetDemoSandbox();
+    useWorkbenchStore.getState().selectEntity(null);
+    qc.invalidateQueries();
+    toast.success(tr(lang, 'Interactive demo sandbox reset to initial state', '交互式演示沙盒已重置为初始状态'));
+  }, [lang, qc]);
 
   const handleProbeAll = useCallback(async () => {
     try {
@@ -315,12 +348,41 @@ export function App() {
       tokenSummary={tokenSummary}
       bottomOpen={bottomOpen}
       onToggleBottomConsole={toggleBottomOpen}
+      onResetDemo={demo ? handleResetDemo : undefined}
     >
+      {overviewQuery.isError && (
+        <div
+          role="alert"
+          data-testid="overview-error-banner"
+          className="px-4 py-2.5 bg-[var(--status-err-bg)] border-b border-[var(--status-err)]/30 text-[var(--status-err)] flex flex-wrap items-center justify-between gap-3 text-xs shrink-0"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              {tr(lang, 'Failed to sync workbench state:', '无法同步工作台状态：')}{' '}
+              {String((overviewQuery.error as Error)?.message || tr(lang, 'Local CollabHub service unreachable.', '无法连接本机 CollabHub 服务。'))}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              overviewQuery.refetch();
+              refreshAll();
+            }}
+            className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[var(--bg-solid)] border border-[var(--status-err)]/30 text-[var(--text-primary)] font-medium shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" />
+            {tr(lang, 'Retry', '重试')}
+          </button>
+        </div>
+      )}
       {activeView === 'today' && (
         <TodayView
           lang={lang}
           theme={theme}
           overview={overview}
+          overviewLoading={overviewQuery.isLoading}
+          overviewError={overviewQuery.isError}
           inbox={inboxQuery.data}
           projectDir={projectFilter}
           onRefresh={refreshAll}
@@ -330,7 +392,7 @@ export function App() {
         />
       )}
       {activeView === 'tasks' && (
-        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading tasks...</div>}>
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">{tr(lang, 'Loading tasks...', '正在加载任务视图...')}</div>}>
           <TasksView
             lang={lang}
             theme={theme}
@@ -342,7 +404,7 @@ export function App() {
         </Suspense>
       )}
       {activeView === 'code' && (
-        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading code graph...</div>}>
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">{tr(lang, 'Loading code graph...', '正在加载代码与依赖图...')}</div>}>
           <CodeView
             lang={lang}
             theme={theme}
@@ -353,12 +415,12 @@ export function App() {
         </Suspense>
       )}
       {activeView === 'govern' && (
-        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading AI governance...</div>}>
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">{tr(lang, 'Loading AI governance...', '正在加载 AI 治理工作台...')}</div>}>
           <GovernanceView lang={lang} theme={theme} />
         </Suspense>
       )}
       {activeView === 'studio' && (
-        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading studio...</div>}>
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">{tr(lang, 'Loading studio...', '正在加载用量与设置...')}</div>}>
           <StudioView
             lang={lang}
             theme={theme}

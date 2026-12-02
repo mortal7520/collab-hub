@@ -625,13 +625,15 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
     try {
       if (parsed?.mode === 'verify' || parsed?.binding) {
         sendJson(res, 200, verifyRevisionApprovalBinding(parsed.binding, {
+          db,
           currentPlanRevisionSha: parsed.current_plan_revision_sha ?? parsed.currentPlanRevisionSha ?? '',
           approverActor: parsed.approver_actor ?? parsed.approverActor ?? '',
           expectedActionType: parsed.expected_action_type ?? parsed.expectedActionType ?? null,
           expectedPayload: parsed.expected_payload ?? parsed.expectedPayload,
+          consume: Boolean(parsed.consume),
         }));
       } else {
-        sendJson(res, 200, computeRevisionApprovalBinding(parsed));
+        sendJson(res, 200, computeRevisionApprovalBinding(db, parsed));
       }
     } catch (err) {
       sendRouteError(sendJson, res, err);
@@ -658,8 +660,17 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
   }
 
   if (req.method === 'POST' && url.pathname === '/api/v6/escalations/ingest') {
-    const parsed = await readBoundedJson(req);
+    const parsed = await readBoundedJson(req, 2 * 1024 * 1024);
     try {
+      const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : [parsed]);
+      if (items.length > MAX_LOGICAL_FLEET_SIZE) {
+        sendJson(res, 400, {
+          error: `Escalation batch size (${items.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
+          code: 'BATCH_LIMIT_EXCEEDED',
+          cap: MAX_LOGICAL_FLEET_SIZE,
+        });
+        return true;
+      }
       sendJson(res, 200, { ok: true, ...ingestEscalation(db, parsed) });
     } catch (err) {
       sendRouteError(sendJson, res, err);
@@ -776,9 +787,21 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
   }
 
   if (req.method === 'POST' && url.pathname === '/api/v6/fleet/heartbeat-batch') {
-    const parsed = await readBoundedJson(req);
+    const parsed = await readBoundedJson(req, 2 * 1024 * 1024);
     try {
       const items = Array.isArray(parsed) ? parsed : (parsed.workers || parsed.items || []);
+      if (!Array.isArray(items)) {
+        sendJson(res, 400, { error: 'workers or items must be an array' });
+        return true;
+      }
+      if (items.length > MAX_LOGICAL_FLEET_SIZE) {
+        sendJson(res, 400, {
+          error: `Heartbeat batch size (${items.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
+          code: 'BATCH_LIMIT_EXCEEDED',
+          cap: MAX_LOGICAL_FLEET_SIZE,
+        });
+        return true;
+      }
       sendJson(res, 200, { ok: true, ...heartbeatLogicalWorkersBatch(db, items) });
     } catch (err) {
       sendRouteError(sendJson, res, err);
@@ -813,10 +836,12 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
       return true;
     }
     try {
+      const wantsReveal = url.searchParams.get('reveal') === '1';
+      const hasOperatorHeader = req.headers['x-collabhub-csrf'] === '1';
       const runs = listArenaRuns(db, {
         status: url.searchParams.get('status') || null,
         limit: Number(url.searchParams.get('limit') || '50'),
-        revealBlind: url.searchParams.get('reveal') === '1',
+        revealBlind: wantsReveal && hasOperatorHeader,
       });
       sendJson(res, 200, { runs, weights: TRUTH_LADDER_WEIGHTS });
     } catch (err) {
@@ -1003,14 +1028,31 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
 
   if (req.method === 'POST' && url.pathname === '/api/v6/acp/rpc') {
     const parsed = await readBoundedJson(req);
+    const MAX_ACP_RPC_MESSAGES = 64;
     try {
       if (typeof parsed?.ndjson === 'string') {
         const stream = parseAcpNdjsonStream(parsed.ndjson);
+        if (stream.messages.length > MAX_ACP_RPC_MESSAGES) {
+          sendJson(res, 400, {
+            error: `ACP RPC NDJSON batch (${stream.messages.length}) exceeds maximum of ${MAX_ACP_RPC_MESSAGES} messages per request.`,
+            code: 'ACP_BATCH_LIMIT_EXCEEDED',
+            cap: MAX_ACP_RPC_MESSAGES,
+          });
+          return true;
+        }
         const responses = stream.messages.map((m) => handleAcpRpcMessage(db, m));
         sendJson(res, 200, { responses, parse_errors: stream.errors });
         return true;
       }
       if (Array.isArray(parsed)) {
+        if (parsed.length > MAX_ACP_RPC_MESSAGES) {
+          sendJson(res, 400, {
+            error: `ACP RPC array batch (${parsed.length}) exceeds maximum of ${MAX_ACP_RPC_MESSAGES} messages per request.`,
+            code: 'ACP_BATCH_LIMIT_EXCEEDED',
+            cap: MAX_ACP_RPC_MESSAGES,
+          });
+          return true;
+        }
         sendJson(res, 200, parsed.map((m) => handleAcpRpcMessage(db, m)));
         return true;
       }
@@ -1022,6 +1064,63 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
   }
 
   if (req.method === 'GET' && url.pathname === '/api/v6/ag-ui/stream') {
+    const isOnce = url.searchParams.get('once') === '1' || isDemo;
+    const maxBackpressureBytes = Number(helpers.MAX_SSE_BACKPRESSURE_BYTES) || (512 * 1024);
+
+    // Build initial snapshot BEFORE writeHead(200) so failures return clean JSON errors (no ERR_HTTP_HEADERS_SENT)
+    let prevState;
+    try {
+      prevState = isDemo
+        ? {
+          governance: buildV6DemoBundle(baseUrl).governance_overview.tier_policy,
+          fleet: buildV6DemoBundle(baseUrl).fleet_overview,
+          escalations: buildV6DemoBundle(baseUrl).escalations.metrics,
+        }
+        : buildAgUiLiveSnapshot(db, baseUrl);
+    } catch (err) {
+      sendRouteError(sendJson, res, err);
+      return true;
+    }
+
+    let closed = false;
+    let keepaliveTimer = null;
+    let debounceTimer = null;
+    let unregisterSse = null;
+    let onHubEvent = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      if (onHubEvent) {
+        hubBus.off('hub-event', onHubEvent);
+        onHubEvent = null;
+      }
+      if (unregisterSse) {
+        const unreg = unregisterSse;
+        unregisterSse = null;
+        try { unreg(); } catch {}
+      }
+    };
+
+    if (!isOnce && typeof helpers.registerSseClient === 'function') {
+      unregisterSse = helpers.registerSseClient(res, {
+        kind: 'ag-ui',
+        onCleanup: cleanup,
+      });
+      if (!unregisterSse) {
+        sendJson(res, 503, { error: 'Too many SSE subscribers' });
+        return true;
+      }
+    }
+
     res.writeHead(200, {
       ...baseHeaders,
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1031,21 +1130,19 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
 
     const runId = `agui_${Date.now().toString(36)}`;
     let seq = 1;
-    let prevState = isDemo
-      ? {
-        governance: buildV6DemoBundle(baseUrl).governance_overview.tier_policy,
-        fleet: buildV6DemoBundle(baseUrl).fleet_overview,
-        escalations: buildV6DemoBundle(baseUrl).escalations.metrics,
-      }
-      : buildAgUiLiveSnapshot(db, baseUrl);
 
     const writeSafe = (chunk) => {
-      if (res.destroyed || res.writableEnded) return false;
+      if (closed || res.destroyed || res.writableEnded || res.writableLength > maxBackpressureBytes) {
+        cleanup();
+        try { if (!res.destroyed && !res.writableEnded) res.destroy(); } catch {}
+        return false;
+      }
       try {
         res.write(chunk);
         return true;
       } catch (err) {
         console.error(`[collab-hub:v6] AG-UI SSE write failed: ${err.message}`);
+        cleanup();
         return false;
       }
     };
@@ -1054,18 +1151,17 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
     writeSafe(encodeAgUiEvent('RUN_STARTED', { runId, threadId: 'collab-hub-v6' }, { eventId: `ag-${seq++}` }));
     writeSafe(encodeAgUiEvent('STATE_SNAPSHOT', { snapshot: prevState }, { eventId: `ag-${seq++}` }));
 
-    if (url.searchParams.get('once') === '1' || isDemo) {
+    if (isOnce) {
       writeSafe(encodeAgUiEvent('RUN_FINISHED', { runId }, { eventId: `ag-${seq++}` }));
-      res.end();
+      cleanup();
+      if (!res.destroyed && !res.writableEnded) res.end();
       return true;
     }
 
     const dbStreamKey = getBusStreamKey(db);
-    let closed = false;
-    const onHubEvent = (event) => {
-      if (closed || res.destroyed || res.writableEnded) return;
-      const evStreamKey = event?.[DB_STREAM_KEY_SYM] || null;
-      if (dbStreamKey && evStreamKey && evStreamKey !== dbStreamKey) return;
+    const flushDelta = () => {
+      debounceTimer = null;
+      if (closed || res.destroyed || res.writableEnded || !db || db.isOpen === false) return;
       try {
         const nextState = buildAgUiLiveSnapshot(db, baseUrl);
         const deltaPacket = buildAgUiStateDelta(prevState, nextState, { eventId: `ag-${seq++}` });
@@ -1078,18 +1174,21 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
       }
     };
 
+    onHubEvent = (event) => {
+      if (closed || res.destroyed || res.writableEnded) return;
+      const evStreamKey = event?.[DB_STREAM_KEY_SYM] || null;
+      if (dbStreamKey && evStreamKey && evStreamKey !== dbStreamKey) return;
+      if (!debounceTimer) {
+        debounceTimer = setTimeout(flushDelta, 250);
+        debounceTimer.unref?.();
+      }
+    };
+
     hubBus.on('hub-event', onHubEvent);
-    const keepaliveTimer = setInterval(() => {
+    keepaliveTimer = setInterval(() => {
       if (!writeSafe(': keepalive\n\n')) cleanup();
     }, 10000);
     keepaliveTimer.unref?.();
-
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(keepaliveTimer);
-      hubBus.off('hub-event', onHubEvent);
-    };
 
     req.on('close', cleanup);
     res.on('close', cleanup);

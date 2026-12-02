@@ -24,11 +24,22 @@ export function listWorkspaceProjects(workspaceRoot = WORKSPACE_ROOT) {
     try { isGit = fs.existsSync(path.join(full, '.git')); } catch {}
     projects.push({ name: e.name, path: full, is_git: isGit });
   }
-  return projects.sort((a, b) => Number(b.is_git) - Number(a.is_git) || a.name.localeCompare(b.name));
+  projects.sort((a, b) => Number(b.is_git) - Number(a.is_git) || a.name.localeCompare(b.name));
+  let rootIsGit = false;
+  try { rootIsGit = fs.existsSync(path.join(workspaceRoot, '.git')); } catch {}
+  if (rootIsGit) {
+    const resolvedRoot = path.resolve(workspaceRoot);
+    projects.unshift({
+      name: path.basename(resolvedRoot) || 'workspace',
+      path: resolvedRoot,
+      is_git: true,
+    });
+  }
+  return projects;
 }
 
 /**
- * Hot SQLite backup via `VACUUM INTO` (safe while WAL writers are active) into D:\Apps\CollabHub\backups\.
+ * Hot SQLite backup via `VACUUM INTO` (safe while WAL writers are active) into `<APP_ROOT>/backups/`.
  * Automatically prunes older hub-snapshot-*.db backups keeping the most recent `keepLast`.
  */
 export function createHotBackup(db, { backupDir = path.join(APP_ROOT, 'backups'), keepLast = 10 } = {}) {
@@ -103,14 +114,17 @@ function runSingleCustomProbe(probe) {
  * Comprehensive 8-point CollabHub system health & integrity diagnostic (`collab_doctor` / `GET /api/doctor`).
  */
 export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, force = false, waitCustomMs = 1500 } = {}) {
+  if (!db || db.isOpen === false) return;
   const checks = [];
 
-  // 1. SQLite integrity
+  // 1. SQLite integrity (fast quick_check by default, full integrity_check when force=true)
   try {
-    const res = db.prepare('PRAGMA integrity_check;').get();
-    const ok = res?.integrity_check === 'ok';
+    const pragmaSql = force ? 'PRAGMA integrity_check;' : 'PRAGMA quick_check;';
+    const res = db.prepare(pragmaSql).get();
+    const val = force ? res?.integrity_check : res?.quick_check;
+    const ok = val === 'ok';
     const sizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
-    checks.push({ id: 'sqlite_integrity', status: ok ? 'pass' : 'fail', detail: `integrity=${res?.integrity_check}, size=${Math.round(sizeBytes / 1024)}KB` });
+    checks.push({ id: 'sqlite_integrity', status: ok ? 'pass' : 'fail', detail: `integrity=${val}, size=${Math.round(sizeBytes / 1024)}KB` });
   } catch (err) {
     checks.push({ id: 'sqlite_integrity', status: 'fail', detail: err.message });
   }
@@ -161,10 +175,15 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
     })),
   ]);
 
+  if (!db || db.isOpen === false) return;
+
+  const mailRequired = Boolean(process.env.COLLAB_HUB_MAIL_PORT || process.env.COLLAB_HUB_MAIL_REQUIRED);
   checks.push({
     id: 'agent_mail_hub',
-    status: mail.ok ? 'pass' : 'fail',
-    detail: mail.ok ? `mcp-agent-mail v${mail.version} online (${mail.url})` : `unreachable (${mail.error || mail.status})`,
+    status: mail.ok ? 'pass' : (mailRequired ? 'fail' : 'warn'),
+    detail: mail.ok
+      ? `mcp-agent-mail v${mail.version} online (${mail.url})`
+      : `optional companion unreachable (${mail.error || mail.status})`,
   });
 
   // 3. Installed GitHub Toolkit binaries (5/5)
@@ -176,21 +195,24 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
     detail: missingTk.length === 0 ? 'All 5 GitHub tools installed & verified' : `Missing: ${missingTk.join(', ')}`,
   });
 
-  // 4. cass session archive on D:
+  // 4. cass session archive
   checks.push({
     id: 'cass_archive',
     status: cass.ok ? 'pass' : 'warn',
-    detail: cass.ok ? `${cass.stats?.conversations ?? 0} conversations / ${cass.stats?.messages ?? 0} messages on D:` : 'Index not initialized yet',
+    detail: cass.ok ? `${cass.stats?.conversations ?? 0} conversations / ${cass.stats?.messages ?? 0} messages in local archive` : 'Index not initialized yet',
   });
 
   // 5. Agent roster readiness
   const members = getMemberStatuses(db);
   const ready = members.filter((m) => ['online', 'idle'].includes(m.state));
   const cooled = members.filter((m) => m.in_cooldown || m.cli_in_cooldown);
+  const probedCount = Number(db.prepare('SELECT COUNT(*) AS c FROM member_status').get()?.c || 0);
+  const hasOfflineFailure = members.some((m) => ['offline', 'error'].includes(m.state));
+  const isFreshRoster = ready.length === 0 && (probedCount === 0 || !hasOfflineFailure);
   checks.push({
     id: 'agent_roster',
-    status: ready.length >= 2 ? 'pass' : (ready.length >= 1 ? 'warn' : 'fail'),
-    detail: `${ready.length}/${members.length} ready (${ready.map((m) => m.member).join(', ') || 'none'})${cooled.length ? `; cooldown: ${cooled.map((m) => m.member).join(',')}` : ''}`,
+    status: ready.length >= 2 ? 'pass' : ((ready.length >= 1 || isFreshRoster) ? 'warn' : 'fail'),
+    detail: `${ready.length}/${members.length} ready (${ready.map((m) => m.member).join(', ') || (isFreshRoster ? 'fresh install - run probe or setup' : 'none')})${cooled.length ? `; cooldown: ${cooled.map((m) => m.member).join(',')}` : ''}`,
   });
 
   // 6. Stalled / uncertain tasks

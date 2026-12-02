@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiPost } from '../lib/api';
-import { formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
+import { formatKindLabel, formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
 import type { AttentionItem, MemberStatus, ReviewInbox, TaskRow, V5TopologyPayload } from '../lib/types';
 import type { SelectedEntity } from '../stores/useWorkbenchStore';
 
@@ -56,6 +56,7 @@ export function AttentionRail({
   onRefresh,
 }: AttentionRailProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [showOptionalBridges, setShowOptionalBridges] = useState(false);
   const [openSections, setOpenSections] = useState({
     approvals: true,
     hands: true,
@@ -63,6 +64,9 @@ export function AttentionRail({
     recovery: true,
     fleet: true,
   });
+
+  const primaryMembers = members.filter((m) => String(m.state || '').toLowerCase() !== 'unconfigured');
+  const optionalBridges = members.filter((m) => String(m.state || '').toLowerCase() === 'unconfigured');
 
   const toggleSection = (key: keyof typeof openSections) => {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -155,6 +159,7 @@ export function AttentionRail({
         <section>
           <button
             type="button"
+            aria-expanded={openSections.approvals}
             onClick={() => toggleSection('approvals')}
             className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
@@ -174,17 +179,25 @@ export function AttentionRail({
               ) : (
                 approvals.map((item) => {
                   const active = selectedEntity?.kind === 'gate' && selectedEntity.id === item.id;
+                  const selectGate = () =>
+                    onSelectEntity({
+                      kind: 'gate',
+                      id: item.id,
+                      taskId: item.task_id || undefined,
+                      gateKind: 'approval',
+                    });
                   return (
                     <div
                       key={item.id}
-                      onClick={() =>
-                        onSelectEntity({
-                          kind: 'gate',
-                          id: item.id,
-                          taskId: item.task_id || undefined,
-                          gateKind: 'approval',
-                        })
-                      }
+                      role="button"
+                      tabIndex={0}
+                      onClick={selectGate}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectGate();
+                        }
+                      }}
                       className={`px-3 py-2 cursor-pointer border-l-2 transition-colors ${
                         active
                           ? 'border-l-[var(--sky-accent)] bg-[var(--bg-active)]'
@@ -196,7 +209,7 @@ export function AttentionRail({
                           {item.agent}
                         </span>
                         <span className="text-[10px] text-[var(--text-muted)]">
-                          {item.wait_ms > 0 ? `${Math.round(item.wait_ms / 60000)}m` : 'now'}
+                          {formatRelativeTime(lang, item.wait_ms || 0)}
                         </span>
                       </div>
                       <p className="mt-1 text-[11px] leading-snug text-[var(--text-primary)] line-clamp-2">
@@ -234,6 +247,7 @@ export function AttentionRail({
         <section>
           <button
             type="button"
+            aria-expanded={openSections.hands}
             onClick={() => toggleSection('hands')}
             className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
@@ -253,12 +267,21 @@ export function AttentionRail({
               ) : (
                 humanActions.map((item) => {
                   const active = item.task_id != null && selectedTaskId === item.task_id;
+                  const selectItem = () => {
+                    if (item.task_id) {
+                      onSelectEntity({ kind: 'task', id: item.task_id, member: item.agent });
+                    }
+                  };
                   return (
                     <div
                       key={item.id}
-                      onClick={() => {
-                        if (item.task_id) {
-                          onSelectEntity({ kind: 'task', id: item.task_id, member: item.agent });
+                      role="button"
+                      tabIndex={0}
+                      onClick={selectItem}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          selectItem();
                         }
                       }}
                       className={`px-3 py-2 cursor-pointer border-l-2 transition-colors ${
@@ -271,7 +294,7 @@ export function AttentionRail({
                         <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--status-warn-bg)] text-[var(--status-warn)]">
                           {item.agent}
                         </span>
-                        <span className="text-[10px] text-[var(--text-muted)]">{item.kind}</span>
+                        <span className="text-[10px] text-[var(--text-muted)]">{formatKindLabel(lang, item.kind)}</span>
                       </div>
                       <p className="mt-1 text-[11px] leading-snug text-[var(--text-primary)] line-clamp-2">
                         {item.one_liner}
@@ -301,6 +324,7 @@ export function AttentionRail({
         <section>
           <button
             type="button"
+            aria-expanded={openSections.worktrees}
             onClick={() => toggleSection('worktrees')}
             className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
@@ -321,7 +345,7 @@ export function AttentionRail({
                 worktrees.map((wt) => {
                   const active = selectedTaskId === wt.task_id;
                   const verifyTone =
-                    wt.verify_status === 'passed'
+                    wt.verify_status === 'passed' || wt.verify_status === 'pass'
                       ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                       : wt.verify_status === 'failed'
                         ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
@@ -369,6 +393,7 @@ export function AttentionRail({
           <section>
             <button
               type="button"
+              aria-expanded={openSections.recovery}
               onClick={() => toggleSection('recovery')}
               className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
@@ -384,7 +409,15 @@ export function AttentionRail({
                 {p1.map((item) => (
                   <div
                     key={item.id}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => item.task_id && onSelectEntity({ kind: 'task', id: item.task_id, member: item.agent })}
+                    onKeyDown={(e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && item.task_id) {
+                        e.preventDefault();
+                        onSelectEntity({ kind: 'task', id: item.task_id, member: item.agent });
+                      }
+                    }}
                     className="px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer flex items-start justify-between gap-2"
                   >
                     <div className="min-w-0">
@@ -414,6 +447,7 @@ export function AttentionRail({
         <section>
           <button
             type="button"
+            aria-expanded={openSections.fleet}
             onClick={() => toggleSection('fleet')}
             className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
@@ -422,11 +456,11 @@ export function AttentionRail({
               <Bot className="w-3 h-3 text-[var(--text-muted)]" />
               <span>{tr(lang, 'Fleet Roster', '实时成员队列')}</span>
             </span>
-            <span className="font-mono text-[10px]">{members.length}</span>
+            <span className="font-mono text-[10px]">{primaryMembers.length}</span>
           </button>
           {openSections.fleet && (
             <div className="pb-2">
-              {members.map((m) => {
+              {primaryMembers.map((m) => {
                 const info = agentNodeMap.get(m.member.toLowerCase());
                 const primaryTask =
                   info?.primaryTaskId ||
@@ -460,11 +494,61 @@ export function AttentionRail({
                       </span>
                     </span>
                     <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
-                      {info && info.activeTasks > 0 ? `${info.activeTasks} active` : formatStateLabel(lang, m.state || 'idle')}
+                      {info && info.activeTasks > 0
+                        ? tr(lang, `${info.activeTasks} active`, `${info.activeTasks} 进行中`)
+                        : formatStateLabel(lang, m.state || 'idle')}
                     </span>
                   </button>
                 );
               })}
+
+              {optionalBridges.length > 0 && (
+                <div className="mt-1 border-t border-[var(--border-hairline)]/60 pt-1">
+                  <button
+                    type="button"
+                    aria-expanded={showOptionalBridges}
+                    onClick={() => setShowOptionalBridges((v) => !v)}
+                    className="w-full px-3 py-1 flex items-center justify-between gap-2 text-[10px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      {showOptionalBridges ? <ChevronDown className="w-2.5 h-2.5" /> : <ChevronRight className="w-2.5 h-2.5" />}
+                      <span>{tr(lang, `Optional Bridges (${optionalBridges.length})`, `可选桥接 (${optionalBridges.length})`)}</span>
+                    </span>
+                  </button>
+                  {showOptionalBridges && optionalBridges.map((m) => {
+                    const active = selectedEntity?.kind === 'agent' && selectedEntity.member === m.member;
+                    return (
+                      <button
+                        key={m.member}
+                        type="button"
+                        data-rail-member={m.member}
+                        onClick={() =>
+                          onSelectEntity({
+                            kind: 'agent',
+                            id: m.member,
+                            member: m.member,
+                          })
+                        }
+                        className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 border-l-2 transition-colors opacity-80 ${
+                          active
+                            ? 'border-l-[var(--sky-accent)] bg-[var(--bg-active)]'
+                            : 'border-l-transparent hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className={`w-2 h-2 rounded-sm shrink-0 ${memberDotTone(m.state)}`} />
+                          <span className="font-medium text-[11px] text-[var(--text-secondary)] truncate">
+                            {m.name || m.member}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                          {formatStateLabel(lang, m.state || 'unconfigured')}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {tasks.length > 0 && (
                 <div className="mt-2 pt-1.5 border-t border-[var(--border-hairline)]">

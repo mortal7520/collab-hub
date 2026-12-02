@@ -471,7 +471,7 @@ export function ContextualInspector({
               {tr(lang, 'Mid-Flight Steering', '实时加塞纠偏')}
             </span>
             <select
-              aria-label="Steer priority"
+              aria-label={tr(lang, 'Steer priority', '纠偏优先级')}
               value={steerPriority}
               onChange={(e) => setSteerPriority(e.target.value as 'normal' | 'high' | 'urgent')}
               className="px-1.5 py-0.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px]"
@@ -509,7 +509,7 @@ export function ContextualInspector({
                 <div key={n.steering_id} className="p-2 rounded bg-[var(--bg-subtle)] space-y-1">
                   <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
                     <span className="text-[var(--text-muted)]">
-                      [{n.priority}] {n.status}
+                      [{n.priority === 'urgent' ? tr(lang, 'Urgent', '紧急') : n.priority === 'high' ? tr(lang, 'High', '优先') : tr(lang, 'Normal', '常规')}] {formatStateLabel(lang, n.status)}
                     </span>
                     {n.status === 'pending' && (
                       <button
@@ -541,7 +541,7 @@ export function ContextualInspector({
                 <span>{tr(lang, 'Auto Test-Tamper Scan', '自动测试防篡改体检')}</span>
               </span>
               <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                {tamperScan.files_checked} test files
+                {tr(lang, `${tamperScan.files_checked} test files`, `${tamperScan.files_checked} 个测试文件`)}
               </span>
             </div>
             {tamperScan.tampered ? (
@@ -584,7 +584,7 @@ export function ContextualInspector({
                       h.validation_status === 'valid' ? 'text-[var(--status-ok)]' : 'text-[var(--status-warn)]'
                     }
                   >
-                    {h.validation_status}
+                    {formatStateLabel(lang, h.validation_status)}
                   </span>
                 </div>
                 {(h.contract_changes || []).slice(0, 2).map((chg, idx) => (
@@ -649,7 +649,7 @@ export function ContextualInspector({
                 <div className="flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
                   <span className="truncate">{c.file_path}</span>
                   <span>
-                    L{c.line_no ?? 1} | {c.status}
+                    L{c.line_no ?? 1} | {formatStateLabel(lang, c.status)}
                   </span>
                 </div>
                 <p className="text-[11px] text-[var(--text-primary)] leading-snug">{c.body}</p>

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { GitMerge, LayoutList, Play, RotateCcw, Search, Workflow } from 'lucide-react';
+import { GitMerge, LayoutList, Play, Plus, RotateCcw, Search, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { DetailDrawer } from '../components/DetailDrawer';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
@@ -27,6 +27,9 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
   const [playbook, setPlaybook] = useState('team-sprint');
   const [goal, setGoal] = useState('');
   const [roomNote, setRoomNote] = useState('');
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomGoal, setNewRoomGoal] = useState('');
+  const [creatingRoom, setCreatingRoom] = useState(false);
 
   const handoffsQuery = useQuery({
     queryKey: ['v4-handoffs'],
@@ -133,6 +136,39 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
     }
   };
 
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fallbackSlug = (projectDir.split(/[\\/]/).filter(Boolean).pop() || 'shared-room')
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 46) || 'shared-room';
+    const cleanName = (newRoomName.trim() || fallbackSlug)
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    if (cleanName.length < 2) {
+      toast.error(tr(lang, 'Room name needs at least 2 alphanumeric characters', '房间名称至少需要 2 个字母或数字'));
+      return;
+    }
+    setCreatingRoom(true);
+    try {
+      await apiPost('/api/rooms/create', {
+        name: cleanName,
+        goal: newRoomGoal.trim() || tr(lang, 'Coordinate shared tasks and file leases', '协调多助手任务与文件占用锁'),
+        project_dir: projectDir || undefined,
+        confirmed: true,
+      });
+      toast.success(tr(lang, `Shared room "${cleanName}" created`, `已创建协作室 "${cleanName}"`));
+      setNewRoomName('');
+      setNewRoomGoal('');
+      roomsQuery.refetch();
+    } catch (err) {
+      toast.error(String((err as Error).message || err));
+    } finally {
+      setCreatingRoom(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -144,7 +180,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
         </div>
 
         <div className="flex items-center gap-2.5">
-          <div className="inline-flex items-center p-1 rounded-xl subtle-band text-xs">
+          <div className="inline-flex items-center p-1 rounded-xl subtle-band text-xs" role="tablist" aria-label={tr(lang, 'Task views', '任务视图')}>
             {([
               { id: 'list', icon: LayoutList, label: tr(lang, 'List', '任务清单') },
               { id: 'flow', icon: Workflow, label: tr(lang, 'Flow', '协作流程图') },
@@ -155,6 +191,8 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                 <button
                   key={tab.id}
                   type="button"
+                  role="tab"
+                  aria-selected={subMode === tab.id}
                   data-tasks-tab={tab.id}
                   onClick={() => setSubMode(tab.id)}
                   className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors ${
@@ -289,17 +327,43 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
             </button>
           </div>
 
-          <ErrorBoundary fallbackLabel="Flow Canvas">
-            <Suspense fallback={<PanelSkeleton height="480px" />}>
-              <FlowCanvas
-                tasks={tasks}
-                handoffs={handoffsQuery.data?.handoffs || []}
-                theme={theme}
-                lang={lang}
-                onSelectTask={(t) => onOpenTask(t.task_id)}
-              />
-            </Suspense>
-          </ErrorBoundary>
+          <div className="relative">
+            <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Flow Canvas', '协作流程图')}>
+              <Suspense fallback={<PanelSkeleton height="480px" lang={lang} />}>
+                <FlowCanvas
+                  tasks={tasks}
+                  handoffs={handoffsQuery.data?.handoffs || []}
+                  theme={theme}
+                  lang={lang}
+                  onSelectTask={(t) => onOpenTask(t.task_id)}
+                />
+              </Suspense>
+            </ErrorBoundary>
+            {tasks.length === 0 && (
+              <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
+                <div className="pointer-events-auto rounded-2xl bg-[var(--bg-solid)]/95 border border-[var(--border-hairline)] p-5 max-w-sm text-center space-y-3 shadow-sm">
+                  <div className="text-sm font-semibold text-[var(--text-primary)]">
+                    {tr(lang, 'No task dependency graph yet', '当前暂无任务依赖图')}
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                    {tr(
+                      lang,
+                      'Start a multi-agent workflow or dispatch tasks to visualize upstream/downstream handoffs and drag dependency edges.',
+                      '启动多助手流水线或派发任务后，即可在此查看上下游交接关系并连线编排依赖。',
+                    )}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPlaybookDrawer(true)}
+                    className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl accent-btn text-xs font-medium"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {tr(lang, 'Run Multi-Agent Workflow', '启动多助手流水线')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {(handoffsQuery.data?.handoffs || []).length > 0 && (
             <div className="paper-card rounded-2xl p-5 space-y-3">
@@ -323,11 +387,68 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
       )}
 
       {subMode === 'rooms' && (
+        roomsQuery.isLoading ? (
+          <div className="paper-card rounded-2xl p-6 text-xs text-[var(--text-muted)]">
+            {tr(lang, 'Loading shared rooms...', '正在加载协作室...')}
+          </div>
+        ) : !room ? (
+          <div className="paper-card rounded-2xl p-6 max-w-xl space-y-4 text-xs">
+            <div className="space-y-1">
+              <div className="text-sm font-semibold text-[var(--text-primary)]">
+                {tr(lang, 'No Shared Room Active Yet', '尚未创建共享协作室')}
+              </div>
+              <p className="text-[var(--text-muted)] leading-relaxed">
+                {tr(
+                  lang,
+                  'Create a shared collaboration room to coordinate path leases (file locks), staged handoffs, and team decision logs across concurrent agents.',
+                  '创建共享协作室后，多助手可在同一项目下申请文件占用锁、暂存交接产物并沉淀共享决策记录。',
+                )}
+              </p>
+            </div>
+            <form onSubmit={handleCreateRoom} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[var(--text-secondary)] font-medium">{tr(lang, 'Room Name', '协作室名称')}</span>
+                  <input
+                    value={newRoomName}
+                    onChange={(e) => setNewRoomName(e.target.value)}
+                    placeholder={
+                      (projectDir.split(/[\\/]/).filter(Boolean).pop() || 'shared-room')
+                        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+                        .slice(0, 32)
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[var(--text-secondary)] font-medium">{tr(lang, 'Goal (optional)', '协作目标（可选）')}</span>
+                  <input
+                    value={newRoomGoal}
+                    onChange={(e) => setNewRoomGoal(e.target.value)}
+                    placeholder={tr(lang, 'Coordinate parallel workstreams...', '协调并行开发与文件锁...')}
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                data-action="create-shared-room"
+                disabled={creatingRoom}
+                className="btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl accent-btn text-xs font-medium disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {creatingRoom
+                  ? tr(lang, 'Creating...', '正在创建...')
+                  : tr(lang, 'Create Shared Room', '创建共享协作室')}
+              </button>
+            </form>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           <div className="xl:col-span-5 space-y-4">
             <div className="paper-card rounded-2xl p-5 space-y-3 text-xs">
-              <div className="font-semibold text-[var(--text-primary)]">{room?.name || tr(lang, 'Shared Room', '协作室笔记与文件占用')}</div>
-              <p className="text-[var(--text-muted)] leading-relaxed">{room?.goal || tr(lang, 'Keep shared decisions and active file locks visible.', '记录团队共识并查看正在锁定的文件。')}</p>
+              <div className="font-semibold text-[var(--text-primary)]">{room.name}</div>
+              <p className="text-[var(--text-muted)] leading-relaxed">{room.goal || tr(lang, 'Keep shared decisions and active file locks visible.', '记录团队共识并查看正在锁定的文件。')}</p>
 
               <form onSubmit={postRoomNote} className="flex gap-2">
                 <input
@@ -336,7 +457,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                   placeholder={tr(lang, 'Post a decision note...', '补充一条协作说明...')}
                   className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
                 />
-                <button type="submit" className="btn-press px-3 py-1.5 rounded-lg accent-btn font-medium">
+                <button type="submit" disabled={!roomNote.trim()} className="btn-press px-3 py-1.5 rounded-lg accent-btn font-medium disabled:opacity-45">
                   {tr(lang, 'Save', '记录')}
                 </button>
               </form>
@@ -375,6 +496,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
             </div>
           </div>
         </div>
+        )
       )}
 
       <DetailDrawer

@@ -52,6 +52,8 @@ export async function mapWithConcurrency(items, concurrency, fn) {
   return results;
 }
 
+const VALID_GIT_OBJECT_TYPES = new Set(['blob', 'tree', 'commit', 'tag']);
+
 /**
  * Persistent `git cat-file --batch-command` session for reading many blobs/objects
  * without spawning a new `git.exe` per file. Auto-closes after `idleMs`.
@@ -59,8 +61,14 @@ export async function mapWithConcurrency(items, concurrency, fn) {
 export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
   let proc = null;
   let idleTimer = null;
-  let buf = Buffer.alloc(0);
+  let chunks = [];
+  let bufferedBytes = 0;
   const queue = [];
+
+  const resetBuffer = () => {
+    chunks = [];
+    bufferedBytes = 0;
+  };
 
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -75,22 +83,93 @@ export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
     }
   };
 
+  const teardownProc = (err = null) => {
+    const oldProc = proc;
+    proc = null;
+    resetBuffer();
+    if (oldProc) {
+      try { oldProc.removeAllListeners(); } catch {}
+      try { oldProc.stdout?.removeAllListeners(); } catch {}
+      try { oldProc.stdin?.removeAllListeners(); } catch {}
+      try { oldProc.stdin?.on('error', () => {}); } catch {}
+      try { oldProc.stdin?.end(); } catch {}
+      try { oldProc.kill(); } catch {}
+    }
+    if (err) failAll(err);
+  };
+
+  const findNewlineOffset = () => {
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const idx = chunks[i].indexOf(0x0a);
+      if (idx !== -1) return offset + idx;
+      offset += chunks[i].length;
+    }
+    return -1;
+  };
+
+  const consumeBytes = (n) => {
+    if (n <= 0) return Buffer.alloc(0);
+    if (chunks.length === 1 && chunks[0].length === n) {
+      const exact = chunks[0];
+      chunks = [];
+      bufferedBytes = 0;
+      return exact;
+    }
+    if (chunks.length > 0 && chunks[0].length >= n) {
+      const first = chunks[0];
+      const out = first.subarray(0, n);
+      if (first.length === n) {
+        chunks.shift();
+      } else {
+        chunks[0] = first.subarray(n);
+      }
+      bufferedBytes -= n;
+      return out;
+    }
+    const taken = [];
+    let remaining = n;
+    while (remaining > 0 && chunks.length > 0) {
+      const c = chunks[0];
+      if (c.length <= remaining) {
+        taken.push(c);
+        chunks.shift();
+        remaining -= c.length;
+      } else {
+        taken.push(c.subarray(0, remaining));
+        chunks[0] = c.subarray(remaining);
+        remaining = 0;
+      }
+    }
+    bufferedBytes -= n;
+    return Buffer.concat(taken, n);
+  };
+
   const drainBuffer = () => {
     while (queue.length > 0) {
       const head = queue[0];
       if (!head.header) {
-        const nl = buf.indexOf(0x0a);
+        const nl = findNewlineOffset();
         if (nl === -1) return;
-        const line = buf.subarray(0, nl).toString('utf8').replace(/\r$/, '');
-        buf = buf.subarray(nl + 1);
+        const lineBuf = consumeBytes(nl + 1);
+        const line = lineBuf.subarray(0, nl).toString('utf8').replace(/\r$/, '');
         const parts = line.split(' ');
-        if (parts[parts.length - 1] === 'missing') {
+        if (parts.length >= 2 && parts[parts.length - 1] === 'missing') {
           queue.shift();
-          head.resolve({ missing: true, oid: parts[0], type: null, size: 0, content: null });
+          head.resolve({ missing: true, oid: parts.slice(0, -1).join(' '), type: null, size: 0, content: null });
           continue;
         }
-        const size = Number(parts[2] || 0);
-        head.header = { oid: parts[0], type: parts[1] || 'blob', size };
+        const size = parts.length === 3 && /^\d+$/.test(parts[2]) ? Number(parts[2]) : NaN;
+        if (
+          parts.length !== 3
+          || !VALID_GIT_OBJECT_TYPES.has(parts[1])
+          || !Number.isInteger(size)
+          || size < 0
+        ) {
+          teardownProc(new Error(`Unexpected git cat-file header: ${line.slice(0, 120)}`));
+          return;
+        }
+        head.header = { oid: parts[0], type: parts[1], size };
         if (head.infoOnly) {
           queue.shift();
           head.resolve({ missing: false, ...head.header, content: null });
@@ -98,11 +177,11 @@ export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
         }
       }
       const need = head.header.size + 1; // trailing LF
-      if (buf.length < need) return;
-      const content = buf.subarray(0, head.header.size);
-      buf = buf.subarray(need);
+      if (bufferedBytes < need) return;
+      const frame = consumeBytes(need);
+      const content = Buffer.from(frame.subarray(0, head.header.size));
       queue.shift();
-      head.resolve({ missing: false, ...head.header, content: Buffer.from(content) });
+      head.resolve({ missing: false, ...head.header, content });
     }
   };
 
@@ -111,27 +190,39 @@ export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
       resetIdle();
       return proc;
     }
-    buf = Buffer.alloc(0);
-    proc = spawn('git', ['--no-optional-locks', 'cat-file', '--batch-command'], {
+    resetBuffer();
+    const spawned = spawn('git', ['--no-optional-locks', 'cat-file', '--batch-command'], {
       cwd,
       windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'ignore'],
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     });
-    proc.stdout.on('data', (chunk) => {
-      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+    proc = spawned;
+    spawned.stdin.on('error', (err) => {
+      if (proc === spawned) {
+        teardownProc(err);
+      }
+    });
+    spawned.stdout.on('data', (chunk) => {
+      if (proc !== spawned) return;
+      chunks.push(chunk);
+      bufferedBytes += chunk.length;
       drainBuffer();
     });
-    proc.on('error', (err) => {
-      proc = null;
-      failAll(err);
+    spawned.on('error', (err) => {
+      if (proc === spawned) {
+        teardownProc(err);
+      }
     });
-    proc.on('exit', () => {
-      proc = null;
-      if (queue.length > 0) failAll(new Error('git cat-file --batch-command exited unexpectedly'));
+    spawned.on('exit', () => {
+      if (proc === spawned) {
+        proc = null;
+        resetBuffer();
+        if (queue.length > 0) failAll(new Error('git cat-file --batch-command exited unexpectedly'));
+      }
     });
     resetIdle();
-    return proc;
+    return spawned;
   };
 
   const readObject = (spec, { infoOnly = false } = {}) => new Promise((resolve, reject) => {
@@ -142,7 +233,11 @@ export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
     }
     const p = ensureProc();
     queue.push({ header: null, infoOnly, resolve, reject });
-    p.stdin.write(`${infoOnly ? 'info' : 'contents'} ${clean}\n`);
+    try {
+      p.stdin.write(`${infoOnly ? 'info' : 'contents'} ${clean}\n`);
+    } catch (err) {
+      teardownProc(err);
+    }
   });
 
   const readManyBlobs = async (specs) => {
@@ -155,11 +250,7 @@ export function createGitCatFileBatchSession(cwd, { idleMs = 30000 } = {}) {
       clearTimeout(idleTimer);
       idleTimer = null;
     }
-    if (proc) {
-      try { proc.stdin.end(); } catch {}
-      try { proc.kill(); } catch {}
-      proc = null;
-    }
+    teardownProc(new Error('git cat-file batch session closed'));
   };
 
   return { readObject, readManyBlobs, close };

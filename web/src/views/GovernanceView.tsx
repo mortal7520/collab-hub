@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   Cpu,
   Flame,
@@ -17,8 +18,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiGet, apiPost } from '../lib/api';
-import { Lang, tr } from '../lib/i18n';
+import { apiGet, apiPost, isStaticDemoMode } from '../lib/api';
+import { formatStateLabel, Lang, tr } from '../lib/i18n';
 
 type SubTab = 'governance' | 'fleet' | 'arena' | 'grokops';
 
@@ -108,14 +109,14 @@ function FleetClusterCanvas({ clusters, theme, lang }: { clusters: ClusterRollup
 
       ctx.fillStyle = isDark ? '#94a3b8' : '#475569';
       ctx.font = '500 11px ui-monospace, monospace';
-      ctx.fillText(`${c.active_workers}/${c.total_workers} active`, x + 10, 50);
+      ctx.fillText(`${c.active_workers}/${c.total_workers} ${lang === 'zh' ? '活跃' : 'active'}`, x + 10, 50);
       ctx.fillText(`$${Number(c.total_spent_usd || 0).toFixed(2)} / $${Number(c.total_budget_usd || 0).toFixed(0)}`, x + 10, 68);
       if (c.open_escalations > 0) {
         ctx.fillStyle = isDark ? '#fb7185' : '#e11d48';
-        ctx.fillText(`${c.open_escalations} esc`, x + 10, 88);
+        ctx.fillText(`${c.open_escalations} ${lang === 'zh' ? '升级' : 'esc'}`, x + 10, 88);
       } else {
         ctx.fillStyle = isDark ? '#34d399' : '#059669';
-        ctx.fillText('0 esc', x + 10, 88);
+        ctx.fillText(`0 ${lang === 'zh' ? '升级' : 'esc'}`, x + 10, 88);
       }
 
       x += cw + 8;
@@ -130,8 +131,24 @@ function FleetClusterCanvas({ clusters, theme, lang }: { clusters: ClusterRollup
   );
 }
 
+function formatInstitutionTier(lang: Lang, tier: string): string {
+  if (tier === 'L1_hard_constraint') return tr(lang, 'L1 Hard Constraint', 'L1 硬约束');
+  if (tier === 'L2_automated_check') return tr(lang, 'L2 Automated Check', 'L2 自动校验');
+  if (tier === 'L3_prose_rule') return tr(lang, 'L3 Prose Rule', 'L3 附理由规则');
+  return tier;
+}
+
+function formatTaintSource(lang: Lang, source: string): string {
+  if (source === 'trusted') return tr(lang, 'Trusted', '受信任');
+  if (source === 'workspace_untrusted') return tr(lang, 'Workspace Untrusted', '工作区未信');
+  if (source === 'external_untrusted') return tr(lang, 'External Untrusted', '外部不可信');
+  return source;
+}
+
 export function GovernanceView({ lang, theme }: GovernanceViewProps) {
   const qc = useQueryClient();
+  const isDemo = isStaticDemoMode();
+  const demoGovHref = `/?demo=1&lang=${lang}#govern`;
   const [subTab, setSubTab] = useState<SubTab>('governance');
   const [instTitle, setInstTitle] = useState('');
   const [instTier, setInstTier] = useState<'L1_hard_constraint' | 'L2_automated_check' | 'L3_prose_rule'>('L2_automated_check');
@@ -382,7 +399,11 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
       </div>
 
       {/* Sub-navigation */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] pb-2.5">
+      <div
+        className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] pb-2.5"
+        role="tablist"
+        aria-label={tr(lang, 'AI Governance sections', 'AI 治理功能模块')}
+      >
         {([
           { id: 'governance', icon: ShieldAlert, en: 'Governance & Institutions', zh: '宪法治理 / 升级压缩 / 制度编译' },
           { id: 'fleet', icon: Cpu, en: '3,000-Agent Fleet & ACP', zh: '3,000 逻辑体舰队与四协议' },
@@ -395,6 +416,8 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={on}
               onClick={() => setSubTab(tab.id)}
               className={
                 on
@@ -437,7 +460,7 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                   {tr(lang, 'Escalation Storm Batch Packets', '1% 升级风暴批量决策包')}
                 </h2>
                 <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                  {openEscCount} open / {openClusterCount} clusters
+                  {tr(lang, `${openEscCount} open / ${openClusterCount} clusters`, `${openEscCount} 待决 / ${openClusterCount} 聚簇`)}
                 </span>
               </div>
               {clustersEsc.length === 0 ? (
@@ -460,7 +483,7 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                         <p className="text-xs text-[var(--text-secondary)]">{String(c.sample_title || '')}</p>
                         <div className="flex items-center justify-between gap-2 pt-1">
                           <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                            taint: {String(c.taint_source || 'trusted')}
+                            {tr(lang, 'Source', '来源')}: {formatTaintSource(lang, String(c.taint_source || 'trusted'))}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button type="button" onClick={() => handleDecideCluster(key, 'approve')} className="px-2.5 py-1 rounded text-[11px] font-medium bg-emerald-600 text-white">
@@ -480,20 +503,25 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
 
             {/* Constitutional Never-Do Charter + CaMeL Taint Scanner */}
             <section className="paper-card rounded-2xl p-4 space-y-3">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                {tr(lang, 'Constitutional Never-Do Charter (Closed Rules)', '宪法级“永不允许”红线（不可覆盖）')}
-              </h2>
-              <div className="space-y-2 max-h-[210px] overflow-y-auto pr-1">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                  {tr(lang, 'Constitutional Never-Do Charter (Closed Rules)', '宪法级“永不允许”红线（不可覆盖）')}
+                </h2>
+                <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                  {tr(lang, `${charter.length} immutable`, `${charter.length} 条硬红线`)}
+                </span>
+              </div>
+              <div className="space-y-2">
                 {charter.map((r) => (
                   <div key={String(r.rule_id)} className="rounded-lg p-2.5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[var(--text-primary)]">{String(r.title || r.rule_id)}</span>
-                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
-                        {String(r.enforcement || 'closed')} | hits {Number(r.hit_count || 0)}
+                      <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+                        {formatStateLabel(lang, String(r.enforcement || 'closed'))} | {tr(lang, 'hits', '拦截')} {Number(r.hit_count || 0)}
                       </span>
                     </div>
-                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5">{String(r.rationale || '')}</p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">{String(r.rationale || '')}</p>
                   </div>
                 ))}
               </div>
@@ -503,6 +531,7 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 </div>
                 <div className="flex gap-2">
                   <input
+                    aria-label={tr(lang, 'External payload for taint probe', '污点检测输入文本')}
                     value={taintInput}
                     onChange={(e) => setTaintInput(e.target.value)}
                     placeholder={tr(lang, 'Paste external prompt/text to test taint separation...', '输入外部文本测试是否存在提示词注入控制流污点...')}
@@ -513,8 +542,28 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                   </button>
                 </div>
                 {taintResult && (
-                  <div className="text-[11px] font-mono p-2 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-                    safe_for_control_plane={String(taintResult.safe_for_control_plane)} | findings={JSON.stringify(taintResult.findings || [])}
+                  <div className="text-[11px] font-mono p-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className={taintResult.safe_for_control_plane ? 'text-[var(--status-ok)] font-semibold' : 'text-[var(--status-err)] font-semibold'}>
+                        {taintResult.safe_for_control_plane
+                          ? tr(lang, 'Control Plane: Safe', '控制面安全：放行')
+                          : tr(lang, 'Control Plane: Blocked (Tainted)', '控制面阻断：不可信污点')}
+                      </span>
+                      <span className="text-[var(--text-muted)]">
+                        {tr(lang, 'Level', '级别')}: {String(taintResult.taint_level || 'high_taint')}
+                      </span>
+                    </div>
+                    {Array.isArray(taintResult.findings) && taintResult.findings.length > 0 ? (
+                      <div className="text-[10px] text-[var(--status-err)] space-y-0.5">
+                        {(taintResult.findings as Array<{ code?: string; severity?: string; detail?: string }>).map((f, idx) => (
+                          <div key={idx}>[{String(f.severity || 'high')}] {String(f.code || 'taint')}: {String(f.detail || '')}</div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {tr(lang, '0 injection patterns matched (external data remains isolated from control plane).', '未匹配到注入特征（外部数据仍保持与控制面隔离）。')}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -529,18 +578,19 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 {tr(lang, '3-Tier Judgment-to-Institution Compiler (L1 Hard > L2 Test > L3 Prose+Rationale)', '判断三级编译器（L1 硬约束 > L2 自动测试 > L3 附理由规则）')}
               </h2>
               <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                {institutions.length} active institutions
+                {tr(lang, `${institutions.length} active institutions`, `${institutions.length} 条生效制度`)}
               </span>
             </div>
             <form onSubmit={handleCompileInstitution} className="grid grid-cols-1 md:grid-cols-12 gap-2">
               <select
+                aria-label={tr(lang, 'Institution tier', '制度层级')}
                 value={instTier}
                 onChange={(e) => setInstTier(e.target.value as 'L1_hard_constraint' | 'L2_automated_check' | 'L3_prose_rule')}
                 className="md:col-span-3 px-2.5 py-1.5 rounded-lg text-xs bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
               >
-                <option value="L1_hard_constraint">L1 Hard Constraint</option>
-                <option value="L2_automated_check">L2 Automated Check</option>
-                <option value="L3_prose_rule">L3 Prose Rule</option>
+                <option value="L1_hard_constraint">{tr(lang, 'L1 Hard Constraint', 'L1 硬约束 (阻断)')}</option>
+                <option value="L2_automated_check">{tr(lang, 'L2 Automated Check', 'L2 自动校验 (测试)')}</option>
+                <option value="L3_prose_rule">{tr(lang, 'L3 Prose Rule', 'L3 附理由规则 (约定)')}</option>
               </select>
               <input
                 value={instTitle}
@@ -558,22 +608,28 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 {tr(lang, 'Compile', '编译制度')}
               </button>
             </form>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              {institutions.map((it) => (
-                <div key={String(it.institution_id)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--sky-accent)]">
-                      {String(it.tier)}
-                    </span>
-                    <span className="text-[10px] font-mono text-[var(--text-muted)]">
-                      hits {Number(it.hit_count || 0)} | fp {Number(it.false_positive_count || 0)}
-                    </span>
+            {institutions.length === 0 ? (
+              <div className="rounded-xl p-5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-center text-xs text-[var(--text-muted)]">
+                {tr(lang, 'No compiled institutions yet. Use the form above to codify recurring review judgments into executable L1/L2/L3 rules.', '暂未编译任何制度。在上方输入标题与理由即可将人工评审经验固化为可执行约束。')}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {institutions.map((it) => (
+                  <div key={String(it.institution_id)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--sky-accent)]">
+                        {formatInstitutionTier(lang, String(it.tier))}
+                      </span>
+                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                        {tr(lang, 'hits', '命中')} {Number(it.hit_count || 0)} | {tr(lang, 'fp', '误报')} {Number(it.false_positive_count || 0)}
+                      </span>
+                    </div>
+                    <div className="text-xs font-medium text-[var(--text-primary)]">{String(it.title)}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">{String(it.rationale)}</div>
                   </div>
-                  <div className="text-xs font-medium text-[var(--text-primary)]">{String(it.title)}</div>
-                  <div className="text-[11px] text-[var(--text-muted)]">{String(it.rationale)}</div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -612,11 +668,24 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
           </div>
 
           <section className="paper-card rounded-2xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                 {tr(lang, 'O(clusters) Canvas2D Hierarchical Fleet Rollup (1 Chief over 10-20 Specialists)', 'O(clusters) Canvas2D 分层舰队全景（1 主管 + 10-20 专家跨度）')}
               </h2>
-              <span className="text-[11px] font-mono text-[var(--text-muted)]">{fleetClusters.length} clusters</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                  {tr(lang, `${fleetClusters.length} clusters`, `${fleetClusters.length} 个集群`)}
+                </span>
+                {!isDemo && fleetClusters.length === 0 && (
+                  <a
+                    href={demoGovHref}
+                    className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md sky-btn text-[11px] font-medium"
+                  >
+                    <span>{tr(lang, 'Open Interactive Demo (?demo=1)', '打开交互式示例 (?demo=1)')}</span>
+                    <ArrowUpRight className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
             </div>
             <FleetClusterCanvas clusters={fleetClusters} theme={theme} lang={lang} />
           </section>
@@ -638,7 +707,9 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                   <div key={String(st.name || idx)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-[var(--text-primary)]">{String(st.name || '')}</span>
-                      <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">{String(st.status || 'ready')}</span>
+                      <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                        {formatStateLabel(lang, String(st.status || 'ready'))}
+                      </span>
                     </div>
                     <div className="text-[11px] font-mono text-[var(--text-muted)] mt-1">{String(st.version || st.protocol_version || '')}</div>
                     <div className="text-[11px] font-mono text-[var(--text-secondary)] mt-0.5 truncate">{String(st.endpoint || st.transport || '')}</div>
@@ -653,7 +724,34 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
       {/* TAB 3: Blind-Room Arena & 4-Tier Truth Ladder */}
       {subTab === 'arena' && (
         <div className="space-y-4">
-          {((arenaQuery.data?.runs as Array<Record<string, unknown>> | undefined) || []).map((run) => {
+          {((arenaQuery.data?.runs as Array<Record<string, unknown>> | undefined) || []).length === 0 ? (
+            <section className="paper-card rounded-2xl p-6 text-center space-y-3">
+              <div className="text-sm font-semibold text-[var(--text-primary)]">
+                {tr(lang, 'No Blind-Room Arena Runs Yet', '暂无盲测竞技场评估记录')}
+              </div>
+              <p className="text-xs text-[var(--text-muted)] max-w-lg mx-auto leading-relaxed">
+                {tr(
+                  lang,
+                  'Blind-Room Arena isolates competing model families so candidates cannot copy each other, ranks them against T0 deterministic tests first, and caps review rounds to stop diminishing returns.',
+                  '盲测竞技场隔离不同模型家族独立求解，优先采用 T0 确定性测试真值评分，并在收益递减时自动熔断评审轮次。',
+                )}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                <code className="text-[11px] font-mono px-2.5 py-1 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
+                  collab-hub arena create --title &quot;...&quot;
+                </code>
+                {!isDemo && (
+                  <a
+                    href={demoGovHref}
+                    className="btn-press inline-flex items-center gap-1 px-3 py-1.5 rounded-lg sky-btn text-xs font-medium"
+                  >
+                    <span>{tr(lang, 'Open Interactive Demo (?demo=1)', '打开交互式示例 (?demo=1)')}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            </section>
+          ) : ((arenaQuery.data?.runs as Array<Record<string, unknown>> | undefined) || []).map((run) => {
             const cands = (Array.isArray(run.candidates) ? run.candidates : []) as Array<Record<string, unknown>>;
             const rounds = (Array.isArray(run.review_rounds) ? run.review_rounds : []) as Array<Record<string, unknown>>;
             return (
@@ -665,10 +763,10 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                   </div>
                   <div className="flex items-center gap-2 text-[11px] font-mono">
                     <span className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
-                      {String(run.context_policy)}
+                      {String(run.context_policy) === 'blind_isolated' ? tr(lang, 'Blind Isolated', '盲测隔离') : String(run.context_policy)}
                     </span>
                     <span className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
-                      rounds {Number(run.current_round || 0)}/{Number(run.max_review_rounds || 2)}
+                      {tr(lang, 'Rounds', '轮次')} {Number(run.current_round || 0)}/{Number(run.max_review_rounds || 2)}
                     </span>
                   </div>
                 </div>
@@ -686,16 +784,18 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                       >
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-semibold font-mono text-[var(--text-primary)]">
-                            {String(c.agent)} ({String(c.family || 'isolated')})
+                            {String(c.agent)} ({String(c.family || tr(lang, 'isolated', '隔离'))})
                           </span>
                           <span className="text-xs font-mono font-semibold text-[var(--sky-accent)]">
-                            T-Score {Number(c.truth_score || 0)}
+                            {tr(lang, 'Truth Score', '真值分')} {Number(c.truth_score || 0)}
                           </span>
                         </div>
                         <p className="text-[11px] text-[var(--text-secondary)]">{String(c.summary || '')}</p>
                         <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3" />
-                          {c.t0_passed ? 'T0 Deterministic Oracle Passed' : 'Pending T0 Oracle'}
+                          {c.t0_passed
+                            ? tr(lang, 'T0 Deterministic Oracle Passed', 'T0 确定性测试已通过')
+                            : tr(lang, 'Pending T0 Oracle', '待 T0 测试验证')}
                         </div>
                       </div>
                     );
@@ -705,7 +805,11 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                   <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border-hairline)]">
                     {rounds.map((r) => (
                       <div key={String(r.round)} className="text-[11px] font-mono px-2.5 py-1 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-                        Round {Number(r.round)} ({String(r.reviewer)}): crit/high={Number(r.critical_high_found || 0)} | {String(r.breaker_status)}
+                        {tr(
+                          lang,
+                          `Round ${Number(r.round)} (${String(r.reviewer)}): crit/high=${Number(r.critical_high_found || 0)} | ${String(r.breaker_status)}`,
+                          `第 ${Number(r.round)} 轮 (${String(r.reviewer)}): 严重/高危=${Number(r.critical_high_found || 0)} | ${String(r.breaker_status)}`,
+                        )}
                       </div>
                     ))}
                   </div>
@@ -727,32 +831,50 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 {tr(lang, 'Prompt Cache Hit Flamegraph & Cost-per-Merged-Task FinOps', 'Prompt 缓存命中火焰图与有效合并成本 FinOps')}
               </h2>
               <div className="text-xs font-mono text-[var(--text-secondary)]">
-                hit {cacheHitPct.toFixed(1)}% | ${Number(finops.cost_per_merged_task_usd || 0).toFixed(2)}/merged | waste ${Number(finops.abandoned_worktree_waste_usd || 0).toFixed(2)}
+                {tr(
+                  lang,
+                  `hit ${cacheHitPct.toFixed(1)}% | $${Number(finops.cost_per_merged_task_usd || 0).toFixed(2)}/merged | waste $${Number(finops.abandoned_worktree_waste_usd || 0).toFixed(2)}`,
+                  `命中 ${cacheHitPct.toFixed(1)}% | 每次合入 $${Number(finops.cost_per_merged_task_usd || 0).toFixed(2)} | 废弃分支损耗 $${Number(finops.abandoned_worktree_waste_usd || 0).toFixed(2)}`,
+                )}
               </div>
             </div>
-            <div className="space-y-2">
-              {flameSegments.map((seg) => {
-                const segLabel = String(seg.label || seg.segment || 'segment');
-                const segPct = Number(seg.pct ?? seg.share_pct ?? 0);
-                const segCached = Boolean(seg.cached ?? seg.kind === 'cached');
-                return (
-                  <div key={segLabel} className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-[var(--text-primary)] font-medium">{segLabel}</span>
-                      <span className="font-mono text-[var(--text-muted)]">
-                        {Number(seg.tokens || 0).toLocaleString()} tok ({segPct.toFixed(1)}%) | {segCached ? 'CACHED' : 'UNCACHED'}
-                      </span>
+            {flameSegments.length === 0 ? (
+              <div className="rounded-xl p-5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+                <span>
+                  {tr(lang, 'No prompt cache telemetry captured yet. Complete a task or inspect the interactive sample mission.', '暂未采集到 Prompt 缓存分段数据，执行任务后将自动汇总，或直接预览示例数据。')}
+                </span>
+                {!isDemo && (
+                  <a href={demoGovHref} className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md ghost-btn text-[11px] text-[var(--text-primary)]">
+                    <span>{tr(lang, 'Open Interactive Demo (?demo=1)', '打开交互式示例 (?demo=1)')}</span>
+                    <ArrowUpRight className="w-3 h-3 text-[var(--sky-accent)]" />
+                  </a>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {flameSegments.map((seg) => {
+                  const segLabel = String(seg.label || seg.segment || 'segment');
+                  const segPct = Number(seg.pct ?? seg.share_pct ?? 0);
+                  const segCached = Boolean(seg.cached ?? seg.kind === 'cached');
+                  return (
+                    <div key={segLabel} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--text-primary)] font-medium">{segLabel}</span>
+                        <span className="font-mono text-[var(--text-muted)]">
+                          {Number(seg.tokens || 0).toLocaleString()} tok ({segPct.toFixed(1)}%) | {segCached ? tr(lang, 'CACHED', '已缓存') : tr(lang, 'UNCACHED', '未缓存')}
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full rounded bg-[var(--bg-subtle)] overflow-hidden">
+                        <div
+                          style={{ width: `${Math.max(4, Math.min(100, segPct))}%` }}
+                          className={segCached ? 'h-full bg-emerald-500' : (seg.risk === 'warn' || seg.severity === 'warn' ? 'h-full bg-amber-500' : 'h-full bg-sky-500')}
+                        />
+                      </div>
                     </div>
-                    <div className="h-2.5 w-full rounded bg-[var(--bg-subtle)] overflow-hidden">
-                      <div
-                        style={{ width: `${Math.max(4, Math.min(100, segPct))}%` }}
-                        className={segCached ? 'h-full bg-emerald-500' : (seg.risk === 'warn' || seg.severity === 'warn' ? 'h-full bg-amber-500' : 'h-full bg-sky-500')}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -762,7 +884,17 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 <Sparkles className="w-4 h-4 text-[var(--sky-accent)]" />
                 {tr(lang, 'File-Handoff War Rooms (Zero Group-Chat Token Burn)', '文件交接作战室（零群聊废话空烧）')}
               </h2>
-              {((warRoomQuery.data?.war_rooms as Array<Record<string, unknown>> | undefined) || []).map((wr) => (
+              {((warRoomQuery.data?.war_rooms as Array<Record<string, unknown>> | undefined) || []).length === 0 ? (
+                <div className="rounded-xl p-5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-2 text-xs text-[var(--text-muted)]">
+                  <p>{tr(lang, 'No active file-handoff war rooms yet. War rooms coordinate agents via SHA-256 artifact slots instead of noisy chat threads.', '暂无活跃文件交接作战室。作战室通过 SHA-256 产物槽位交接，避免群聊上下文膨胀。')}</p>
+                  {!isDemo && (
+                    <a href={demoGovHref} className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md ghost-btn text-[11px] text-[var(--text-primary)]">
+                      <span>{tr(lang, 'Preview in Interactive Demo', '在交互示例中预览')}</span>
+                      <ArrowUpRight className="w-3 h-3 text-[var(--sky-accent)]" />
+                    </a>
+                  )}
+                </div>
+              ) : ((warRoomQuery.data?.war_rooms as Array<Record<string, unknown>> | undefined) || []).map((wr) => (
                 <div key={String(wr.war_room_id)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-[var(--text-primary)]">{String(wr.title)}</span>
@@ -786,12 +918,22 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 <Zap className="w-4 h-4 text-amber-500" />
                 {tr(lang, 'Event-First Budgeted Routines', '事件驱动预算例程（防轮询空烧）')}
               </h2>
-              {((routineQuery.data?.routines as Array<Record<string, unknown>> | undefined) || []).map((rt) => (
+              {((routineQuery.data?.routines as Array<Record<string, unknown>> | undefined) || []).length === 0 ? (
+                <div className="rounded-xl p-5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-2 text-xs text-[var(--text-muted)]">
+                  <p>{tr(lang, 'No budgeted routines configured yet. Event-first routines coalesce bursts inside a dedup window and enforce strict USD caps.', '暂未配置事件驱动例程。预算例程可在防抖窗口内自动合并突发事件并限制美元上限。')}</p>
+                  {!isDemo && (
+                    <a href={demoGovHref} className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md ghost-btn text-[11px] text-[var(--text-primary)]">
+                      <span>{tr(lang, 'Preview in Interactive Demo', '在交互示例中预览')}</span>
+                      <ArrowUpRight className="w-3 h-3 text-[var(--sky-accent)]" />
+                    </a>
+                  )}
+                </div>
+              ) : ((routineQuery.data?.routines as Array<Record<string, unknown>> | undefined) || []).map((rt) => (
                 <div key={String(rt.routine_id)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-[var(--text-primary)] truncate">{String(rt.title)}</div>
                     <div className="text-[11px] font-mono text-[var(--text-muted)]">
-                      {String(rt.trigger_mode)} | ${Number(rt.spent_usd || 0).toFixed(2)}/${Number(rt.budget_cap_usd || 0).toFixed(2)} | skipped {Number(rt.coalesced_skips || 0)}
+                      {String(rt.trigger_mode)} | ${Number(rt.spent_usd || 0).toFixed(2)}/${Number(rt.budget_cap_usd || 0).toFixed(2)} | {tr(lang, 'skipped', '合并跳过')} {Number(rt.coalesced_skips || 0)}
                     </div>
                   </div>
                   <button
@@ -811,7 +953,19 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               {tr(lang, 'Outcome Microapps & Declarative Data Spaces', '结果微应用与声明式数据空间')}
             </h2>
-            {((microappQuery.data?.microapps as Array<Record<string, unknown>> | undefined) || []).map((app) => {
+            {((microappQuery.data?.microapps as Array<Record<string, unknown>> | undefined) || []).length === 0 ? (
+              <div className="rounded-xl p-5 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+                <span>
+                  {tr(lang, 'No outcome microapps published yet. Publish declarative JSON tables from verification runs without arbitrary HTML/JS execution.', '暂无已发布的结果微应用。可通过声明式 JSON 表格直接展示验证结果，无需执行不安全脚本。')}
+                </span>
+                {!isDemo && (
+                  <a href={demoGovHref} className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-md ghost-btn text-[11px] text-[var(--text-primary)]">
+                    <span>{tr(lang, 'Preview in Interactive Demo', '在交互示例中预览')}</span>
+                    <ArrowUpRight className="w-3 h-3 text-[var(--sky-accent)]" />
+                  </a>
+                )}
+              </div>
+            ) : ((microappQuery.data?.microapps as Array<Record<string, unknown>> | undefined) || []).map((app) => {
               const schema = (app.schema || {}) as { columns?: string[] };
               const cols = Array.isArray(schema.columns) ? schema.columns : [];
               const rows = (Array.isArray(app.data) ? app.data : []) as Array<Record<string, unknown>>;
@@ -819,7 +973,9 @@ export function GovernanceView({ lang, theme }: GovernanceViewProps) {
                 <div key={String(app.app_id)} className="rounded-xl p-3 bg-[var(--bg-subtle)] border border-[var(--border-hairline)] space-y-2 overflow-x-auto">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-[var(--text-primary)]">{String(app.title)}</span>
-                    <span className="text-[10px] font-mono text-[var(--text-muted)]">sop: {String(app.source_sop || 'compiled')}</span>
+                    <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                      {tr(lang, 'SOP', '规程')}: {String(app.source_sop || tr(lang, 'compiled', '已编译'))}
+                    </span>
                   </div>
                   {cols.length > 0 && (
                     <table className="w-full text-left text-[11px] font-mono">

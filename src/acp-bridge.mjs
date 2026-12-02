@@ -28,6 +28,7 @@ export const ACP_SUPPORTED_METHODS = Object.freeze([
 ]);
 
 const MAX_ACP_SESSIONS = 500;
+const MAX_ACP_TURNS_PER_SESSION = 200;
 const ACP_SESSIONS = new Map();
 
 function nowIso() {
@@ -148,7 +149,7 @@ function extractSubagentRunId(msg, params) {
   return trimmed || null;
 }
 
-export function handleAcpRpcMessage(db, msg) {
+export function handleAcpRpcMessage(db, msg, opts = {}) {
   if (!isPlainObject(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !msg.method.trim()) {
     return rpcErr(msg?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 ACP request');
   }
@@ -284,6 +285,9 @@ export function handleAcpRpcMessage(db, msg) {
       taint_level: taint.taint_level,
       created_at: now,
     });
+    if (session.turns.length > MAX_ACP_TURNS_PER_SESSION) {
+      session.turns.splice(0, session.turns.length - MAX_ACP_TURNS_PER_SESSION);
+    }
     session.updated_at = now;
 
     if (db) {
@@ -330,7 +334,10 @@ export function handleAcpRpcMessage(db, msg) {
     );
     const payload = params.payload ?? params.toolCall ?? {};
     const actor = String(params.actor || session?.actor || 'acp-agent').trim();
-    const approverActor = params.approverActor ?? params.approver_actor ?? null;
+    // Never accept untrusted params.approverActor; derive strictly from verified server operator context
+    const approverActor = (opts && typeof opts.verifiedApproverActor === 'string' && opts.verifiedApproverActor.trim())
+      ? opts.verifiedApproverActor.trim()
+      : null;
     const sourceKind = String(params.sourceKind ?? params.source_kind ?? 'trusted').trim();
     const approvalBinding = params.approvalBinding ?? params.approval_binding ?? null;
     const currentPlanRevisionSha = params.currentPlanRevisionSha ?? params.current_plan_revision_sha ?? '';
@@ -421,7 +428,7 @@ export function handleAcpRpcMessage(db, msg) {
 // ============================================================================
 
 export function encodeAgUiEvent(type, payload = {}, { eventId = null, timestamp = Date.now() } = {}) {
-  const cleanType = String(type || 'CUSTOM').trim().toUpperCase();
+  const cleanType = String(type || 'CUSTOM').trim().toUpperCase().replace(/[^A-Z0-9_:-]/g, '') || 'CUSTOM';
   const body = isPlainObject(payload) ? payload : { value: payload };
   const envelope = {
     type: cleanType,

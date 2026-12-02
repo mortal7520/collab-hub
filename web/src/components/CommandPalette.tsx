@@ -125,7 +125,7 @@ export function CommandPalette({
                     <GitBranch className="w-3.5 h-3.5 text-[var(--sky-accent)]" />
                     {stageMode === 'canvas'
                       ? tr(lang, 'Switch to Diff Stage', '切回 Diff 代码评审主舞台')
-                      : tr(lang, 'Open Spatial Topology Lens', '切换 ELK 空间拓扑与爆炸半径')}
+                      : tr(lang, 'Open Spatial Topology Lens', '切换 Dagre 空间拓扑与爆炸半径')}
                   </span>
                   <kbd className="font-mono text-[11px] text-[var(--text-muted)]">Ctrl+G</kbd>
                 </Command.Item>

@@ -110,7 +110,12 @@ export function DispatchModal({ open, onClose, lang, members, workspaces, onDisp
               {tr(lang, 'Send work to the right AI assistant in one step.', '选好助手与目标仓库即可开始执行。')}
             </p>
           </div>
-          <button type="button" onClick={onClose} className="btn-press p-1.5 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+          <button
+            type="button"
+            aria-label={tr(lang, 'Close dialog', '关闭弹窗')}
+            onClick={onClose}
+            className="btn-press p-1.5 rounded-lg hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -131,6 +136,7 @@ export function DispatchModal({ open, onClose, lang, members, workspaces, onDisp
             <label className="space-y-1.5">
               <span className="text-[var(--text-secondary)] font-medium">{tr(lang, 'Assistant', '负责助手')}</span>
               <select
+                aria-label={tr(lang, 'Assistant', '负责助手')}
                 value={member}
                 onChange={(e) => setMember(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[13px]"
@@ -143,15 +149,27 @@ export function DispatchModal({ open, onClose, lang, members, workspaces, onDisp
             </label>
             <label className="space-y-1.5">
               <span className="text-[var(--text-secondary)] font-medium">{tr(lang, 'Project', '目标项目')}</span>
-              <select
-                value={projectDir}
-                onChange={(e) => setProjectDir(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[13px]"
-              >
-                {workspaces.map((w) => (
-                  <option key={w.path} value={w.path}>{w.name}</option>
-                ))}
-              </select>
+              {workspaces.length > 0 ? (
+                <select
+                  aria-label={tr(lang, 'Project', '目标项目')}
+                  value={projectDir}
+                  onChange={(e) => setProjectDir(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[13px]"
+                >
+                  {workspaces.map((w) => (
+                    <option key={w.path} value={w.path}>{w.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  aria-label={tr(lang, 'Project directory path', '目标项目路径')}
+                  value={projectDir}
+                  onChange={(e) => setProjectDir(e.target.value)}
+                  placeholder={tr(lang, 'Workspace path (leave blank for default)', '输入仓库路径（留空使用默认工作区）')}
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-[13px] font-mono"
+                />
+              )}
             </label>
           </div>
 
@@ -205,10 +223,24 @@ export function DispatchModal({ open, onClose, lang, members, workspaces, onDisp
                 <div className={`p-2.5 rounded-lg text-xs flex items-start gap-2 ${
                   fitResult.recommendation === 'prefer_single_agent'
                     ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]'
-                    : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
+                    : fitResult.recommendation === 'caution_shared_core'
+                      ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
+                      : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'
                 }`}>
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{fitResult.reason}</span>
+                  <div className="space-y-0.5">
+                    <div className="font-mono font-semibold text-[11px]">
+                      {fitResult.recommendation === 'prefer_single_agent'
+                        ? tr(lang, 'Recommend Single Agent', '建议单助手串行')
+                        : fitResult.recommendation === 'caution_shared_core'
+                          ? tr(lang, 'Caution: Shared Core', '注意共享核心依赖')
+                          : tr(lang, 'Parallel Safe', '适合并行分支')}
+                      {typeof fitResult.coupling_score === 'number' ? ` (${fitResult.coupling_score}/100)` : ''}
+                    </div>
+                    <div>
+                      {fitResult.reason || tr(lang, 'Coupling check completed.', '文件耦合体检完成。')}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

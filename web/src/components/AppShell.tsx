@@ -7,6 +7,7 @@ import {
   Network,
   PanelBottom,
   Plus,
+  RotateCcw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
@@ -46,6 +47,7 @@ interface AppShellProps {
   tokenSummary?: string;
   bottomOpen?: boolean;
   onToggleBottomConsole?: () => void;
+  onResetDemo?: () => void;
   children: React.ReactNode;
 }
 
@@ -72,6 +74,7 @@ export function AppShell({
   tokenSummary = '',
   bottomOpen = true,
   onToggleBottomConsole,
+  onResetDemo,
   children,
 }: AppShellProps) {
   const sseTone =
@@ -87,7 +90,7 @@ export function AppShell({
     sseStatus === 'live'
       ? tr(lang, 'SSE Live', '实时连接')
       : sseStatus === 'demo'
-        ? tr(lang, 'Demo Preview', '演示数据')
+        ? tr(lang, 'Interactive Demo Sandbox', '交互式演示沙盒')
         : sseStatus === 'reconnecting'
           ? tr(lang, 'Reconnecting', '重连中')
           : tr(lang, 'Connecting', '连接中');
@@ -138,6 +141,7 @@ export function AppShell({
                     key={vid}
                     type="button"
                     data-nav-view={vid}
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => onSelectView(vid)}
                     className={`btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] transition-colors ${
                       active
@@ -214,11 +218,32 @@ export function AppShell({
               </label>
             )}
 
+            {isDemo && (
+              <div className="hidden xl:inline-flex items-center gap-1.5 px-2 py-1 rounded-md subtle-band border border-[var(--border-hairline)] text-[11px]">
+                <span className="w-1.5 h-1.5 rounded-sm bg-[var(--sky-accent)]" />
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {tr(lang, 'Interactive Demo Sandbox', '交互式演示沙盒')}
+                </span>
+                {onResetDemo && (
+                  <button
+                    type="button"
+                    data-action="reset-demo-header"
+                    onClick={onResetDemo}
+                    aria-label={tr(lang, 'Reset Demo Sandbox', '重置演示沙盒')}
+                    className="btn-press ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[10px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>{tr(lang, 'Reset Demo', '重置示例')}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={onOpenCommand}
               title={tr(lang, 'Quick Search (Ctrl+K)', '快速跳转或搜索 (Ctrl+K)')}
-              aria-label="Quick Search"
+              aria-label={tr(lang, 'Quick Search', '快速搜索')}
               className="btn-press inline-flex items-center gap-1.5 px-2 py-1 rounded-md ghost-btn text-xs"
             >
               <Search className="w-3.5 h-3.5" />
@@ -230,7 +255,7 @@ export function AppShell({
               id="btnThemeToggle"
               onClick={onToggleTheme}
               title={tr(lang, 'Switch color theme', '切换亮色 / 暗色画布')}
-              aria-label="Toggle color theme"
+              aria-label={tr(lang, 'Toggle color theme', '切换亮色或暗色主题')}
               className="btn-press p-1.5 rounded-md ghost-btn"
             >
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
@@ -240,6 +265,7 @@ export function AppShell({
               type="button"
               id="btnLangToggle"
               onClick={onToggleLang}
+              aria-label={tr(lang, 'Switch UI language', '切换界面语言')}
               className="btn-press px-2 py-1 rounded-md ghost-btn text-xs font-medium"
             >
               {lang === 'zh' ? 'EN' : '中文'}
@@ -264,6 +290,7 @@ export function AppShell({
                 key={vid}
                 type="button"
                 data-mobile-nav={vid}
+                aria-current={active ? 'page' : undefined}
                 onClick={() => onSelectView(vid)}
                 className={`btn-press shrink-0 px-2.5 py-1 rounded-md text-xs ${
                   active ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-semibold' : 'text-[var(--text-secondary)]'
@@ -279,7 +306,7 @@ export function AppShell({
       <main
         className={
           docked
-            ? 'flex-1 min-h-0 w-full md:overflow-hidden'
+            ? 'flex-1 min-h-0 w-full md:overflow-hidden flex flex-col'
             : 'flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-5 sm:py-6'
         }
       >
@@ -309,6 +336,17 @@ export function AppShell({
             )}
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
+            {isDemo && onResetDemo && (
+              <button
+                type="button"
+                data-action="reset-demo"
+                onClick={onResetDemo}
+                className="btn-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded ghost-btn text-[10px] font-medium text-[var(--text-primary)]"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>{tr(lang, 'Reset Demo', '重置示例')}</span>
+              </button>
+            )}
             {onToggleBottomConsole && (
               <button
                 type="button"
@@ -333,10 +371,23 @@ export function AppShell({
         </footer>
       ) : (
         <footer className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4 hairline-t flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
-          <span className="inline-flex items-center gap-2">
-            <Activity className="w-3.5 h-3.5 text-[var(--status-ok)]" />
-            {isDemo ? tr(lang, 'Interactive Demo Preview', '静态示例预览模式') : tr(lang, 'Local Service Connected (Port 5290)', '本机服务运行中 (端口 5290)')}
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-2">
+              <Activity className={`w-3.5 h-3.5 ${isDemo ? 'text-[var(--sky-accent)]' : 'text-[var(--status-ok)]'}`} />
+              {isDemo ? tr(lang, 'Interactive Demo Sandbox', '交互式演示沙盒') : tr(lang, 'Local Service Connected (Port 5290)', '本机服务运行中 (端口 5290)')}
+            </span>
+            {isDemo && onResetDemo && (
+              <button
+                type="button"
+                data-action="reset-demo-footer"
+                onClick={onResetDemo}
+                className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md ghost-btn text-[11px] font-medium text-[var(--text-primary)]"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>{tr(lang, 'Reset Demo', '重置示例')}</span>
+              </button>
+            )}
+          </div>
           <div className="flex items-center gap-4">
             <a href={isDemo ? './cockpit.html' : '/cockpit'} className="hover:text-[var(--text-primary)] transition-colors">
               {tr(lang, 'Compact Cockpit', '迷你驾驶舱')}

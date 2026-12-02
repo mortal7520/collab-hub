@@ -83,6 +83,7 @@ interface WorkbenchState {
   bumpGraph: () => void;
   bumpOverviewInvalidation: () => void;
   recordOverviewHttpFetch: () => void;
+  resetLogsAndEvents: () => void;
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set) => ({
@@ -152,7 +153,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     set((s) => ({
       hydratedAfterHello: true,
       sseCursor: cursor || s.sseCursor,
-      sseStatus: 'live',
+      sseStatus: s.sseStatus === 'demo' ? 'demo' : 'live',
       sseConnected: true,
     })),
   pushTaskLog: (entry) =>
@@ -202,4 +203,5 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   bumpGraph: () => set((s) => ({ graphTick: s.graphTick + 1 })),
   bumpOverviewInvalidation: () => set((s) => ({ overviewInvalidationCount: s.overviewInvalidationCount + 1 })),
   recordOverviewHttpFetch: () => set((s) => ({ overviewHttpFetchCount: s.overviewHttpFetchCount + 1 })),
+  resetLogsAndEvents: () => set({ logsByTask: {}, recentEvents: [] }),
 }));

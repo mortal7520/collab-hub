@@ -391,7 +391,7 @@ function SpatialTopologyInner({
     [lang, onRefresh, onSelectEntity],
   );
 
-  // Compute Worker ELK coordinates for either Live Topology or 1-2 Hop Blast Radius lens
+  // Compute Worker Dagre coordinates for either Live Topology or 1-2 Hop Blast Radius lens
   const activeGraphSource = useMemo(() => {
     if (lens === 'blast' && blastQuery.data) {
       const b = blastQuery.data;
@@ -597,7 +597,7 @@ function SpatialTopologyInner({
       {/* Lens Header Toolbar */}
       <div className="px-3 py-2 hairline-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-[var(--bg-solid)]">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="inline-flex items-center p-0.5 rounded-md subtle-band border border-[var(--border-hairline)]">
+          <div className="inline-flex items-center p-0.5 rounded-md subtle-band border border-[var(--border-hairline)]" role="tablist" aria-label={tr(lang, 'Topology lens', '空间拓扑视角')}>
             {([
               { id: 'topology', icon: Network, label: tr(lang, 'Live Topology', '活跃拓扑') },
               { id: 'blast', icon: Layers, label: tr(lang, 'Blast Radius', '爆炸半径') },
@@ -608,6 +608,8 @@ function SpatialTopologyInner({
                 <button
                   key={item.id}
                   type="button"
+                  role="tab"
+                  aria-selected={lens === item.id}
                   data-lens-tab={item.id}
                   onClick={() => setLens(item.id)}
                   className={`btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] ${
@@ -623,7 +625,7 @@ function SpatialTopologyInner({
 
           {lens !== 'dsm' && (
             <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-              ELK {elkMeta.source} ({elkMeta.durationMs}ms) | LOD {lod}
+              Dagre {elkMeta.source} ({elkMeta.durationMs}ms) | LOD {lod}
             </span>
           )}
         </div>

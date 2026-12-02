@@ -4,9 +4,10 @@
  *
  * Clean-room MIT implementation, zero external runtime dependencies (Node.js >= 22.13 ESM).
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { logEvent } from './db.mjs';
+import { getBusStreamKey, getPreparedStmt, logEvent } from './db.mjs';
+import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { getTierAWorktreeCap } from './git-plumbing.mjs';
 import { auditTokenEfficiency, getLiveAgentUsage } from './live-usage.mjs';
 
@@ -139,12 +140,41 @@ const TAINT_DETECTORS = [
 
 const UNSAFE_MICROAPP_RE = /(?:<\s*script\b|javascript\s*:|on(?:error|load|click|mouseover)\s*=|<\s*iframe\b|<\s*object\b)/i;
 
+const EPHEMERAL_APPROVAL_HMAC_KEY = randomBytes(32).toString('hex');
+const EPHEMERAL_CONSUMED_NONCES = new Map(); // nonce -> expMs
+const MAX_CONSUMED_NONCES = 2000;
+const COMPILED_MATCHER_CACHE = new Map();
+const MAX_MATCHER_CACHE_SIZE = 256;
+const MAX_MATCHER_PATTERN_LEN = 256;
+const MAX_MATCHER_INPUT_LEN = 16384;
+
 function nowIso() {
   return new Date().toISOString();
 }
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex');
+}
+
+function safeNonNegNum(val, fallback = 0) {
+  if (val === null || val === undefined || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, n);
+}
+
+function isSqliteDbHandle(val) {
+  return Boolean(val && typeof val === 'object' && typeof val.prepare === 'function' && typeof val.exec === 'function');
+}
+
+function notifyV6HubEvent(db, eventType, payload = {}) {
+  try {
+    const streamKey = getBusStreamKey(db);
+    hubBus.publish(eventType, {
+      ...payload,
+      ...(streamKey ? { [DB_STREAM_KEY_SYM]: streamKey } : {}),
+    });
+  } catch { /* best-effort live AG-UI notification */ }
 }
 
 function makeError(message, statusCode = 400, extra = {}) {
@@ -164,20 +194,40 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
-export function canonicalStringify(value) {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
+export function canonicalStringify(value, _seen = new WeakSet(), _depth = 0) {
+  if (_depth > 64) {
+    throw makeError('canonicalStringify exceeded maximum nesting depth (64)', 400, { code: 'CANONICAL_DEPTH_EXCEEDED' });
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(',')}]`;
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  if (typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'bigint') return JSON.stringify(value.toString());
+  if (typeof value !== 'object') return 'null';
+  if (typeof value.toJSON === 'function') {
+    return canonicalStringify(value.toJSON(), _seen, _depth + 1);
   }
-  const keys = Object.keys(value).sort();
-  const entries = [];
-  for (const k of keys) {
-    if (value[k] === undefined) continue;
-    entries.push(`${JSON.stringify(k)}:${canonicalStringify(value[k])}`);
+  if (_seen.has(value)) {
+    throw makeError('canonicalStringify detected circular reference', 400, { code: 'CANONICAL_CYCLE_DETECTED' });
   }
-  return `{${entries.join(',')}}`;
+  _seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => {
+        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') return 'null';
+        return canonicalStringify(item, _seen, _depth + 1);
+      }).join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const entries = [];
+    for (const k of keys) {
+      const v = value[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      entries.push(`${JSON.stringify(k)}:${canonicalStringify(v, _seen, _depth + 1)}`);
+    }
+    return `{${entries.join(',')}}`;
+  } finally {
+    _seen.delete(value);
+  }
 }
 
 function runInImmediateTx(db, fn) {
@@ -213,35 +263,109 @@ function runInImmediateTx(db, fn) {
   }
 }
 
+function isPotentiallyExponentialRegex(raw) {
+  if (!raw || raw.length > MAX_MATCHER_PATTERN_LEN) return true;
+  if (/\\[1-9]/.test(raw)) return true; // backreferences can be exponential
+  const stack = [];
+  let inClass = false;
+  let lastClosedFrame = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      i += 1;
+      lastClosedFrame = null;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      lastClosedFrame = null;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      lastClosedFrame = null;
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop() || null;
+      if (frame && stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (frame.hasQuantifier) parent.hasQuantifier = true;
+        if (frame.hasAlternation) parent.hasAlternation = true;
+      }
+      lastClosedFrame = frame;
+      continue;
+    }
+    if (ch === '|') {
+      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      lastClosedFrame = null;
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '{') {
+      if (lastClosedFrame && (lastClosedFrame.hasQuantifier || lastClosedFrame.hasAlternation)) {
+        return true;
+      }
+      if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
+      lastClosedFrame = null;
+      continue;
+    }
+    if (ch === '?') {
+      // Lazy modifier or optional does not reset lastClosedFrame if immediately following repeating group
+      continue;
+    }
+    lastClosedFrame = null;
+  }
+  return false;
+}
+
 function compileSafeMatcher(pattern) {
   const raw = String(pattern || '').trim();
-  if (!raw || raw.length > 512) {
-    return (text) => Boolean(raw) && String(text || '').toLowerCase().includes(raw.toLowerCase());
+  if (!raw) return () => false;
+
+  const cached = COMPILED_MATCHER_CACHE.get(raw);
+  if (cached) {
+    COMPILED_MATCHER_CACHE.delete(raw);
+    COMPILED_MATCHER_CACHE.set(raw, cached);
+    return cached;
   }
-  // Guard against catastrophic nested quantifiers
-  if (/\([^)]*[+*][^)]*\)[+*{]/.test(raw)) {
+
+  let matcher;
+  if (isPotentiallyExponentialRegex(raw)) {
     const lower = raw.toLowerCase();
-    return (text) => String(text || '').toLowerCase().includes(lower);
+    matcher = (text) => String(text || '').slice(0, MAX_MATCHER_INPUT_LEN).toLowerCase().includes(lower);
+  } else {
+    try {
+      const re = new RegExp(raw, 'i');
+      matcher = (text) => re.test(String(text || '').slice(0, MAX_MATCHER_INPUT_LEN));
+    } catch (err) {
+      console.error(`[collab-hub:v6] falling back to literal match for pattern: ${err.message}`);
+      const lower = raw.toLowerCase();
+      matcher = (text) => String(text || '').slice(0, MAX_MATCHER_INPUT_LEN).toLowerCase().includes(lower);
+    }
   }
-  try {
-    const re = new RegExp(raw, 'i');
-    return (text) => re.test(String(text || ''));
-  } catch (err) {
-    console.error(`[collab-hub:v6] falling back to literal match for pattern: ${err.message}`);
-    const lower = raw.toLowerCase();
-    return (text) => String(text || '').toLowerCase().includes(lower);
+
+  if (COMPILED_MATCHER_CACHE.size >= MAX_MATCHER_CACHE_SIZE) {
+    const oldest = COMPILED_MATCHER_CACHE.keys().next().value;
+    if (oldest !== undefined) COMPILED_MATCHER_CACHE.delete(oldest);
   }
+  COMPILED_MATCHER_CACHE.set(raw, matcher);
+  return matcher;
 }
 
 function getGovState(db, key, fallback = null) {
-  const row = db.prepare('SELECT value_json, updated_at FROM v6_governance_state WHERE key = ?').get(key);
+  const row = getPreparedStmt(db, 'SELECT value_json, updated_at FROM v6_governance_state WHERE key = ?').get(key);
   if (!row) return fallback;
   return safeJsonParse(row.value_json, fallback);
 }
 
 function setGovState(db, key, value) {
   const now = nowIso();
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_governance_state (key, value_json, updated_at)
     VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET
@@ -251,15 +375,30 @@ function setGovState(db, key, value) {
   return { key, value, updated_at: now };
 }
 
+function getApprovalHmacKey(db, { createIfMissing = true } = {}) {
+  if (!isSqliteDbHandle(db)) return EPHEMERAL_APPROVAL_HMAC_KEY;
+  const existing = getGovState(db, 'approval_hmac_key', null);
+  if (typeof existing === 'string' && existing.length >= 32) return existing;
+  if (!createIfMissing) return null;
+  const generated = randomBytes(32).toString('hex');
+  const now = nowIso();
+  getPreparedStmt(db, `
+    INSERT OR IGNORE INTO v6_governance_state (key, value_json, updated_at)
+    VALUES ('approval_hmac_key', ?, ?)
+  `).run(JSON.stringify(generated), now);
+  const persisted = getGovState(db, 'approval_hmac_key', null);
+  return (typeof persisted === 'string' && persisted.length >= 32) ? persisted : generated;
+}
+
 function normalizeRiskLevel(riskLevel) {
   const r = String(riskLevel || 'low').trim().toLowerCase();
   if (r === 'critical' || r === 'high' || r === 'medium' || r === 'low') return r;
   return 'low';
 }
 
-export function detectModelFamily(modelOrProvider) {
+function detectKnownModelFamily(modelOrProvider) {
   const raw = String(modelOrProvider || '').trim().toLowerCase();
-  if (!raw) return 'unknown';
+  if (!raw) return null;
   if (/claude|anthropic|opus|sonnet|haiku/.test(raw)) return 'anthropic';
   if (/gpt|openai|codex|\bo1\b|\bo3\b|\bo4\b/.test(raw)) return 'openai';
   if (/gemini|google|antigravity|\bagy\b/.test(raw)) return 'google';
@@ -268,7 +407,24 @@ export function detectModelFamily(modelOrProvider) {
   if (/qwen|alibaba/.test(raw)) return 'alibaba';
   if (/llama|meta/.test(raw)) return 'meta';
   if (/muse/.test(raw)) return 'muse';
+  return null;
+}
+
+export function detectModelFamily(modelOrProvider) {
+  const raw = String(modelOrProvider || '').trim().toLowerCase();
+  if (!raw) return 'unknown';
+  const known = detectKnownModelFamily(raw);
+  if (known) return known;
   return raw.split(/[/:_\s-]+/)[0] || 'unknown';
+}
+
+function inferCanonicalModelFamily(model, agentId = '') {
+  const byModel = detectKnownModelFamily(model);
+  if (byModel) return byModel;
+  const byAgent = detectKnownModelFamily(agentId);
+  if (byAgent) return byAgent;
+  const fallbackSource = String(model || agentId || '').trim();
+  return fallbackSource ? detectModelFamily(fallbackSource) : 'unknown';
 }
 
 function formatCharterRow(row) {
@@ -293,34 +449,76 @@ function formatCharterRow(row) {
 // ============================================================================
 
 export function ensureV6CharterSeeded(db) {
-  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM v6_governance_charter').get();
+  const existingRows = getPreparedStmt(db, 'SELECT * FROM v6_governance_charter').all();
+  const existingById = new Map(existingRows.map((r) => [r.rule_id, r]));
+  const needsSync = DEFAULT_CHARTER_RULES.some((rule) => {
+    const cur = existingById.get(rule.rule_id);
+    return !cur
+      || cur.kind !== rule.kind
+      || cur.scope !== rule.scope
+      || cur.enforcement !== rule.enforcement
+      || cur.title !== rule.title
+      || cur.pattern !== rule.pattern
+      || cur.rationale !== rule.rationale
+      || Number(cur.enabled) !== 1;
+  });
+
   let seeded = false;
-  if (Number(countRow?.cnt || 0) === 0) {
+  if (needsSync) {
     const now = nowIso();
     runInImmediateTx(db, () => {
-      const stmt = db.prepare(`
+      const insertStmt = getPreparedStmt(db, `
         INSERT OR IGNORE INTO v6_governance_charter (
           rule_id, kind, scope, enforcement, title, pattern, rationale,
           enabled, hit_count, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
       `);
+      const repairStmt = getPreparedStmt(db, `
+        UPDATE v6_governance_charter
+        SET kind = ?, scope = ?, enforcement = ?, title = ?, pattern = ?, rationale = ?,
+            enabled = 1, updated_at = ?
+        WHERE rule_id = ?
+      `);
       for (const rule of DEFAULT_CHARTER_RULES) {
-        stmt.run(
-          rule.rule_id,
-          rule.kind,
-          rule.scope,
-          rule.enforcement,
-          rule.title,
-          rule.pattern,
-          rule.rationale,
-          now,
-          now,
-        );
+        const cur = existingById.get(rule.rule_id);
+        if (!cur) {
+          insertStmt.run(
+            rule.rule_id,
+            rule.kind,
+            rule.scope,
+            rule.enforcement,
+            rule.title,
+            rule.pattern,
+            rule.rationale,
+            now,
+            now,
+          );
+          seeded = true;
+        } else if (
+          cur.kind !== rule.kind
+          || cur.scope !== rule.scope
+          || cur.enforcement !== rule.enforcement
+          || cur.title !== rule.title
+          || cur.pattern !== rule.pattern
+          || cur.rationale !== rule.rationale
+          || Number(cur.enabled) !== 1
+        ) {
+          repairStmt.run(
+            rule.kind,
+            rule.scope,
+            rule.enforcement,
+            rule.title,
+            rule.pattern,
+            rule.rationale,
+            now,
+            rule.rule_id,
+          );
+          seeded = true;
+        }
       }
     });
-    seeded = true;
   }
-  const rules = db.prepare('SELECT * FROM v6_governance_charter ORDER BY created_at ASC, rule_id ASC').all().map(formatCharterRow);
+  const rules = getPreparedStmt(db, 'SELECT * FROM v6_governance_charter ORDER BY created_at ASC, rule_id ASC').all().map(formatCharterRow);
   return { seeded, total_rules: rules.length, rules };
 }
 
@@ -539,16 +737,70 @@ export function tagDataTaint({ content = '', sourceKind = 'external_untrusted', 
   };
 }
 
-export function computeRevisionApprovalBinding({
-  actionType,
-  action_type = undefined,
-  planRevisionSha,
-  plan_revision_sha = undefined,
-  payload = {},
-  requesterActor,
-  requester_actor = undefined,
-  ttlMs = 30 * 60 * 1000,
-} = {}) {
+function checkAndConsumeApprovalNonce(db, nonce, { consume = false, expMs = 0, nowMs = Date.now() } = {}) {
+  if (!nonce || typeof nonce !== 'string') {
+    return { consumedAlready: true, reason: 'invalid_binding' };
+  }
+  if (!isSqliteDbHandle(db)) {
+    for (const [k, exp] of EPHEMERAL_CONSUMED_NONCES.entries()) {
+      if (Number.isFinite(exp) && exp < nowMs) EPHEMERAL_CONSUMED_NONCES.delete(k);
+    }
+    if (EPHEMERAL_CONSUMED_NONCES.has(nonce)) {
+      return { consumedAlready: true, reason: 'NONCE_ALREADY_CONSUMED' };
+    }
+    if (consume) {
+      EPHEMERAL_CONSUMED_NONCES.set(nonce, expMs);
+      while (EPHEMERAL_CONSUMED_NONCES.size > MAX_CONSUMED_NONCES) {
+        const oldest = EPHEMERAL_CONSUMED_NONCES.keys().next().value;
+        if (oldest === undefined) break;
+        EPHEMERAL_CONSUMED_NONCES.delete(oldest);
+      }
+    }
+    return { consumedAlready: false };
+  }
+
+  const checkDb = () => {
+    const raw = getGovState(db, 'consumed_approval_nonces', []);
+    const list = Array.isArray(raw) ? raw : [];
+    const live = [];
+    let found = false;
+    for (const entry of list) {
+      const n = typeof entry === 'string' ? entry : entry?.nonce;
+      const eMs = typeof entry === 'object' && entry !== null ? Number(entry.exp_ms) : NaN;
+      if (!n) continue;
+      if (Number.isFinite(eMs) && eMs < nowMs) continue;
+      if (n === nonce) found = true;
+      live.push({ nonce: n, exp_ms: Number.isFinite(eMs) ? eMs : (nowMs + 7 * 86400 * 1000) });
+    }
+    if (found) return { consumedAlready: true, reason: 'NONCE_ALREADY_CONSUMED' };
+    if (consume) {
+      live.push({ nonce, exp_ms: Number.isFinite(expMs) ? expMs : (nowMs + 30 * 60 * 1000) });
+      const bounded = live.length > MAX_CONSUMED_NONCES ? live.slice(-MAX_CONSUMED_NONCES) : live;
+      setGovState(db, 'consumed_approval_nonces', bounded);
+    }
+    return { consumedAlready: false };
+  };
+
+  return consume ? runInImmediateTx(db, checkDb) : checkDb();
+}
+
+export function computeRevisionApprovalBinding(dbOrOpts = {}, maybeOpts = undefined) {
+  const hasDbArg = isSqliteDbHandle(dbOrOpts);
+  const opts = hasDbArg ? (maybeOpts || {}) : (dbOrOpts || {});
+  const db = hasDbArg ? dbOrOpts : (isSqliteDbHandle(opts.db) ? opts.db : null);
+
+  const {
+    actionType,
+    action_type = undefined,
+    planRevisionSha,
+    plan_revision_sha = undefined,
+    payload = {},
+    requesterActor,
+    requester_actor = undefined,
+    ttlMs = 30 * 60 * 1000,
+    ttl_ms = undefined,
+  } = opts;
+
   const act = String(action_type ?? actionType ?? '').trim();
   const revSha = String(plan_revision_sha ?? planRevisionSha ?? '').trim();
   const reqActor = String(requester_actor ?? requesterActor ?? '').trim();
@@ -556,7 +808,8 @@ export function computeRevisionApprovalBinding({
   if (!revSha) throw makeError('planRevisionSha is required for revision-bound approval', 400);
   if (!reqActor) throw makeError('requesterActor is required for revision-bound approval', 400);
 
-  const ttl = Math.max(1000, Math.min(7 * 86400 * 1000, Number(ttlMs) || 30 * 60 * 1000));
+  const ttlRaw = safeNonNegNum(ttl_ms ?? ttlMs, 30 * 60 * 1000);
+  const ttl = Math.max(1000, Math.min(7 * 86400 * 1000, ttlRaw || 30 * 60 * 1000));
   const issuedMs = Date.now();
   const issuedAt = new Date(issuedMs).toISOString();
   const expiresAt = new Date(issuedMs + ttl).toISOString();
@@ -575,7 +828,8 @@ export function computeRevisionApprovalBinding({
     issued_at: issuedAt,
     expires_at: expiresAt,
   };
-  const bindingSha = sha256Hex(canonicalStringify(material));
+  const hmacKey = getApprovalHmacKey(db, { createIfMissing: true });
+  const bindingSha = createHmac('sha256', hmacKey).update(canonicalStringify(material), 'utf8').digest('hex');
 
   return {
     ...material,
@@ -583,23 +837,52 @@ export function computeRevisionApprovalBinding({
   };
 }
 
-export function verifyRevisionApprovalBinding(binding, {
-  currentPlanRevisionSha = '',
-  current_plan_revision_sha = undefined,
-  approverActor = '',
-  approver_actor = undefined,
-  expectedActionType = null,
-  expectedPayload = undefined,
-  nowMs = Date.now(),
-} = {}) {
+export function verifyRevisionApprovalBinding(arg1, arg2 = {}, arg3 = undefined) {
+  const hasDbArg = isSqliteDbHandle(arg1);
+  const binding = hasDbArg ? arg2 : arg1;
+  const opts = hasDbArg ? (arg3 || {}) : (arg2 || {});
+  const db = hasDbArg ? arg1 : (isSqliteDbHandle(opts.db) ? opts.db : null);
+
+  const {
+    currentPlanRevisionSha = '',
+    current_plan_revision_sha = undefined,
+    approverActor = '',
+    approver_actor = undefined,
+    expectedActionType = null,
+    expected_action_type = undefined,
+    expectedPayload = undefined,
+    expected_payload = undefined,
+    consume = false,
+    nowMs = Date.now(),
+  } = opts;
+
   const curRev = String(current_plan_revision_sha ?? currentPlanRevisionSha ?? '').trim();
   const approver = String(approver_actor ?? approverActor ?? '').trim();
-  const verifiedAt = new Date(nowMs).toISOString();
+  const expActionType = expected_action_type ?? expectedActionType ?? null;
+  const expPayload = expected_payload !== undefined ? expected_payload : expectedPayload;
+  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const verifiedAt = new Date(safeNowMs).toISOString();
 
-  if (!binding || typeof binding !== 'object' || typeof binding.binding_sha256 !== 'string') {
+  if (
+    !binding
+    || typeof binding !== 'object'
+    || typeof binding.binding_sha256 !== 'string'
+    || typeof binding.nonce !== 'string'
+    || !binding.nonce.trim()
+  ) {
     return {
       valid: false,
       reason: 'invalid_binding',
+      invalidated_on_edit: false,
+      verified_at: verifiedAt,
+    };
+  }
+
+  const hmacKey = getApprovalHmacKey(db, { createIfMissing: false });
+  if (!hmacKey) {
+    return {
+      valid: false,
+      reason: 'binding_signature_tampered',
       invalidated_on_edit: false,
       verified_at: verifiedAt,
     };
@@ -616,7 +899,7 @@ export function verifyRevisionApprovalBinding(binding, {
     issued_at: binding.issued_at,
     expires_at: binding.expires_at,
   };
-  const expectedSha = sha256Hex(canonicalStringify(material));
+  const expectedSha = createHmac('sha256', hmacKey).update(canonicalStringify(material), 'utf8').digest('hex');
   const providedBuf = Buffer.from(String(binding.binding_sha256), 'utf8');
   const expectedBuf = Buffer.from(expectedSha, 'utf8');
   const hashMatches = providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf);
@@ -651,11 +934,11 @@ export function verifyRevisionApprovalBinding(binding, {
   }
 
   const expMs = Date.parse(binding.expires_at);
-  if (Number.isFinite(expMs) && nowMs > expMs) {
+  if (!Number.isFinite(expMs) || safeNowMs > expMs) {
     return {
       valid: false,
-      reason: 'binding_expired',
-      expires_at: binding.expires_at,
+      reason: 'approval_expired_or_invalid_expiry',
+      expires_at: binding.expires_at ?? null,
       invalidated_on_edit: false,
       verified_at: verifiedAt,
     };
@@ -672,7 +955,7 @@ export function verifyRevisionApprovalBinding(binding, {
     };
   }
 
-  if (expectedActionType && binding.action_type !== expectedActionType) {
+  if (expActionType && binding.action_type !== expActionType) {
     return {
       valid: false,
       reason: 'action_type_mismatch',
@@ -681,8 +964,8 @@ export function verifyRevisionApprovalBinding(binding, {
     };
   }
 
-  if (expectedPayload !== undefined) {
-    const curPayloadSha = sha256Hex(canonicalStringify(expectedPayload));
+  if (expPayload !== undefined) {
+    const curPayloadSha = sha256Hex(canonicalStringify(expPayload));
     if (curPayloadSha !== binding.payload_sha256) {
       return {
         valid: false,
@@ -693,9 +976,26 @@ export function verifyRevisionApprovalBinding(binding, {
     }
   }
 
+  const nonceStatus = checkAndConsumeApprovalNonce(db, binding.nonce, {
+    consume: Boolean(consume),
+    expMs,
+    nowMs: safeNowMs,
+  });
+  if (nonceStatus.consumedAlready) {
+    return {
+      valid: false,
+      reason: nonceStatus.reason,
+      code: nonceStatus.reason,
+      binding_id: binding.binding_id,
+      invalidated_on_edit: false,
+      verified_at: verifiedAt,
+    };
+  }
+
   return {
     valid: true,
     reason: 'verified',
+    consumed: Boolean(consume),
     binding_id: binding.binding_id,
     binding_sha256: binding.binding_sha256,
     action_type: binding.action_type,
@@ -708,8 +1008,16 @@ export function verifyRevisionApprovalBinding(binding, {
 }
 
 export function saveCharterRule(db, input = {}) {
-  ensureV6CharterSeeded(db);
   const ruleId = String(input.ruleId ?? input.rule_id ?? `rule-${randomBytes(5).toString('hex')}`).trim();
+  if (IMMUTABLE_CHARTER_IDS.has(ruleId)) {
+    throw makeError(
+      `Immutable constitutional charter rule "${ruleId}" cannot be modified, weakened, or overwritten.`,
+      403,
+      { code: 'IMMUTABLE_CHARTER_RULE', rule_id: ruleId },
+    );
+  }
+
+  ensureV6CharterSeeded(db);
   const title = String(input.title || '').trim();
   const pattern = String(input.pattern || '').trim();
   const rationale = String(input.rationale || '').trim();
@@ -725,16 +1033,8 @@ export function saveCharterRule(db, input = {}) {
     throw makeError('enforcement must be closed, warn, or audit', 400);
   }
 
-  if (IMMUTABLE_CHARTER_IDS.has(ruleId) && (enabled === 0 || enforcement !== 'closed')) {
-    throw makeError(
-      `Immutable constitutional charter rule "${ruleId}" cannot be disabled or weakened.`,
-      403,
-      { code: 'IMMUTABLE_CHARTER_RULE', rule_id: ruleId },
-    );
-  }
-
   const now = nowIso();
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_governance_charter (
       rule_id, kind, scope, enforcement, title, pattern, rationale,
       enabled, hit_count, created_at, updated_at
@@ -750,7 +1050,7 @@ export function saveCharterRule(db, input = {}) {
       updated_at = excluded.updated_at
   `).run(ruleId, kind, scope, enforcement, title, pattern, rationale, enabled, now, now);
 
-  const saved = db.prepare('SELECT * FROM v6_governance_charter WHERE rule_id = ?').get(ruleId);
+  const saved = getPreparedStmt(db, 'SELECT * FROM v6_governance_charter WHERE rule_id = ?').get(ruleId);
   logEvent(db, {
     eventType: 'v6.charter.saved',
     actor: String(input.actor || 'operator'),
@@ -763,6 +1063,7 @@ export function evaluateConstitutionalGate(db, input = {}) {
   const { rules } = ensureV6CharterSeeded(db);
   const actionType = String(input.actionType ?? input.action_type ?? 'tool_call').trim();
   const command = String(input.command || '');
+  const payloadValue = input.payload ?? {};
   const payloadStr = typeof input.payload === 'string' ? input.payload : canonicalStringify(input.payload ?? '');
   const actor = String(input.actor || 'agent').trim();
   const approverActor = input.approverActor ?? input.approver_actor ?? null;
@@ -791,8 +1092,12 @@ export function evaluateConstitutionalGate(db, input = {}) {
   let approvalCheck = null;
   if (approvalBinding) {
     approvalCheck = verifyRevisionApprovalBinding(approvalBinding, {
+      db,
       currentPlanRevisionSha,
       approverActor: approverActor || '',
+      expectedActionType: actionType,
+      expectedPayload: payloadValue,
+      consume: Boolean(db),
     });
   }
 
@@ -853,7 +1158,7 @@ export function evaluateConstitutionalGate(db, input = {}) {
 
   if (hitRuleIds.size > 0) {
     const now = nowIso();
-    const bump = db.prepare('UPDATE v6_governance_charter SET hit_count = hit_count + 1, updated_at = ? WHERE rule_id = ?');
+    const bump = getPreparedStmt(db, 'UPDATE v6_governance_charter SET hit_count = hit_count + 1, updated_at = ? WHERE rule_id = ?');
     for (const rid of hitRuleIds) {
       bump.run(now, rid);
     }
@@ -917,13 +1222,25 @@ export function toggleFleetPause(db, { paused = undefined, reason = '', actor = 
     if (cascadeWorkers) {
       if (nextPaused) {
         cascadedWorkers = Number(
-          db.prepare("UPDATE v6_logical_fleet SET paused = 1, state = 'paused', updated_at = ? WHERE paused = 0")
-            .run(state.updated_at)?.changes || 0,
+          getPreparedStmt(db, `
+            UPDATE v6_logical_fleet
+            SET paused = 1,
+                state = 'paused',
+                meta_json = json_set(COALESCE(NULLIF(meta_json, ''), '{}'), '$.pause_source', 'operator', '$.pause_reason', ?),
+                updated_at = ?
+            WHERE paused = 0
+          `).run(state.reason, state.updated_at)?.changes || 0,
         );
       } else {
         cascadedWorkers = Number(
-          db.prepare("UPDATE v6_logical_fleet SET paused = 0, state = 'idle', updated_at = ? WHERE paused = 1 AND (monthly_budget_usd <= 0 OR monthly_spent_usd < monthly_budget_usd)")
-            .run(state.updated_at)?.changes || 0,
+          getPreparedStmt(db, `
+            UPDATE v6_logical_fleet
+            SET paused = 0,
+                state = 'idle',
+                meta_json = json_remove(COALESCE(NULLIF(meta_json, ''), '{}'), '$.pause_source'),
+                updated_at = ?
+            WHERE paused = 1 AND (monthly_budget_usd <= 0 OR monthly_spent_usd < monthly_budget_usd)
+          `).run(state.updated_at)?.changes || 0,
         );
       }
       recomputeFleetRollups(db);
@@ -943,7 +1260,7 @@ export function getGovernanceOverview(db, { riskLevel = 'low' } = {}) {
   const globalPause = getGovState(db, 'global_pause', { paused: false, reason: '', actor: null, updated_at: null });
   const tierOverride = getGovState(db, 'tier_override', { tier: null, reason: '', actor: null, updated_at: null });
 
-  const fleetRow = db.prepare(`
+  const fleetRow = getPreparedStmt(db, `
     SELECT
       COALESCE(SUM(total_workers), 0) AS total_workers,
       COALESCE(SUM(active_workers), 0) AS active_workers,
@@ -1258,7 +1575,7 @@ export function auditRuleRot(db, { maxFpRate = 0.25, staleDays = 30 } = {}) {
 // ============================================================================
 
 function computeEscalationMetrics(db) {
-  const agg = db.prepare(`
+  const agg = getPreparedStmt(db, `
     SELECT
       COUNT(*) AS total_escalations,
       COUNT(DISTINCT cluster_key || '|' || severity) AS distinct_clusters,
@@ -1275,7 +1592,7 @@ function computeEscalationMetrics(db) {
   const decidedEscalations = Number(agg?.decided_escalations || 0);
 
   const completedTasks = Number(
-    db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE state IN ('completed', 'merged')").get()?.c || 0,
+    getPreparedStmt(db, "SELECT COUNT(*) AS c FROM tasks WHERE state IN ('completed', 'merged')").get()?.c || 0,
   );
   const counterState = getGovState(db, 'human_decision_stats', { decisions: 0 });
   const humanDecisions = Number(counterState?.decisions || 0);
@@ -1335,13 +1652,20 @@ export function ingestEscalation(db, input) {
     ? input
     : (Array.isArray(input?.items) ? input.items : [input]);
   if (rawItems.length === 0) throw makeError('At least one escalation item is required', 400);
+  if (rawItems.length > MAX_LOGICAL_FLEET_SIZE) {
+    throw makeError(
+      `Escalation batch size (${rawItems.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
+      400,
+      { code: 'BATCH_LIMIT_EXCEEDED', cap: MAX_LOGICAL_FLEET_SIZE },
+    );
+  }
 
   const normalized = rawItems.map(normalizeEscalationInput);
   const now = nowIso();
   const touchedClusters = new Set();
 
   runInImmediateTx(db, () => {
-    const stmt = db.prepare(`
+    const stmt = getPreparedStmt(db, `
       INSERT INTO v6_escalations (
         escalation_id, cluster_key, severity, category, worker_id, chief_id, task_id,
         title, detail, taint_source, status, created_at
@@ -1387,7 +1711,8 @@ export function ingestEscalation(db, input) {
 export function listEscalationClusters(db, { status = 'open', severity = null, limit = 200 } = {}) {
   const clauses = [];
   const params = [];
-  if (status && status !== 'all') {
+  const includeAllStatuses = !status || status === 'all';
+  if (!includeAllStatuses) {
     clauses.push('status = ?');
     params.push(status);
   }
@@ -1396,89 +1721,97 @@ export function listEscalationClusters(db, { status = 'open', severity = null, l
     params.push(severity);
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db.prepare(`
-    SELECT * FROM v6_escalations
-    ${where}
-    ORDER BY created_at DESC
-    LIMIT 2000
-  `).all(...params);
-
-  const grouped = new Map();
-  for (const row of rows) {
-    const key = status === 'all'
-      ? `${row.cluster_key}||${row.severity}||${row.status}`
-      : `${row.cluster_key}||${row.severity}`;
-    let packet = grouped.get(key);
-    if (!packet) {
-      packet = {
-        packet_id: sha256Hex(key).slice(0, 16),
-        cluster_key: row.cluster_key,
-        severity: row.severity,
-        category: row.category,
-        status: row.status,
-        count: 0,
-        affected_workers: new Set(),
-        affected_chiefs: new Set(),
-        affected_tasks: new Set(),
-        taint_sources: new Set(),
-        sample_title: row.title,
-        sample_detail: row.detail,
-        oldest_at: row.created_at,
-        newest_at: row.created_at,
-        escalation_ids: [],
-        sample_items: [],
-      };
-      grouped.set(key, packet);
-    }
-    packet.count += 1;
-    if (row.worker_id) packet.affected_workers.add(row.worker_id);
-    if (row.chief_id) packet.affected_chiefs.add(row.chief_id);
-    if (row.task_id) packet.affected_tasks.add(row.task_id);
-    if (row.taint_source) packet.taint_sources.add(row.taint_source);
-    if (row.created_at < packet.oldest_at) packet.oldest_at = row.created_at;
-    if (row.created_at > packet.newest_at) packet.newest_at = row.created_at;
-    packet.escalation_ids.push(row.escalation_id);
-    if (packet.sample_items.length < 5) {
-      packet.sample_items.push({
-        escalation_id: row.escalation_id,
-        worker_id: row.worker_id,
-        task_id: row.task_id,
-        title: row.title,
-        detail: row.detail,
-        taint_source: row.taint_source,
-        created_at: row.created_at,
-      });
-    }
-  }
-
+  const groupCols = includeAllStatuses ? 'cluster_key, severity, status' : 'cluster_key, severity';
+  const statusSelect = includeAllStatuses ? 'status' : 'MIN(status) AS status';
   const cap = Math.max(1, Math.min(200, Number(limit) || 100));
-  const clusters = [...grouped.values()]
-    .map((p) => ({
-      packet_id: p.packet_id,
-      cluster_key: p.cluster_key,
-      severity: p.severity,
-      category: p.category,
-      status: p.status,
-      count: p.count,
-      affected_workers: [...p.affected_workers],
-      affected_chiefs: [...p.affected_chiefs],
-      affected_tasks: [...p.affected_tasks],
-      taint_sources: [...p.taint_sources],
-      has_untrusted_taint: [...p.taint_sources].some((s) => s !== 'trusted'),
-      sample_title: p.sample_title,
-      sample_detail: p.sample_detail,
-      oldest_at: p.oldest_at,
-      newest_at: p.newest_at,
-      escalation_ids: p.escalation_ids,
-      sample_items: p.sample_items,
-    }))
-    .sort((a, b) => {
-      const sr = (SEVERITY_RANK[b.severity] || 0) - (SEVERITY_RANK[a.severity] || 0);
-      if (sr !== 0) return sr;
-      if (b.count !== a.count) return b.count - a.count;
-      return String(b.newest_at).localeCompare(String(a.newest_at));
-    })
-    .slice(0, cap);
+
+  const groupRows = getPreparedStmt(db, `
+    SELECT
+      cluster_key,
+      severity,
+      ${statusSelect},
+      MIN(category) AS category,
+      COUNT(*) AS cnt,
+      MIN(created_at) AS oldest_at,
+      MAX(created_at) AS newest_at,
+      SUM(CASE WHEN taint_source IS NOT NULL AND taint_source != 'trusted' THEN 1 ELSE 0 END) AS untrusted_cnt
+    FROM v6_escalations
+    ${where}
+    GROUP BY ${groupCols}
+    ORDER BY
+      CASE severity
+        WHEN 'critical' THEN 4
+        WHEN 'high' THEN 3
+        WHEN 'medium' THEN 2
+        ELSE 1
+      END DESC,
+      cnt DESC,
+      newest_at DESC
+    LIMIT ?
+  `).all(...params, cap);
+
+  const sampleStmt = getPreparedStmt(db, `
+    SELECT escalation_id, worker_id, chief_id, task_id, title, detail, taint_source, created_at
+    FROM v6_escalations
+    WHERE cluster_key = ? AND severity = ? AND status = ?
+    ORDER BY created_at DESC, escalation_id DESC
+    LIMIT 200
+  `);
+  const workersStmt = getPreparedStmt(db, `
+    SELECT DISTINCT worker_id FROM v6_escalations
+    WHERE cluster_key = ? AND severity = ? AND status = ? AND worker_id IS NOT NULL AND worker_id != ''
+    LIMIT 100
+  `);
+  const chiefsStmt = getPreparedStmt(db, `
+    SELECT DISTINCT chief_id FROM v6_escalations
+    WHERE cluster_key = ? AND severity = ? AND status = ? AND chief_id IS NOT NULL AND chief_id != ''
+    LIMIT 50
+  `);
+  const tasksStmt = getPreparedStmt(db, `
+    SELECT DISTINCT task_id FROM v6_escalations
+    WHERE cluster_key = ? AND severity = ? AND status = ? AND task_id IS NOT NULL AND task_id != ''
+    LIMIT 100
+  `);
+  const taintStmt = getPreparedStmt(db, `
+    SELECT DISTINCT taint_source FROM v6_escalations
+    WHERE cluster_key = ? AND severity = ? AND status = ? AND taint_source IS NOT NULL AND taint_source != ''
+  `);
+
+  const clusters = groupRows.map((g) => {
+    const key = includeAllStatuses
+      ? `${g.cluster_key}||${g.severity}||${g.status}`
+      : `${g.cluster_key}||${g.severity}`;
+    const recentRows = sampleStmt.all(g.cluster_key, g.severity, g.status);
+    const newestSample = recentRows[0] || null;
+    const taintSources = taintStmt.all(g.cluster_key, g.severity, g.status).map((r) => r.taint_source);
+    return {
+      packet_id: sha256Hex(key).slice(0, 16),
+      cluster_key: g.cluster_key,
+      severity: g.severity,
+      category: g.category || 'policy',
+      status: g.status,
+      count: Number(g.cnt || 0),
+      affected_workers: workersStmt.all(g.cluster_key, g.severity, g.status).map((r) => r.worker_id),
+      affected_chiefs: chiefsStmt.all(g.cluster_key, g.severity, g.status).map((r) => r.chief_id),
+      affected_tasks: tasksStmt.all(g.cluster_key, g.severity, g.status).map((r) => r.task_id),
+      taint_sources: taintSources,
+      has_untrusted_taint: Number(g.untrusted_cnt || 0) > 0,
+      sample_title: newestSample?.title || g.cluster_key,
+      sample_detail: newestSample?.detail || '',
+      oldest_at: g.oldest_at,
+      newest_at: g.newest_at,
+      escalation_ids: recentRows.map((r) => r.escalation_id),
+      sample_items: recentRows.slice(0, 5).map((r) => ({
+        escalation_id: r.escalation_id,
+        worker_id: r.worker_id,
+        task_id: r.task_id,
+        title: r.title,
+        detail: r.detail,
+        taint_source: r.taint_source,
+        created_at: r.created_at,
+      })),
+    };
+  });
 
   return {
     generated_at: nowIso(),
@@ -1623,8 +1956,8 @@ function formatWorkerRow(row) {
 function syncRollupEscalationCounts(db, clusterKeys = []) {
   if (!Array.isArray(clusterKeys) || clusterKeys.length === 0) return;
   const now = nowIso();
-  const countStmt = db.prepare("SELECT COUNT(*) AS c FROM v6_escalations WHERE status = 'open' AND cluster_key = ?");
-  const updStmt = db.prepare('UPDATE v6_fleet_rollups SET open_escalations = ?, updated_at = ? WHERE cluster_key = ?');
+  const countStmt = getPreparedStmt(db, "SELECT COUNT(*) AS c FROM v6_escalations WHERE status = 'open' AND cluster_key = ?");
+  const updStmt = getPreparedStmt(db, 'UPDATE v6_fleet_rollups SET open_escalations = ?, updated_at = ? WHERE cluster_key = ?');
   for (const ck of clusterKeys) {
     const cnt = Number(countStmt.get(ck)?.c || 0);
     updStmt.run(cnt, now, ck);
@@ -1634,11 +1967,11 @@ function syncRollupEscalationCounts(db, clusterKeys = []) {
 export function recomputeFleetRollups(db, { clusterKeys = null } = {}) {
   const now = nowIso();
   const escCounts = new Map();
-  for (const r of db.prepare("SELECT cluster_key, COUNT(*) AS cnt FROM v6_escalations WHERE status = 'open' GROUP BY cluster_key").all()) {
+  for (const r of getPreparedStmt(db, "SELECT cluster_key, COUNT(*) AS cnt FROM v6_escalations WHERE status = 'open' GROUP BY cluster_key").all()) {
     escCounts.set(r.cluster_key, Number(r.cnt || 0));
   }
 
-  const upsertStmt = db.prepare(`
+  const upsertStmt = getPreparedStmt(db, `
     INSERT INTO v6_fleet_rollups (
       cluster_key, total_workers, active_workers, idle_workers, paused_workers, error_workers,
       total_spent_usd, total_budget_usd, open_escalations, updated_at
@@ -1677,7 +2010,7 @@ export function recomputeFleetRollups(db, { clusterKeys = null } = {}) {
       GROUP BY cluster_key
     `).all(...targetKeys);
   } else {
-    rows = db.prepare(`
+    rows = getPreparedStmt(db, `
       SELECT
         cluster_key,
         COUNT(*) AS total_workers,
@@ -1710,7 +2043,7 @@ export function recomputeFleetRollups(db, { clusterKeys = null } = {}) {
   }
 
   if (targetKeys) {
-    const delStmt = db.prepare('DELETE FROM v6_fleet_rollups WHERE cluster_key = ?');
+    const delStmt = getPreparedStmt(db, 'DELETE FROM v6_fleet_rollups WHERE cluster_key = ?');
     for (const k of targetKeys) {
       if (!seenKeys.has(k)) delStmt.run(k);
     }
@@ -1721,7 +2054,7 @@ export function recomputeFleetRollups(db, { clusterKeys = null } = {}) {
     db.prepare(`DELETE FROM v6_fleet_rollups WHERE cluster_key NOT IN (${ph})`).run(...seenKeys);
   }
 
-  return db.prepare('SELECT * FROM v6_fleet_rollups ORDER BY total_workers DESC, cluster_key ASC').all();
+  return getPreparedStmt(db, 'SELECT * FROM v6_fleet_rollups ORDER BY total_workers DESC, cluster_key ASC').all();
 }
 
 export function upsertLogicalWorker(db, input = {}) {
@@ -1734,24 +2067,30 @@ export function upsertLogicalWorker(db, input = {}) {
   const provider = String(input.provider || 'codex').trim();
   const chiefId = input.chiefId ?? input.chief_id ?? null;
   const clusterKey = String(input.clusterKey ?? input.cluster_key ?? 'default').trim() || 'default';
-  const budgetUsd = Math.max(0, Number(input.monthlyBudgetUsd ?? input.monthly_budget_usd ?? 25.0));
-  const spentUsd = Math.max(0, Number(input.monthlySpentUsd ?? input.monthly_spent_usd ?? 0.0));
+  const budgetUsd = safeNonNegNum(input.monthlyBudgetUsd ?? input.monthly_budget_usd, 25.0);
+  const spentUsd = Number(safeNonNegNum(input.monthlySpentUsd ?? input.monthly_spent_usd, 0.0).toFixed(4));
   const overBudget = budgetUsd > 0 && spentUsd >= budgetUsd;
-  const paused = (input.paused || overBudget) ? 1 : 0;
   const rawState = String(input.state || 'idle').trim().toLowerCase();
-  const state = paused ? 'paused' : (VALID_WORKER_STATES.has(rawState) ? rawState : 'idle');
-  const currentTaskId = input.currentTaskId ?? input.current_task_id ?? null;
-  const meta = input.meta && typeof input.meta === 'object' ? input.meta : {};
+  const hasExplicitTask = input.currentTaskId !== undefined || input.current_task_id !== undefined;
+  const requestedTaskId = input.currentTaskId ?? input.current_task_id ?? null;
+  const hasExpectedClaim = input.expectedClaimVersion !== undefined || input.expected_claim_version !== undefined;
+  const expectedClaimVer = hasExpectedClaim ? Number(input.expected_claim_version ?? input.expectedClaimVersion) : null;
+  const incomingMeta = input.meta && typeof input.meta === 'object' && !Array.isArray(input.meta) ? input.meta : null;
   const now = nowIso();
 
   let prevCluster = null;
+  let finalState = 'idle';
   runInImmediateTx(db, () => {
-    const existing = db.prepare('SELECT worker_id, pool_tier, cluster_key FROM v6_logical_fleet WHERE worker_id = ?').get(workerId);
+    const existing = getPreparedStmt(db, `
+      SELECT worker_id, pool_tier, cluster_key, current_task_id, claim_version, paused, meta_json
+      FROM v6_logical_fleet
+      WHERE worker_id = ?
+    `).get(workerId);
     prevCluster = existing?.cluster_key || null;
 
     if (poolTier === 'tier_a_physical' && (!existing || existing.pool_tier !== 'tier_a_physical')) {
       const cap = getTierAWorktreeCap();
-      const curTierA = Number(db.prepare("SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0);
+      const curTierA = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0);
       if (curTierA >= cap) {
         throw makeError(
           `Tier-A physical worktree pool cap reached (${curTierA}/${cap}). Route additional workers to tier_b_logical.`,
@@ -1762,7 +2101,7 @@ export function upsertLogicalWorker(db, input = {}) {
     }
 
     if (!existing) {
-      const total = Number(db.prepare('SELECT COUNT(*) AS c FROM v6_logical_fleet').get()?.c || 0);
+      const total = Number(getPreparedStmt(db, 'SELECT COUNT(*) AS c FROM v6_logical_fleet').get()?.c || 0);
       if (total >= MAX_LOGICAL_FLEET_SIZE) {
         throw makeError(
           `Logical fleet cap reached (${total}/${MAX_LOGICAL_FLEET_SIZE}).`,
@@ -1772,7 +2111,35 @@ export function upsertLogicalWorker(db, input = {}) {
       }
     }
 
-    db.prepare(`
+    const existingMeta = existing ? safeJsonParse(existing.meta_json, {}) : {};
+    const mergedMeta = incomingMeta ? { ...existingMeta, ...incomingMeta } : { ...existingMeta };
+    const isOperatorPaused = Boolean(existing?.paused) && existingMeta.pause_source === 'operator';
+    let paused = (input.paused !== undefined ? (input.paused ? 1 : 0) : Number(existing?.paused || 0));
+    if (isOperatorPaused && input.operatorOverride !== true) {
+      paused = 1;
+      mergedMeta.pause_source = 'operator';
+    } else if (overBudget) {
+      paused = 1;
+      if (!mergedMeta.pause_source) mergedMeta.pause_source = 'budget_cap';
+    } else if (input.paused === true && !mergedMeta.pause_source) {
+      mergedMeta.pause_source = String(input.pauseSource || 'operator');
+    } else if (paused === 0) {
+      delete mergedMeta.pause_source;
+    }
+
+    finalState = paused ? 'paused' : (VALID_WORKER_STATES.has(rawState) ? rawState : 'idle');
+
+    // Never silently clobber current_task_id or claim_version on an existing worker without explicit claim ownership
+    let nextTaskId = requestedTaskId;
+    if (existing) {
+      if (hasExplicitTask && hasExpectedClaim && Number.isInteger(expectedClaimVer) && expectedClaimVer === Number(existing.claim_version)) {
+        nextTaskId = requestedTaskId;
+      } else {
+        nextTaskId = existing.current_task_id ?? null;
+      }
+    }
+
+    getPreparedStmt(db, `
       INSERT INTO v6_logical_fleet (
         worker_id, pool_tier, role, provider, chief_id, cluster_key, state,
         current_task_id, claim_version, monthly_budget_usd, monthly_spent_usd,
@@ -1794,16 +2161,18 @@ export function upsertLogicalWorker(db, input = {}) {
         meta_json = excluded.meta_json,
         updated_at = excluded.updated_at
     `).run(
-      workerId, poolTier, role, provider, chiefId, clusterKey, state,
-      currentTaskId, budgetUsd, spentUsd, paused, now, JSON.stringify(meta), now, now,
+      workerId, poolTier, role, provider, chiefId, clusterKey, finalState,
+      nextTaskId, budgetUsd, spentUsd, paused, now, JSON.stringify(mergedMeta), now, now,
     );
 
     const touched = prevCluster && prevCluster !== clusterKey ? [prevCluster, clusterKey] : [clusterKey];
     recomputeFleetRollups(db, { clusterKeys: touched });
   });
 
-  const saved = db.prepare('SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(workerId);
-  return formatWorkerRow(saved);
+  const saved = getPreparedStmt(db, 'SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(workerId);
+  const formatted = formatWorkerRow(saved);
+  notifyV6HubEvent(db, 'v6.fleet.worker_upserted', { worker_id: workerId, cluster_key: clusterKey, state: finalState });
+  return formatted;
 }
 
 export function heartbeatLogicalWorkersBatch(db, items = []) {
@@ -1819,6 +2188,13 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
       duration_ms: 0,
     };
   }
+  if (list.length > MAX_LOGICAL_FLEET_SIZE) {
+    throw makeError(
+      `Heartbeat batch size (${list.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
+      400,
+      { code: 'BATCH_LIMIT_EXCEEDED', cap: MAX_LOGICAL_FLEET_SIZE },
+    );
+  }
 
   const startedAt = performance.now();
   const nowMs = Date.now();
@@ -1832,16 +2208,17 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
   const touchedClusters = new Set();
 
   runInImmediateTx(db, () => {
-    let curTotal = Number(db.prepare('SELECT COUNT(*) AS c FROM v6_logical_fleet').get()?.c || 0);
-    let curTierA = Number(db.prepare("SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0);
+    let curTotal = Number(getPreparedStmt(db, 'SELECT COUNT(*) AS c FROM v6_logical_fleet').get()?.c || 0);
+    let curTierA = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0);
 
-    const selectStmt = db.prepare(`
+    const selectStmt = getPreparedStmt(db, `
       SELECT worker_id, pool_tier, cluster_key, monthly_budget_usd, monthly_spent_usd,
-             paused, wakeup_coalesced_count, last_wakeup_at, state, role, provider, chief_id, current_task_id, meta_json
+             paused, wakeup_coalesced_count, last_wakeup_at, state, role, provider, chief_id,
+             current_task_id, claim_version, meta_json
       FROM v6_logical_fleet
       WHERE worker_id = ?
     `);
-    const insertStmt = db.prepare(`
+    const insertStmt = getPreparedStmt(db, `
       INSERT INTO v6_logical_fleet (
         worker_id, pool_tier, role, provider, chief_id, cluster_key, state,
         current_task_id, claim_version, monthly_budget_usd, monthly_spent_usd,
@@ -1849,7 +2226,7 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
         meta_json, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const updateStmt = db.prepare(`
+    const updateStmt = getPreparedStmt(db, `
       UPDATE v6_logical_fleet
       SET pool_tier = ?,
           role = ?,
@@ -1880,24 +2257,50 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
       const role = String(raw?.role ?? existing?.role ?? 'specialist').trim();
       const provider = String(raw?.provider ?? existing?.provider ?? 'codex').trim();
       const chiefId = raw?.chief_id ?? raw?.chiefId ?? existing?.chief_id ?? null;
-      const currentTaskId = raw?.current_task_id !== undefined
-        ? raw.current_task_id
-        : (raw?.currentTaskId !== undefined ? raw.currentTaskId : (existing?.current_task_id ?? null));
 
-      const budgetUsd = Math.max(
-        0,
-        Number(raw?.monthly_budget_usd ?? raw?.monthlyBudgetUsd ?? existing?.monthly_budget_usd ?? 25.0),
-      );
-      const spentBase = raw?.monthly_spent_usd !== undefined || raw?.monthlySpentUsd !== undefined
-        ? Number(raw.monthly_spent_usd ?? raw.monthlySpentUsd)
-        : Number(existing?.monthly_spent_usd || 0) + Number(raw?.spent_delta_usd ?? raw?.spentDeltaUsd ?? 0);
-      const spentUsd = Math.max(0, Number(spentBase.toFixed(4)));
+      // Preserve claim_version and current_task_id unless explicit matching claim ownership is presented
+      let currentTaskId;
+      if (!existing) {
+        currentTaskId = raw?.current_task_id ?? raw?.currentTaskId ?? null;
+      } else {
+        const hasTaskField = raw?.current_task_id !== undefined || raw?.currentTaskId !== undefined;
+        const hasExpectedVer = raw?.expected_claim_version !== undefined || raw?.expectedClaimVersion !== undefined;
+        const expVer = hasExpectedVer ? Number(raw?.expected_claim_version ?? raw?.expectedClaimVersion) : null;
+        if (hasTaskField && hasExpectedVer && Number.isInteger(expVer) && expVer === Number(existing.claim_version)) {
+          currentTaskId = raw?.current_task_id ?? raw?.currentTaskId ?? null;
+        } else {
+          currentTaskId = existing.current_task_id ?? null;
+        }
+      }
+
+      const defaultBudget = existing ? safeNonNegNum(existing.monthly_budget_usd, 25.0) : 25.0;
+      const budgetUsd = safeNonNegNum(raw?.monthly_budget_usd ?? raw?.monthlyBudgetUsd, defaultBudget);
+      const existingSpent = safeNonNegNum(existing?.monthly_spent_usd, 0);
+      const hasAbsoluteSpent = raw?.monthly_spent_usd !== undefined || raw?.monthlySpentUsd !== undefined;
+      const spentDelta = safeNonNegNum(raw?.spent_delta_usd ?? raw?.spentDeltaUsd, 0);
+      const spentBase = hasAbsoluteSpent
+        ? safeNonNegNum(raw?.monthly_spent_usd ?? raw?.monthlySpentUsd, existingSpent)
+        : existingSpent + spentDelta;
+      const spentUsd = Number(Math.max(0, spentBase).toFixed(4));
+
+      const existingMeta = existing ? safeJsonParse(existing.meta_json, {}) : {};
+      const incomingMeta = raw?.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? raw.meta : null;
+      const mergedMeta = incomingMeta ? { ...existingMeta, ...incomingMeta } : { ...existingMeta };
+      const isOperatorPaused = Boolean(existing?.paused) && existingMeta.pause_source === 'operator';
 
       const hitBudgetCap = budgetUsd > 0 && spentUsd >= budgetUsd;
       let paused = raw?.paused !== undefined ? (raw.paused ? 1 : 0) : Number(existing?.paused || 0);
-      if (hitBudgetCap) {
+      if (isOperatorPaused) {
+        // Heartbeats may NEVER unpause a worker paused by an operator
+        paused = 1;
+        mergedMeta.pause_source = 'operator';
+        if (existingMeta.pause_reason) mergedMeta.pause_reason = existingMeta.pause_reason;
+      } else if (hitBudgetCap) {
         if (!paused) autoPausedBudget += 1;
         paused = 1;
+        mergedMeta.pause_source = mergedMeta.pause_source || 'budget_cap';
+      } else if (paused === 0 && mergedMeta.pause_source === 'budget_cap') {
+        delete mergedMeta.pause_source;
       }
 
       const reqState = String(raw?.state ?? existing?.state ?? 'idle').trim().toLowerCase();
@@ -1915,9 +2318,7 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
         }
       }
 
-      const metaJson = raw?.meta && typeof raw.meta === 'object'
-        ? JSON.stringify(raw.meta)
-        : (existing?.meta_json || '{}');
+      const metaJson = JSON.stringify(mergedMeta);
 
       if (!existing) {
         if (curTotal >= MAX_LOGICAL_FLEET_SIZE) {
@@ -1965,7 +2366,7 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
   });
 
   const durationMs = Number((performance.now() - startedAt).toFixed(2));
-  return {
+  const summary = {
     processed: inserted + updated,
     inserted,
     updated,
@@ -1974,6 +2375,8 @@ export function heartbeatLogicalWorkersBatch(db, items = []) {
     clusters_refreshed: touchedClusters.size,
     duration_ms: durationMs,
   };
+  notifyV6HubEvent(db, 'v6.fleet.heartbeat_batch', { processed: summary.processed, clusters_refreshed: summary.clusters_refreshed });
+  return summary;
 }
 
 export function checkoutLogicalTaskAtomic(db, {
@@ -1994,47 +2397,50 @@ export function checkoutLogicalTaskAtomic(db, {
     throw makeError('expected_claim_version must be a non-negative integer', 400);
   }
 
-  const globalPause = getGovState(db, 'global_pause', { paused: false });
-  if (globalPause?.paused) {
-    throw makeError('Global fleet pause is active; checkout rejected.', 409, { code: 'GLOBAL_FLEET_PAUSED' });
-  }
-
-  const existing = db.prepare('SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
-  if (!existing) throw makeError(`Logical worker not found: ${wId}`, 404);
-  if (existing.paused || (existing.monthly_budget_usd > 0 && existing.monthly_spent_usd >= existing.monthly_budget_usd)) {
-    throw makeError(`Worker "${wId}" is paused or has exhausted monthly budget.`, 409, { code: 'WORKER_PAUSED_OR_OVER_BUDGET' });
-  }
-
   const now = nowIso();
-  const res = db.prepare(`
-    UPDATE v6_logical_fleet
-    SET current_task_id = ?,
-        state = 'active',
-        claim_version = claim_version + 1,
-        last_heartbeat_at = ?,
-        updated_at = ?
-    WHERE worker_id = ?
-      AND claim_version = ?
-      AND paused = 0
-      AND (monthly_budget_usd <= 0 OR monthly_spent_usd < monthly_budget_usd)
-  `).run(tId, now, now, wId, expVer);
+  runInImmediateTx(db, () => {
+    const globalPause = getGovState(db, 'global_pause', { paused: false });
+    if (globalPause?.paused) {
+      throw makeError('Global fleet pause is active; checkout rejected.', 409, { code: 'GLOBAL_FLEET_PAUSED' });
+    }
 
-  if (Number(res?.changes || 0) !== 1) {
-    const latest = db.prepare('SELECT claim_version, current_task_id, paused FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
-    throw makeError(
-      `Atomic checkout conflict on worker "${wId}": expected claim_version ${expVer}, current is ${latest?.claim_version}.`,
-      409,
-      {
-        code: 'CHECKOUT_CONFLICT',
-        worker_id: wId,
-        expected_claim_version: expVer,
-        current_claim_version: Number(latest?.claim_version ?? -1),
-        current_task_id: latest?.current_task_id || null,
-      },
-    );
-  }
+    const existing = getPreparedStmt(db, 'SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
+    if (!existing) throw makeError(`Logical worker not found: ${wId}`, 404);
+    if (existing.paused || (existing.monthly_budget_usd > 0 && existing.monthly_spent_usd >= existing.monthly_budget_usd)) {
+      throw makeError(`Worker "${wId}" is paused or has exhausted monthly budget.`, 409, { code: 'WORKER_PAUSED_OR_OVER_BUDGET' });
+    }
 
-  recomputeFleetRollups(db, { clusterKeys: [existing.cluster_key] });
+    const res = getPreparedStmt(db, `
+      UPDATE v6_logical_fleet
+      SET current_task_id = ?,
+          state = 'active',
+          claim_version = claim_version + 1,
+          last_heartbeat_at = ?,
+          updated_at = ?
+      WHERE worker_id = ?
+        AND claim_version = ?
+        AND paused = 0
+        AND (monthly_budget_usd <= 0 OR monthly_spent_usd < monthly_budget_usd)
+    `).run(tId, now, now, wId, expVer);
+
+    if (Number(res?.changes || 0) !== 1) {
+      const latest = getPreparedStmt(db, 'SELECT claim_version, current_task_id, paused FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
+      throw makeError(
+        `Atomic checkout conflict on worker "${wId}": expected claim_version ${expVer}, current is ${latest?.claim_version}.`,
+        409,
+        {
+          code: 'CHECKOUT_CONFLICT',
+          worker_id: wId,
+          expected_claim_version: expVer,
+          current_claim_version: Number(latest?.claim_version ?? -1),
+          current_task_id: latest?.current_task_id || null,
+        },
+      );
+    }
+
+    recomputeFleetRollups(db, { clusterKeys: [existing.cluster_key] });
+  });
+
   logEvent(db, {
     taskId: tId,
     eventType: 'v6.fleet.checkout',
@@ -2058,38 +2464,51 @@ export function pauseLogicalWorker(db, {
   worker_id = undefined,
   paused = true,
   reason = '',
+  pauseSource = 'operator',
 } = {}) {
   const wId = String(worker_id ?? workerId ?? '').trim();
   if (!wId) throw makeError('worker_id is required', 400);
 
-  const existing = db.prepare('SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
-  if (!existing) throw makeError(`Logical worker not found: ${wId}`, 404);
-
   const nextPaused = paused ? 1 : 0;
   const nextState = nextPaused ? 'paused' : 'idle';
-  const meta = safeJsonParse(existing.meta_json, {});
-  meta.pause_reason = String(reason || (nextPaused ? 'Paused by operator' : 'Resumed by operator'));
   const now = nowIso();
 
-  db.prepare(`
-    UPDATE v6_logical_fleet
-    SET paused = ?,
-        state = ?,
-        meta_json = ?,
-        updated_at = ?
-    WHERE worker_id = ?
-  `).run(nextPaused, nextState, JSON.stringify(meta), now, wId);
+  let updated = null;
+  runInImmediateTx(db, () => {
+    const existing = getPreparedStmt(db, 'SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
+    if (!existing) throw makeError(`Logical worker not found: ${wId}`, 404);
 
-  recomputeFleetRollups(db, { clusterKeys: [existing.cluster_key] });
-  const updated = db.prepare('SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
-  return formatWorkerRow(updated);
+    const meta = safeJsonParse(existing.meta_json, {});
+    meta.pause_reason = String(reason || (nextPaused ? 'Paused by operator' : 'Resumed by operator'));
+    if (nextPaused) {
+      meta.pause_source = String(pauseSource || 'operator');
+    } else {
+      delete meta.pause_source;
+    }
+
+    getPreparedStmt(db, `
+      UPDATE v6_logical_fleet
+      SET paused = ?,
+          state = ?,
+          meta_json = ?,
+          updated_at = ?
+      WHERE worker_id = ?
+    `).run(nextPaused, nextState, JSON.stringify(meta), now, wId);
+
+    recomputeFleetRollups(db, { clusterKeys: [existing.cluster_key] });
+    updated = getPreparedStmt(db, 'SELECT * FROM v6_logical_fleet WHERE worker_id = ?').get(wId);
+  });
+
+  const formatted = formatWorkerRow(updated);
+  notifyV6HubEvent(db, 'v6.fleet.worker_paused', { worker_id: wId, paused: Boolean(nextPaused) });
+  return formatted;
 }
 
 export function getFleetOverview(db) {
   const startedAt = performance.now();
-  const clusters = db.prepare('SELECT * FROM v6_fleet_rollups ORDER BY total_workers DESC, cluster_key ASC').all();
+  const clusters = getPreparedStmt(db, 'SELECT * FROM v6_fleet_rollups ORDER BY total_workers DESC, cluster_key ASC').all();
   const tierACount = Number(
-    db.prepare("SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0,
+    getPreparedStmt(db, "SELECT COUNT(*) AS c FROM v6_logical_fleet WHERE pool_tier = 'tier_a_physical'").get()?.c || 0,
   );
   const queryMs = Number((performance.now() - startedAt).toFixed(3));
 
@@ -2261,11 +2680,11 @@ export function createArenaRun(db, input = {}) {
   const arenaId = String(input.arenaId ?? input.arena_id ?? `arena_${randomBytes(6).toString('hex')}`).trim();
   const contextPolicy = String(input.contextPolicy ?? input.context_policy ?? 'blind_isolated').trim();
   const riskLevel = normalizeRiskLevel(input.riskLevel ?? input.risk_level ?? 'medium');
-  const maxReviewRounds = Math.max(1, Math.min(5, Math.round(Number(input.maxReviewRounds ?? input.max_review_rounds ?? 2) || 2)));
-  const budgetCapUsd = Math.max(0, Number(input.budgetCapUsd ?? input.budget_cap_usd ?? 5.0));
+  const maxReviewRounds = Math.max(1, Math.min(5, Math.round(safeNonNegNum(input.maxReviewRounds ?? input.max_review_rounds, 2) || 2)));
+  const budgetCapUsd = Number(safeNonNegNum(input.budgetCapUsd ?? input.budget_cap_usd, 5.0).toFixed(4));
   const now = nowIso();
 
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_arena_runs (
       arena_id, title, spec_summary, context_policy, risk_level,
       max_review_rounds, current_round, status, candidates_json, verifications_json,
@@ -2274,7 +2693,7 @@ export function createArenaRun(db, input = {}) {
     ) VALUES (?, ?, ?, ?, ?, ?, 0, 'collecting', '[]', '[]', '[]', NULL, NULL, '[]', ?, 0.0, ?, ?)
   `).run(arenaId, title, specSummary, contextPolicy, riskLevel, maxReviewRounds, budgetCapUsd, now, now);
 
-  const row = db.prepare('SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(arenaId);
+  const row = getPreparedStmt(db, 'SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(arenaId);
   logEvent(db, {
     eventType: 'v6.arena.created',
     actor: String(input.actor || 'operator'),
@@ -2287,29 +2706,15 @@ export function submitBlindCandidate(db, input = {}) {
   const arenaId = String(input.arenaId ?? input.arena_id ?? '').trim();
   if (!arenaId) throw makeError('arena_id is required', 400);
 
-  const row = db.prepare('SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(arenaId);
-  if (!row) throw makeError(`Arena run not found: ${arenaId}`, 404);
-  if (row.status === 'falsified' || row.status === 'finalized') {
-    throw makeError(`Arena "${arenaId}" is in terminal status "${row.status}" and no longer accepts candidates.`, 409);
-  }
-
   const summary = String(input.summary || '').trim();
   if (!summary) throw makeError('Candidate summary is required', 400);
 
-  const costUsd = Math.max(0, Number(input.costUsd ?? input.cost_usd ?? 0));
-  const nextSpent = Number((Number(row.spent_usd || 0) + costUsd).toFixed(4));
-  if (Number(row.budget_cap_usd || 0) > 0 && nextSpent > Number(row.budget_cap_usd)) {
-    throw makeError(
-      `Arena budget cap exceeded ($${nextSpent} > $${row.budget_cap_usd}).`,
-      409,
-      { code: 'ARENA_BUDGET_EXCEEDED', spent_usd: nextSpent, budget_cap_usd: Number(row.budget_cap_usd) },
-    );
-  }
-
+  const costUsd = Number(safeNonNegNum(input.costUsd ?? input.cost_usd, 0).toFixed(4));
   const candidateId = String(input.candidateId ?? input.candidate_id ?? `cand_${randomBytes(5).toString('hex')}`).trim();
   const agentId = String(input.agentId ?? input.agent_id ?? 'agent').trim();
   const model = String(input.model || agentId).trim();
-  const modelFamily = String(input.modelFamily ?? input.model_family ?? detectModelFamily(model)).trim().toLowerCase();
+  // Always infer model_family server-side from model/agentId so callers cannot spoof family identity
+  const modelFamily = inferCanonicalModelFamily(model, agentId);
   const patchRef = String(input.patchRef ?? input.patch_ref ?? '').trim();
   const blindToken = `bld_${randomBytes(12).toString('hex')}`;
 
@@ -2320,229 +2725,285 @@ export function submitBlindCandidate(db, input = {}) {
     ? input.premises.map((p) => sha256Hex(String(p).trim().toLowerCase()).slice(0, 16))
     : [];
   const premiseHashes = [...new Set([...rawPremiseHashes, ...rawPremises])];
+  const summaryTaint = tagDataTaint({ content: summary, sourceKind: 'workspace_untrusted' });
 
-  const candidates = safeJsonParse(row.candidates_json, []);
-  const taintWarnings = safeJsonParse(row.taint_warnings_json, []);
+  const result = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(arenaId);
+    if (!row) throw makeError(`Arena run not found: ${arenaId}`, 404);
+    if (row.status !== 'collecting' && row.status !== 'open') {
+      throw makeError(
+        `Arena "${arenaId}" is in status "${row.status}" and no longer accepts candidates.`,
+        409,
+        { code: 'ARENA_CLOSED_FOR_CANDIDATES', status: row.status },
+      );
+    }
 
-  // Detect Shared-Premise Taint across supposedly blind independent candidates
-  for (const ph of premiseHashes) {
-    const overlapping = candidates
-      .filter((c) => Array.isArray(c.premise_hashes) && c.premise_hashes.includes(ph))
-      .map((c) => c.candidate_id);
-    if (overlapping.length > 0) {
+    const nextSpent = Number((safeNonNegNum(row.spent_usd, 0) + costUsd).toFixed(4));
+    const budgetCap = safeNonNegNum(row.budget_cap_usd, 0);
+    if (budgetCap > 0 && nextSpent > budgetCap) {
+      throw makeError(
+        `Arena budget cap exceeded ($${nextSpent} > $${budgetCap}).`,
+        409,
+        { code: 'ARENA_BUDGET_EXCEEDED', spent_usd: nextSpent, budget_cap_usd: budgetCap },
+      );
+    }
+
+    const candidates = safeJsonParse(row.candidates_json, []);
+    const taintWarnings = safeJsonParse(row.taint_warnings_json, []);
+
+    for (const ph of premiseHashes) {
+      const overlapping = candidates
+        .filter((c) => Array.isArray(c.premise_hashes) && c.premise_hashes.includes(ph))
+        .map((c) => c.candidate_id);
+      if (overlapping.length > 0) {
+        taintWarnings.push({
+          code: 'correlated_premise_risk',
+          severity: 'warn',
+          premise_hash: ph,
+          candidate_ids: [...overlapping, candidateId],
+          detail: 'Multiple blind candidates cite an identical premise hash; correlated errors may masquerade as independent agreement.',
+          detected_at: nowIso(),
+        });
+      }
+    }
+
+    if (summaryTaint.injection_detected) {
       taintWarnings.push({
-        code: 'correlated_premise_risk',
-        severity: 'warn',
-        premise_hash: ph,
-        candidate_ids: [...overlapping, candidateId],
-        detail: 'Multiple blind candidates cite an identical premise hash; correlated errors may masquerade as independent agreement.',
+        code: 'candidate_taint_findings',
+        severity: 'high',
+        candidate_id: candidateId,
+        findings: summaryTaint.findings,
         detected_at: nowIso(),
       });
     }
-  }
 
-  const summaryTaint = tagDataTaint({ content: summary, sourceKind: 'workspace_untrusted' });
-  if (summaryTaint.injection_detected) {
-    taintWarnings.push({
-      code: 'candidate_taint_findings',
-      severity: 'high',
+    const now = nowIso();
+    candidates.push({
       candidate_id: candidateId,
-      findings: summaryTaint.findings,
-      detected_at: nowIso(),
+      blind_token: blindToken,
+      agent_id: agentId,
+      model,
+      model_family: modelFamily,
+      summary,
+      patch_ref: patchRef || null,
+      premise_hashes: premiseHashes,
+      cost_usd: costUsd,
+      submitted_at: now,
     });
-  }
 
-  const now = nowIso();
-  candidates.push({
-    candidate_id: candidateId,
-    blind_token: blindToken,
-    agent_id: agentId,
-    model,
-    model_family: modelFamily,
-    summary,
-    patch_ref: patchRef || null,
-    premise_hashes: premiseHashes,
-    cost_usd: costUsd,
-    submitted_at: now,
+    getPreparedStmt(db, `
+      UPDATE v6_arena_runs
+      SET status = 'collecting',
+          candidates_json = ?,
+          taint_warnings_json = ?,
+          spent_usd = ?,
+          updated_at = ?
+      WHERE arena_id = ?
+    `).run(JSON.stringify(candidates), JSON.stringify(taintWarnings), nextSpent, now, arenaId);
+
+    return {
+      arena_id: arenaId,
+      candidate_id: candidateId,
+      blind_token: blindToken,
+      status: 'collecting',
+      peer_submissions_masked: true,
+      peer_count: candidates.length - 1,
+      total_candidates: candidates.length,
+      spent_usd: nextSpent,
+      taint_warnings: taintWarnings,
+    };
   });
 
-  db.prepare(`
-    UPDATE v6_arena_runs
-    SET status = 'collecting',
-        candidates_json = ?,
-        taint_warnings_json = ?,
-        spent_usd = ?,
-        updated_at = ?
-    WHERE arena_id = ?
-  `).run(JSON.stringify(candidates), JSON.stringify(taintWarnings), nextSpent, now, arenaId);
-
-  return {
-    arena_id: arenaId,
-    candidate_id: candidateId,
-    blind_token: blindToken,
-    status: 'collecting',
-    peer_submissions_masked: true,
-    peer_count: candidates.length - 1,
-    total_candidates: candidates.length,
-    spent_usd: nextSpent,
-    taint_warnings: taintWarnings,
-  };
+  notifyV6HubEvent(db, 'v6.arena.candidate_submitted', { arena_id: arenaId, candidate_id: candidateId });
+  return result;
 }
 
 export function verifyTruthLadder(db, { arenaId, arena_id = undefined, verifications = [] } = {}) {
   const id = String(arena_id ?? arenaId ?? '').trim();
   if (!id) throw makeError('arena_id is required', 400);
 
-  const row = db.prepare('SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
-  if (!row) throw makeError(`Arena run not found: ${id}`, 404);
-
-  const candidates = safeJsonParse(row.candidates_json, []);
-  const candidateMap = new Map(candidates.map((c) => [c.candidate_id, c]));
-  const taintWarnings = safeJsonParse(row.taint_warnings_json, []);
   const incoming = Array.isArray(verifications) ? verifications : [];
-  const accepted = [];
-  const rejected = [];
   const now = nowIso();
 
-  for (const v of incoming) {
-    const cid = String(v?.candidate_id ?? v?.candidateId ?? '').trim();
-    const tier = String(v?.tier || '').trim();
-    const cand = candidateMap.get(cid);
-    if (!cand) {
-      rejected.push({ ...v, rejected: true, rejection_reason: 'unknown_candidate' });
-      continue;
-    }
-    if (!Object.prototype.hasOwnProperty.call(TRUTH_LADDER_WEIGHTS, tier)) {
-      rejected.push({ ...v, rejected: true, rejection_reason: 'invalid_truth_tier' });
-      continue;
+  const out = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
+    if (!row) throw makeError(`Arena run not found: ${id}`, 404);
+    if (row.status === 'falsified' || row.status === 'finalized') {
+      throw makeError(
+        `Arena "${id}" is in terminal status "${row.status}" and cannot be verified.`,
+        409,
+        { code: 'ARENA_TERMINAL_STATUS', status: row.status },
+      );
     }
 
-    const judgeModel = String(v?.judge_model ?? v?.judgeModel ?? '').trim();
-    const judgeFamily = String(v?.judge_family ?? v?.judgeFamily ?? detectModelFamily(judgeModel)).trim().toLowerCase();
+    const candidates = safeJsonParse(row.candidates_json, []);
+    const candidateMap = new Map(candidates.map((c) => [c.candidate_id, c]));
+    const taintWarnings = safeJsonParse(row.taint_warnings_json, []);
+    const accepted = [];
+    const rejected = [];
 
-    // arXiv:2604.06996: reject same-family self-judging at T2_cross_family_blind
-    if (tier === 'T2_cross_family_blind') {
-      if (!judgeFamily || judgeFamily === 'unknown' || judgeFamily === cand.model_family) {
-        const rej = {
-          candidate_id: cid,
-          tier,
-          judge_model: judgeModel || null,
-          judge_family: judgeFamily || 'unknown',
-          candidate_family: cand.model_family,
-          rejected: true,
-          rejection_reason: 'same_family_self_judging_rejected',
-          effective_weight: 0,
-          verified_at: now,
-        };
-        rejected.push(rej);
-        taintWarnings.push({
-          code: 'same_family_judge_rejected',
-          severity: 'warn',
-          candidate_id: cid,
-          candidate_family: cand.model_family,
-          judge_family: judgeFamily || 'unknown',
-          detail: 'Rejected T2 cross-family blind evaluation from the same model family (arXiv:2604.06996).',
-          detected_at: now,
-        });
+    for (const v of incoming) {
+      const cid = String(v?.candidate_id ?? v?.candidateId ?? '').trim();
+      const tier = String(v?.tier || '').trim();
+      const cand = candidateMap.get(cid);
+      if (!cand) {
+        rejected.push({ ...v, rejected: true, rejection_reason: 'unknown_candidate' });
         continue;
       }
+      if (!Object.prototype.hasOwnProperty.call(TRUTH_LADDER_WEIGHTS, tier)) {
+        rejected.push({ ...v, rejected: true, rejection_reason: 'invalid_truth_tier' });
+        continue;
+      }
+
+      const judgeModel = String(v?.judge_model ?? v?.judgeModel ?? '').trim();
+      const judgeAgent = String(v?.judge_agent ?? v?.judgeAgent ?? v?.verifier_agent ?? v?.verifierAgent ?? '').trim();
+      // Always infer judge_family server-side from judge model/agent; never trust raw spoofed judge_family
+      const judgeFamily = inferCanonicalModelFamily(judgeModel, judgeAgent);
+      const candFamily = inferCanonicalModelFamily(cand.model, cand.agent_id);
+
+      // arXiv:2604.06996: reject same-family self-judging at T2_cross_family_blind
+      if (tier === 'T2_cross_family_blind') {
+        if (!judgeFamily || judgeFamily === 'unknown' || judgeFamily === candFamily || judgeFamily === cand.model_family) {
+          const rej = {
+            candidate_id: cid,
+            tier,
+            judge_model: judgeModel || judgeAgent || null,
+            judge_family: judgeFamily || 'unknown',
+            candidate_family: candFamily,
+            rejected: true,
+            rejection_reason: 'same_family_self_judging_rejected',
+            effective_weight: 0,
+            verified_at: now,
+          };
+          rejected.push(rej);
+          taintWarnings.push({
+            code: 'same_family_judge_rejected',
+            severity: 'warn',
+            candidate_id: cid,
+            candidate_family: candFamily,
+            judge_family: judgeFamily || 'unknown',
+            detail: 'Rejected T2 cross-family blind evaluation from the same model family (arXiv:2604.06996).',
+            detected_at: now,
+          });
+          continue;
+        }
+      }
+
+      const weight = TRUTH_LADDER_WEIGHTS[tier];
+      const passed = Boolean(v?.passed);
+      const rawScore = v?.score !== undefined ? Math.min(1, safeNonNegNum(v.score, 0)) : (passed ? 1 : 0);
+      const weightedPoints = passed ? Number((weight * rawScore).toFixed(2)) : 0;
+
+      accepted.push({
+        verification_id: `ver_${randomBytes(5).toString('hex')}`,
+        candidate_id: cid,
+        tier,
+        weight,
+        passed,
+        score: rawScore,
+        weighted_points: weightedPoints,
+        judge_model: judgeModel || judgeAgent || null,
+        judge_family: judgeFamily || null,
+        evidence_ref: v?.evidence_ref ?? v?.evidenceRef ?? null,
+        detail: String(v?.detail || '').trim(),
+        verified_at: now,
+      });
     }
 
-    const weight = TRUTH_LADDER_WEIGHTS[tier];
-    const passed = Boolean(v?.passed);
-    const rawScore = v?.score !== undefined ? Math.max(0, Math.min(1, Number(v.score) || 0)) : (passed ? 1 : 0);
-    const weightedPoints = passed ? Number((weight * rawScore).toFixed(2)) : 0;
-
-    accepted.push({
-      verification_id: `ver_${randomBytes(5).toString('hex')}`,
-      candidate_id: cid,
-      tier,
-      weight,
-      passed,
-      score: rawScore,
-      weighted_points: weightedPoints,
-      judge_model: judgeModel || null,
-      judge_family: judgeFamily || null,
-      evidence_ref: v?.evidence_ref ?? v?.evidenceRef ?? null,
-      detail: String(v?.detail || '').trim(),
-      verified_at: now,
-    });
-  }
-
-  const allVerifications = [...safeJsonParse(row.verifications_json, []), ...accepted];
-  const scoreMap = new Map();
-  for (const c of candidates) {
-    scoreMap.set(c.candidate_id, {
-      candidate_id: c.candidate_id,
-      blind_token: c.blind_token,
-      agent_id: c.agent_id,
-      model: c.model,
-      model_family: c.model_family,
-      total_points: 0,
-      t0_passed: false,
-      t0_failed: false,
-      highest_passed_tier: null,
-      highest_tier_rank: 0,
-      verification_count: 0,
-    });
-  }
-
-  for (const v of allVerifications) {
-    if (v.kind === 'falsification') continue;
-    const entry = scoreMap.get(v.candidate_id);
-    if (!entry) continue;
-    entry.verification_count += 1;
-    entry.total_points = Number((entry.total_points + Number(v.weighted_points || 0)).toFixed(2));
-    if (v.tier === 'T0_deterministic') {
-      if (v.passed) entry.t0_passed = true;
-      else entry.t0_failed = true;
+    const allVerifications = [...safeJsonParse(row.verifications_json, []), ...accepted];
+    const scoreMap = new Map();
+    for (const c of candidates) {
+      scoreMap.set(c.candidate_id, {
+        candidate_id: c.candidate_id,
+        blind_token: c.blind_token,
+        agent_id: c.agent_id,
+        model: c.model,
+        model_family: inferCanonicalModelFamily(c.model, c.agent_id),
+        total_points: 0,
+        tier_points: {},
+        t0_passed: false,
+        t0_failed: false,
+        highest_passed_tier: null,
+        highest_tier_rank: 0,
+        verification_count: 0,
+      });
     }
-    if (v.passed) {
-      const rank = TRUTH_TIER_RANK[v.tier] || 0;
-      if (rank > entry.highest_tier_rank) {
-        entry.highest_tier_rank = rank;
-        entry.highest_passed_tier = v.tier;
+
+    // Deduplicate and cap weighted points per (candidate_id, tier) at TRUTH_LADDER_WEIGHTS[tier]
+    for (const v of allVerifications) {
+      if (v.kind === 'falsification') continue;
+      const entry = scoreMap.get(v.candidate_id);
+      if (!entry) continue;
+      entry.verification_count += 1;
+      const tierCap = Number(TRUTH_LADDER_WEIGHTS[v.tier] || 0);
+      const clampedPts = Math.min(tierCap, safeNonNegNum(v.weighted_points, 0));
+      const prevTierPts = Number(entry.tier_points[v.tier] || 0);
+      if (clampedPts > prevTierPts) {
+        entry.tier_points[v.tier] = Number(clampedPts.toFixed(2));
+      }
+      if (v.tier === 'T0_deterministic') {
+        if (v.passed) entry.t0_passed = true;
+        else entry.t0_failed = true;
+      }
+      if (v.passed) {
+        const rank = TRUTH_TIER_RANK[v.tier] || 0;
+        if (rank > entry.highest_tier_rank) {
+          entry.highest_tier_rank = rank;
+          entry.highest_passed_tier = v.tier;
+        }
       }
     }
-  }
 
-  const leaderboard = [...scoreMap.values()].sort((a, b) => {
-    // T0 deterministic gate strictly outranks failed-T0 candidates
-    const aGate = a.t0_failed ? 0 : (a.t0_passed ? 2 : 1);
-    const bGate = b.t0_failed ? 0 : (b.t0_passed ? 2 : 1);
-    if (bGate !== aGate) return bGate - aGate;
-    if (b.total_points !== a.total_points) return b.total_points - a.total_points;
-    return b.highest_tier_rank - a.highest_tier_rank;
+    for (const entry of scoreMap.values()) {
+      const sum = Object.values(entry.tier_points).reduce((acc, p) => acc + Number(p || 0), 0);
+      entry.total_points = Number(sum.toFixed(2));
+    }
+
+    const leaderboard = [...scoreMap.values()].sort((a, b) => {
+      // T0 deterministic gate strictly outranks failed-T0 candidates
+      const aGate = a.t0_failed ? 0 : (a.t0_passed ? 2 : 1);
+      const bGate = b.t0_failed ? 0 : (b.t0_passed ? 2 : 1);
+      if (bGate !== aGate) return bGate - aGate;
+      if (b.total_points !== a.total_points) return b.total_points - a.total_points;
+      return b.highest_tier_rank - a.highest_tier_rank;
+    });
+
+    const top = leaderboard[0];
+    const winnerId = top && !top.t0_failed && top.total_points > 0 ? top.candidate_id : null;
+
+    getPreparedStmt(db, `
+      UPDATE v6_arena_runs
+      SET status = 'verified',
+          verifications_json = ?,
+          winner_candidate_id = ?,
+          taint_warnings_json = ?,
+          updated_at = ?
+      WHERE arena_id = ?
+    `).run(JSON.stringify(allVerifications), winnerId, JSON.stringify(taintWarnings), now, id);
+
+    return {
+      arena_id: id,
+      status: 'verified',
+      winner_candidate_id: winnerId,
+      leaderboard,
+      accepted_verifications: accepted,
+      rejected_verifications: rejected,
+      taint_warnings: taintWarnings,
+    };
   });
-
-  const top = leaderboard[0];
-  const winnerId = top && !top.t0_failed && top.total_points > 0 ? top.candidate_id : null;
-
-  db.prepare(`
-    UPDATE v6_arena_runs
-    SET status = 'verified',
-        verifications_json = ?,
-        winner_candidate_id = ?,
-        taint_warnings_json = ?,
-        updated_at = ?
-    WHERE arena_id = ?
-  `).run(JSON.stringify(allVerifications), winnerId, JSON.stringify(taintWarnings), now, id);
 
   logEvent(db, {
     eventType: 'v6.arena.verified',
     actor: 'truth-ladder',
-    payload: { arena_id: id, winner_candidate_id: winnerId, accepted: accepted.length, rejected: rejected.length },
+    payload: {
+      arena_id: id,
+      winner_candidate_id: out.winner_candidate_id,
+      accepted: out.accepted_verifications.length,
+      rejected: out.rejected_verifications.length,
+    },
   });
 
-  return {
-    arena_id: id,
-    status: 'verified',
-    winner_candidate_id: winnerId,
-    leaderboard,
-    accepted_verifications: accepted,
-    rejected_verifications: rejected,
-    taint_warnings: taintWarnings,
-  };
+  return out;
 }
 
 export function recordReviewRound(db, {
@@ -2561,68 +3022,80 @@ export function recordReviewRound(db, {
   const id = String(arena_id ?? arenaId ?? '').trim();
   if (!id) throw makeError('arena_id is required', 400);
 
-  const row = db.prepare('SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
-  if (!row) throw makeError(`Arena run not found: ${id}`, 404);
+  const critHigh = Math.round(safeNonNegNum(critical_high_found ?? criticalHighFound, 0));
+  const medLow = Math.round(safeNonNegNum(medium_low_found ?? mediumLowFound, 0));
+  const cleanReviewerActor = String(reviewer_actor ?? reviewerActor ?? 'reviewer').trim();
+  const cleanNotes = String(notes || '').trim();
 
-  const critHigh = Math.max(0, Math.round(Number(critical_high_found ?? criticalHighFound) || 0));
-  const medLow = Math.max(0, Math.round(Number(medium_low_found ?? mediumLowFound) || 0));
-  const nextRound = Number(row.current_round || 0) + 1;
-  const maxRounds = Math.max(1, Number(row.max_review_rounds || 2));
+  const result = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
+    if (!row) throw makeError(`Arena run not found: ${id}`, 404);
 
-  const tripped = critHigh === 0 || nextRound >= maxRounds;
-  const breakerStatus = tripped ? 'stopped_diminishing_returns' : 'continue_review';
-  const breakerReason = critHigh === 0
-    ? 'zero_critical_high_findings'
-    : (nextRound >= maxRounds ? 'max_review_rounds_reached' : 'critical_high_findings_open');
-  const recommendation = tripped ? 'merge_now' : 'fix_and_reverify';
+    const nextRound = Number(row.current_round || 0) + 1;
+    const maxRounds = Math.max(1, Number(row.max_review_rounds || 2));
 
-  const reviewRounds = safeJsonParse(row.review_rounds_json, []);
-  const now = nowIso();
-  const roundEntry = {
-    round: nextRound,
-    reviewer_actor: String(reviewer_actor ?? reviewerActor ?? 'reviewer').trim(),
-    reviewer_family: reviewer_family ?? reviewerFamily ?? null,
-    critical_high_found: critHigh,
-    medium_low_found: medLow,
-    notes: String(notes || '').trim(),
-    breaker_status: breakerStatus,
-    breaker_reason: breakerReason,
-    recommendation,
-    recorded_at: now,
-  };
-  reviewRounds.push(roundEntry);
+    const tripped = critHigh === 0 || nextRound >= maxRounds;
+    const breakerStatus = tripped ? 'stopped_diminishing_returns' : 'continue_review';
+    const breakerReason = critHigh === 0
+      ? 'zero_critical_high_findings'
+      : (nextRound >= maxRounds ? 'max_review_rounds_reached' : 'critical_high_findings_open');
+    const recommendation = tripped ? 'merge_now' : 'fix_and_reverify';
 
-  const nextStatus = row.status === 'falsified'
-    ? 'falsified'
-    : (tripped ? 'ready_to_merge' : row.status);
+    const reviewRounds = safeJsonParse(row.review_rounds_json, []);
+    const now = nowIso();
+    const roundEntry = {
+      round: nextRound,
+      reviewer_actor: cleanReviewerActor,
+      reviewer_family: reviewer_family ?? reviewerFamily ?? inferCanonicalModelFamily('', cleanReviewerActor),
+      critical_high_found: critHigh,
+      medium_low_found: medLow,
+      notes: cleanNotes,
+      breaker_status: breakerStatus,
+      breaker_reason: breakerReason,
+      recommendation,
+      recorded_at: now,
+    };
+    reviewRounds.push(roundEntry);
 
-  db.prepare(`
-    UPDATE v6_arena_runs
-    SET current_round = ?,
-        review_rounds_json = ?,
-        status = ?,
-        updated_at = ?
-    WHERE arena_id = ?
-  `).run(nextRound, JSON.stringify(reviewRounds), nextStatus, now, id);
+    const nextStatus = row.status === 'falsified'
+      ? 'falsified'
+      : (tripped ? 'ready_to_merge' : row.status);
+
+    getPreparedStmt(db, `
+      UPDATE v6_arena_runs
+      SET current_round = ?,
+          review_rounds_json = ?,
+          status = ?,
+          updated_at = ?
+      WHERE arena_id = ?
+    `).run(nextRound, JSON.stringify(reviewRounds), nextStatus, now, id);
+
+    return {
+      arena_id: id,
+      current_round: nextRound,
+      max_review_rounds: maxRounds,
+      critical_high_found: critHigh,
+      medium_low_found: medLow,
+      breaker_status: breakerStatus,
+      breaker_reason: breakerReason,
+      recommendation,
+      status: nextStatus,
+      review_rounds: reviewRounds,
+    };
+  });
 
   logEvent(db, {
     eventType: 'v6.arena.review_round',
-    actor: roundEntry.reviewer_actor,
-    payload: { arena_id: id, round: nextRound, critical_high_found: critHigh, breaker_status: breakerStatus },
+    actor: cleanReviewerActor,
+    payload: {
+      arena_id: id,
+      round: result.current_round,
+      critical_high_found: critHigh,
+      breaker_status: result.breaker_status,
+    },
   });
 
-  return {
-    arena_id: id,
-    current_round: nextRound,
-    max_review_rounds: maxRounds,
-    critical_high_found: critHigh,
-    medium_low_found: medLow,
-    breaker_status: breakerStatus,
-    breaker_reason: breakerReason,
-    recommendation,
-    status: nextStatus,
-    review_rounds: reviewRounds,
-  };
+  return result;
 }
 
 export function falsifyArenaConsensus(db, {
@@ -2639,50 +3112,58 @@ export function falsifyArenaConsensus(db, {
   if (!id) throw makeError('arena_id is required', 400);
   if (cleanReason.length < 8) throw makeError('Counter-evidence falsification reason (>= 8 chars) is required', 400);
 
-  const row = db.prepare('SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
-  if (!row) throw makeError(`Arena run not found: ${id}`, 404);
+  const result = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_arena_runs WHERE arena_id = ?').get(id);
+    if (!row) throw makeError(`Arena run not found: ${id}`, 404);
 
-  const now = nowIso();
-  const overturnedWinnerId = row.winner_candidate_id || null;
-  const receiptPayload = {
-    arena_id: id,
-    overturned_winner_id: overturnedWinnerId,
-    reason: cleanReason,
-    counter_evidence_ref: ref,
-    actor: String(actor || 'verifier').trim(),
-    falsified_at: now,
-  };
-  const receiptSha = sha256Hex(canonicalStringify(receiptPayload));
+    const now = nowIso();
+    const overturnedWinnerId = row.winner_candidate_id || null;
+    const receiptPayload = {
+      arena_id: id,
+      overturned_winner_id: overturnedWinnerId,
+      reason: cleanReason,
+      counter_evidence_ref: ref,
+      actor: String(actor || 'verifier').trim(),
+      falsified_at: now,
+    };
+    const receiptSha = sha256Hex(canonicalStringify(receiptPayload));
 
-  const verifications = safeJsonParse(row.verifications_json, []);
-  verifications.push({
-    kind: 'falsification',
-    ...receiptPayload,
-    receipt_sha256: receiptSha,
+    const verifications = safeJsonParse(row.verifications_json, []);
+    verifications.push({
+      kind: 'falsification',
+      ...receiptPayload,
+      receipt_sha256: receiptSha,
+    });
+
+    getPreparedStmt(db, `
+      UPDATE v6_arena_runs
+      SET winner_candidate_id = NULL,
+          falsified_reason = ?,
+          status = 'falsified',
+          verifications_json = ?,
+          updated_at = ?
+      WHERE arena_id = ?
+    `).run(cleanReason, JSON.stringify(verifications), now, id);
+
+    return {
+      ...receiptPayload,
+      status: 'falsified',
+      winner_candidate_id: null,
+      receipt_sha256: receiptSha,
+    };
   });
-
-  db.prepare(`
-    UPDATE v6_arena_runs
-    SET winner_candidate_id = NULL,
-        falsified_reason = ?,
-        status = 'falsified',
-        verifications_json = ?,
-        updated_at = ?
-    WHERE arena_id = ?
-  `).run(cleanReason, JSON.stringify(verifications), now, id);
 
   logEvent(db, {
     eventType: 'v6.arena.falsified',
-    actor: receiptPayload.actor,
-    payload: { arena_id: id, overturned_winner_id: overturnedWinnerId, receipt_sha256: receiptSha },
+    actor: result.actor,
+    payload: {
+      arena_id: id,
+      overturned_winner_id: result.overturned_winner_id,
+      receipt_sha256: result.receipt_sha256,
+    },
   });
 
-  return {
-    ...receiptPayload,
-    status: 'falsified',
-    winner_candidate_id: null,
-    receipt_sha256: receiptSha,
-  };
+  return result;
 }
 
 export function listArenaRuns(db, { status = null, limit = 50, revealBlind = false } = {}) {
@@ -2694,7 +3175,7 @@ export function listArenaRuns(db, { status = null, limit = 50, revealBlind = fal
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-  const rows = db.prepare(`SELECT * FROM v6_arena_runs ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap);
+  const rows = getPreparedStmt(db, `SELECT * FROM v6_arena_runs ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap);
   return rows.map((r) => formatArenaRow(r, { revealBlind }));
 }
 
@@ -2738,15 +3219,17 @@ export function createWarRoom(db, input = {}) {
   const participants = Array.isArray(input.participants) ? [...new Set(input.participants.map((p) => String(p).trim()).filter(Boolean))] : [];
   const now = nowIso();
 
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_war_rooms (
       war_room_id, title, chief_id, governance_tier, status, context_mode,
       artifacts_json, participants_json, created_at, updated_at
     ) VALUES (?, ?, ?, ?, 'active', ?, '[]', ?, ?, ?)
   `).run(warRoomId, title, chiefId, governanceTier, contextMode, JSON.stringify(participants), now, now);
 
-  const row = db.prepare('SELECT * FROM v6_war_rooms WHERE war_room_id = ?').get(warRoomId);
-  return formatWarRoomRow(row);
+  const row = getPreparedStmt(db, 'SELECT * FROM v6_war_rooms WHERE war_room_id = ?').get(warRoomId);
+  const formatted = formatWarRoomRow(row);
+  notifyV6HubEvent(db, 'v6.war_room.created', { war_room_id: warRoomId, title });
+  return formatted;
 }
 
 export function postWarRoomArtifact(db, input = {}) {
@@ -2757,52 +3240,57 @@ export function postWarRoomArtifact(db, input = {}) {
     throw makeError(`Invalid artifact slot "${slot}". Allowed: ${[...VALID_ARTIFACT_SLOTS].join(', ')}`, 400);
   }
 
-  const row = db.prepare('SELECT * FROM v6_war_rooms WHERE war_room_id = ?').get(warRoomId);
-  if (!row) throw makeError(`War room not found: ${warRoomId}`, 404);
-
-  const artifacts = safeJsonParse(row.artifacts_json, []);
-  const participants = safeJsonParse(row.participants_json, []);
   const author = String(input.author || 'agent').trim();
   const filePath = String(input.filePath ?? input.file_path ?? '').trim();
   const summary = String(input.summary || '').trim();
   const title = String(input.title || `${slot} artifact`).trim();
   const contentSha = String(input.contentSha256 ?? input.content_sha256 ?? sha256Hex(`${slot}:${filePath}:${summary}`)).trim();
-  const now = nowIso();
 
-  const artifact = {
-    artifact_id: `art_${randomBytes(5).toString('hex')}`,
-    slot,
-    title,
-    file_path: filePath || null,
-    summary,
-    content_sha256: contentSha,
-    author,
-    meta: input.meta && typeof input.meta === 'object' ? input.meta : {},
-    created_at: now,
-  };
-  artifacts.push(artifact);
-  if (author && !participants.includes(author)) participants.push(author);
+  const result = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_war_rooms WHERE war_room_id = ?').get(warRoomId);
+    if (!row) throw makeError(`War room not found: ${warRoomId}`, 404);
 
-  db.prepare(`
-    UPDATE v6_war_rooms
-    SET artifacts_json = ?,
-        participants_json = ?,
-        updated_at = ?
-    WHERE war_room_id = ?
-  `).run(JSON.stringify(artifacts), JSON.stringify(participants), now, warRoomId);
+    const artifacts = safeJsonParse(row.artifacts_json, []);
+    const participants = safeJsonParse(row.participants_json, []);
+    const now = nowIso();
+
+    const artifact = {
+      artifact_id: `art_${randomBytes(5).toString('hex')}`,
+      slot,
+      title,
+      file_path: filePath || null,
+      summary,
+      content_sha256: contentSha,
+      author,
+      meta: input.meta && typeof input.meta === 'object' ? input.meta : {},
+      created_at: now,
+    };
+    artifacts.push(artifact);
+    if (author && !participants.includes(author)) participants.push(author);
+
+    getPreparedStmt(db, `
+      UPDATE v6_war_rooms
+      SET artifacts_json = ?,
+          participants_json = ?,
+          updated_at = ?
+      WHERE war_room_id = ?
+    `).run(JSON.stringify(artifacts), JSON.stringify(participants), now, warRoomId);
+
+    return {
+      war_room_id: warRoomId,
+      artifact,
+      total_artifacts: artifacts.length,
+      slots_present: [...new Set(artifacts.map((a) => a.slot))],
+    };
+  });
 
   logEvent(db, {
     eventType: 'v6.war_room.artifact_posted',
     actor: author,
-    payload: { war_room_id: warRoomId, slot, artifact_id: artifact.artifact_id },
+    payload: { war_room_id: warRoomId, slot, artifact_id: result.artifact.artifact_id },
   });
 
-  return {
-    war_room_id: warRoomId,
-    artifact,
-    total_artifacts: artifacts.length,
-    slots_present: [...new Set(artifacts.map((a) => a.slot))],
-  };
+  return result;
 }
 
 export function listWarRooms(db, { status = null, limit = 50 } = {}) {
@@ -2814,7 +3302,7 @@ export function listWarRooms(db, { status = null, limit = 50 } = {}) {
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-  return db.prepare(`SELECT * FROM v6_war_rooms ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap).map(formatWarRoomRow);
+  return getPreparedStmt(db, `SELECT * FROM v6_war_rooms ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap).map(formatWarRoomRow);
 }
 
 function formatRoutineRow(row) {
@@ -2852,13 +3340,13 @@ export function saveRoutine(db, input = {}) {
   const routineId = String(input.routineId ?? input.routine_id ?? `rtn_${randomBytes(6).toString('hex')}`).trim();
   const eventFilter = String(input.eventFilter ?? input.event_filter ?? '').trim();
   const cronExpr = String(input.cronExpr ?? input.cron_expr ?? '').trim();
-  const coalesceWindowMs = Math.max(0, Math.round(Number(input.coalesceWindowMs ?? input.coalesce_window_ms ?? 15000)));
-  const budgetCapUsd = Math.max(0, Number(input.budgetCapUsd ?? input.budget_cap_usd ?? 2.0));
+  const coalesceWindowMs = Math.round(safeNonNegNum(input.coalesceWindowMs ?? input.coalesce_window_ms, 15000));
+  const budgetCapUsd = Number(safeNonNegNum(input.budgetCapUsd ?? input.budget_cap_usd, 2.0).toFixed(4));
   const actionPayload = input.actionPayload ?? input.action_payload ?? {};
   const paused = input.paused ? 1 : 0;
   const now = nowIso();
 
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_routines (
       routine_id, title, trigger_mode, event_filter, cron_expr, coalesce_window_ms,
       budget_cap_usd, spent_usd, action_payload_json, paused, fire_count, coalesced_skips,
@@ -2879,8 +3367,10 @@ export function saveRoutine(db, input = {}) {
     budgetCapUsd, JSON.stringify(actionPayload), paused, now, now,
   );
 
-  const row = db.prepare('SELECT * FROM v6_routines WHERE routine_id = ?').get(routineId);
-  return formatRoutineRow(row);
+  const row = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(routineId);
+  const formatted = formatRoutineRow(row);
+  notifyV6HubEvent(db, 'v6.routine.saved', { routine_id: routineId, title });
+  return formatted;
 }
 
 export function triggerRoutine(db, {
@@ -2896,74 +3386,82 @@ export function triggerRoutine(db, {
   const id = String(routine_id ?? routineId ?? '').trim();
   if (!id) throw makeError('routine_id is required', 400);
 
-  const row = db.prepare('SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
-  if (!row) throw makeError(`Routine not found: ${id}`, 404);
+  const cost = Number(safeNonNegNum(estimated_cost_usd ?? estimatedCostUsd, 0.05).toFixed(4));
+  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const now = new Date(safeNowMs).toISOString();
 
-  const globalPause = getGovState(db, 'global_pause', { paused: false });
-  if (globalPause?.paused) {
-    return { fired: false, status: 'skipped_global_pause', routine: formatRoutineRow(row) };
-  }
-  if (row.paused) {
-    return { fired: false, status: 'skipped_paused', routine: formatRoutineRow(row) };
-  }
+  const result = runInImmediateTx(db, () => {
+    const row = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
+    if (!row) throw makeError(`Routine not found: ${id}`, 404);
 
-  const cost = Math.max(0, Number(estimated_cost_usd ?? estimatedCostUsd ?? 0.05));
-  const cap = Number(row.budget_cap_usd || 0);
-  const curSpent = Number(row.spent_usd || 0);
-  const now = new Date(nowMs).toISOString();
+    const globalPause = getGovState(db, 'global_pause', { paused: false });
+    if (globalPause?.paused) {
+      return { fired: false, status: 'skipped_global_pause', routine: formatRoutineRow(row) };
+    }
+    if (row.paused) {
+      return { fired: false, status: 'skipped_paused', routine: formatRoutineRow(row) };
+    }
 
-  if (cap > 0 && (curSpent >= cap || curSpent + cost > cap)) {
-    db.prepare('UPDATE v6_routines SET paused = 1, updated_at = ? WHERE routine_id = ?').run(now, id);
-    const updated = db.prepare('SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
+    const cap = safeNonNegNum(row.budget_cap_usd, 0);
+    const curSpent = safeNonNegNum(row.spent_usd, 0);
+
+    if (cap > 0 && (curSpent >= cap || curSpent + cost > cap)) {
+      getPreparedStmt(db, 'UPDATE v6_routines SET paused = 1, updated_at = ? WHERE routine_id = ?').run(now, id);
+      const updated = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
+      return {
+        fired: false,
+        status: 'stopped_budget_cap',
+        spent_usd: curSpent,
+        budget_cap_usd: cap,
+        routine: formatRoutineRow(updated),
+      };
+    }
+
+    const windowMs = safeNonNegNum(row.coalesce_window_ms, 0);
+    const lastMs = row.last_fired_at ? Date.parse(row.last_fired_at) : NaN;
+    if (!force && windowMs > 0 && Number.isFinite(lastMs) && (safeNowMs - lastMs) < windowMs) {
+      getPreparedStmt(db, 'UPDATE v6_routines SET coalesced_skips = coalesced_skips + 1, updated_at = ? WHERE routine_id = ?').run(now, id);
+      const updated = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
+      return {
+        fired: false,
+        status: 'coalesced',
+        elapsed_ms: safeNowMs - lastMs,
+        coalesce_window_ms: windowMs,
+        coalesced_skips: Number(updated.coalesced_skips || 0),
+        routine: formatRoutineRow(updated),
+      };
+    }
+
+    const nextSpent = Number((curSpent + cost).toFixed(4));
+    getPreparedStmt(db, `
+      UPDATE v6_routines
+      SET fire_count = fire_count + 1,
+          spent_usd = ?,
+          last_fired_at = ?,
+          updated_at = ?
+      WHERE routine_id = ?
+    `).run(nextSpent, now, now, id);
+
+    const updated = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
     return {
-      fired: false,
-      status: 'stopped_budget_cap',
-      spent_usd: curSpent,
-      budget_cap_usd: cap,
+      fired: true,
+      status: 'fired',
+      fire_count: Number(updated.fire_count || 0),
+      spent_usd: nextSpent,
+      remaining_budget_usd: cap > 0 ? Number(Math.max(0, cap - nextSpent).toFixed(4)) : null,
       routine: formatRoutineRow(updated),
     };
-  }
-
-  const windowMs = Math.max(0, Number(row.coalesce_window_ms || 0));
-  const lastMs = row.last_fired_at ? Date.parse(row.last_fired_at) : NaN;
-  if (!force && windowMs > 0 && Number.isFinite(lastMs) && (nowMs - lastMs) < windowMs) {
-    db.prepare('UPDATE v6_routines SET coalesced_skips = coalesced_skips + 1, updated_at = ? WHERE routine_id = ?').run(now, id);
-    const updated = db.prepare('SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
-    return {
-      fired: false,
-      status: 'coalesced',
-      elapsed_ms: nowMs - lastMs,
-      coalesce_window_ms: windowMs,
-      coalesced_skips: Number(updated.coalesced_skips || 0),
-      routine: formatRoutineRow(updated),
-    };
-  }
-
-  const nextSpent = Number((curSpent + cost).toFixed(4));
-  db.prepare(`
-    UPDATE v6_routines
-    SET fire_count = fire_count + 1,
-        spent_usd = ?,
-        last_fired_at = ?,
-        updated_at = ?
-    WHERE routine_id = ?
-  `).run(nextSpent, now, now, id);
-
-  const updated = db.prepare('SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
-  logEvent(db, {
-    eventType: 'v6.routine.fired',
-    actor: 'routine-engine',
-    payload: { routine_id: id, event_name: String(event_name ?? eventName ?? ''), spent_usd: nextSpent },
   });
 
-  return {
-    fired: true,
-    status: 'fired',
-    fire_count: Number(updated.fire_count || 0),
-    spent_usd: nextSpent,
-    remaining_budget_usd: cap > 0 ? Number(Math.max(0, cap - nextSpent).toFixed(4)) : null,
-    routine: formatRoutineRow(updated),
-  };
+  if (result.fired) {
+    logEvent(db, {
+      eventType: 'v6.routine.fired',
+      actor: 'routine-engine',
+      payload: { routine_id: id, event_name: String(event_name ?? eventName ?? ''), spent_usd: result.spent_usd },
+    });
+  }
+
+  return result;
 }
 
 export function listRoutines(db, { triggerMode = null, limit = 100 } = {}) {
@@ -2975,7 +3473,7 @@ export function listRoutines(db, { triggerMode = null, limit = 100 } = {}) {
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const cap = Math.max(1, Math.min(200, Number(limit) || 100));
-  return db.prepare(`SELECT * FROM v6_routines ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap).map(formatRoutineRow);
+  return getPreparedStmt(db, `SELECT * FROM v6_routines ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap).map(formatRoutineRow);
 }
 
 function assertSafeDeclarativeValue(val, pathLabel = 'payload', depth = 0) {
@@ -3038,11 +3536,11 @@ export function saveMicroapp(db, input = {}) {
   assertSafeDeclarativeValue(data, 'data');
 
   const normalizedSchema = { ...schema, view };
-  const existingBySlug = db.prepare('SELECT app_id FROM v6_microapps WHERE slug = ?').get(slug);
+  const existingBySlug = getPreparedStmt(db, 'SELECT app_id FROM v6_microapps WHERE slug = ?').get(slug);
   const appId = String(input.appId ?? input.app_id ?? existingBySlug?.app_id ?? `app_${randomBytes(6).toString('hex')}`).trim();
   const now = nowIso();
 
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO v6_microapps (
       app_id, slug, title, description, source_sop, schema_json, data_json, created_by, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3067,8 +3565,10 @@ export function saveMicroapp(db, input = {}) {
     now,
   );
 
-  const row = db.prepare('SELECT * FROM v6_microapps WHERE slug = ?').get(slug);
-  return formatMicroappRow(row);
+  const row = getPreparedStmt(db, 'SELECT * FROM v6_microapps WHERE slug = ?').get(slug);
+  const formatted = formatMicroappRow(row);
+  notifyV6HubEvent(db, 'v6.microapp.saved', { slug, app_id: appId });
+  return formatted;
 }
 
 export function listMicroapps(db, { slug = null, limit = 50 } = {}) {

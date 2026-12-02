@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { AlertTriangle } from 'lucide-react';
+import { Lang, tr } from '../lib/i18n';
 
 interface ConfirmModalProps {
   open: boolean;
@@ -7,6 +8,7 @@ interface ConfirmModalProps {
   description: string;
   confirmLabel: string;
   cancelLabel?: string;
+  lang?: Lang;
   danger?: boolean;
   busy?: boolean;
   onConfirm: () => void;
@@ -18,12 +20,16 @@ export function ConfirmModal({
   title,
   description,
   confirmLabel,
-  cancelLabel = '取消',
+  cancelLabel,
+  lang,
   danger = true,
   busy = false,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  const resolvedLang: Lang =
+    lang || (typeof document !== 'undefined' && document.documentElement.lang?.toLowerCase().startsWith('zh') ? 'zh' : 'en');
+  const resolvedCancelLabel = cancelLabel ?? tr(resolvedLang, 'Cancel', '取消');
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -60,7 +66,7 @@ export function ConfirmModal({
             onClick={onCancel}
             className="btn-press px-4 py-2 rounded-lg text-[13px] font-medium ghost-btn"
           >
-            {cancelLabel}
+            {resolvedCancelLabel}
           </button>
           <button
             type="button"

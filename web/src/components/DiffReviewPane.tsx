@@ -18,7 +18,7 @@ import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { ConfirmModal } from './ConfirmModal';
 import { apiGet, apiPost } from '../lib/api';
-import { Lang, tr } from '../lib/i18n';
+import { formatStateLabel, Lang, tr } from '../lib/i18n';
 import type {
   WorktreeCommentRow,
   WorktreeDiffFile,
@@ -412,17 +412,34 @@ export function DiffReviewPane({
             {tr(lang, 'Mark Reviewed', '签收已审阅')}
           </button>
 
-          <button
-            type="button"
-            data-action="send-rework"
-            disabled={busyAction !== null || (openCommentsCount === 0 && !reworkNote.trim())}
-            onClick={handleSendRework}
-            className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-md ghost-btn text-[11px] disabled:opacity-45"
-          >
-            <RotateCcw className="w-3 h-3" />
-            {tr(lang, 'Rework', '打回返工')}
-            {openCommentsCount > 0 && <span className="font-mono text-[10px]">({openCommentsCount})</span>}
-          </button>
+          <div className="inline-flex items-center gap-1">
+            <input
+              type="text"
+              data-input="rework-note"
+              aria-label={tr(lang, 'Rework note for agent', '给助手的返工意见')}
+              value={reworkNote}
+              onChange={(e) => setReworkNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && busyAction === null && (openCommentsCount > 0 || reworkNote.trim())) {
+                  e.preventDefault();
+                  handleSendRework();
+                }
+              }}
+              placeholder={tr(lang, 'Rework note...', '返工补充说明...')}
+              className="w-32 sm:w-40 px-2 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+            <button
+              type="button"
+              data-action="send-rework"
+              disabled={busyAction !== null || (openCommentsCount === 0 && !reworkNote.trim())}
+              onClick={handleSendRework}
+              className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-md ghost-btn text-[11px] disabled:opacity-45"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {tr(lang, 'Rework', '打回返工')}
+              {openCommentsCount > 0 && <span className="font-mono text-[10px]">({openCommentsCount})</span>}
+            </button>
+          </div>
 
           <button
             type="button"
@@ -571,7 +588,7 @@ export function DiffReviewPane({
                       </span>
                       {f.open_comments > 0 && (
                         <span className="px-1 rounded bg-[var(--status-warn-bg)] text-[var(--status-warn)]">
-                          {f.open_comments} open
+                          {tr(lang, `${f.open_comments} open`, `${f.open_comments} 待处理`)}
                         </span>
                       )}
                     </div>
@@ -667,7 +684,7 @@ export function DiffReviewPane({
                                 : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'
                             }`}
                           >
-                            {c.status}
+                            {formatStateLabel(lang, c.status)}
                           </span>
                         </div>
                         <p className="text-[12px] text-[var(--text-primary)] leading-snug">{c.body}</p>

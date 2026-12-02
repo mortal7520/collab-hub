@@ -1,89 +1,109 @@
-# CollabHub v5.0 — Launch Kit & Star-Growth Playbook
+# CollabHub v6.0 Launch Kit (Show HN, X/Twitter, Reddit, GitHub Release & Distribution)
 
-High-signal, honest, developer-first launch drafts written directly for technical audiences, paired with directory submission checklists. Every claim below maps 1:1 to verified `v5.0.1` features (zero root runtime npm deps, Diff-First `@pierre/diffs` workbench, isolated `elkjs` Web Worker spatial topology, speculative `git merge-tree` pre-flight, live `fs.watch` worktree sync, 57 MCP tools across 3 profiles, Streamable HTTP `/mcp`, 14 market clients, Sticky IDE/Desktop/Terminal resident plugins, metadata-only live usage, Dual-Graph Blast Radius & Architecture Health Gate, Headroom-style local context compression, Governed Memory lineage, Deliverable Quality/Anti-Slop Gate, and model-strength smart routing).
+All claims below are verified against `v6.0.0` (`package.json`, `web/scripts/build.mjs`, `test/v6-core.test.mjs`, 4/4 cross-platform GitHub Actions CI, and live benchmarks on `127.0.0.1:5290`).
 
----
-
-## 1. GitHub Repository & Release Positioning
-
-- **Tagline / Description**:
-  > `One Always-On Brain for Every AI Coding Agent — Dual-Graph Blast Radius, Deliverable Quality Gate (DESIGN.md & SPEC.md), live cross-agent usage HUD, capability-aware smart router, 14-client zero-secret MCP Hub, git worktree merge queue, 57 MCP tools (core/cockpit/full) & sticky native plugins inside VS Code/Cursor/Windsurf/Antigravity/Claude/Codex.`
-- **Topics**:
-  `mcp`, `mcp-server`, `mcp-apps`, `multi-agent`, `claude-code`, `codex`, `cursor`, `windsurf`, `cline`, `antigravity`, `git-worktree`, `terminal-ui`, `ai-agents`, `local-first`, `nodejs`
-- **Social Preview Image**: Export `docs/assets/social-preview.svg` (1280×640 PNG) into GitHub Repository Settings → Social Preview.
-
----
-
-## 2. Show HN (Hacker News)
-
-**Title**:
-`Show HN: CollabHub v5.0 – Zero-dep Diff-First Multi-Agent Workbench, ELK Web Worker Topology & Speculative Merge-Tree across 14 agents`
-
-**Body**:
-> Hey HN — I run Claude Code, Codex, Cursor, and local Ollama models side by side across repositories, and hit two daily frustrations:
->
-> 1. **Fragmented usage & blind routing**: Each client hides its own token spend, and simple tasks still burn flagship tokens while complex audits or copy get sent to weaker/cheaper endpoints.
-> 2. **Dashboards nobody keeps open**: Web UIs get buried behind browser tabs unless telemetry actually lives *inside* your IDE, desktop app, or terminal prompt.
->
-> So I built **CollabHub** (`https://github.com/mortal7520/collab-hub`), a local-first, MIT-licensed orchestrator written in plain Node.js (>=22.13, built-in `node:sqlite`, **0 runtime npm dependencies**):
->
-> - **Sticky Native Host Presence**: A tiny zero-dep VS Code/Fork extension (`extensions/collab-hub-vscode/`) puts a live StatusBar counter + sticky Sidebar Webview directly inside **VS Code, Cursor, Windsurf, Antigravity IDE, and Kiro** (`npx collab-hub install-plugins --confirm`). On Desktop, a **SEP-1865 MCP App** (`ui://collab-hub/cockpit.html`) sticks its live usage header inside Antigravity / Claude Desktop / Codex Desktop. In the terminal, a `<30ms` SQLite-only `statusLine` + `tmux`/Zsh/PowerShell hooks + 24-bit TUI stay visible on every command.
-> - **Metadata-Only Cross-Agent Live Usage**: Counts live stdio + Streamable HTTP `/mcp` traffic across 14 clients plus bounded token-counter scans of recent local sessions (never extracts prompts, code, or secrets).
-> - **Capability & Model-Strength Smart Router**: Scores 10 task categories (`security_audit`, `coding`, `architecture`, `copywriting`, `linux_ops`, `fast_cheap`, etc.) across `balanced | quality | cost | speed` strategies with explainable `routing_reasons[]`.
-> - **Engineering & Deliverable Quality Guardrails**: Zero-secret MCP Hub & Skills/Rules sync (`.bak` backups + UTF-16/inline secret scanner), 4-dimension `quality_audit` anti-slop gate + `DESIGN.md` / `SPEC.md` scaffolders, speculative `git merge-tree` conflict detection across worktrees, and SSRF-guarded HMAC-SHA256 webhooks (Slack/Discord/Feishu/DingTalk/Telegram).
-> - **57 MCP Tools without Context Bloat**: Choose `--profile core` (16 tools), `--profile cockpit` (36), or `--profile full` (57), over stdio or Streamable HTTP `/mcp`.
->
-> Live interactive browser preview (zero install): `https://mortal7520.github.io/collab-hub/`  
-> Local quickstart: `npx collab-hub setup --confirm && npx collab-hub cockpit --dock`
->
-> Would love feedback on client config edge cases (especially OpenCode / Zed / Roo Code) and your multi-agent routing heuristics!
+- **Repository**: `https://github.com/mortal7520/collab-hub`
+- **Live Interactive Demo (EN)**: `https://mortal7520.github.io/collab-hub/?lang=en`
+- **Live Interactive Demo (ZH)**: `https://mortal7520.github.io/collab-hub/?lang=zh`
+- **Standalone SEP-1865 Cockpit**: `https://mortal7520.github.io/collab-hub/cockpit.html`
+- **Zero-Clone Instant Try**: `npx -y github:mortal7520/collab-hub dashboard`
+- **Verified Visual Assets**:
+  - `docs/assets/v6-hero-workbench-en.png` (Light Diff-First Workbench, EN)
+  - `docs/assets/v6-hero-workbench-dark-en.png` (Dark Diff-First Workbench, EN)
+  - `docs/assets/v6-hero-workbench-zh.png` (Light Diff-First Workbench, ZH)
+  - `docs/assets/v6-governance-en.png` (Progressive 3-Tier AI Governance, EN)
+  - `docs/assets/v6-fleet-dark.png` (3,000-Agent Canvas2D Fleet & 4-Protocol Bus, Dark)
+  - `docs/assets/v6-studio-en.png` (Token Flow Sankey, Cache Saved & Budget Caps, EN)
+  - `docs/assets/benchmarks-light.svg` / `docs/assets/benchmarks-dark.svg`
+  - `docs/assets/social-preview.svg`
 
 ---
 
-## 3. Reddit (`r/ClaudeAI`, `r/mcp`, `r/LocalLLaMA`)
+## 1. Show HN Post
 
-### `r/ClaudeAI` / `r/mcp`
-**Title**: `I built a 0-dependency, always-on multi-agent cockpit + live usage HUD that runs natively inside Claude Desktop/Code, Cursor, Windsurf, Codex & VS Code`
-- Lead with **Cockpit + StatusLine + Sticky IDE Sidebar** screenshots (`docs/assets/cockpit-v3-showcase.svg`, `docs/assets/tui-v2-showcase.svg`).
-- Emphasize `--profile core` (16 tools) vs `cockpit` (36) so Claude Code/Desktop users don't bloat their context window.
-- Link to live GitHub Pages demo (`https://mortal7520.github.io/collab-hub/`).
+**Title:**
+`Show HN: CollabHub v6 – Local-first workbench to run Claude Code, Codex, and Cursor side by side (0 npm deps)`
 
-### `r/LocalLLaMA`
-**Title**: `Route trivial coding/log tasks to local Ollama ($0) and security audits/architecture to flagship models automatically — 0 npm deps, local SQLite`
-- Highlight `collab-hub discover` (auto-detects Ollama/LM Studio/vLLM on `127.0.0.1` without storing secrets) + `collab-hub plan --strategy cost`.
+**Body:**
+Hi HN,
 
----
+If you run Claude Code, Codex, Gemini, Cursor, or Ollama in parallel across terminals, four things break quickly: you lose track of which agent is waiting for approval, two agents edit the same file and clobber each other, a retry loop burns tokens while you step away, and your MCP/skills configs drift across tools.
 
-## 4. X / Twitter Thread (5 Posts)
+I built **CollabHub** (`v6.0.0`, MIT, Node `>= 22.13`, zero runtime npm dependencies) to solve those locally without migrating any API keys or uploading code to a cloud platform:
 
-1. **Hook**: Running Claude Code + Codex + Cursor + Ollama side by side usually means 4 scattered configs, bloated logs, blind file collisions, and web dashboards you forget to open. Meet **CollabHub v5.0** — Diff-First local workbench, 0 root runtime deps, MIT. 🧵👇 (Attach `docs/assets/v5-workbench-diff-light-en.png`)
-2. **Always-On Inside Every Agent**: One `npx collab-hub install-plugins --confirm` drops a sticky live StatusBar + Sidebar directly inside VS Code, Cursor, Windsurf, Antigravity & Kiro — plus SEP-1865 MCP App in Claude/Codex Desktop and `<30ms` terminal `statusLine` + 24-bit TUI. (Attach `docs/assets/cockpit-v3-showcase.svg`)
-3. **Real-Time Usage (No Prompt Leaks)**: Watch live `tok/min`, today's tokens, API-equivalent cost (`$0` for Ollama), and MCP calls across 14 clients in one sticky bar — strictly metadata-only.
-4. **Smart Model-Strength Routing**: Why send a quick lint summary to Opus or a security audit to a small fast model? CollabHub's deterministic router picks the right model per task (`balanced | quality | cost | speed`) with transparent reasons.
-5. **Try Without Installing**: Interactive GitHub Pages demo (`https://mortal7520.github.io/collab-hub/`) or 1-command onboarding (`npx collab-hub setup --confirm`). Star if useful ⭐ `https://github.com/mortal7520/collab-hub`
+- **Diff-first worktree review**: Every agent works in an isolated Git worktree. Changes land directly in an offline syntax-highlighted diff stage (`@pierre/diffs`), with line-anchored review notes, test-tamper checks, causal checkpoint forking, and read-only `git merge-tree` conflict pre-flight before merge.
+- **Local cost & prompt-cache visibility**: Tracks token burn, prompt cache hit rates, and hard per-batch / monthly USD budget caps from local metadata only (zero prompt uploads).
+- **14-client zero-secret MCP & rules hub**: Syncs MCP servers, `SKILL.md` directories, and `AGENTS.md`/`CLAUDE.md`/Cursor rules with Dry-Run diffs and `.bak` rollbacks.
+- **Scales from 3 to 3,000 logical workers**: Stays in a zero-ceremony Fast Lane for 1-3 daily agents, and scales up to cluster-compressed approvals, immutable never-do rules, CaMeL taint scanning, HMAC-SHA256 revision-bound approvals, and blind cross-family model arenas.
+- **Fast & lean**: `0.19 ms` warm `/api/overview` (`46.4 KB` Brotli, dual-key SQLite cache), `2.83 MiB` raw / `0.55 MiB` Brotli pure-MIT frontend (`elkjs` / `@antv/g6` / `echarts` removed), and `32 ms` lazy CLI cold start.
 
----
+Try the interactive browser sandbox (no install, real in-memory state transitions):
+https://mortal7520.github.io/collab-hub/?lang=en
 
-## 5. 中文技术社区首发（V2EX / 掘金 / 少数派 / 微信公众号）
+Run locally without cloning:
+```bash
+npx -y github:mortal7520/collab-hub dashboard
+```
 
-**标题建议**：
-`开源了一个零依赖的多 Agent“全端常驻”驾驶舱：14 款客户端实时用量监控 + 模型强弱智能派单 + 嵌进 IDE/桌面的原生插件`
+Repo: https://github.com/mortal7520/collab-hub
 
-**核心结构**：
-1. **痛点共鸣**：同时开 Claude Code、Codex、Cursor、Windsurf、Antigravity、Ollama 写代码，最缺的不是又一个网页，而是一个**直接常驻在 IDE 侧边栏/底栏、Desktop 驾驶舱、终端提示行里、随滚动始终可见**的实时用量与防冲突编排大脑。
-2. **4 个硬核亮点（配 `cockpit-v3-showcase.svg` 与 `tui-v2-showcase.svg`）**：
-   - **真宿主原生常驻**：一套零依赖 VS Code 家族扩展覆盖 VS Code / Cursor / Windsurf / Antigravity / Kiro；桌面端 SEP-1865 驾驶舱顶部吸顶随滚；终端提供 `<30ms` Claude Code `statusLine` + tmux/Zsh/PowerShell + 24-bit TUI；桌面端还支持 `collab-hub cockpit --dock` 独立悬浮小窗。
-   - **跨 Agent 实时用量（只读元数据，绝不碰提示词）**：统一统计所有 stdio 与 Streamable HTTP `/mcp` 接入客户端，汇总今日 Tokens、燃烧速率与估算费用。
-   - **按模型能力与强项派单**：借鉴 RouteLLM / LiteLLM 思路，自动把安全审计交给 Codex、双语文案/长上下文交给 AGY/Claude、Linux/Docker 交给 WSL DSH、低复杂度快速总结在省钱策略下交给免费本地 Ollama。
-   - **安全与工程闭环**：14 款客户端 MCP 零密钥检测与 `.bak` 同步、Skills/Rules 跨端同步、`git merge-tree` 投机式合并队列、协作室文件租约与飞书/钉钉/Slack Webhook。
-3. **在线零安装体验**：GitHub Pages 交互式演示 `https://mortal7520.github.io/collab-hub/`，本地一条命令 `npx collab-hub setup --confirm` 上手，欢迎试用与 Star！
+Would love blunt feedback from anyone running multiple coding agents daily.
 
 ---
 
-## 6. MCP Directory & Ecosystem Submission Checklist
+## 2. X / Twitter Launch Thread (4 Short Posts)
 
-- [ ] **GitHub Repo Settings**: Upload `docs/assets/social-preview.svg` PNG export as Social Preview image; verify About description, website URL (`https://mortal7520.github.io/collab-hub/`), Topics, and Discussions enabled.
-- [ ] **Official MCP Registry**: Publish `server.json` (`io.github.mortal7520/collab-hub` v5.0.1) via `mcp-publisher`.
-- [ ] **Smithery**: Submit repo with `smithery.yaml` (`core | cockpit | full` profile selector).
-- [ ] **PulseMCP / Glama / mcp.so / awesome-mcp-servers**: Submit PR / listing pointing to `https://github.com/mortal7520/collab-hub` and `server.json`.
-- [ ] **npm Publish (`collab-hub@5.0.1`)**: Run `npm publish --dry-run` first to confirm clean tarball (`bin/`, `extensions/`, `public/`, `src/`, `server.json`, `README*.md`, `LICENSE`), then publish when ready for global `npx collab-hub`.
+**Tweet 1 (Attach `docs/assets/v6-hero-workbench-en.png`):**
+Running Claude Code, Codex, Gemini, and Cursor in parallel turns into tab chaos fast.
+
+We built CollabHub v6 — a local-first workbench with isolated Git worktrees, line-level diff review, hard budget caps, and 0 runtime npm dependencies.
+
+Try the live sandbox right in your browser:
+https://mortal7520.github.io/collab-hub/?lang=en
+
+**Tweet 2 (Attach `docs/assets/benchmarks-dark.svg`):**
+We cut the frontend bundle by 67% (8.68 MiB -> 2.83 MiB raw, 0.55 MiB Brotli, 100% MIT/ISC — zero EPL-2.0) and dropped warm `/api/overview` latency from 2,215 ms to 0.19 ms via dual-key SQLite snapshot caching + native zstd/br.
+
+**Tweet 3 (Attach `docs/assets/v6-fleet-dark.png`):**
+Stay in zero-ceremony Fast Lane for 1-3 daily agents. When you scale to 30 or 3,000 logical workers, CollabHub compresses 1% escalation storms into batch decisions, enforces immutable never-do rules + HMAC revision-bound approvals, and speaks MCP + ACP v1 + AG-UI + A2A out of the box.
+
+**Tweet 4 (Attach `docs/assets/v6-studio-en.png`):**
+Zero account lock-in. Zero npm runtime deps. Runs in Web, IDE sidebars, Desktop MCP App Cockpit, or a 24-bit TUI.
+
+Try without cloning:
+`npx -y github:mortal7520/collab-hub dashboard`
+
+GitHub (MIT): https://github.com/mortal7520/collab-hub
+
+---
+
+## 3. Reddit Post (`r/ClaudeAI`, `r/LocalLLaMA`, `r/vibecoding`)
+
+**Title:**
+`I got tired of juggling 6 Claude Code / Codex / Cursor terminals and silent merge conflicts, so I built a zero-dependency local workbench (MIT, live browser sandbox)`
+
+**Body:**
+When I started running Claude Code on UI, Codex on backend tests, and local Ollama for quick tasks at the same time, I kept hitting the same four annoyances:
+1. Forgetting which tab was paused waiting for approval or OAuth.
+2. Two agents modifying the same module without realizing it.
+3. Runaway retry loops burning quota when I wasn't watching.
+4. Keeping MCP configs and `CLAUDE.md`/`AGENTS.md` synced across tools.
+
+**CollabHub v6.0** runs 100% locally (`Node >= 22.13`, built-in `node:sqlite`, **0 runtime npm dependencies**):
+- **Isolated Git worktrees + Diff-First review**: Review every agent's diff with line-level comments, automatic checks for skipped/weakened tests, and speculative `git merge-tree` conflict detection before merging.
+- **Token & Prompt Cache FinOps**: 7-day token flow Sankey, cache savings, and hard USD auto-pause caps computed locally from metadata only.
+- **Progressive governance**: Zero-ceremony Fast Lane for 1-3 agents; optional cluster approvals, blind model arenas, and 3,000-worker logical fleet tracking when you need scale.
+- **Live browser sandbox (zero install)**: https://mortal7520.github.io/collab-hub/?lang=en
+- **One command to try locally**: `npx -y github:mortal7520/collab-hub dashboard`
+- **GitHub (MIT)**: https://github.com/mortal7520/collab-hub
+
+---
+
+## 4. Distribution Checklist
+
+- [x] GitHub repo description & topics updated to match `v6.0.0` outcome positioning
+- [x] GitHub Pages interactive sandbox live (`?lang=en` / `?lang=zh` auto-detected)
+- [x] Official GitHub Release `v6.0.0` published with verified benchmarks
+- [x] Cross-platform CI (`ubuntu-latest` + `windows-latest`, Node 22/24) green
+- [ ] Optional: `npm publish --access public` (once published, `npx collab-hub` can replace `npx -y github:mortal7520/collab-hub`)
+- [ ] Optional: Upload `docs/assets/social-preview.svg` (PNG export) in GitHub Settings -> Social Preview

@@ -89,7 +89,10 @@ const SQL_WS_OR_COMMENT = String.raw`(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)`;
 const SQL_LEADING_TRIVIA = String.raw`(?:\s|;|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)`;
 const TX_START_RE = new RegExp(`^${SQL_LEADING_TRIVIA}*(?:BEGIN|SAVEPOINT)\\b`, 'i');
 const TX_END_RE = new RegExp(`^${SQL_LEADING_TRIVIA}*(?:COMMIT|END(?:${SQL_WS_OR_COMMENT}+TRANSACTION)?|ROLLBACK|RELEASE)\\b`, 'i');
-const DEFINITELY_READ_ONLY_RE = new RegExp(`^${SQL_LEADING_TRIVIA}*(?:SELECT|EXPLAIN|VALUES)\\b`, 'i');
+const DEFINITELY_READ_ONLY_RE = new RegExp(
+  `^${SQL_LEADING_TRIVIA}*(?:(?:SELECT|EXPLAIN|VALUES)\\b|PRAGMA${SQL_WS_OR_COMMENT}+(?:data_version|table_info|user_version|quick_check|integrity_check)\\b(?!${SQL_WS_OR_COMMENT}*=))`,
+  'i',
+);
 
 function isTxStartSql(sql) {
   return TX_START_RE.test(String(sql || ''));
@@ -1033,6 +1036,7 @@ export function openHubDb(dbPath = DB_PATH) {
     try {
       db.__memCommittedSnapshot = null;
       db.__memTxDirty = false;
+      db.__stmtCache?.clear();
       DB_TX_SETTLED_LISTENERS.get(db)?.clear();
       if (pendingBusEvents.size > 0 || pendingBusLogs.size > 0) {
         if (db.isTransaction) {
@@ -1119,49 +1123,135 @@ export function getPreparedStmt(db, sql) {
 export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlush = null } = {}) {
   const queue = [];
   let timer = null;
+  let closed = false;
   let totalFlushes = 0;
   let totalOps = 0;
   let lastFlushMs = 0;
+  let savepointSeq = 0;
 
-  const flushNow = () => {
+  const clearTimer = () => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
     }
-    if (queue.length === 0) return { flushed: 0, ms: 0 };
-    const batch = queue.splice(0, queue.length);
-    const t0 = performance.now();
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      for (const item of batch) {
+  };
+
+  const scheduleFlush = (delayMs = flushMs) => {
+    if (timer || queue.length === 0) return;
+    timer = setTimeout(() => {
+      timer = null;
+      try { flushNow(); } catch { /* rejected per-item */ }
+    }, Math.max(1, Number(delayMs) || 1));
+  };
+
+  const runBatchInsideSavepoints = (batch) => {
+    const succeeded = [];
+    const failed = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      const item = batch[i];
+      const sp = `sp_mb_${++savepointSeq}_${i}`;
+      db.exec(`SAVEPOINT ${sp};`);
+      try {
         item.result = item.fn(db);
+        db.exec(`RELEASE SAVEPOINT ${sp};`);
+        succeeded.push(item);
+      } catch (itemErr) {
+        try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
+        item.error = itemErr;
+        failed.push(item);
       }
-      if (typeof onFlush === 'function') onFlush(db, batch.length);
-      db.exec('COMMIT;');
+    }
+    return { succeeded, failed };
+  };
+
+  const flushNow = ({ allowInsideTx = false } = {}) => {
+    clearTimer();
+    if (queue.length === 0) return { flushed: 0, ms: 0 };
+    if (!db || db.isOpen === false) {
+      const batch = queue.splice(0, queue.length);
+      const closedErr = new Error('WAL micro-batcher DB handle is closed');
+      for (const item of batch) item.reject(closedErr);
+      return { flushed: 0, ms: 0 };
+    }
+
+    // Never collide with or roll back an unrelated active transaction
+    if (db.isTransaction) {
+      if (!allowInsideTx && !closed) {
+        scheduleFlush(Math.min(10, Math.max(2, flushMs)));
+        return { flushed: 0, deferred: true, ms: 0 };
+      }
+      const batch = queue.splice(0, maxBatch);
+      const t0 = performance.now();
+      const { succeeded, failed } = runBatchInsideSavepoints(batch);
+      if (succeeded.length > 0 && typeof onFlush === 'function') {
+        const sp = `sp_mb_onflush_${++savepointSeq}`;
+        db.exec(`SAVEPOINT ${sp};`);
+        try {
+          onFlush(db, succeeded.length);
+          db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch (cbErr) {
+          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
+          console.error(`[collab-hub] WAL micro-batcher onFlush error: ${cbErr?.message || cbErr}`);
+        }
+      }
       const ms = +(performance.now() - t0).toFixed(2);
       totalFlushes += 1;
-      totalOps += batch.length;
+      totalOps += succeeded.length;
       lastFlushMs = ms;
-      for (const item of batch) item.resolve(item.result);
-      return { flushed: batch.length, ms };
+      for (const item of succeeded) item.resolve(item.result);
+      for (const item of failed) item.reject(item.error);
+      if (queue.length > 0 && !closed) scheduleFlush(Math.min(10, Math.max(2, flushMs)));
+      return { flushed: succeeded.length, failed: failed.length, ms };
+    }
+
+    const batch = queue.splice(0, maxBatch);
+    const t0 = performance.now();
+    let txStarted = false;
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      txStarted = true;
+      const { succeeded, failed } = runBatchInsideSavepoints(batch);
+      if (succeeded.length > 0 && typeof onFlush === 'function') {
+        const sp = `sp_mb_onflush_${++savepointSeq}`;
+        db.exec(`SAVEPOINT ${sp};`);
+        try {
+          onFlush(db, succeeded.length);
+          db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch (cbErr) {
+          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
+          console.error(`[collab-hub] WAL micro-batcher onFlush error: ${cbErr?.message || cbErr}`);
+        }
+      }
+      db.exec('COMMIT;');
+      txStarted = false;
+      const ms = +(performance.now() - t0).toFixed(2);
+      totalFlushes += 1;
+      totalOps += succeeded.length;
+      lastFlushMs = ms;
+      for (const item of succeeded) item.resolve(item.result);
+      for (const item of failed) item.reject(item.error);
+      if (queue.length > 0 && !closed) scheduleFlush(flushMs);
+      return { flushed: succeeded.length, failed: failed.length, ms };
     } catch (err) {
-      try { db.exec('ROLLBACK;'); } catch {}
+      if (txStarted && db.isTransaction) {
+        try { db.exec('ROLLBACK;'); } catch {}
+      }
       for (const item of batch) item.reject(err);
       throw err;
     }
   };
 
   const enqueue = (fn) => new Promise((resolve, reject) => {
-    queue.push({ fn, resolve, reject, result: undefined });
+    if (closed) {
+      reject(new Error('WAL micro-batcher is closed'));
+      return;
+    }
+    queue.push({ fn, resolve, reject, result: undefined, error: undefined });
     if (queue.length >= maxBatch) {
       try { flushNow(); } catch { /* rejected per-item */ }
       return;
     }
-    if (!timer) {
-      timer = setTimeout(() => {
-        try { flushNow(); } catch { /* rejected per-item */ }
-      }, flushMs);
-    }
+    scheduleFlush(flushMs);
   });
 
   const stats = () => ({
@@ -1174,13 +1264,16 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
   });
 
   const close = () => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
+    closed = true;
+    clearTimer();
+    while (queue.length > 0) {
+      try {
+        flushNow({ allowInsideTx: true });
+      } catch {
+        break;
+      }
     }
-    if (queue.length > 0) {
-      try { flushNow(); } catch { /* best-effort drain */ }
-    }
+    clearTimer();
   };
 
   return { enqueue, flushNow, stats, close };

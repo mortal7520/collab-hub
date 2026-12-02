@@ -33,7 +33,6 @@ import { buildA2AAgentCard, exportOtlpGenAiTraces } from './interop.mjs';
 import { auditTokenEfficiency, getLiveAgentUsageAsync } from './live-usage.mjs';
 import { installNativePlugins, planPluginInstall } from './plugin-installer.mjs';
 import { planDispatch, probeAllMembers } from './prober.mjs';
-import { startMcpStdioServer } from './mcp-server.mjs';
 import { buildMcpHubSnapshot, findMcpTools, importDiscoveredMcpServers, probeMcpServer, syncMcpToClient } from './mcp-hub.mjs';
 import { listMemoryNotes, searchMemoryNotes, writeMemoryNote } from './memory.mjs';
 import { enqueueMergeQueue, listMergeQueue, processMergeQueue, validateMergeQueue } from './merge-queue.mjs';
@@ -57,7 +56,7 @@ import {
 } from './toolkit.mjs';
 import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger, startTriggerScheduler } from './triggers.mjs';
 import { bootstrapWorkspace } from './bootstrap.mjs';
-import { buildSessionBrief, runLifecycleHook } from './session-hooks.mjs';
+import { buildSessionBrief } from './session-hooks.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 import { startInteractiveTui } from './tui.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook, startWebhookDispatcher } from './webhooks.mjs';
@@ -71,29 +70,16 @@ import { auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } f
 
 const [cmd, ...rawArgs] = process.argv.slice(2);
 
-if (cmd === 'mcp') {
-  let profile = null;
-  let allowlist = null;
-  for (let i = 0; i < rawArgs.length; i += 1) {
-    const arg = rawArgs[i];
-    if (arg === '--profile' && i + 1 < rawArgs.length) {
-      profile = rawArgs[++i] || null;
-    } else if (arg.startsWith('--profile=')) {
-      profile = arg.slice('--profile='.length) || null;
-    } else if (arg === '--tools' && i + 1 < rawArgs.length) {
-      allowlist = rawArgs[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (arg.startsWith('--tools=')) {
-      allowlist = arg.slice('--tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
-    }
-  }
-  startMcpStdioServer({ profile, allowlist });
-} else if (cmd === 'start') {
+if (cmd === 'start') {
   ensureRuntimeDirs();
   const db = openHubDb();
   pruneRetentionTables(db);
   sweepOrphanTasks(db);
   const portIdx = rawArgs.indexOf('--port');
-  const port = portIdx >= 0 && rawArgs[portIdx + 1] ? Number(rawArgs[portIdx + 1]) : DASHBOARD_PORT;
+  const portEq = rawArgs.find((a) => a.startsWith('--port='));
+  const port = portIdx >= 0 && rawArgs[portIdx + 1]
+    ? Number(rawArgs[portIdx + 1])
+    : (portEq ? Number(portEq.slice('--port='.length)) : DASHBOARD_PORT);
   const server = createDashboardServer(db, { host: DASHBOARD_HOST, port });
   let poller = null;
   let triggerSched = null;
@@ -109,48 +95,30 @@ if (cmd === 'mcp') {
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
   server.listen(port, DASHBOARD_HOST, () => {
-    console.log(JSON.stringify({
-      event: 'dashboard.listening',
-      version: APP_VERSION,
-      url: `http://${DASHBOARD_HOST}:${port}`,
-      app_root: APP_ROOT,
-      workspace_root: WORKSPACE_ROOT,
-      pid: process.pid,
-    }));
+    const baseUrl = `http://${DASHBOARD_HOST}:${port}`;
+    const wantsJson = rawArgs.includes('--json') || !process.stdout.isTTY;
+    if (wantsJson) {
+      console.log(JSON.stringify({
+        event: 'dashboard.listening',
+        version: APP_VERSION,
+        url: baseUrl,
+        app_root: APP_ROOT,
+        workspace_root: WORKSPACE_ROOT,
+        pid: process.pid,
+      }));
+    } else {
+      console.log([
+        `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
+        `  Web Workbench:    ${baseUrl}`,
+        `  Interactive Demo: ${baseUrl}/?demo=1`,
+        `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
+      ].join('\n'));
+    }
     probeAllMembers(db).catch(() => {});
     poller = startReadOnlyAutoPoller(db);
     triggerSched = startTriggerScheduler(db);
     webhookDisp = startWebhookDispatcher(db);
   });
-} else if (cmd === 'hook') {
-  let db = null;
-  try {
-    ensureRuntimeDirs();
-    db = openHubDb();
-    let client = 'antigravity';
-    let event = 'session-start';
-    let mode = process.env.COLLAB_HUB_BRIEF_MODE || undefined;
-    for (let i = 0; i < rawArgs.length; i += 1) {
-      const a = rawArgs[i];
-      if (a === '--client' && i + 1 < rawArgs.length) client = rawArgs[++i] || client;
-      else if (a.startsWith('--client=')) client = a.slice('--client='.length) || client;
-      else if (a === '--mode' && i + 1 < rawArgs.length) mode = rawArgs[++i] || mode;
-      else if (a.startsWith('--mode=')) mode = a.slice('--mode='.length) || mode;
-      else if (!a.startsWith('-')) event = a;
-    }
-    let payload = {};
-    if (!process.stdin.isTTY) {
-      try {
-        const rawStdin = fs.readFileSync(0, 'utf8');
-        if (rawStdin && rawStdin.trim()) payload = JSON.parse(rawStdin);
-      } catch { /* fail-open on invalid stdin */ }
-    }
-    console.log(JSON.stringify(runLifecycleHook(db, { event, client, payload, ...(mode ? { mode } : {}) })));
-  } catch {
-    console.log('{}');
-  } finally {
-    try { db?.close(); } catch {}
-  }
 } else {
   const RAW_RO_CMDS = new Set([
     'hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces',
@@ -163,13 +131,38 @@ if (cmd === 'mcp') {
   const useWslHttpBridge = process.platform !== 'win32' && cmd === 'steer' && !process.env.COLLAB_HUB_DB_PATH;
   const db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
 
+  const BOOLEAN_FLAGS = new Set([
+    'force', 'confirm', 'strict', 'json', 'demo', 'pin', 'dock', 'dry-run',
+    'full', 'active', 'no-record', 'ephemeral', 'help', 'version', 'watch', 'split',
+    'fallback', 'graph-context', 'no-memory', 'backup', 'no-lessons', 'disable',
+    'no-pointers', 'no-git', 'no-overwrite', 'save', 'dispatch', 'poll',
+    'auto-synthesize', 'no-hud', 'no-hooks', 'bootstrap', 'no-clis', 'autostart',
+    'no-start', 'no-launch', 'audit', 'no-scan', 'traces', 'bg', 'squad',
+    'work-order', 'beads', 'no-enqueue', 'allow-approved', 'arch-health',
+    'record', 'write', 'overwrite', 'stdin',
+  ]);
+
   function parseArgs(argv) {
     const positionals = [];
     const flags = {};
     for (let i = 0; i < argv.length; i++) {
       const token = argv[i];
+      if (token === '--') {
+        positionals.push(...argv.slice(i + 1));
+        break;
+      }
       if (token.startsWith('--') && token.length > 2) {
+        const eqIdx = token.indexOf('=');
+        if (eqIdx > 2) {
+          const key = token.slice(2, eqIdx);
+          flags[key] = token.slice(eqIdx + 1);
+          continue;
+        }
         const key = token.slice(2);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+          continue;
+        }
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('--')) {
           flags[key] = next;
@@ -979,8 +972,9 @@ if (cmd === 'mcp') {
       console.log(JSON.stringify(auditRuleParity({ projectDir: flag('dir') || process.cwd() }), null, 2));
     } else {
       console.log([
-        `CollabHub v${APP_VERSION} — Zero-Dependency Host-Native Multi-Agent Mission Control`,
+        `CollabHub v${APP_VERSION} -- Zero-Dependency Host-Native Multi-Agent Mission Control`,
         'Commands:',
+        '  govern [overview|pause|rot] | fleet | war-room | routines | microapps | arena | acp | benchmark-v6  v6 governance, 3,000-agent fleet & protocol tools',
         '  inbox | trace | handoffs | steer | worktree-collisions | rule-parity  v4 multi-agent collaboration tools',
         '  setup [--profile core|cockpit|full --clients a,b --confirm --bootstrap --autostart]  Auto-detect 14 AI clients, HUD & hooks',
         '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',

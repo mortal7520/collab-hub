@@ -213,7 +213,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
     <>
       <DetailDrawer
         open={open}
-        title={task?.title || taskId || '任务详情'}
+        title={task?.title || taskId || tr(lang, 'Task Details', '任务详情')}
         subtitle={task ? `${task.member}  |  ${formatStateLabel(lang, task.state)}  |  ${formatRelativeTime(lang, task.updated_at || task.created_at)}` : ''}
         onClose={onClose}
       >
@@ -296,7 +296,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
           </div>
           <form onSubmit={sendSteer} className="flex gap-2">
             <select
-              aria-label="Steering priority"
+              aria-label={tr(lang, 'Steering priority', '纠偏优先级')}
               value={steerPriority}
               onChange={(e) => setSteerPriority(e.target.value as 'urgent' | 'high' | 'normal')}
               className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs"
@@ -329,7 +329,7 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
                 >
                   <div className="min-w-0">
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {formatStateLabel(lang, n.status)} | {n.priority}
+                      {formatStateLabel(lang, n.status)} | {n.priority === 'urgent' ? tr(lang, 'Urgent', '加急') : n.priority === 'high' ? tr(lang, 'High', '优先') : tr(lang, 'Normal', '常规')}
                     </div>
                     <div className="text-xs text-[var(--text-primary)] mt-0.5 break-words">{n.instruction}</div>
                   </div>
@@ -426,8 +426,12 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
               {tamperReport && (
                 <div className={`p-2.5 rounded-lg text-[11px] font-mono ${!tamperReport.tampered ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-err-bg)] text-[var(--status-err)]'}`}>
                   {!tamperReport.tampered
-                    ? 'CLEAN: no test-skip / assertion-relaxation markers found'
-                    : `FLAGGED (${tamperReport.findings_count}, ${tamperReport.severity}): ${tamperReport.findings.map((f) => `${f.rule}@L${f.line}`).join(' | ')}`}
+                    ? tr(lang, 'CLEAN: no test-skip or assertion-relaxation markers found', '扫描通过：未发现跳过测试或弱化断言标记')
+                    : tr(
+                        lang,
+                        `FLAGGED (${tamperReport.findings_count}, ${tamperReport.severity}): ${tamperReport.findings.map((f) => `${f.rule}@L${f.line}`).join(' | ')}`,
+                        `发现风险 (${tamperReport.findings_count} 处, ${tamperReport.severity}): ${tamperReport.findings.map((f) => `${f.rule}@L${f.line}`).join(' | ')}`,
+                      )}
                 </div>
               )}
             </div>

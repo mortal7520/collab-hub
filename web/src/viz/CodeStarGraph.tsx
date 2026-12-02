@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import dagre from '@dagrejs/dagre';
 import { forceCenter, forceCollide, forceLink, forceManyBody, forceSimulation } from 'd3-force';
 import { quadtree } from 'd3-quadtree';
+import { Lang, tr } from '../lib/i18n';
 
 export interface GraphAssetNode {
   asset_id: string;
@@ -25,6 +26,7 @@ interface CodeStarGraphProps {
   collisionPaths?: string[];
   layoutType: 'dagre' | 'd3-force' | 'radial';
   theme: 'dark' | 'light';
+  lang?: Lang;
   onSelectAsset?: (assetId: string) => void;
 }
 
@@ -52,6 +54,7 @@ export default function CodeStarGraph({
   collisionPaths = [],
   layoutType,
   theme,
+  lang = 'en',
   onSelectAsset,
 }: CodeStarGraphProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -375,8 +378,24 @@ export default function CodeStarGraph({
     >
       <canvas ref={canvasRef} className="block w-full h-full cursor-grab active:cursor-grabbing" />
       <div className="pointer-events-none absolute top-2.5 right-3 text-[11px] font-mono text-[var(--text-muted)] bg-[var(--bg-surface)]/85 px-2 py-0.5 rounded border border-[var(--border-hairline)]">
-        Canvas2D 60fps | {nodeCount} nodes
+        Canvas2D 60fps | {nodeCount} {tr(lang, 'nodes', '节点')}
       </div>
+      {nodeCount === 0 && (
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+          <div className="rounded-xl bg-[var(--bg-solid)]/95 border border-[var(--border-hairline)] px-5 py-4 max-w-sm shadow-xs">
+            <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+              {tr(lang, 'No code modules indexed yet', '尚未建立代码依赖图谱索引')}
+            </div>
+            <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+              {tr(
+                lang,
+                'Click Rescan above to index repository files and visualize module PageRank and blast radius.',
+                '点击右上角“重扫图谱”即可扫描项目代码并可视化模块 PageRank 与爆炸半径。',
+              )}
+            </p>
+          </div>
+        </div>
+      )}
       {hovered && (
         <div
           style={{ left: hovered.x, top: hovered.y }}
@@ -384,7 +403,7 @@ export default function CodeStarGraph({
         >
           <div className="font-semibold text-[var(--text-primary)] truncate">{hovered.label}</div>
           <div className="font-mono text-[10px] text-[var(--text-muted)] truncate">{hovered.fullPath}</div>
-          <div className="text-[10px] text-[var(--accent)] mt-0.5">PageRank {hovered.pagerank.toFixed(3)}</div>
+          <div className="text-[10px] text-[var(--sky-accent)] mt-0.5">PageRank {hovered.pagerank.toFixed(3)}</div>
         </div>
       )}
     </div>

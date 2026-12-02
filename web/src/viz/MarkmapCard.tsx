@@ -158,8 +158,8 @@ export default function MarkmapCard({ markdown, height = '280px' }: MarkmapCardP
               >
                 <circle
                   r={hasChildren ? 5 : 3.5}
-                  fill={isCollapsed ? 'var(--accent, #0ea5e9)' : 'var(--bg-surface, #fff)'}
-                  stroke="var(--accent, #0ea5e9)"
+                  fill={isCollapsed ? 'var(--sky-accent, #0ea5e9)' : 'var(--bg-surface, #fff)'}
+                  stroke="var(--sky-accent, #0ea5e9)"
                   strokeWidth={1.6}
                 />
                 <text

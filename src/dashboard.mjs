@@ -10,7 +10,7 @@ import {
   APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DATA_DIR, DB_PATH,
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
-import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getDbSnapshotKey, getMemberStatuses, getPreparedStmt, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
+import { canonicalFilePath, clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getDbSnapshotKey, getMemberStatuses, getPreparedStmt, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { computeAssetCoverage } from './dual-graph.mjs';
@@ -775,9 +775,26 @@ export function createDashboardServer(db, {
   let cachedDiscoverAt = 0;
   let discoverInFlight = null;
   const DISCOVER_TTL_MS = 30000;
-  const sseClients = new Map(); // res -> { hb, ready, cleanupWaiters }
+  let isShuttingDown = false;
+  const sseClients = new Map(); // res -> { hb, ready, kind, cleanupWaiters }
   const pendingEventWaiters = new Set(); // waiters deferred while waiting for :memory: TX settle
   const MAX_SSE_BACKPRESSURE_BYTES = 512 * 1024;
+
+  const registerSseClient = (res, { onCleanup = null, hb = null, kind = 'ag-ui' } = {}) => {
+    if (isShuttingDown || sseClients.size >= MAX_SSE_CLIENTS) return null;
+    const meta = { hb, ready: kind !== 'ag-ui', kind, cleanupWaiters: onCleanup };
+    sseClients.set(res, meta);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      sseClients.delete(res);
+      if (meta.hb) {
+        try { clearInterval(meta.hb); } catch {}
+        meta.hb = null;
+      }
+    };
+  };
 
   const dbStreamKey = getBusStreamKey(db);
 
@@ -861,15 +878,15 @@ export function createDashboardServer(db, {
     for (const [res, meta] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded || res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         try { meta.cleanupWaiters?.(); } catch {}
-        clearInterval(meta.hb);
+        if (meta.hb) clearInterval(meta.hb);
         sseClients.delete(res);
         try { res.destroy(); } catch {}
         continue;
       }
-      if (!meta.ready) continue;
+      if (meta.kind === 'ag-ui' || !meta.ready) continue;
       try { res.write(frame); } catch {
         try { meta.cleanupWaiters?.(); } catch {}
-        clearInterval(meta.hb);
+        if (meta.hb) clearInterval(meta.hb);
         sseClients.delete(res);
       }
     }
@@ -1340,9 +1357,11 @@ export function createDashboardServer(db, {
   };
 
   const refreshDoctorBackground = ({ force = false } = {}) => {
+    if (isShuttingDown || !db || db.isOpen === false) return Promise.resolve(cachedDoctor || null);
     if (doctorInFlight && !force) return doctorInFlight;
     const p = runSystemDoctor(db, { force })
       .then((res) => {
+        if (isShuttingDown || !res) return cachedDoctor || null;
         cachedDoctor = res;
         cachedDoctorAt = Date.now();
         return res;
@@ -1376,18 +1395,65 @@ export function createDashboardServer(db, {
     'Content-Security-Policy': CONTENT_SECURITY_POLICY,
   };
 
+  const parseAcceptEncoding = (headerVal) => {
+    const raw = String(headerVal || '').trim().toLowerCase();
+    const weights = new Map();
+    if (!raw) return weights;
+    for (const part of raw.split(',')) {
+      const segs = part.trim().split(';').map((s) => s.trim()).filter(Boolean);
+      if (segs.length === 0) continue;
+      const name = segs[0];
+      let q = 1;
+      for (let i = 1; i < segs.length; i += 1) {
+        const m = /^q\s*=\s*([0-9.]+)$/.exec(segs[i]);
+        if (m) {
+          const parsed = Number(m[1]);
+          q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+        }
+      }
+      weights.set(name, q);
+    }
+    return weights;
+  };
+
+  const pickBestEncodingName = (headerVal, available) => {
+    const weights = parseAcceptEncoding(headerVal);
+    if (weights.size === 0) return null;
+    let bestName = null;
+    let bestQ = 0;
+    for (const enc of available) {
+      const q = weights.has(enc) ? weights.get(enc) : (weights.has('*') ? weights.get('*') : 0);
+      if (q > bestQ) {
+        bestQ = q;
+        bestName = enc;
+      }
+    }
+    return bestQ > 0 ? bestName : null;
+  };
+
+  const normalizeWeakEtag = (tag) => String(tag || '').trim().replace(/^W\//i, '');
+  const matchesIfNoneMatch = (headerVal, etag) => {
+    const raw = String(headerVal || '').trim();
+    if (!raw || !etag) return false;
+    if (raw === '*') return true;
+    const target = normalizeWeakEtag(etag);
+    const tokens = raw.match(/(?:W\/)?"(?:[^"\\]|\\.)*"/g);
+    if (!tokens) return normalizeWeakEtag(raw) === target;
+    return tokens.some((tok) => normalizeWeakEtag(tok) === target);
+  };
+
   const pickNegotiatedPayload = (req, rawBuf, prebuilt = null) => {
-    const ae = String(req?.headers?.['accept-encoding'] || '').toLowerCase();
+    const ae = req?.headers?.['accept-encoding'];
     if (rawBuf.length < 1024 || !ae) return { buf: rawBuf, encoding: null };
-    if (hasZstd && /\bzstd\b/.test(ae)) {
+    const available = hasZstd ? ['zstd', 'br', 'gzip'] : ['br', 'gzip'];
+    const best = pickBestEncodingName(ae, available);
+    if (best === 'zstd') {
       const z = prebuilt ? (prebuilt.zstd ??= compressZstd(rawBuf, 3)) : compressZstd(rawBuf, 3);
       if (z && z.length < rawBuf.length) return { buf: z, encoding: 'zstd' };
-    }
-    if (/\bbr\b/.test(ae)) {
+    } else if (best === 'br') {
       const b = prebuilt ? (prebuilt.br ??= compressBrotli(rawBuf, 4)) : compressBrotli(rawBuf, 4);
       if (b && b.length < rawBuf.length) return { buf: b, encoding: 'br' };
-    }
-    if (/\bgzip\b/.test(ae)) {
+    } else if (best === 'gzip') {
       const g = prebuilt ? (prebuilt.gzip ??= gzipSync(rawBuf, { level: 6 })) : gzipSync(rawBuf, { level: 6 });
       if (g && g.length < rawBuf.length) return { buf: g, encoding: 'gzip' };
     }
@@ -1401,20 +1467,17 @@ export function createDashboardServer(db, {
     const rawBuf = Buffer.from(rawStr, 'utf8');
     const isGet200 = req && req.method === 'GET' && status === 200;
     const computedEtag = etag || (isGet200 && rawBuf.length >= 256
-      ? `"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`
+      ? `W/"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`
       : null);
-    if (isGet200 && computedEtag) {
-      const inm = String(req.headers['if-none-match'] || '').trim();
-      if (inm && inm === computedEtag) {
-        res.writeHead(304, {
-          ...baseHeaders,
-          ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
-          ETag: computedEtag,
-          Vary: 'Accept-Encoding',
-        });
-        res.end();
-        return;
-      }
+    if (isGet200 && computedEtag && matchesIfNoneMatch(req.headers['if-none-match'], computedEtag)) {
+      res.writeHead(304, {
+        ...baseHeaders,
+        ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
+        ETag: computedEtag,
+        Vary: 'Accept-Encoding',
+      });
+      res.end();
+      return;
     }
     const { buf, encoding } = pickNegotiatedPayload(req, rawBuf);
     res.writeHead(status, {
@@ -1422,15 +1485,14 @@ export function createDashboardServer(db, {
       ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': buf.length,
-      ...(computedEtag ? { ETag: computedEtag } : {}),
+      ...(computedEtag ? { ETag: computedEtag, Vary: 'Accept-Encoding' } : {}),
       ...(encoding ? { 'Content-Encoding': encoding, Vary: 'Accept-Encoding' } : {}),
     });
     res.end(buf);
   };
 
   const sendSnapshotEntry = (req, res, entry) => {
-    const inm = String(req?.headers?.['if-none-match'] || '').trim();
-    if (inm && inm === entry.etag) {
+    if (matchesIfNoneMatch(req?.headers?.['if-none-match'], entry.etag)) {
       res.writeHead(304, {
         ...baseHeaders,
         ETag: entry.etag,
@@ -1454,8 +1516,14 @@ export function createDashboardServer(db, {
   const staticAssetCache = new Map();
   const isImmutableHashedAsset = (name) => /^v4-assets\/.+-[A-Za-z0-9_-]{8}\.(js|css|woff2|svg|wasm)$/.test(String(name || ''));
 
-  const readOptionalSidecar = async (filePath) => {
-    try { return await fs.readFile(filePath); } catch { return null; }
+  const readOptionalSidecar = async (filePath, sourceMtimeMs) => {
+    try {
+      const st = await fs.stat(filePath);
+      if (Number.isFinite(sourceMtimeMs) && st.mtimeMs < sourceMtimeMs) return null;
+      return await fs.readFile(filePath);
+    } catch {
+      return null;
+    }
   };
 
   const sendStaticAsset = async (req, res, assetRef, isHead = false) => {
@@ -1473,12 +1541,12 @@ export function createDashboardServer(db, {
         const st = await fs.stat(asset.filePath);
         if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
           const raw = await fs.readFile(asset.filePath);
-          const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
+          const etag = `W/"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
           const [diskZst, diskBr, diskGz] = raw.length >= 1024
             ? await Promise.all([
-              readOptionalSidecar(`${asset.filePath}.zst`),
-              readOptionalSidecar(`${asset.filePath}.br`),
-              readOptionalSidecar(`${asset.filePath}.gz`),
+              readOptionalSidecar(`${asset.filePath}.zst`, st.mtimeMs),
+              readOptionalSidecar(`${asset.filePath}.br`, st.mtimeMs),
+              readOptionalSidecar(`${asset.filePath}.gz`, st.mtimeMs),
             ])
             : [null, null, null];
           const gzip = diskGz || (raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null);
@@ -1493,8 +1561,7 @@ export function createDashboardServer(db, {
       return;
     }
     const cacheControl = immutable ? 'public, max-age=31536000, immutable' : 'no-cache';
-    const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
-    if (ifNoneMatch && ifNoneMatch === cached.etag) {
+    if (matchesIfNoneMatch(req.headers['if-none-match'], cached.etag)) {
       res.writeHead(304, {
         ...baseHeaders,
         'Cache-Control': cacheControl,
@@ -1504,14 +1571,18 @@ export function createDashboardServer(db, {
       res.end();
       return;
     }
-    const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const avail = [];
+    if (cached.zstd) avail.push('zstd');
+    if (cached.br) avail.push('br');
+    if (cached.gzip) avail.push('gzip');
+    const bestEnc = pickBestEncodingName(req.headers['accept-encoding'], avail);
     let payload = cached.raw;
     let enc = null;
-    if (/\bzstd\b/.test(ae) && cached.zstd) {
+    if (bestEnc === 'zstd' && cached.zstd) {
       payload = cached.zstd; enc = 'zstd';
-    } else if (/\bbr\b/.test(ae) && cached.br) {
+    } else if (bestEnc === 'br' && cached.br) {
       payload = cached.br; enc = 'br';
-    } else if (/\bgzip\b/.test(ae) && cached.gzip) {
+    } else if (bestEnc === 'gzip' && cached.gzip) {
       payload = cached.gzip; enc = 'gzip';
     }
     res.writeHead(200, {
@@ -1567,6 +1638,9 @@ export function createDashboardServer(db, {
   };
 
   const writeMaterializedStatusline = () => {
+    if (isShuttingDown || !db || db.isOpen === false) return;
+    if (db.__collabHubCanonicalPath !== canonicalFilePath(DB_PATH)) return;
+    let tmp = null;
     try {
       const members = getMemberStatuses(db);
       const ready = members.filter((m) => ['online', 'idle'].includes(m.state)).length;
@@ -1575,11 +1649,16 @@ export function createDashboardServer(db, {
       const line = `CollabHub v${APP_VERSION} | fleet ${ready}/${members.length} | active ${activeTasks} | approvals ${pendingApprovals}`;
       if (fsSync.existsSync(DATA_DIR)) {
         const dst = path.join(DATA_DIR, 'statusline.txt');
-        const tmp = `${dst}.tmp.${process.pid}`;
+        tmp = `${dst}.tmp.${process.pid}`;
         fsSync.writeFileSync(tmp, `${line}\n`, 'utf8');
         fsSync.renameSync(tmp, dst);
+        tmp = null;
       }
-    } catch { /* best-effort materialized statusline */ }
+    } catch {
+      if (tmp) {
+        try { fsSync.unlinkSync(tmp); } catch {}
+      }
+    }
   };
 
   const maintenanceSweepTimer = setInterval(() => {
@@ -2025,7 +2104,7 @@ export function createDashboardServer(db, {
         const entry = {
           at: Date.now(),
           raw: rawBuf,
-          etag: `"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`,
+          etag: `W/"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`,
           zstd: null,
           br: null,
           gzip: null,
@@ -2766,7 +2845,14 @@ export function createDashboardServer(db, {
       if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       if (await handleV4Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       if (await handleV5Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders, worktreeWatcher })) return;
-      if (await handleV6Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
+      if (await handleV6Routes(req, res, url, db, dispatchDeps, {
+        readBoundedJson,
+        sendJson,
+        baseHeaders,
+        registerSseClient,
+        MAX_SSE_CLIENTS,
+        MAX_SSE_BACKPRESSURE_BYTES,
+      })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });
@@ -2777,6 +2863,7 @@ export function createDashboardServer(db, {
   worktreeWatcher?.start();
 
   const cleanupSse = () => {
+    isShuttingDown = true;
     try { clearInterval(maintenanceSweepTimer); } catch {}
     try { worktreeWatcher?.close(); } catch {}
     hubBus.off('hub-event', onHubEvent);
@@ -2792,15 +2879,16 @@ export function createDashboardServer(db, {
       try { w.cleanup(true); } catch {}
     }
     pendingEventWaiters.clear();
-    for (const [res, meta] of sseClients.entries()) {
+    for (const [res, meta] of [...sseClients.entries()]) {
       try { meta.cleanupWaiters?.(); } catch {}
-      clearInterval(meta.hb);
+      if (meta.hb) clearInterval(meta.hb);
       try { res.end(); } catch {}
     }
     sseClients.clear();
   };
 
   server.shutdown = async ({ drainMs = 3000 } = {}) => {
+    isShuttingDown = true;
     cleanupSse();
     const closePromise = new Promise((resolve) => server.close(() => resolve()));
     try { server.closeIdleConnections?.(); } catch {}
@@ -2878,7 +2966,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
   server.listen(DASHBOARD_PORT, DASHBOARD_HOST, () => {
-    console.log(JSON.stringify({ event: 'dashboard.listening', version: APP_VERSION, url: `http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`, pid: process.pid }));
+    const baseUrl = `http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`;
+    const wantsJson = process.argv.includes('--json') || !process.stdout.isTTY;
+    if (wantsJson) {
+      console.log(JSON.stringify({ event: 'dashboard.listening', version: APP_VERSION, url: baseUrl, pid: process.pid }));
+    } else {
+      console.log([
+        `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
+        `  Web Workbench:    ${baseUrl}`,
+        `  Interactive Demo: ${baseUrl}/?demo=1`,
+        `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
+      ].join('\n'));
+    }
     probeAllMembers(db).catch(() => {});
     poller = startReadOnlyAutoPoller(db);
     triggerSched = startTriggerScheduler(db);

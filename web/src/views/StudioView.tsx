@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { DetailDrawer } from '../components/DetailDrawer';
 import { ErrorBoundary, PanelSkeleton } from '../components/ErrorBoundary';
 import { apiGet, apiPost } from '../lib/api';
-import { escapeMarkmapText, formatStateLabel, Lang, tr } from '../lib/i18n';
+import { escapeMarkmapText, formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
 import type { EvolutionSummaryResponse, QualityAuditReport } from '../lib/types';
 
 const EChartsPanel = lazy(() => import('../viz/EChartsPanel'));
@@ -412,7 +412,11 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6 hairline-b text-[13px]">
+        <div
+          className="flex flex-wrap items-center gap-6 hairline-b text-[13px]"
+          role="tablist"
+          aria-label={tr(lang, 'Studio sections', '用量与设置子页签')}
+        >
           {([
             { id: 'cost', label: tr(lang, 'Cost & Tokens', '费用与缓存') },
             { id: 'mcp', label: tr(lang, 'MCP Services', 'MCP 服务管理') },
@@ -422,6 +426,8 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={subTab === t.id}
               data-studio-tab={t.id}
               onClick={() => setSubTab(t.id)}
               className={`pb-3 -mb-px transition-colors ${
@@ -462,16 +468,16 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
             <div className="xl:col-span-7 paper-card rounded-2xl p-5 space-y-2">
               <h2 className="text-sm font-semibold">{tr(lang, '7-Day Token Flow', '近 7 天 Token 流向与缓存节省')}</h2>
-              <ErrorBoundary fallbackLabel="Token Flow">
-                <Suspense fallback={<PanelSkeleton height="260px" />}>
+              <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Token Flow', 'Token 流向图')}>
+                <Suspense fallback={<PanelSkeleton height="260px" lang={lang} />}>
                   <EChartsPanel option={sankeyOption} theme={theme} height="260px" />
                 </Suspense>
               </ErrorBoundary>
             </div>
             <div className="xl:col-span-5 paper-card rounded-2xl p-5 space-y-2">
               <h2 className="text-sm font-semibold">{tr(lang, 'Completion Rate by Assistant (%)', '各助手完成成功率')}</h2>
-              <ErrorBoundary fallbackLabel="Completion Bar">
-                <Suspense fallback={<PanelSkeleton height="260px" />}>
+              <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Completion Bar', '助手成功率图')}>
+                <Suspense fallback={<PanelSkeleton height="260px" lang={lang} />}>
                   <EChartsPanel option={barOption} theme={theme} height="260px" />
                 </Suspense>
               </ErrorBoundary>
@@ -488,21 +494,27 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                 <Plus className="w-3.5 h-3.5" />{tr(lang, 'Set Limit', '设置上限')}
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-              {(budgetsQuery.data?.budgets || []).map((b) => (
-                <div key={b.batch_id} className="p-3.5 rounded-xl subtle-band flex items-center justify-between">
-                  <div>
-                    <div className="font-mono font-medium">{b.batch_id}</div>
-                    <div className="text-[var(--text-muted)] tabular mt-0.5">
-                      {Number(b.spent_tokens || 0).toLocaleString()} / {b.max_tokens ? Number(b.max_tokens).toLocaleString() : tr(lang, 'unlimited', '不限')} tok | ${Number(b.spent_cost_usd || 0).toFixed(2)}
+            {(budgetsQuery.data?.budgets || []).length === 0 ? (
+              <div className="rounded-xl subtle-band p-5 text-center text-xs text-[var(--text-muted)]">
+                {tr(lang, 'No per-batch budget limits set yet. Click "Set Limit" to enforce a hard token or USD ceiling on any batch.', '暂未设置单批成本上限。点击右上角“设置上限”即可对任意任务批次开启 Token / 美元硬封顶。')}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                {(budgetsQuery.data?.budgets || []).map((b) => (
+                  <div key={b.batch_id} className="p-3.5 rounded-xl subtle-band flex items-center justify-between">
+                    <div>
+                      <div className="font-mono font-medium">{b.batch_id}</div>
+                      <div className="text-[var(--text-muted)] tabular mt-0.5">
+                        {Number(b.spent_tokens || 0).toLocaleString()} / {b.max_tokens ? Number(b.max_tokens).toLocaleString() : tr(lang, 'unlimited', '不限')} tok | ${Number(b.spent_cost_usd || 0).toFixed(2)}
+                      </div>
                     </div>
+                    <span className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap ${b.status === 'paused_budget' ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]' : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'}`}>
+                      {b.status === 'paused_budget' ? tr(lang, 'Paused', '已触发封顶') : tr(lang, 'Active', '监控保护中')}
+                    </span>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-md font-medium whitespace-nowrap ${b.status === 'paused_budget' ? 'bg-[var(--status-err-bg)] text-[var(--status-err)]' : 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]'}`}>
-                    {b.status === 'paused_budget' ? tr(lang, 'Paused', '已触发封顶') : tr(lang, 'Active', '监控保护中')}
-                  </span>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -542,7 +554,11 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                 className="bg-transparent outline-none w-full"
               />
             </div>
-            {(toolsQuery.data?.matches || []).length > 0 && (
+            {searchTool.trim().length > 0 && !toolsQuery.isLoading && (toolsQuery.data?.matches || []).length === 0 ? (
+              <div className="p-3 rounded-xl subtle-band text-[var(--text-muted)]">
+                {tr(lang, `No MCP tools matched "${searchTool.trim()}".`, `未找到匹配“${searchTool.trim()}”的 MCP 工具。`)}
+              </div>
+            ) : (toolsQuery.data?.matches || []).length > 0 && (
               <div className="space-y-1.5 max-h-48 overflow-y-auto">
                 {(toolsQuery.data?.matches || []).map((m, idx) => (
                   <div key={`${m.server}-${m.name}-${idx}`} className="p-2.5 rounded-xl subtle-band">
@@ -576,7 +592,13 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {(hubQuery.data?.servers || []).map((s) => {
+                  {(hubQuery.data?.servers || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="py-8 text-center text-xs text-[var(--text-muted)]">
+                        {tr(lang, 'No MCP servers registered yet. Click "Import Local" to scan client configs or "Add MCP" to register one.', '暂未登记任何 MCP 服务。点击“扫描本机导入”自动发现已有配置，或点击“登记服务”手动添加。')}
+                      </td>
+                    </tr>
+                  ) : (hubQuery.data?.servers || []).map((s) => {
                     const st = s.status || 'online';
                     const entries = Object.entries(s.client_presence || {});
                     return (
@@ -632,7 +654,11 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                 </span>
               </div>
               <div className="space-y-2 text-xs">
-                {(parityQuery.data?.files || []).map((f) => (
+                {(parityQuery.data?.files || []).length === 0 ? (
+                  <div className="p-4 rounded-xl subtle-band text-center text-[var(--text-muted)]">
+                    {tr(lang, 'No client rule files inspected yet for this workspace.', '当前工作区暂未扫描到客户端规范文件。')}
+                  </div>
+                ) : (parityQuery.data?.files || []).map((f) => (
                   <div key={f.path} className="p-3 rounded-xl subtle-band flex items-center justify-between gap-2">
                     <span className="font-mono">{f.path}</span>
                     <span className="font-mono text-[var(--text-muted)]">{f.exists ? `${f.lines}L (${f.sha256})` : tr(lang, 'missing', '缺失')}</span>
@@ -643,8 +669,8 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
 
             <div className="xl:col-span-6 paper-card rounded-2xl p-5 space-y-2">
               <h2 className="text-sm font-semibold">{tr(lang, 'Skills & Guides Map', '技能与经验导图')}</h2>
-              <ErrorBoundary fallbackLabel="Markmap">
-                <Suspense fallback={<PanelSkeleton height="280px" />}>
+              <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Skills Map', '技能导图')}>
+                <Suspense fallback={<PanelSkeleton height="280px" lang={lang} />}>
                   <MarkmapCard markdown={skillsMindmap} height="280px" />
                 </Suspense>
               </ErrorBoundary>
@@ -655,24 +681,31 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold">{tr(lang, 'Reusable Guides & Pointers', '跨项目可复用经验路标')}</h3>
               <input
+                aria-label={tr(lang, 'Search reusable guides', '搜索可复用经验')}
                 value={guideQ}
                 onChange={(e) => setGuideQ(e.target.value)}
                 placeholder={tr(lang, 'Search topic...', '搜索关键词...')}
                 className="px-3 py-1.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
               />
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {(guidesQuery.data?.matches || []).map((g) => (
-                <div key={g.id} className="p-3.5 rounded-xl subtle-band space-y-1">
-                  <div className="flex items-center justify-between gap-2 font-medium">
-                    <span>{g.name}</span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)]">{g.topic}</span>
+            {(guidesQuery.data?.matches || []).length === 0 ? (
+              <div className="p-5 rounded-xl subtle-band text-center text-[var(--text-muted)]">
+                {tr(lang, 'No matching reusable guides found.', '暂无匹配的可复用经验路标。')}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {(guidesQuery.data?.matches || []).map((g) => (
+                  <div key={g.id} className="p-3.5 rounded-xl subtle-band space-y-1">
+                    <div className="flex items-center justify-between gap-2 font-medium">
+                      <span>{g.name}</span>
+                      <span className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[var(--text-muted)]">{g.topic}</span>
+                    </div>
+                    <p className="text-[var(--text-secondary)] leading-relaxed">{g.when_to_use}</p>
+                    <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">{g.path}</div>
                   </div>
-                  <p className="text-[var(--text-secondary)] leading-relaxed">{g.when_to_use}</p>
-                  <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">{g.path}</div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -684,27 +717,60 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
               <div>
                 <h2 className="text-sm font-semibold">{tr(lang, 'Project Memory & Freshness Check', '项目记忆与防过期巡检')}</h2>
                 <p className="text-[var(--text-muted)] mt-0.5">
-                  stale={freshnessQuery.data?.stale_count || 0} | speculative={freshnessQuery.data?.speculative_count || 0}
+                  {tr(
+                    lang,
+                    `stale=${freshnessQuery.data?.stale_count || 0} | speculative=${freshnessQuery.data?.speculative_count || 0} | saved=${(memQuery.data?.results || []).length}`,
+                    `过期 ${freshnessQuery.data?.stale_count || 0} | 待验猜测 ${freshnessQuery.data?.speculative_count || 0} | 已存笔记 ${(memQuery.data?.results || []).length}`,
+                  )}
                 </p>
               </div>
               <button type="button" onClick={() => setMemDrawer(true)} className="btn-press inline-flex items-center gap-1 px-3 py-1.5 rounded-xl accent-btn font-medium">
                 <Plus className="w-3.5 h-3.5" />{tr(lang, 'Write Note', '记一条新记忆')}
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto">
-              {(freshnessQuery.data?.notes || []).map((n) => (
-                <div key={n.slug} className="p-3.5 rounded-xl subtle-band flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">{n.title || n.slug}</div>
-                    <div className="font-mono text-[11px] text-[var(--text-muted)] mt-0.5">
-                      tier={n.trust_tier} {n.missing_paths.length ? `| missing: ${n.missing_paths.join(', ')}` : ''}
+            {(freshnessQuery.data?.notes || []).length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto">
+                {(freshnessQuery.data?.notes || []).map((n) => (
+                  <div key={n.slug} className="p-3.5 rounded-xl subtle-band flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{n.title || n.slug}</div>
+                      <div className="font-mono text-[11px] text-[var(--text-muted)] mt-0.5">
+                        {tr(lang, 'tier', '层级')}={n.trust_tier} {n.missing_paths.length ? `| ${tr(lang, 'missing', '缺失')}: ${n.missing_paths.join(', ')}` : ''}
+                      </div>
                     </div>
+                    <span className={`px-2 py-0.5 rounded-md shrink-0 ${n.freshness_status === 'fresh' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
+                      {n.freshness_status}
+                    </span>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-md shrink-0 ${n.freshness_status === 'fresh' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
-                    {n.freshness_status}
-                  </span>
+                ))}
+              </div>
+            )}
+            <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {tr(lang, 'Governed Memory Notes', '已归档受控记忆笔记')}
+              </div>
+              {(memQuery.data?.results || []).length === 0 ? (
+                <div className="p-4 rounded-xl subtle-band text-center text-[var(--text-muted)]">
+                  {tr(lang, 'No governed memory notes recorded yet. Click "Write Note" to persist durable decisions for all sessions.', '暂无受控记忆笔记。点击右上角“记一条新记忆”即可沉淀跨会话项目约定。')}
                 </div>
-              ))}
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto">
+                  {(memQuery.data?.results || []).map((m) => (
+                    <div key={m.slug} className="p-3 rounded-xl subtle-band space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[var(--text-primary)] truncate">{m.title || m.slug}</span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[var(--text-muted)] shrink-0">
+                          {m.trust_tier}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)] line-clamp-2 whitespace-pre-wrap">{m.preview}</p>
+                      <div className="text-[10px] font-mono text-[var(--text-muted)]">
+                        {m.slug} | {formatRelativeTime(lang, m.updated_at)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
@@ -811,16 +877,24 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
 
               <div className="space-y-1.5 max-h-48 overflow-y-auto">
                 <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                  open={evolveQuery.data?.summary?.open_total || 0} | applied={evolveQuery.data?.summary?.applied_total || 0} | calibrated={evolveQuery.data?.summary?.calibrated_pairs || 0}
+                  {tr(
+                    lang,
+                    `open=${evolveQuery.data?.summary?.open_total || 0} | applied=${evolveQuery.data?.summary?.applied_total || 0} | calibrated=${evolveQuery.data?.summary?.calibrated_pairs || 0}`,
+                    `待优化 ${evolveQuery.data?.summary?.open_total || 0} | 已应用 ${evolveQuery.data?.summary?.applied_total || 0} | 已校准 ${evolveQuery.data?.summary?.calibrated_pairs || 0}`,
+                  )}
                 </div>
-                {(evolveQuery.data?.items || []).slice(0, 5).map((item) => (
+                {(evolveQuery.data?.items || []).length === 0 ? (
+                  <div className="p-4 rounded-xl subtle-band text-center text-[var(--text-muted)]">
+                    {tr(lang, 'No self-evolution items queued yet. Click "Run Self-Analysis" to audit recent friction and telemetry.', '暂无待处理自进化建议。点击上方“运行自省分析”即可自动汇总近期摩擦与遥测改进项。')}
+                  </div>
+                ) : (evolveQuery.data?.items || []).slice(0, 5).map((item) => (
                   <div key={item.item_id} className="p-2.5 rounded-lg subtle-band flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-medium truncate">{item.title}</div>
                       <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">{item.component || item.category}</div>
                     </div>
                     <span className={`px-2 py-0.5 rounded-md font-mono shrink-0 ${item.status === 'applied' ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]' : 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]'}`}>
-                      {item.status}
+                      {formatStateLabel(lang, item.status)}
                     </span>
                   </div>
                 ))}

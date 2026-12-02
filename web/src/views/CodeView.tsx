@@ -358,14 +358,15 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
 
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           <div className="xl:col-span-8">
-            <ErrorBoundary fallbackLabel="Dependency Map">
-              <Suspense fallback={<PanelSkeleton height="420px" />}>
+            <ErrorBoundary lang={lang} fallbackLabel={tr(lang, 'Dependency Map', '代码依赖图')}>
+              <Suspense fallback={<PanelSkeleton height="420px" lang={lang} />}>
                 <CodeStarGraph
                   assets={assets}
                   edges={edges}
                   collisionPaths={collisionPaths}
                   layoutType={layoutType}
                   theme={theme}
+                  lang={lang}
                   onSelectAsset={(id) => setSelectedAssetId(id)}
                 />
               </Suspense>
@@ -404,7 +405,11 @@ export function CodeView({ lang, theme, overview, projectDir, onRefresh }: CodeV
                 {tr(lang, 'Active Safety Brakes', '生效中的安全闸门')}
               </div>
               <div className="space-y-1.5">
-                {(approvalsQuery.data?.brakes || []).slice(0, 4).map((b) => (
+                {(approvalsQuery.data?.brakes || []).length === 0 ? (
+                  <p className="text-[var(--text-muted)] py-2">
+                    {tr(lang, 'No safety brakes configured yet. Run Workspace Scan from the Launchpad to activate default brakes.', '暂未开启安全闸门，可在工作台快速引导中一键扫描并启用默认闸门。')}
+                  </p>
+                ) : (approvalsQuery.data?.brakes || []).slice(0, 4).map((b) => (
                   <div key={b.brake_id} className="px-3 py-2 rounded-lg subtle-band flex items-center justify-between gap-2">
                     <span className="truncate font-medium">{b.name || b.brake_id}</span>
                     <span className="text-[var(--text-muted)] shrink-0">{b.effect}</span>
