@@ -93,15 +93,16 @@ export async function searchSessionsCass({ query, limit = 10, agent = null, maxC
 /**
  * 1b. Read-only cass archive stats & incremental index refresh (stored on D:\Apps\CollabHub\data\cass).
  */
-export async function getCassStats() {
+export async function getCassStats({ timeoutMs = 4000 } = {}) {
   const exe = requireToolFile(TOOLKIT_PATHS.cassExe, 'cass.exe');
   if (!fs.existsSync(TOOLKIT_PATHS.cassDataDir)) {
     return { ok: false, initialized: false, data_dir: TOOLKIT_PATHS.cassDataDir };
   }
+  const safeTimeout = Math.min(Math.max(Number(timeoutMs) || 4000, 500), 10000);
   try {
     const { stdout } = await execFileAsync(exe, ['stats', '--json', '--data-dir', TOOLKIT_PATHS.cassDataDir], {
       encoding: 'utf8',
-      timeout: 8000,
+      timeout: safeTimeout,
       windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
     });

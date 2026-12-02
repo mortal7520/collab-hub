@@ -174,6 +174,23 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     }
 
     if (
+      evtType.startsWith('v6.')
+      || evtType.startsWith('governance.')
+      || evtType.startsWith('escalation.')
+      || evtType.startsWith('fleet.')
+      || evtType.startsWith('arena.')
+      || evtType.startsWith('routine.')
+      || evtType.startsWith('warroom.')
+    ) {
+      queryClient.invalidateQueries({ queryKey: ['v6-governance'] });
+      queryClient.invalidateQueries({ queryKey: ['v6-escalations'] });
+      queryClient.invalidateQueries({ queryKey: ['v6-fleet'] });
+      queryClient.invalidateQueries({ queryKey: ['v6-arena'] });
+      queryClient.invalidateQueries({ queryKey: ['v6-war-rooms'] });
+      queryClient.invalidateQueries({ queryKey: ['v6-routines'] });
+    }
+
+    if (
       evtType.startsWith('task.')
       || evtType.startsWith('handoff.')
       || evtType.startsWith('approval.')
@@ -185,6 +202,18 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
       scheduleGraphInvalidate();
     }
   };
+
+  let bc: BroadcastChannel | null = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel('collabhub-sse-v6');
+      bc.onmessage = (ev) => {
+        if (closed || !ev?.data || typeof ev.data !== 'object') return;
+        const msg = ev.data as { payload?: Record<string, unknown>; lastId?: string };
+        if (msg.payload) applyFrame(msg.payload, String(msg.lastId || ''));
+      };
+    }
+  } catch { /* BroadcastChannel optional */ }
 
   const flushBufferedFrames = () => {
     if (hydrated) return;
@@ -234,6 +263,7 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
       return;
     }
     applyFrame(parsed, lastId);
+    try { bc?.postMessage({ payload: parsed, lastId }); } catch { /* ignore cross-tab broadcast errors */ }
   };
 
   es.onerror = () => {
@@ -250,6 +280,7 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     diffTimers.clear();
     for (const timer of stepTimers.values()) clearTimeout(timer);
     stepTimers.clear();
+    try { bc?.close(); } catch { /* ignore */ }
     es.close();
   };
 }

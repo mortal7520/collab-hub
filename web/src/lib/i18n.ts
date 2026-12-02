@@ -1,14 +1,15 @@
 export type Lang = 'en' | 'zh';
 
-export type ViewId = 'today' | 'tasks' | 'code' | 'studio';
+export type ViewId = 'today' | 'tasks' | 'code' | 'govern' | 'studio';
 
-export const VIEW_ORDER: ViewId[] = ['today', 'tasks', 'code', 'studio'];
+export const VIEW_ORDER: ViewId[] = ['today', 'tasks', 'code', 'govern', 'studio'];
 
 export const VIEW_META: Record<ViewId, { en: string; zh: string; shortcut: string }> = {
   today: { en: 'Workbench', zh: '工程工作台', shortcut: '1' },
   tasks: { en: 'Tasks', zh: '任务与流程', shortcut: '2' },
   code: { en: 'Code', zh: '代码与分支', shortcut: '3' },
-  studio: { en: 'Studio', zh: '用量与设置', shortcut: '4' },
+  govern: { en: 'AI Govern', zh: 'AI 管理学', shortcut: '4' },
+  studio: { en: 'Studio', zh: '用量与设置', shortcut: '5' },
 };
 
 export function tr(lang: Lang, en: string, zh: string): string {

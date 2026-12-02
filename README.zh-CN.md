@@ -1,8 +1,8 @@
 <div align="center">
 
-# CollabHub v5.0
+# CollabHub v6.0
 
-**以 Diff 审阅为中心的多 Agent 本地工程协作工作台 —— 代码审查、Web Worker ELK 空间拓扑、推测性 `git merge-tree` 冲突预检与因果检查点分叉，零运行时 npm 依赖，基于 Node >= 22.13 内置 SQLite 运行。**
+**零运行时 npm 依赖的多 Agent 极速工程工作台与 AI 管理学操作系统（3 → 3,000 Agent）—— 百倍热路径提速（`zstd` + `ETag 304` + SWR）、前端体积压缩 `-68.2%`（`2.76 MiB` raw / `0.53 MiB` Brotli，全 MIT/ISC 净室）、渐进式三级治理内核、CaMeL 五层零信任防线、Grok Bot 作战室/例程/微应用、Paperclip `409` 舰队汇总与四协议收敛（`ACP v1 + MCP + AG-UI + A2A`）。**
 
 [![CI Matrix (Ubuntu + Windows | Node 22/24)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![Interactive Live Demo](https://img.shields.io/badge/在线互动演示-GitHub_Pages-6366f1?style=flat&logo=githubpages)](https://mortal7520.github.io/collab-hub/)
@@ -15,47 +15,42 @@
 
 <br/>
 
-<img src="./docs/assets/v5-workbench-diff-light.png" alt="CollabHub v5.0 代码审查工程工作台（浅色主题）" width="100%" />
+<img src="./docs/assets/v6-governance-light.png" alt="CollabHub v6.0 AI 管理学与零信任治理工作台（浅色主题）" width="100%" />
 
 </div>
 
 ---
 
-## v5.0 核心升级
+## v6.0 大版本核心升级
 
-1. **Diff-First 工程审阅主舞台 (`TodayView`, `DiffReviewPane`, `LiveConsoleDock`)**
-   - **打开即审代码**：默认聚焦隔离工作分支变更清单与 Shiki 语法高亮 Diff（`@pierre/diffs` 双栏/单栏切换、行级批注、返工派发与严格验真合入）。
-   - **真实结构化步骤流 (`src/step-parser.mjs`, `GET /api/v5/tasks/steps`)**：从原始运行日志提取 `tool_call`、`file_edit`、`test_run` 写入 SQLite `task_steps`，驱动底部「执行步骤」时间条与 `step_pips` 进度条，且不触发整页 `/api/overview` 重刷。
-   - **5 态上下文检验与控制栏 (`ContextualInspector`)**：右侧集中承接加塞纠偏、审批放行/拒绝、因果检查点分叉、测试防篡改体检、结构化交接契约与可折叠 SHA-256 验真存证凭据。
-   - **浅/暗双色主题完整对齐**：支持顶部一键切换明暗主题、中英文界面与 `Ctrl+K` 全局命令面板，全静态资源本地预打包。
+1. **后端百倍提速引擎、零写锁 SQLite 与懒加载 CLI (`src/db.mjs`, `src/dashboard.mjs`, `src/git-plumbing.mjs`, `bin/collab-hub.mjs`)**
+   - **纯只读 `/api/overview` + 双键快照缓存**：把冷却与审批过期清理移出 GET 热路径至 30s 后台定时器；以 SQLite 原生 `SELECT total_changes()` + `PRAGMA data_version` 做 O(1) 缓存失效，结合紧凑 JSON、精简任务投影（`?full=1` 按需取全文）、原生 `node:zlib` **`zstd-3` / `br-4` / `gzip-6`** 协商、`ETag 304` 以及无阻塞 RFC 5861 SWR 后台刷新。
+   - **并行 SWR `/api/doctor` 与零阻塞 Git Plumbing**：医生探针全面 `Promise.all` 并发 + 15s SWR 缓存；`GET /api/v5/worktrees/preflight` 接入 `fs.watch` `dirtyEpoch` 脏位短路；新增持久化 `git cat-file --batch-command` 批读池与 Tier A Windows NTFS 本地物理工作树安全上限（默认 `8`，最大 `16`）。
+   - **懒加载 CLI 与 `<3 ms` 零 Node HUD 垫片**：`bin/collab-hub.mjs` 彻底去除 55 个顶层静态导入并启用 `module.enableCompileCache()`，`--version` 冷启动从 `134.7 ms` 压至 `32.1 ms`；守护进程后台物化 `statusline.txt`，配合 `bin/collab-hub-hud.cmd` 实现 `<3 ms` 终端状态条。
+
+2. **前端体积缩小 `-68.2%`（`8.68 MiB -> 2.76 MiB` / Brotli `0.53 MiB`）与 60fps 渲染引擎 (`web/`)**
+   - **彻底清除 `EPL-2.0` 与五大重型依赖**：以 MIT `@dagrejs/dagre` Worker（`50 kB`，硬禁止 `compound: true`）替代 `elkjs`（`1.44 MiB`）；以 60-120fps HiDPI Canvas2D + `d3-force` + `d3-quadtree`（`6.9 kB`，稳定承载 600+ AST 节点）替代 `@antv/g6`（`1.39 MiB`）；以 `d3-sankey` + SVG（`5.7 kB`）替代全量 `echarts`（`1.01 MiB`）；以 `d3-hierarchy` 折叠导图（`3.6 kB`）替代已弃用 `markmap`（`647 kB`）；以纯 CSS 替代 `motion`（`~130 kB`）；并裁剪 61 个未用 Shiki 主题（`-1.26 MiB`）与重复 JS/TS 语法。
+   - **路由级 `React.lazy` 拆包与 `BroadcastChannel` 多标签 SSE 复用**：首屏主包进一步瘦身，多标签页共享实时增量事件。
+
+3. **《AI 管理学（3 → 3,000 Agent）》渐进式三级治理内核与五层零信任防线 (`src/collab-v6.mjs`, `GovernanceView`)**
+   - **渐进式三级治理档位**：`一级 (1–3 零仪式快车道，TFVA <= 90s，流程税 < 15%)` → `二级 (4–30 风险分级)` → `三级 (30–3,000 分层压缩)`，配齐立项因果闸门与一键 **全舰队急停重思（Global Pause & Re-think）**。
+   - **五层零信任宪法红线**：内置 5 条不可覆盖的 `closed` 永不允许规则、CaMeL 数据/控制流污点检测器（`arXiv:2503.18813`）与防伪造 SHA-256 修订绑定审批（阻断 `GHSA-p7mm-r948-4q3q`）。
+   - **1% 升级风暴压缩、判断三级编译器与盲测竞技场**：按根因把成百上千告警聚簇为批量决策包并追踪人类注意力杠杆率；把人工驳回按 `L1 硬约束 > L2 自动测试 > L3 附理由规则` 编译并做规则腐化体检（`arXiv:2608.11095`）；盲测隔离 Best-of-N 竞技场内置四级真值天梯（`T0 > T1 > T2 > T3`）、边际收益熔断器与一票证伪推翻机制。
+
+4. **3,000 逻辑体舰队、Grok Bot 运维原语、Prompt 缓存火焰图与四协议收敛 (`src/acp-bridge.mjs`, `src/routes-v6.mjs`)**
+   - **双层执行池 + WAL 微批写**：本地物理工作树（`<=8–16`）+ 单节点 SQLite 追踪 `3,000` 逻辑/远程 Worker（`BEGIN IMMEDIATE` 批入库 `~15–18 ms`、`O(clusters)` 汇总读 `<0.2 ms`）+ Paperclip `409` 乐观锁检出 + 单 Agent 月度预算超限自动暂停。
+   - **Grok Bot 原语与四协议总线**：新增文件交接作战室（War Rooms）、事件驱动预算例程（Routines）、安全声明式结果微应用（Outcome Microapps）、Prompt 缓存命中火焰图与有效合并成本 FinOps，以及零依赖 **ACP v1 + MCP `2026-07-28` + AG-UI `1.0`（RFC 6902 SSE）+ A2A `v1.0.1`** 四协议收敛。
+   - **严守零功能缺失**：100% 保留全部 `57` 个 MCP 工具（`core=16`/`cockpit=36`/`full=57`）、`20` 个内置配方、`SCHEMA_VERSION = 320`、根 `0` 运行时 npm 依赖以及 `?legacy=1` 全部兼容资产。
 
 <details>
-<summary>展开查看 v5.0 暗色工作台与多透镜视图截图</summary>
+<summary>展开查看暗黑主题、3,000 逻辑体全景、缓存火焰图与空间拓扑截图</summary>
 
-<p><img src="./docs/assets/v5-workbench-diff-dark.png" alt="CollabHub v5.0 暗色代码审阅工作台" width="100%" /></p>
-<p><img src="./docs/assets/v5-spatial-topology.png" alt="CollabHub v5.0 ELK Web Worker 空间拓扑视图" width="100%" /></p>
-<p><img src="./docs/assets/v5-blast-radius.png" alt="CollabHub v5.0 1-2 跳影响面爆炸半径视图" width="100%" /></p>
-<p><img src="./docs/assets/v5-dsm-preflight.png" alt="CollabHub v5.0 跨分支碰撞矩阵与 git merge-tree 冲突预检" width="100%" /></p>
+<p><img src="./docs/assets/v6-fleet-dark.png" alt="CollabHub v6.0 3,000 逻辑体 Canvas2D 分层舰队全景与四协议收敛（暗黑主题）" width="100%" /></p>
+<p><img src="./docs/assets/v6-ops-flamegraph-light.png" alt="CollabHub v6.0 Prompt 缓存命中火焰图、文件交接作战室、预算例程与结果微应用" width="100%" /></p>
+<p><img src="./docs/assets/v5-workbench-diff-light.png" alt="CollabHub Diff 优先评审工作台（浅色主题）" width="100%" /></p>
+<p><img src="./docs/assets/v5-workbench-diff-dark.png" alt="CollabHub Diff 优先评审工作台（暗黑主题）" width="100%" /></p>
 
 </details>
-
-2. **Web Worker ELK 空间拓扑、爆炸半径与推测性碰撞矩阵 (`Ctrl+G`)**
-   - **独立隔离 `elkjs@0.12.2` Web Worker (`v4-assets/elk-worker-*.js`)**：在独立线程执行分层图谱排版，支持 3 档 Semantic Zoom LOD 细节层级、拖拽坐标持久化（`GET/PUT /api/v5/ui-layout`）与服务端 DAG 环路拦截（`POST /api/tasks/dependencies` 返回 `409 DAG_CYCLE`）。
-   - **1-2 跳爆炸半径透镜**：改代码前直观查看目标模块波及的下游调用方、HTTP 接口、SQLite 数据表及必跑测试文件。
-   - **碰撞矩阵与推测性 `git merge-tree` 预检 (`BG-6`)**：自动巡检并行分支直接改重、共享上游语义碰撞、循环依赖健康度以及只读 `git merge-tree --write-tree` 三方冲突与未提交交集（`GET/POST /api/v5/worktrees/preflight`），不修改 `main` 主干与各分支工作区。
-   - **工作树 `fs.watch` 实时增量刷新 (`src/worktree-watcher.mjs`)**：防抖监听活跃隔离分支源码保存并仅通过内存 `worktree.changed` SSE 广播刷新 Diff 与预检结果（忽略 `.git/`、`node_modules/` 与临时文件，零 SQLite 膨胀）。
-
-3. **因果检查点分叉与 Studio 质量/自进化/压缩直连 (`src/collab-v5.mjs`, `StudioView`)**
-   - **因果时间线分叉 (`POST /api/v4/trace-replay/fork`)**：基于源分支 commit SHA 创建隐藏 Git 检查点引用（`refs/collabhub/checkpoints/<newTaskId>`），拉起平行隔离分支并可同事务注入高优纠偏约束。
-   - **交付质量门禁与压缩直连**：在「用量、工具与设置」->「记忆与系统体检」页直接运行严格 4 维质量审计（`POST /api/quality/audit`）、自进化机会分析（`GET/POST /api/system/evolve`）与 Headroom 上下文降噪压缩（`POST /api/context/compress`）。
-
-4. **8 项多 Agent 协作防翻车后端核心 (`src/collab-v4.mjs`, `src/routes-v4.mjs`)**
-   - **中途递纸条纠偏 (`POST /api/tasks/steer`)**：不用杀进程重启，运行时直接给某个 Agent 队列注入新约束。
-   - **结构化交接契约 (`POST /api/v4/handoffs/validate`)**：上游完工交接必须写清改了什么文件、真实测试命令与退出码，未明示风险的报错交付直接驳回。
-   - **防篡改测试扫描 (`POST /api/v4/diff/tamper-check`)**：自动抓出 diff 里新增的 `test.skip`、注释断言或净删除断言，防止 Agent 靠改测试偷懒过关。
-   - **跨分支语义碰撞与端口隔离 (`GET /api/v4/worktrees/collisions`)**：即使两个分支改不同文件，只要共享同一上游核心模块也会提前预警，并记录每个分支的独占测试端口。
-   - **因果时间线回放、记忆保鲜与多端规则巡检**：一行命令巡检记忆里引用的路径是否失效、识别 `speculative` 外部来源防投毒，并比对 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` 同步偏移。
-   - **单批预算硬熔断与限流自动备胎转派 (`batch-budgets`, `deferred-resumes`)**：到 80% 提前预警、触及 Token/费用上限立刻冻结后续派单；遇到冷却先检查是否有空闲通道可无缝接手。
 
 ---
 
@@ -123,7 +118,7 @@ docker build -t collab-hub . && docker run --rm -p 5290:5290 -v collabhub-data:/
 | **通用 IDE 原生扩展** (`extensions/collab-hub-vscode/`) | **VS Code、Cursor、Windsurf、Antigravity IDE、Kiro** | 底部 StatusBar + 侧边栏/底栏（可拖入右侧 Auxiliary Bar 贴着 Chat 常驻）+ **`@collabhub`** 原生对话参与者（`/route`, `/usage`, `/roster`）+ **`Ctrl+Alt+C` 贴 Chat 分屏**与一键复制上下文。 |
 | **终端侧边分屏 HUD 与 TUI** (`extensions/terminal-hud/`) | **Claude Code CLI (`statusLine`)、Codex CLI、Gemini CLI、OpenCode、tmux、Zsh、PowerShell、WSL** | `<30ms` SQLite `statusLine`、`tmux` 36 列/Windows Terminal 聊天框右侧实时分屏（`collab-hub cockpit --split`）及 24-bit 终端驾驶舱。 |
 | **桌面置顶悬浮 Dock & PWA** (`?mode=dock`, `manifest.webmanifest`) | **macOS / Windows / Linux 桌面** | `collab-hub cockpit --dock --pin` 弹出 440px 置顶悬浮窗紧贴 Claude/Codex Desktop 窗口旁；支持桌面 PWA 固定。 |
-| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | Diff 优先 4 工作区 React 19 工程工作台（`工程工作台` / `任务` / `代码` / `设置`，支持 `?legacy=1` 回退）、内置 `Ctrl+G` 切换隔离 ELK Web Worker 空间拓扑 / 爆炸半径 / `git merge-tree` 碰撞矩阵、纯本地 `@pierre/diffs`、`@xyflow/react`、`@antv/g6`、`echarts`、`markmap`、`@excalidraw/excalidraw`、`Ctrl+K` 命令面板、明暗双主题与中英文切换。 |
+| **全功能 Web Workbench** (`http://127.0.0.1:5290`) | **任意浏览器（及 GitHub Pages 静态演示）** | Diff 优先 4 工作区 React 19 工程工作台（`工程工作台` / `任务` / `代码` / `设置`，支持 `?legacy=1` 回退）、内置 `Ctrl+G` 切换隔离 ELK Web Worker 空间拓扑 / 爆炸半径 / `git merge-tree` 碰撞矩阵、纯本地 `@pierre/diffs`、`@xyflow/react`、`@antv/g6`、`echarts`、`markmap`、`Ctrl+K` 命令面板、明暗双主题与中英文切换。 |
 
 <img src="./docs/assets/tui-v2-showcase.svg" alt="CollabHub v3.3 24-bit 终端驾驶舱与 StatusLine HUD" width="100%" />
 

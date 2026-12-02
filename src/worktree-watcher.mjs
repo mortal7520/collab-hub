@@ -86,6 +86,7 @@ export function createWorktreeWatcher(db, {
   let closed = false;
   let started = false;
   let lastReconciledAt = null;
+  let dirtyEpoch = 1;
   const streamKey = getBusStreamKey(db);
 
   const teardownEntry = (taskId) => {
@@ -114,6 +115,7 @@ export function createWorktreeWatcher(db, {
     const files = [...entry.pendingFiles].slice(0, 20);
     const totalCount = entry.pendingFiles.size;
     entry.pendingFiles.clear();
+    dirtyEpoch += 1;
     hubBus.publish('worktree.changed', {
       [DB_STREAM_KEY_SYM]: getBusStreamKey(db) || streamKey,
       task_id: taskId,
@@ -212,8 +214,13 @@ export function createWorktreeWatcher(db, {
       started,
       watched_count: entries.size,
       watched_task_ids: [...entries.keys()],
+      dirty_epoch: dirtyEpoch,
       last_reconciled_at: lastReconciledAt,
     };
+  }
+
+  function getDirtyEpoch() {
+    return dirtyEpoch;
   }
 
   function start() {
@@ -239,7 +246,7 @@ export function createWorktreeWatcher(db, {
     }
   }
 
-  return { start, reconcile, getStatus, close };
+  return { start, reconcile, getStatus, getDirtyEpoch, close };
 }
 
 export default { createWorktreeWatcher };

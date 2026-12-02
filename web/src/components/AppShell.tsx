@@ -8,6 +8,7 @@ import {
   PanelBottom,
   Plus,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -18,6 +19,7 @@ const VIEW_ICON: Record<ViewId, React.ComponentType<{ className?: string }>> = {
   today: Sparkles,
   tasks: LayoutList,
   code: GitBranch,
+  govern: ShieldCheck,
   studio: SlidersHorizontal,
 };
 

@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Command } from 'cmdk';
-import { Activity, ArrowRight, Globe, Moon, Play, Search, Sun } from 'lucide-react';
+import { Activity, ArrowRight, GitBranch, Globe, Moon, Play, Search, Sun, Terminal } from 'lucide-react';
 import { Lang, tr, VIEW_META, VIEW_ORDER, ViewId } from '../lib/i18n';
 import type { TaskRow } from '../lib/types';
 
@@ -16,6 +16,9 @@ interface CommandPaletteProps {
   onProbeAll: () => void;
   onToggleTheme: () => void;
   onToggleLang: () => void;
+  stageMode?: 'workbench' | 'canvas';
+  onToggleStageMode?: () => void;
+  onToggleConsole?: () => void;
 }
 
 export function CommandPalette({
@@ -30,6 +33,9 @@ export function CommandPalette({
   onProbeAll,
   onToggleTheme,
   onToggleLang,
+  stageMode,
+  onToggleStageMode,
+  onToggleConsole,
 }: CommandPaletteProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -109,6 +115,34 @@ export function CommandPalette({
               >
                 <span className="flex items-center gap-2.5"><Globe className="w-3.5 h-3.5" />{tr(lang, 'Switch UI Language (EN / ZH)', '切换中 / 英文')}</span>
               </Command.Item>
+              {onToggleStageMode && (
+                <Command.Item
+                  value="spatial topology diff stage toggle 切换空间拓扑 代码评审"
+                  onSelect={() => { onOpenChange(false); onToggleStageMode(); }}
+                  className="flex items-center justify-between px-3 py-2 rounded-lg text-[var(--text-primary)]"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <GitBranch className="w-3.5 h-3.5 text-[var(--sky-accent)]" />
+                    {stageMode === 'canvas'
+                      ? tr(lang, 'Switch to Diff Stage', '切回 Diff 代码评审主舞台')
+                      : tr(lang, 'Open Spatial Topology Lens', '切换 ELK 空间拓扑与爆炸半径')}
+                  </span>
+                  <kbd className="font-mono text-[11px] text-[var(--text-muted)]">Ctrl+G</kbd>
+                </Command.Item>
+              )}
+              {onToggleConsole && (
+                <Command.Item
+                  value="console live logs steps trace toggle 展开收起实时控制台"
+                  onSelect={() => { onOpenChange(false); onToggleConsole(); }}
+                  className="flex items-center justify-between px-3 py-2 rounded-lg text-[var(--text-primary)]"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Terminal className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    {tr(lang, 'Toggle Live Console Dock', '展开 / 收起底部实时控制台')}
+                  </span>
+                  <kbd className="font-mono text-[11px] text-[var(--text-muted)]">Ctrl+J</kbd>
+                </Command.Item>
+              )}
             </Command.Group>
 
             <Command.Group heading={tr(lang, 'Pages', '页面导航')} className="text-[11px] text-[var(--text-muted)] px-2">

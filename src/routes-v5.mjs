@@ -10,8 +10,12 @@ import {
   updateTaskDependencies,
 } from './collab-v5.mjs';
 import { assertValidTaskId } from './config.mjs';
+import { getDbSnapshotKey } from './db.mjs';
 import { getTaskStepStats, listTaskSteps } from './step-parser.mjs';
 import { getWorktreeDiffManifest, getWorktreeFileDiff } from './worktree.mjs';
+
+const preflightCache = new Map();
+const PREFLIGHT_TTL_MS = 10000;
 
 export async function handleV5Routes(req, res, url, db, dispatchDeps = {}, { sendJson, readBoundedJson, worktreeWatcher = null }) {
   if (req.method === 'GET' && url.pathname === '/api/v5/topology') {
@@ -144,7 +148,18 @@ export async function handleV5Routes(req, res, url, db, dispatchDeps = {}, { sen
       const projectDir = url.searchParams.get('project_dir') || null;
       const maxWorktrees = url.searchParams.get('max_worktrees') ? Number(url.searchParams.get('max_worktrees')) : 10;
       const maxPairs = url.searchParams.get('max_pairs') ? Number(url.searchParams.get('max_pairs')) : 15;
-      sendJson(res, 200, computeWorktreePreflightConflicts(db, { projectDir, maxWorktrees, maxPairs }));
+      const forceFresh = url.searchParams.get('fresh') === '1';
+      const dirtyEpoch = worktreeWatcher?.getDirtyEpoch ? worktreeWatcher.getDirtyEpoch() : 0;
+      const cacheKey = `${getDbSnapshotKey(db)}|${dirtyEpoch}|${projectDir || '*'}|${maxWorktrees}|${maxPairs}`;
+      const hit = !forceFresh ? preflightCache.get(cacheKey) : null;
+      if (hit && (Date.now() - hit.at) < PREFLIGHT_TTL_MS) {
+        sendJson(res, 200, { ...hit.data, cache_hit: true });
+        return true;
+      }
+      const data = computeWorktreePreflightConflicts(db, { projectDir, maxWorktrees, maxPairs });
+      if (preflightCache.size > 32) preflightCache.clear();
+      preflightCache.set(cacheKey, { at: Date.now(), data });
+      sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
     }
@@ -154,6 +169,7 @@ export async function handleV5Routes(req, res, url, db, dispatchDeps = {}, { sen
   if (req.method === 'POST' && url.pathname === '/api/v5/worktrees/preflight') {
     const parsed = await readBoundedJson(req);
     try {
+      preflightCache.clear();
       sendJson(res, 200, computeWorktreePreflightConflicts(db, {
         projectDir: parsed.project_dir || null,
         maxWorktrees: parsed.max_worktrees ?? 10,

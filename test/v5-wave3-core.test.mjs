@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { computeWorktreePreflightConflicts } from '../src/collab-v5.mjs';
+import { computeWorktreePreflightConflicts, forkFromTraceCheckpoint } from '../src/collab-v5.mjs';
 import { createDashboardServer } from '../src/dashboard.mjs';
 import { openHubDb, upsertMemberStatus } from '../src/db.mjs';
 import { hubBus } from '../src/event-bus.mjs';
@@ -204,6 +204,42 @@ test('v5 Wave 3: BG-6 speculative git merge-tree preflight, uncommitted overlap,
     const postBody = await samePost.json();
     assert.equal(postBody.status, 'conflict');
     assert.ok(postBody.pair_conflicts.some((c) => c.conflict_files.includes('src/core.mjs')));
+
+    // 6. forkFromTraceCheckpoint partial failure cleans up hidden ref & orphan worktree
+    assert.throws(
+      () => forkFromTraceCheckpoint(db, {
+        sourceTaskId: 't_w3_a',
+        overrideMember: 'nonexistent_agent',
+        workspaceRoot: tmp.ws,
+        worktreeRoot: tmp.wts,
+      }),
+      /Unknown or disabled target agent/,
+    );
+    db.exec(`
+      CREATE TRIGGER fail_fork_insert BEFORE INSERT ON tasks
+      WHEN NEW.task_id LIKE 'fork_%'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_fork_tx_fail');
+      END;
+    `);
+    assert.throws(
+      () => forkFromTraceCheckpoint(db, {
+        sourceTaskId: 't_w3_a',
+        overridePrompt: 'Rollback test prompt',
+        workspaceRoot: tmp.ws,
+        worktreeRoot: tmp.wts,
+      }),
+      /injected_fork_tx_fail/,
+    );
+    db.exec('DROP TRIGGER IF EXISTS fail_fork_insert;');
+    const leakedRefs = execFileSync('git', ['for-each-ref', 'refs/collabhub/checkpoints'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      windowsHide: true,
+    }).trim();
+    assert.equal(leakedRefs, '', 'checkpoint ref must be rolled back on post-checkout SQLite failure');
+    const leakedWts = db.prepare("SELECT task_id FROM worktrees WHERE task_id LIKE 'fork_%'").all();
+    assert.equal(leakedWts.length, 0, 'orphan forked worktree DB rows must be rolled back');
   } finally {
     try { watcher?.close(); } catch {}
     if (server) {

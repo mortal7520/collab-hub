@@ -1,13 +1,14 @@
-// Unmodified upstream elkjs runs strictly inside this isolated Vite Web Worker chunk (EPL-2.0 isolation).
-import ELK from 'elkjs/lib/elk.bundled.js';
+// CollabHub v6.0 — MIT @dagrejs/dagre Web Worker layout engine (replaces 1.44 MiB EPL-2.0 elkjs).
+// Hard architectural guardrail: ALWAYS `compound: false` to avoid upstream dagre#238 compound-edge bug.
+import dagre from '@dagrejs/dagre';
 
-interface ElkChildInput {
+interface LayoutNodeInput {
   id: string;
   width: number;
   height: number;
 }
 
-interface ElkEdgeInput {
+interface LayoutEdgeInput {
   id: string;
   source: string;
   target: string;
@@ -16,55 +17,61 @@ interface ElkEdgeInput {
 interface LayoutRequest {
   requestId: number;
   direction?: 'RIGHT' | 'DOWN';
-  nodes: ElkChildInput[];
-  edges: ElkEdgeInput[];
+  nodes: LayoutNodeInput[];
+  edges: LayoutEdgeInput[];
   pinnedNodes?: Record<string, { x: number; y: number }>;
 }
 
-const elk = new ELK();
-
-self.onmessage = async (event: MessageEvent<LayoutRequest>) => {
+self.onmessage = (event: MessageEvent<LayoutRequest>) => {
   const { requestId, direction = 'RIGHT', nodes = [], edges = [], pinnedNodes = {} } = event.data || {};
   const t0 = performance.now();
   try {
-    const validIds = new Set(nodes.map((n) => n.id));
-    const filteredEdges = edges
-      .filter((e) => e.source !== e.target && validIds.has(e.source) && validIds.has(e.target))
-      .map((e) => ({
-        id: e.id,
-        sources: [e.source],
-        targets: [e.target],
-      }));
+    const g = new dagre.graphlib.Graph({ compound: false, directed: true, multigraph: false });
+    g.setGraph({
+      rankdir: direction === 'DOWN' ? 'TB' : 'LR',
+      nodesep: 34,
+      ranksep: 78,
+      marginx: 24,
+      marginy: 24,
+    });
+    g.setDefaultEdgeLabel(() => ({}));
 
-    const graph = {
-      id: 'collabhub-root',
-      layoutOptions: {
-        'elk.algorithm': 'layered',
-        'elk.direction': direction,
-        'elk.layered.spacing.nodeNodeBetweenLayers': '78',
-        'elk.spacing.nodeNode': '34',
-        'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
-      },
-      children: nodes.map((n) => ({
-        id: n.id,
-        width: Math.max(140, n.width || 220),
-        height: Math.max(56, n.height || 84),
-      })),
-      edges: filteredEdges,
-    };
+    const validIds = new Set<string>();
+    const dims = new Map<string, { w: number; h: number }>();
+    for (const n of nodes) {
+      if (!n?.id || validIds.has(n.id)) continue;
+      validIds.add(n.id);
+      const w = Math.max(140, Number(n.width) || 220);
+      const h = Math.max(56, Number(n.height) || 84);
+      dims.set(n.id, { w, h });
+      g.setNode(n.id, { width: w, height: h });
+    }
 
-    const result = await elk.layout(graph);
+    const seenPairs = new Set<string>();
+    for (const e of edges) {
+      if (!e?.source || !e?.target || e.source === e.target) continue;
+      if (!validIds.has(e.source) || !validIds.has(e.target)) continue;
+      const pairKey = `${e.source}->${e.target}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      g.setEdge(e.source, e.target);
+    }
+
+    dagre.layout(g);
+
     const positions: Record<string, { x: number; y: number }> = {};
-    for (const child of result.children || []) {
-      const pinned = pinnedNodes[child.id];
+    for (const id of validIds) {
+      const pinned = pinnedNodes[id];
       if (pinned && Number.isFinite(pinned.x) && Number.isFinite(pinned.y)) {
-        positions[child.id] = { x: pinned.x, y: pinned.y };
-      } else {
-        positions[child.id] = {
-          x: Math.round(Number(child.x || 0)),
-          y: Math.round(Number(child.y || 0)),
-        };
+        positions[id] = { x: pinned.x, y: pinned.y };
+        continue;
       }
+      const placed = g.node(id);
+      const d = dims.get(id) || { w: 220, h: 84 };
+      positions[id] = {
+        x: Math.round(Number(placed?.x ?? 0) - d.w / 2),
+        y: Math.round(Number(placed?.y ?? 0) - d.h / 2),
+      };
     }
 
     self.postMessage({

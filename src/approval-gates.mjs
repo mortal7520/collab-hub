@@ -477,8 +477,8 @@ export function createApprovalRequest(db, {
   return { ...row, deduplicated: false };
 }
 
-export function listApprovalRequests(db, { status = null, limit = 50 } = {}) {
-  expireStaleApprovals(db);
+export function listApprovalRequests(db, { status = null, limit = 50, skipExpire = false } = {}) {
+  if (!skipExpire) expireStaleApprovals(db);
   const cap = Math.max(1, Math.min(200, Number(limit) || 50));
   const approvals = status
     ? db.prepare('SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(String(status), cap).map(parseApprovalRow)

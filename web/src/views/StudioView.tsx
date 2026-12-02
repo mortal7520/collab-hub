@@ -790,19 +790,19 @@ export function StudioView({ lang, theme, overview, projectDir }: StudioViewProp
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
                     <div className="p-2 rounded bg-[var(--bg-surface)]">
-                      <div className="text-[var(--text-muted)]">Engineering</div>
+                      <div className="text-[var(--text-muted)]">{tr(lang, 'Engineering', '工程完整度')}</div>
                       <div className="font-semibold">{qualityReport.dimensions.engineering_completeness.score}</div>
                     </div>
                     <div className="p-2 rounded bg-[var(--bg-surface)]">
-                      <div className="text-[var(--text-muted)]">UI Anti-Slop</div>
+                      <div className="text-[var(--text-muted)]">{tr(lang, 'UI Anti-Slop', '界面规范')}</div>
                       <div className="font-semibold">{qualityReport.dimensions.ui_anti_slop.score}</div>
                     </div>
                     <div className="p-2 rounded bg-[var(--bg-surface)]">
-                      <div className="text-[var(--text-muted)]">Copy Craft</div>
+                      <div className="text-[var(--text-muted)]">{tr(lang, 'Copy Craft', '文案质量')}</div>
                       <div className="font-semibold">{qualityReport.dimensions.copy_humanizer.score}</div>
                     </div>
                     <div className="p-2 rounded bg-[var(--bg-surface)]">
-                      <div className="text-[var(--text-muted)]">Receipts</div>
+                      <div className="text-[var(--text-muted)]">{tr(lang, 'Receipts', '存证数')}</div>
                       <div className="font-semibold">{qualityReport.dimensions.proof_and_review.recent_receipts_count}</div>
                     </div>
                   </div>

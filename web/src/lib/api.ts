@@ -221,7 +221,7 @@ function buildRichDemoOverview() {
     { member: 'muse', name: 'Muse (Cloud)', channel: 'muse-tailnet', state: 'idle', detail: 'Independent critique' },
   ];
   return {
-    version: '5.0.0',
+    version: '5.0.1',
     generated_at: at(0),
     mail_hub: { ok: true, version: '0.3.41', url: 'http://127.0.0.1:5291' },
     members,
@@ -281,7 +281,7 @@ function resolveDemoGet(url: string): unknown {
   if (pathOnly === '/api/overview') return ov;
   if (pathOnly === '/api/workspaces') return { projects: ov.workspaces };
   if (pathOnly === '/api/glance') return ov.glance;
-  if (pathOnly === '/api/health') return { ok: true, version: '5.0.0', uptime_sec: 1420, db: 'demo' };
+  if (pathOnly === '/api/health') return { ok: true, version: '5.0.1', uptime_sec: 1420, db: 'demo' };
   if (pathOnly === '/api/v5/worktrees/preflight') return buildDemoPreflight();
   if (pathOnly === '/api/evidence') {
     const taskId = new URLSearchParams(url.split('?')[1] || '').get('task_id') || undefined;
@@ -322,6 +322,167 @@ function resolveDemoGet(url: string): unknown {
     const scope = new URLSearchParams(url.split('?')[1] || '').get('scope') || 'topology:global';
     return { scope, layout: { pinnedNodes: {} }, updated_at: null };
   }
+  if (pathOnly.startsWith('/api/v6/')) {
+    const nowIso = new Date().toISOString();
+    const demoV6 = {
+      governance: {
+        active_tier: 'tier_2_risk_gated',
+        recommended_tier: 'tier_2_risk_gated',
+        tier_config: {
+          tier: 'tier_2_risk_gated',
+          label: 'Tier 2: 4-30 Auto-Risk-Gated',
+          tfva_budget_sec: 180,
+          max_process_tax_pct: 20,
+          max_review_rounds: 2,
+          blind_passes: 1,
+          rebuttals: 1,
+          require_worthiness_gate: false,
+          escalation_clustering: true,
+        },
+        fleet_paused: false,
+        fleet_pause_reason: '',
+        attention_leverage: 14.5,
+        compression_ratio: 11.2,
+        rational_idle_pct: 38.4,
+        process_tax_pct: 8.2,
+        charter: [
+          { rule_id: 'never-secret-exfil', kind: 'never_do', enforcement: 'closed', title: 'Block secret and cookie exfiltration', pattern: '.env|credentials|cookies|private_key', rationale: 'Prevents ambient credential theft (GHSA-gqqj-85qm-8qhf).', enabled: 1, hit_count: 0 },
+          { rule_id: 'never-self-approval-spoof', kind: 'never_do', enforcement: 'closed', title: 'Block agent self-approval spoofing', pattern: 'approver === requester', rationale: 'Mitigates GHSA-p7mm-r948-4q3q via cryptographic revision binding.', enabled: 1, hit_count: 2 },
+          { rule_id: 'never-tainted-control-exec', kind: 'never_do', enforcement: 'closed', title: 'CaMeL data/control taint separation', pattern: 'external_untrusted -> shell', rationale: 'Enforces arXiv:2503.18813 capability boundary against indirect prompt injection.', enabled: 1, hit_count: 4 },
+          { rule_id: 'never-unverified-destructive', kind: 'never_do', enforcement: 'closed', title: 'Require revision-bound approval for destructive ops', pattern: 'rm -rf|push --force|DROP TABLE', rationale: 'Caps 3-minute 3,000-agent blast radius.', enabled: 1, hit_count: 1 },
+        ],
+      },
+      escalations: {
+        total_open: 22,
+        cluster_count: 2,
+        compression_ratio: 11.0,
+        clusters: [
+          { cluster_key: 'auth-middleware-schema', severity: 'high', category: 'policy', count: 14, sample_title: '14 specialists requested write scope to src/auth/jwt.mjs', chief_id: 'chief-backend', taint_source: 'trusted', latest_at: nowIso },
+          { cluster_key: 'external-doc-taint', severity: 'critical', category: 'security', count: 8, sample_title: '8 scouts flagged prompt-injection marker in untrusted web payload', chief_id: 'chief-research', taint_source: 'external_untrusted', latest_at: nowIso },
+        ],
+      },
+      institutions: {
+        items: [
+          { institution_id: 'inst-1', tier: 'L1_hard_constraint', title: 'Reject GET-path SQLite writes in dashboard handlers', trigger_pattern: 'GET /api/* -> UPDATE/INSERT', executable_check: 'assertReadOnlyGetPath()', rationale: 'Eliminates WAL lock stalls on /api/overview (2,215ms -> <1ms).', hit_count: 34, false_positive_count: 0, status: 'active' },
+          { institution_id: 'inst-2', tier: 'L2_automated_check', title: 'Verify 0 U+00B7 middle dots & <= 3.5 MiB bundle on build', trigger_pattern: 'web/scripts/build.mjs', executable_check: 'node web/scripts/build.mjs', rationale: 'Prevents Shiki theme bloat and typography regressions automatically.', hit_count: 19, false_positive_count: 0, status: 'active' },
+          { institution_id: 'inst-3', tier: 'L3_prose_rule', title: 'Prefer blind independent generation before cross-family synthesis', trigger_pattern: 'architecture-rfc', executable_check: 'arena.context_policy = blind_isolated', rationale: 'Avoids multi-agent sycophancy collapse (arXiv:2509.23055).', hit_count: 11, false_positive_count: 1, status: 'active' },
+        ],
+        rot_audit: { total_active: 3, flagged_rot: 0, l1_pct: 33.3, l2_pct: 33.3, l3_pct: 33.3 },
+      },
+      fleet: {
+        tier_a_cap: 8,
+        tier_a_active: 4,
+        tier_b_cap: 3000,
+        totals: { total_workers: 320, active_workers: 184, idle_workers: 124, paused_workers: 10, error_workers: 2, total_spent_usd: 18.42, total_budget_usd: 240.0, rational_idle_pct: 38.8 },
+        clusters: [
+          { cluster_key: 'backend-core', total_workers: 80, active_workers: 52, idle_workers: 26, paused_workers: 2, error_workers: 0, total_spent_usd: 6.8, total_budget_usd: 80, open_escalations: 14 },
+          { cluster_key: 'ui-rendering', total_workers: 60, active_workers: 36, idle_workers: 22, paused_workers: 2, error_workers: 0, total_spent_usd: 4.1, total_budget_usd: 60, open_escalations: 0 },
+          { cluster_key: 'research-scouts', total_workers: 120, active_workers: 68, idle_workers: 46, paused_workers: 4, error_workers: 2, total_spent_usd: 5.2, total_budget_usd: 60, open_escalations: 8 },
+          { cluster_key: 'qa-verifiers', total_workers: 60, active_workers: 28, idle_workers: 30, paused_workers: 2, error_workers: 0, total_spent_usd: 2.32, total_budget_usd: 40, open_escalations: 0 },
+        ],
+      },
+      arena: {
+        runs: [
+          {
+            arena_id: 'arena-v6-demo',
+            title: 'Rate-Limiter Token Bucket + SQLite WAL Batcher',
+            spec_summary: 'Implement zero-dep atomic WAL micro-batcher with 409 checkout conflict guard.',
+            context_policy: 'blind_isolated',
+            risk_level: 'high',
+            max_review_rounds: 2,
+            current_round: 2,
+            status: 'decided',
+            winner_candidate_id: 'cand-codex',
+            taint_warnings: [],
+            candidates: [
+              { candidate_id: 'cand-codex', agent: 'codex', family: 'openai', truth_score: 96, t0_passed: true, summary: 'BEGIN IMMEDIATE 35ms batcher + CAS claim_version 409' },
+              { candidate_id: 'cand-claude', agent: 'claude', family: 'anthropic', truth_score: 88, t0_passed: true, summary: 'Queue coalescer + optimistic lock + ETag cache' },
+              { candidate_id: 'cand-gemini', agent: 'gemini', family: 'google', truth_score: 84, t0_passed: true, summary: 'Dual-key writeEpoch + PRAGMA data_version invalidation' },
+            ],
+            review_rounds: [
+              { round: 1, reviewer: 'claude', critical_high_found: 2, minor_found: 3, breaker_status: 'continue' },
+              { round: 2, reviewer: 'gemini', critical_high_found: 0, minor_found: 1, breaker_status: 'stopped_diminishing_returns' },
+            ],
+          },
+        ],
+      },
+      war_rooms: {
+        war_rooms: [
+          {
+            war_room_id: 'wr-v6-launch',
+            title: 'CollabHub v6.0 100x Launch War Room',
+            chief_id: 'chief-arch',
+            governance_tier: 'tier_2_risk_gated',
+            context_mode: 'file_handoff',
+            status: 'active',
+            participants: ['codex', 'claude', 'agy', 'dsh', 'muse'],
+            artifacts: [
+              { slot: 'spec', author: 'agy', path: 'reports/CollabHub-v6-GrokBot-Peers-AI-Management-Deep-Research.md', sha256: 'a8f19c2e', at: nowIso },
+              { slot: 'patch', author: 'codex', path: 'src/collab-v6.mjs', sha256: '4b92e10d', at: nowIso },
+              { slot: 'test_report', author: 'dsh', path: 'test/v6-core.test.mjs', sha256: '7e3c501a', at: nowIso },
+            ],
+          },
+        ],
+      },
+      routines: {
+        routines: [
+          { routine_id: 'rt-ci-watch', title: 'Event-First CI Regression Radar', trigger_mode: 'event', event_filter: 'worktree.verified.failed', coalesce_window_ms: 30000, budget_cap_usd: 2.0, spent_usd: 0.18, paused: 0, fire_count: 5, coalesced_skips: 19, last_fired_at: nowIso },
+          { routine_id: 'rt-rot-sweep', title: 'Weekly Rule-Rot & Memory Hygiene Audit', trigger_mode: 'cron', cron_expr: '0 9 * * 1', coalesce_window_ms: 60000, budget_cap_usd: 1.0, spent_usd: 0.04, paused: 0, fire_count: 2, coalesced_skips: 0, last_fired_at: nowIso },
+        ],
+      },
+      microapps: {
+        microapps: [
+          {
+            app_id: 'app-v6-sla',
+            slug: 'v6-perf-sla',
+            title: 'v6.0 Performance & Bundle SLA Board',
+            description: 'Outcome microapp compiled from wave verification runs.',
+            source_sop: 'v6-release-gate',
+            schema: { kind: 'table', columns: ['Metric', 'v5.0 Baseline', 'v6.0 Target', 'Delta'] },
+            data: [
+              { Metric: 'public/dist raw', 'v5.0 Baseline': '8.68 MiB', 'v6.0 Target': '2.71 MiB', Delta: '-68.8%' },
+              { Metric: 'public/dist brotli', 'v5.0 Baseline': '1.80 MiB', 'v6.0 Target': '0.51 MiB', Delta: '-71.7%' },
+              { Metric: '/api/overview warm', 'v5.0 Baseline': '2,215 ms', 'v6.0 Target': '<1 ms', Delta: '>2,200x' },
+              { Metric: 'CLI --version', 'v5.0 Baseline': '134.7 ms', 'v6.0 Target': '32.1 ms', Delta: '4.2x' },
+            ],
+          },
+        ],
+      },
+      finops: {
+        cache_hit_rate_pct: 84.6,
+        cost_per_merged_task_usd: 0.14,
+        abandoned_worktree_waste_usd: 0.31,
+        mcp_tool_overhead_tokens: 4120,
+        segments: [
+          { label: 'System & Charter Prefix (Cached)', tokens: 18400, cached: true, pct: 58, risk: 'ok' },
+          { label: 'Repo Dual-Graph Map (Cached)', tokens: 8400, cached: true, pct: 26.6, risk: 'ok' },
+          { label: 'MCP Tool Schemas (36 cockpit)', tokens: 3200, cached: false, pct: 10.1, risk: 'warn' },
+          { label: 'Dynamic Turn Diff & Logs', tokens: 1680, cached: false, pct: 5.3, risk: 'ok' },
+        ],
+        recommendations: ['Keep MCP profile on core (16) or cockpit (36) to preserve KV prefix stability.', 'Route 1-3 agent tasks through Tier 1 Fast Lane to avoid unnecessary planning overhead.'],
+      },
+      protocols: {
+        wire_primitives: ['JSON-RPC 2.0 NDJSON', 'HTTP POST / SSE (RFC 6902 JSON Patch)'],
+        standards: [
+          { name: 'ACP', version: 'v1 (schema-v1.35.0)', endpoint: '/api/v6/acp/rpc', status: 'ready' },
+          { name: 'MCP', version: '2026-07-28', endpoint: '/mcp', status: 'ready' },
+          { name: 'AG-UI', version: '1.0', endpoint: '/api/v6/ag-ui/stream', status: 'ready' },
+          { name: 'A2A', version: 'v1.0.1', endpoint: '/.well-known/agent-card.json', status: 'ready' },
+        ],
+      },
+    };
+    if (pathOnly === '/api/v6/governance/overview') return demoV6.governance;
+    if (pathOnly === '/api/v6/escalations') return demoV6.escalations;
+    if (pathOnly === '/api/v6/institutions') return demoV6.institutions;
+    if (pathOnly === '/api/v6/fleet/overview') return demoV6.fleet;
+    if (pathOnly === '/api/v6/arena') return demoV6.arena;
+    if (pathOnly === '/api/v6/war-rooms') return demoV6.war_rooms;
+    if (pathOnly === '/api/v6/routines') return demoV6.routines;
+    if (pathOnly === '/api/v6/microapps') return demoV6.microapps;
+    if (pathOnly === '/api/v6/finops/cache-flamegraph') return demoV6.finops;
+    if (pathOnly === '/api/v6/protocols') return demoV6.protocols;
+    return demoV6;
+  }
   if (pathOnly === '/api/mcp-hub') {
     return {
       servers: [
@@ -355,7 +516,7 @@ function resolveDemoGet(url: string): unknown {
       { asset_id: 'ast_2', kind: 'module', name: 'collab-v4.mjs', ref_path: 'src/collab-v4.mjs', pagerank: 0.86, scope_status: 'in_scope' },
       { asset_id: 'ast_3', kind: 'module', name: 'routes-v4.mjs', ref_path: 'src/routes-v4.mjs', pagerank: 0.78, scope_status: 'in_scope' },
       { asset_id: 'ast_4', kind: 'module', name: 'db.mjs', ref_path: 'src/db.mjs', pagerank: 0.98, scope_status: 'in_scope' },
-      { asset_id: 'ast_5', kind: 'module', name: 'OverviewView.tsx', ref_path: 'web/src/views/OverviewView.tsx', pagerank: 0.72, scope_status: 'in_scope' },
+      { asset_id: 'ast_5', kind: 'module', name: 'TodayView.tsx', ref_path: 'web/src/views/TodayView.tsx', pagerank: 0.72, scope_status: 'in_scope' },
     ];
     const edges = [
       { from_asset_id: 'ast_1', to_asset_id: 'ast_3', relation: 'calls' },
@@ -488,7 +649,7 @@ function resolveDemoV4Fallback(): {
       active_worktrees: 2,
       worktrees: [
         { task_id: 'demo-run-01', member: 'codex', branch_name: 'collab/fix/rate-limiter', worktree_path: '/workspace/worktrees/rate-limiter', isolated_port: 18422, verify_status: 'passed', touched_files: ['src/routes-v4.mjs', 'src/collab-v4.mjs'] },
-        { task_id: 'demo-ui-02', member: 'claude', branch_name: 'collab/ui/inbox-drawer', worktree_path: '/workspace/worktrees/inbox-drawer', isolated_port: 22194, verify_status: 'pending', touched_files: ['web/src/views/OverviewView.tsx', 'src/dashboard.mjs'] },
+        { task_id: 'demo-ui-02', member: 'claude', branch_name: 'collab/ui/inbox-drawer', worktree_path: '/workspace/worktrees/inbox-drawer', isolated_port: 22194, verify_status: 'pending', touched_files: ['web/src/views/TodayView.tsx', 'src/dashboard.mjs'] },
       ],
       active_claims: [
         { claim_id: 'clm_demo_1', room_id: 'room_demo', path_glob: 'src/collab-v4.mjs', owner_agent: 'codex', task_scope: 'rate-limiter', lease_expires_at: at(-30) },

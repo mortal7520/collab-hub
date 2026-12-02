@@ -921,14 +921,18 @@ export function openHubDb(dbPath = DB_PATH) {
   const execSingle = (stmtSql) => {
     const startTx = isTxStartSql(stmtSql);
     const txCtrl = isTxControlSql(stmtSql);
+    const maybeWrite = !txCtrl && !isDefinitelyReadOnlySql(stmtSql);
     if (isMemoryDb && !db.isTransaction && startTx) {
       db.__memTxDirty = false;
-    } else if (!txCtrl && !isDefinitelyReadOnlySql(stmtSql)) {
+    } else if (maybeWrite) {
       ensureMemorySnapshotBeforeWrite();
     }
     try {
       return origExec(stmtSql);
     } finally {
+      if (maybeWrite || txCtrl) {
+        db.__writeEpoch = (db.__writeEpoch || 1) + 1;
+      }
       settleAfterStatement();
     }
   };
@@ -950,7 +954,8 @@ export function openHubDb(dbPath = DB_PATH) {
     const stmt = origPrepare(sql);
     const effectiveSql = (typeof stmt?.sourceSQL === 'string' && stmt.sourceSQL) ? stmt.sourceSQL : String(sql || '');
     const txCtrl = isTxControlSql(effectiveSql);
-    if (!txCtrl && (!isMemoryDb || isDefinitelyReadOnlySql(effectiveSql))) return stmt;
+    const definitelyRead = !txCtrl && isDefinitelyReadOnlySql(effectiveSql);
+    if (definitelyRead) return stmt;
     const startTx = txCtrl && isTxStartSql(effectiveSql);
     const markMemDirtyOnWrite = isMemoryDb && !txCtrl;
     const beforeRun = () => {
@@ -963,6 +968,7 @@ export function openHubDb(dbPath = DB_PATH) {
       }
     };
     const afterRun = () => {
+      db.__writeEpoch = (db.__writeEpoch || 1) + 1;
       if (txCtrl) {
         settleAfterStatement();
       } else if (markMemDirtyOnWrite && !db.isTransaction && db.__memCommittedSnapshot) {
@@ -1040,14 +1046,21 @@ export function openHubDb(dbPath = DB_PATH) {
     return origClose();
   };
 
+  db.__writeEpoch = 1;
+  db.__stmtCache = new Map();
+
   try {
     db.exec('PRAGMA busy_timeout = 8000;');
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA synchronous = NORMAL;');
     db.exec('PRAGMA temp_store = MEMORY;');
-    db.exec('PRAGMA cache_size = -16000;');
+    db.exec('PRAGMA cache_size = -32000;');
+    try { db.exec('PRAGMA mmap_size = 67108864;'); } catch { /* mmap optional on constrained FS */ }
     db.exec('PRAGMA foreign_keys = ON;');
     initSchema(db);
+    try { db.exec('PRAGMA optimize = 0x10002;'); } catch {
+      try { db.exec('PRAGMA optimize;'); } catch { /* best-effort */ }
+    }
     db.__collabHubSchemaReady = true;
     refreshCommittedTips(db);
     try { flushPendingMemoryExports(db, { bestEffort: true }); } catch {}
@@ -1056,6 +1069,122 @@ export function openHubDb(dbPath = DB_PATH) {
     throw initErr;
   }
   return db;
+}
+
+/**
+ * Dual-key O(1) cache invalidation token: pairs SQLite native `total_changes()` (catches every
+ * same-connection DML write with zero false positives from PRAGMA/CTE reads) with `PRAGMA data_version`
+ * (catches cross-process commits from CLI/MCP/other workers) plus explicit manual DDL epoch.
+ */
+export function getDbSnapshotKey(db) {
+  let dv = 0;
+  let tc = 0;
+  try {
+    dv = Number(getPreparedStmt(db, 'PRAGMA data_version').get()?.data_version || 0);
+    tc = Number(getPreparedStmt(db, 'SELECT total_changes() AS tc').get()?.tc || 0);
+  } catch { /* fallback to manual epoch only */ }
+  return `${tc}:${dv}:${Number(db?.__manualEpoch || 0)}`;
+}
+
+export function bumpDbWriteEpoch(db) {
+  if (db) db.__manualEpoch = (db.__manualEpoch || 1) + 1;
+  return db?.__manualEpoch || 0;
+}
+
+/**
+ * Bounded LRU prepared-statement cache per DatabaseSync connection (avoids re-parsing hot SELECTs).
+ */
+export function getPreparedStmt(db, sql) {
+  if (!db.__stmtCache) db.__stmtCache = new Map();
+  const cache = db.__stmtCache;
+  let stmt = cache.get(sql);
+  if (stmt) {
+    cache.delete(sql);
+    cache.set(sql, stmt);
+    return stmt;
+  }
+  stmt = db.prepare(sql);
+  if (cache.size >= 160) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(sql, stmt);
+  return stmt;
+}
+
+/**
+ * Single-writer `BEGIN IMMEDIATE` WAL micro-batcher for high-throughput logical fleet
+ * heartbeats, events, and escalation ingestion (batches 25-50ms windows into 20-40 commits/sec).
+ */
+export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlush = null } = {}) {
+  const queue = [];
+  let timer = null;
+  let totalFlushes = 0;
+  let totalOps = 0;
+  let lastFlushMs = 0;
+
+  const flushNow = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (queue.length === 0) return { flushed: 0, ms: 0 };
+    const batch = queue.splice(0, queue.length);
+    const t0 = performance.now();
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const item of batch) {
+        item.result = item.fn(db);
+      }
+      if (typeof onFlush === 'function') onFlush(db, batch.length);
+      db.exec('COMMIT;');
+      const ms = +(performance.now() - t0).toFixed(2);
+      totalFlushes += 1;
+      totalOps += batch.length;
+      lastFlushMs = ms;
+      for (const item of batch) item.resolve(item.result);
+      return { flushed: batch.length, ms };
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      for (const item of batch) item.reject(err);
+      throw err;
+    }
+  };
+
+  const enqueue = (fn) => new Promise((resolve, reject) => {
+    queue.push({ fn, resolve, reject, result: undefined });
+    if (queue.length >= maxBatch) {
+      try { flushNow(); } catch { /* rejected per-item */ }
+      return;
+    }
+    if (!timer) {
+      timer = setTimeout(() => {
+        try { flushNow(); } catch { /* rejected per-item */ }
+      }, flushMs);
+      timer.unref?.();
+    }
+  });
+
+  const stats = () => ({
+    pending: queue.length,
+    total_flushes: totalFlushes,
+    total_ops: totalOps,
+    last_flush_ms: lastFlushMs,
+    flush_ms: flushMs,
+    max_batch: maxBatch,
+  });
+
+  const close = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (queue.length > 0) {
+      try { flushNow(); } catch { /* best-effort drain */ }
+    }
+  };
+
+  return { enqueue, flushNow, stats, close };
 }
 
 const READONLY_FALLBACK_CODES = new Set([5, 8, 10, 14]); // SQLITE_BUSY, SQLITE_READONLY, SQLITE_IOERR, SQLITE_CANTOPEN
@@ -2001,6 +2130,167 @@ function initSchema(db) {
   // Seed dynamic agents table + built-in prompt recipes
   ensureAgentsTable(db);
   ensureRecipesTable(db);
+
+  // CollabHub v6.0 additive tables (idempotent expand-only DDL; keeps SCHEMA_VERSION = 320 invariant intact)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS v6_governance_charter (
+      rule_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT 'never_do',
+      scope TEXT NOT NULL DEFAULT 'global',
+      enforcement TEXT NOT NULL DEFAULT 'closed',
+      title TEXT NOT NULL,
+      pattern TEXT NOT NULL,
+      rationale TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v6_governance_state (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS v6_escalations (
+      escalation_id TEXT PRIMARY KEY,
+      cluster_key TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'medium',
+      category TEXT NOT NULL DEFAULT 'policy',
+      worker_id TEXT,
+      chief_id TEXT,
+      task_id TEXT,
+      title TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      taint_source TEXT NOT NULL DEFAULT 'trusted',
+      status TEXT NOT NULL DEFAULT 'open',
+      decision TEXT,
+      decided_by TEXT,
+      decision_note TEXT,
+      created_at TEXT NOT NULL,
+      decided_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_v6_esc_cluster_status ON v6_escalations(status, cluster_key, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_v6_esc_severity ON v6_escalations(status, severity, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS v6_institutions (
+      institution_id TEXT PRIMARY KEY,
+      tier TEXT NOT NULL DEFAULT 'L2_automated_check',
+      title TEXT NOT NULL,
+      trigger_pattern TEXT NOT NULL,
+      executable_check TEXT NOT NULL,
+      rationale TEXT NOT NULL,
+      source_decision_id TEXT,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      false_positive_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      falsified_reason TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_v6_inst_tier_status ON v6_institutions(status, tier, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS v6_logical_fleet (
+      worker_id TEXT PRIMARY KEY,
+      pool_tier TEXT NOT NULL DEFAULT 'tier_b_logical',
+      role TEXT NOT NULL DEFAULT 'specialist',
+      provider TEXT NOT NULL DEFAULT 'codex',
+      chief_id TEXT,
+      cluster_key TEXT NOT NULL DEFAULT 'default',
+      state TEXT NOT NULL DEFAULT 'idle',
+      current_task_id TEXT,
+      claim_version INTEGER NOT NULL DEFAULT 0,
+      monthly_budget_usd REAL NOT NULL DEFAULT 25.0,
+      monthly_spent_usd REAL NOT NULL DEFAULT 0.0,
+      paused INTEGER NOT NULL DEFAULT 0,
+      wakeup_coalesced_count INTEGER NOT NULL DEFAULT 0,
+      last_wakeup_at TEXT,
+      last_heartbeat_at TEXT NOT NULL,
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_v6_fleet_cluster_state ON v6_logical_fleet(cluster_key, state);
+    CREATE INDEX IF NOT EXISTS idx_v6_fleet_chief ON v6_logical_fleet(chief_id, state);
+    CREATE INDEX IF NOT EXISTS idx_v6_fleet_pool ON v6_logical_fleet(pool_tier, state);
+
+    CREATE TABLE IF NOT EXISTS v6_fleet_rollups (
+      cluster_key TEXT PRIMARY KEY,
+      total_workers INTEGER NOT NULL DEFAULT 0,
+      active_workers INTEGER NOT NULL DEFAULT 0,
+      idle_workers INTEGER NOT NULL DEFAULT 0,
+      paused_workers INTEGER NOT NULL DEFAULT 0,
+      error_workers INTEGER NOT NULL DEFAULT 0,
+      total_spent_usd REAL NOT NULL DEFAULT 0.0,
+      total_budget_usd REAL NOT NULL DEFAULT 0.0,
+      open_escalations INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS v6_war_rooms (
+      war_room_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      chief_id TEXT,
+      governance_tier TEXT NOT NULL DEFAULT 'tier_2_risk_gated',
+      status TEXT NOT NULL DEFAULT 'active',
+      context_mode TEXT NOT NULL DEFAULT 'file_handoff',
+      artifacts_json TEXT NOT NULL DEFAULT '[]',
+      participants_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS v6_routines (
+      routine_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      trigger_mode TEXT NOT NULL DEFAULT 'event',
+      event_filter TEXT NOT NULL DEFAULT '',
+      cron_expr TEXT NOT NULL DEFAULT '',
+      coalesce_window_ms INTEGER NOT NULL DEFAULT 15000,
+      budget_cap_usd REAL NOT NULL DEFAULT 2.0,
+      spent_usd REAL NOT NULL DEFAULT 0.0,
+      action_payload_json TEXT NOT NULL DEFAULT '{}',
+      paused INTEGER NOT NULL DEFAULT 0,
+      fire_count INTEGER NOT NULL DEFAULT 0,
+      coalesced_skips INTEGER NOT NULL DEFAULT 0,
+      last_fired_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS v6_microapps (
+      app_id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      source_sop TEXT NOT NULL DEFAULT '',
+      schema_json TEXT NOT NULL DEFAULT '{}',
+      data_json TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT NOT NULL DEFAULT 'operator',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS v6_arena_runs (
+      arena_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      spec_summary TEXT NOT NULL,
+      context_policy TEXT NOT NULL DEFAULT 'blind_isolated',
+      risk_level TEXT NOT NULL DEFAULT 'medium',
+      max_review_rounds INTEGER NOT NULL DEFAULT 2,
+      current_round INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      candidates_json TEXT NOT NULL DEFAULT '[]',
+      verifications_json TEXT NOT NULL DEFAULT '[]',
+      review_rounds_json TEXT NOT NULL DEFAULT '[]',
+      winner_candidate_id TEXT,
+      falsified_reason TEXT,
+      taint_warnings_json TEXT NOT NULL DEFAULT '[]',
+      budget_cap_usd REAL NOT NULL DEFAULT 5.0,
+      spent_usd REAL NOT NULL DEFAULT 0.0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
 
   // Drop unused empty legacy prototype tables if they exist with 0 rows
   if (currentVersion < 310) {

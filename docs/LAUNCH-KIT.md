@@ -1,6 +1,6 @@
-# CollabHub v3.3 — Launch Kit & Star-Growth Playbook
+# CollabHub v5.0 — Launch Kit & Star-Growth Playbook
 
-High-signal, honest, developer-first launch drafts written directly for technical audiences, paired with directory submission checklists. Every claim below maps 1:1 to verified `v3.3.0` features (zero npm runtime deps, 57 MCP tools across 3 profiles, Streamable HTTP `/mcp`, 14 market clients, Sticky IDE/Desktop/Terminal resident plugins, metadata-only live usage, Dual-Graph Blast Radius & Architecture Health Gate, Headroom-style local context compression, Caura-style governed memory lineage, Deliverable Quality/Anti-Slop Gate, and model-strength smart routing).
+High-signal, honest, developer-first launch drafts written directly for technical audiences, paired with directory submission checklists. Every claim below maps 1:1 to verified `v5.0.1` features (zero root runtime npm deps, Diff-First `@pierre/diffs` workbench, isolated `elkjs` Web Worker spatial topology, speculative `git merge-tree` pre-flight, live `fs.watch` worktree sync, 57 MCP tools across 3 profiles, Streamable HTTP `/mcp`, 14 market clients, Sticky IDE/Desktop/Terminal resident plugins, metadata-only live usage, Dual-Graph Blast Radius & Architecture Health Gate, Headroom-style local context compression, Governed Memory lineage, Deliverable Quality/Anti-Slop Gate, and model-strength smart routing).
 
 ---
 
@@ -17,7 +17,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 ## 2. Show HN (Hacker News)
 
 **Title**:
-`Show HN: CollabHub v3.3 – Zero-dep Mission Control, Dual-Graph & Arch Health, Headroom Compression, Anti-Slop Gate & sticky plugins across 14 agents`
+`Show HN: CollabHub v5.0 – Zero-dep Diff-First Multi-Agent Workbench, ELK Web Worker Topology & Speculative Merge-Tree across 14 agents`
 
 **Body**:
 > Hey HN — I run Claude Code, Codex, Cursor, and local Ollama models side by side across repositories, and hit two daily frustrations:
@@ -56,7 +56,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 
 ## 4. X / Twitter Thread (5 Posts)
 
-1. **Hook**: Running Claude Code + Codex + Cursor + Ollama side by side usually means 4 scattered configs, bloated logs, no unified token meter, and web dashboards you forget to open. Meet **CollabHub v3.3** — local-first, 0 npm deps, MIT. 🧵👇 (Attach `docs/assets/social-preview.svg`)
+1. **Hook**: Running Claude Code + Codex + Cursor + Ollama side by side usually means 4 scattered configs, bloated logs, blind file collisions, and web dashboards you forget to open. Meet **CollabHub v5.0** — Diff-First local workbench, 0 root runtime deps, MIT. 🧵👇 (Attach `docs/assets/v5-workbench-diff-light-en.png`)
 2. **Always-On Inside Every Agent**: One `npx collab-hub install-plugins --confirm` drops a sticky live StatusBar + Sidebar directly inside VS Code, Cursor, Windsurf, Antigravity & Kiro — plus SEP-1865 MCP App in Claude/Codex Desktop and `<30ms` terminal `statusLine` + 24-bit TUI. (Attach `docs/assets/cockpit-v3-showcase.svg`)
 3. **Real-Time Usage (No Prompt Leaks)**: Watch live `tok/min`, today's tokens, API-equivalent cost (`$0` for Ollama), and MCP calls across 14 clients in one sticky bar — strictly metadata-only.
 4. **Smart Model-Strength Routing**: Why send a quick lint summary to Opus or a security audit to a small fast model? CollabHub's deterministic router picks the right model per task (`balanced | quality | cost | speed`) with transparent reasons.
@@ -72,7 +72,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 **核心结构**：
 1. **痛点共鸣**：同时开 Claude Code、Codex、Cursor、Windsurf、Antigravity、Ollama 写代码，最缺的不是又一个网页，而是一个**直接常驻在 IDE 侧边栏/底栏、Desktop 驾驶舱、终端提示行里、随滚动始终可见**的实时用量与防冲突编排大脑。
 2. **4 个硬核亮点（配 `cockpit-v3-showcase.svg` 与 `tui-v2-showcase.svg`）**：
-   - **真·宿主原生常驻**：一套零依赖 VS Code 家族扩展覆盖 VS Code / Cursor / Windsurf / Antigravity / Kiro；桌面端 SEP-1865 驾驶舱顶部吸顶随滚；终端提供 `<30ms` Claude Code `statusLine` + tmux/Zsh/PowerShell + 24-bit TUI；桌面端还支持 `collab-hub cockpit --dock` 独立悬浮小窗。
+   - **真宿主原生常驻**：一套零依赖 VS Code 家族扩展覆盖 VS Code / Cursor / Windsurf / Antigravity / Kiro；桌面端 SEP-1865 驾驶舱顶部吸顶随滚；终端提供 `<30ms` Claude Code `statusLine` + tmux/Zsh/PowerShell + 24-bit TUI；桌面端还支持 `collab-hub cockpit --dock` 独立悬浮小窗。
    - **跨 Agent 实时用量（只读元数据，绝不碰提示词）**：统一统计所有 stdio 与 Streamable HTTP `/mcp` 接入客户端，汇总今日 Tokens、燃烧速率与估算费用。
    - **按模型能力与强项派单**：借鉴 RouteLLM / LiteLLM 思路，自动把安全审计交给 Codex、双语文案/长上下文交给 AGY/Claude、Linux/Docker 交给 WSL DSH、低复杂度快速总结在省钱策略下交给免费本地 Ollama。
    - **安全与工程闭环**：14 款客户端 MCP 零密钥检测与 `.bak` 同步、Skills/Rules 跨端同步、`git merge-tree` 投机式合并队列、协作室文件租约与飞书/钉钉/Slack Webhook。
@@ -83,7 +83,7 @@ High-signal, honest, developer-first launch drafts written directly for technica
 ## 6. MCP Directory & Ecosystem Submission Checklist
 
 - [ ] **GitHub Repo Settings**: Upload `docs/assets/social-preview.svg` PNG export as Social Preview image; verify About description, website URL (`https://mortal7520.github.io/collab-hub/`), Topics, and Discussions enabled.
-- [ ] **Official MCP Registry**: Publish `server.json` (`io.github.mortal7520/collab-hub` v3.3.0) via `mcp-publisher`.
+- [ ] **Official MCP Registry**: Publish `server.json` (`io.github.mortal7520/collab-hub` v5.0.1) via `mcp-publisher`.
 - [ ] **Smithery**: Submit repo with `smithery.yaml` (`core | cockpit | full` profile selector).
 - [ ] **PulseMCP / Glama / mcp.so / awesome-mcp-servers**: Submit PR / listing pointing to `https://github.com/mortal7520/collab-hub` and `server.json`.
-- [ ] **npm Publish (`collab-hub@3.3.0`)**: Run `npm publish --dry-run` first to confirm clean tarball (`bin/`, `extensions/`, `public/`, `src/`, `server.json`, `README*.md`, `LICENSE`), then publish when ready for global `npx collab-hub`.
+- [ ] **npm Publish (`collab-hub@5.0.1`)**: Run `npm publish --dry-run` first to confirm clean tarball (`bin/`, `extensions/`, `public/`, `src/`, `server.json`, `README*.md`, `LICENSE`), then publish when ready for global `npx collab-hub`.

@@ -4,13 +4,13 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
-import { gzipSync } from 'node:zlib';
-import { listApprovalRequests } from './approval-gates.mjs';
+import zlib, { brotliCompressSync, gzipSync } from 'node:zlib';
+import { expireStaleApprovals, listApprovalRequests } from './approval-gates.mjs';
 import {
-  APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DB_PATH,
+  APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DATA_DIR, DB_PATH,
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
-import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getMemberStatuses, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
+import { clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getDbSnapshotKey, getMemberStatuses, getPreparedStmt, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { computeAssetCoverage } from './dual-graph.mjs';
@@ -39,6 +39,7 @@ import { getAgent, probeCustomAgent, registerAgent, removeAgent } from './regist
 import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
 import { handleV5Routes } from './routes-v5.mjs';
+import { handleV6Routes } from './routes-v6.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
@@ -1238,11 +1239,35 @@ export function createDashboardServer(db, {
 
   let cachedMail = null;
   let cachedMailAt = 0;
+  let mailInFlight = null;
   let cachedMcpSum = null;
   let cachedMcpSumAt = 0;
   let cachedToolkit = null;
   let cachedToolkitAt = 0;
+  let cachedCassInFlight = null;
+  let cachedDoctor = null;
+  let cachedDoctorAt = 0;
+  let doctorInFlight = null;
+  let probeEpoch = 1;
   const TOOLKIT_TTL_MS = 30000;
+  const DOCTOR_TTL_MS = 15000;
+
+  const hasZstd = typeof zlib.zstdCompressSync === 'function';
+  const compressZstd = (buf, level = 3) => {
+    if (!hasZstd) return null;
+    try {
+      return zlib.zstdCompressSync(buf, { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } });
+    } catch {
+      return null;
+    }
+  };
+  const compressBrotli = (buf, quality = 4) => {
+    try {
+      return brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } });
+    } catch {
+      return null;
+    }
+  };
 
   const getCachedToolkitStatus = (force = false) => {
     const now = Date.now();
@@ -1252,12 +1277,31 @@ export function createDashboardServer(db, {
     return cachedToolkit;
   };
 
-  const getCachedMail = async (force = false) => {
+  const refreshMailBackground = () => {
+    if (mailInFlight) return mailInFlight;
+    mailInFlight = probeMailHub()
+      .catch(() => ({ ok: false }))
+      .then((res) => {
+        const prevSig = cachedMail ? JSON.stringify(cachedMail) : '';
+        const nextSig = JSON.stringify(res);
+        cachedMail = res;
+        cachedMailAt = Date.now();
+        if (prevSig !== nextSig) probeEpoch += 1;
+        return res;
+      })
+      .finally(() => { mailInFlight = null; });
+    return mailInFlight;
+  };
+
+  const getCachedMail = async (force = false, { swr = false } = {}) => {
     const now = Date.now();
-    if (!force && cachedMail && (now - cachedMailAt) < PROBE_MIN_INTERVAL_MS) return cachedMail;
-    cachedMail = await probeMailHub().catch(() => ({ ok: false }));
-    cachedMailAt = now;
-    return cachedMail;
+    const fresh = cachedMail && (now - cachedMailAt) < PROBE_MIN_INTERVAL_MS;
+    if (!force && fresh) return cachedMail;
+    if (!force && swr) {
+      refreshMailBackground();
+      return cachedMail || { ok: false, pending: true };
+    }
+    return refreshMailBackground();
   };
 
   const getCachedMcpSummary = (force = false) => {
@@ -1268,13 +1312,62 @@ export function createDashboardServer(db, {
     return cachedMcpSum;
   };
 
-  const getCachedCass = async (force = false) => {
-    const now = Date.now();
-    if (!force && cachedCassStats && (now - cachedCassAt) < CASS_STATS_TTL_MS) return cachedCassStats;
-    cachedCassStats = await getCassStats().catch(() => null);
-    cachedCassAt = now;
-    return cachedCassStats;
+  const refreshCassBackground = () => {
+    if (cachedCassInFlight) return cachedCassInFlight;
+    cachedCassInFlight = getCassStats()
+      .catch(() => null)
+      .then((res) => {
+        const prevSig = cachedCassStats ? JSON.stringify(cachedCassStats) : '';
+        const nextSig = res ? JSON.stringify(res) : '';
+        cachedCassStats = res;
+        cachedCassAt = Date.now();
+        if (prevSig !== nextSig) probeEpoch += 1;
+        return res;
+      })
+      .finally(() => { cachedCassInFlight = null; });
+    return cachedCassInFlight;
   };
+
+  const getCachedCass = async (force = false, { swr = false } = {}) => {
+    const now = Date.now();
+    const fresh = cachedCassStats && (now - cachedCassAt) < CASS_STATS_TTL_MS;
+    if (!force && fresh) return cachedCassStats;
+    if (!force && swr) {
+      refreshCassBackground();
+      return cachedCassStats || null;
+    }
+    return refreshCassBackground();
+  };
+
+  const refreshDoctorBackground = ({ force = false } = {}) => {
+    if (doctorInFlight && !force) return doctorInFlight;
+    const p = runSystemDoctor(db, { force })
+      .then((res) => {
+        cachedDoctor = res;
+        cachedDoctorAt = Date.now();
+        return res;
+      })
+      .finally(() => { if (doctorInFlight === p) doctorInFlight = null; });
+    doctorInFlight = p;
+    return p;
+  };
+
+  const getCachedDoctor = async ({ force = false } = {}) => {
+    const now = Date.now();
+    if (!force && cachedDoctor && (now - cachedDoctorAt) < DOCTOR_TTL_MS) return cachedDoctor;
+    if (!force && cachedDoctor) {
+      refreshDoctorBackground().catch(() => {});
+      return cachedDoctor;
+    }
+    return refreshDoctorBackground({ force });
+  };
+
+  // Pre-warm slow external probes asynchronously off the HTTP request critical path
+  if (process.env.NODE_ENV !== 'test') {
+    refreshMailBackground().catch(() => {});
+    refreshCassBackground().catch(() => {});
+    refreshDoctorBackground().catch(() => {});
+  }
 
   const baseHeaders = {
     'X-Frame-Options': 'DENY',
@@ -1283,13 +1376,87 @@ export function createDashboardServer(db, {
     'Content-Security-Policy': CONTENT_SECURITY_POLICY,
   };
 
-  const sendJson = (res, status, obj, { compact = false } = {}) => {
-    const body = compact ? JSON.stringify(obj) : JSON.stringify(obj, null, 2);
-    res.writeHead(status, { ...baseHeaders, 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(body);
+  const pickNegotiatedPayload = (req, rawBuf, prebuilt = null) => {
+    const ae = String(req?.headers?.['accept-encoding'] || '').toLowerCase();
+    if (rawBuf.length < 1024 || !ae) return { buf: rawBuf, encoding: null };
+    if (hasZstd && /\bzstd\b/.test(ae)) {
+      const z = prebuilt ? (prebuilt.zstd ??= compressZstd(rawBuf, 3)) : compressZstd(rawBuf, 3);
+      if (z && z.length < rawBuf.length) return { buf: z, encoding: 'zstd' };
+    }
+    if (/\bbr\b/.test(ae)) {
+      const b = prebuilt ? (prebuilt.br ??= compressBrotli(rawBuf, 4)) : compressBrotli(rawBuf, 4);
+      if (b && b.length < rawBuf.length) return { buf: b, encoding: 'br' };
+    }
+    if (/\bgzip\b/.test(ae)) {
+      const g = prebuilt ? (prebuilt.gzip ??= gzipSync(rawBuf, { level: 6 })) : gzipSync(rawBuf, { level: 6 });
+      if (g && g.length < rawBuf.length) return { buf: g, encoding: 'gzip' };
+    }
+    return { buf: rawBuf, encoding: null };
+  };
+
+  const sendJson = (res, status, obj, { compact = true, etag = null, cacheControl = null } = {}) => {
+    const req = res.__req;
+    const pretty = req?.url?.includes('pretty=1') && compact !== 'force';
+    const rawStr = pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj);
+    const rawBuf = Buffer.from(rawStr, 'utf8');
+    const isGet200 = req && req.method === 'GET' && status === 200;
+    const computedEtag = etag || (isGet200 && rawBuf.length >= 256
+      ? `"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`
+      : null);
+    if (isGet200 && computedEtag) {
+      const inm = String(req.headers['if-none-match'] || '').trim();
+      if (inm && inm === computedEtag) {
+        res.writeHead(304, {
+          ...baseHeaders,
+          ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
+          ETag: computedEtag,
+          Vary: 'Accept-Encoding',
+        });
+        res.end();
+        return;
+      }
+    }
+    const { buf, encoding } = pickNegotiatedPayload(req, rawBuf);
+    res.writeHead(status, {
+      ...baseHeaders,
+      ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': buf.length,
+      ...(computedEtag ? { ETag: computedEtag } : {}),
+      ...(encoding ? { 'Content-Encoding': encoding, Vary: 'Accept-Encoding' } : {}),
+    });
+    res.end(buf);
+  };
+
+  const sendSnapshotEntry = (req, res, entry) => {
+    const inm = String(req?.headers?.['if-none-match'] || '').trim();
+    if (inm && inm === entry.etag) {
+      res.writeHead(304, {
+        ...baseHeaders,
+        ETag: entry.etag,
+        Vary: 'Accept-Encoding',
+      });
+      res.end();
+      return;
+    }
+    const { buf, encoding } = pickNegotiatedPayload(req, entry.raw, entry);
+    res.writeHead(200, {
+      ...baseHeaders,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': buf.length,
+      ETag: entry.etag,
+      Vary: 'Accept-Encoding',
+      ...(encoding ? { 'Content-Encoding': encoding } : {}),
+    });
+    res.end(buf);
   };
 
   const staticAssetCache = new Map();
+  const isImmutableHashedAsset = (name) => /^v4-assets\/.+-[A-Za-z0-9_-]{8}\.(js|css|woff2|svg|wasm)$/.test(String(name || ''));
+
+  const readOptionalSidecar = async (filePath) => {
+    try { return await fs.readFile(filePath); } catch { return null; }
+  };
 
   const sendStaticAsset = async (req, res, assetRef, isHead = false) => {
     const asset = typeof assetRef === 'string'
@@ -1299,44 +1466,62 @@ export function createDashboardServer(db, {
       sendJson(res, 404, { error: 'Not found' });
       return;
     }
-    let cached;
+    const immutable = isImmutableHashedAsset(asset.name);
+    let cached = staticAssetCache.get(asset.filePath);
     try {
-      const st = await fs.stat(asset.filePath);
-      const prev = staticAssetCache.get(asset.filePath);
-      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
-        cached = prev;
-      } else {
-        const raw = await fs.readFile(asset.filePath);
-        const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
-        const gzip = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null;
-        cached = { mtimeMs: st.mtimeMs, size: st.size, raw, gzip, etag };
-        staticAssetCache.set(asset.filePath, cached);
+      if (!cached || !immutable) {
+        const st = await fs.stat(asset.filePath);
+        if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
+          const raw = await fs.readFile(asset.filePath);
+          const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
+          const [diskZst, diskBr, diskGz] = raw.length >= 1024
+            ? await Promise.all([
+              readOptionalSidecar(`${asset.filePath}.zst`),
+              readOptionalSidecar(`${asset.filePath}.br`),
+              readOptionalSidecar(`${asset.filePath}.gz`),
+            ])
+            : [null, null, null];
+          const gzip = diskGz || (raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null);
+          const br = diskBr || (raw.length >= 1024 ? compressBrotli(raw, 4) : null);
+          const zstd = diskZst || null;
+          cached = { mtimeMs: st.mtimeMs, size: st.size, raw, zstd, br, gzip, etag };
+          staticAssetCache.set(asset.filePath, cached);
+        }
       }
     } catch (err) {
       sendJson(res, 500, { error: `Failed to read static asset ${asset.name}: ${err.code || err.message}` });
       return;
     }
+    const cacheControl = immutable ? 'public, max-age=31536000, immutable' : 'no-cache';
     const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
     if (ifNoneMatch && ifNoneMatch === cached.etag) {
       res.writeHead(304, {
         ...baseHeaders,
-        'Cache-Control': 'no-cache',
+        'Cache-Control': cacheControl,
         ETag: cached.etag,
         Vary: 'Accept-Encoding',
       });
       res.end();
       return;
     }
-    const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || '')) && cached.gzip !== null;
-    const payload = acceptsGzip ? cached.gzip : cached.raw;
+    const ae = String(req.headers['accept-encoding'] || '').toLowerCase();
+    let payload = cached.raw;
+    let enc = null;
+    if (/\bzstd\b/.test(ae) && cached.zstd) {
+      payload = cached.zstd; enc = 'zstd';
+    } else if (/\bbr\b/.test(ae) && cached.br) {
+      payload = cached.br; enc = 'br';
+    } else if (/\bgzip\b/.test(ae) && cached.gzip) {
+      payload = cached.gzip; enc = 'gzip';
+    }
     res.writeHead(200, {
       ...baseHeaders,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': cacheControl,
       'Content-Type': asset.contentType,
       'Content-Length': payload.length,
       ETag: cached.etag,
       Vary: 'Accept-Encoding',
-      ...(acceptsGzip ? { 'Content-Encoding': 'gzip' } : {}),
+      ...(enc ? { 'Content-Encoding': enc } : {}),
     });
     res.end(isHead ? undefined : payload);
   };
@@ -1366,7 +1551,47 @@ export function createDashboardServer(db, {
     return true;
   };
 
+  const overviewSnapCache = new Map();
+  const slimTaskForOverview = (t) => {
+    const promptStr = typeof t.prompt === 'string' ? t.prompt : '';
+    const resultStr = typeof t.result_text === 'string' ? t.result_text : '';
+    return {
+      ...t,
+      prompt: promptStr.length > 240 ? `${promptStr.slice(0, 240)}...` : promptStr,
+      result_text: resultStr.length > 320 ? `${resultStr.slice(0, 320)}...` : resultStr,
+      evidence: null,
+      evidence_json: undefined,
+      meta_json: undefined,
+      truncated: promptStr.length > 240 || resultStr.length > 320,
+    };
+  };
+
+  const writeMaterializedStatusline = () => {
+    try {
+      const members = getMemberStatuses(db);
+      const ready = members.filter((m) => ['online', 'idle'].includes(m.state)).length;
+      const activeTasks = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM tasks WHERE state IN ('running', 'dispatching', 'dispatched')").get()?.c || 0);
+      const pendingApprovals = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM approval_requests WHERE status = 'pending'").get()?.c || 0);
+      const line = `CollabHub v${APP_VERSION} | fleet ${ready}/${members.length} | active ${activeTasks} | approvals ${pendingApprovals}`;
+      if (fsSync.existsSync(DATA_DIR)) {
+        const dst = path.join(DATA_DIR, 'statusline.txt');
+        const tmp = `${dst}.tmp.${process.pid}`;
+        fsSync.writeFileSync(tmp, `${line}\n`, 'utf8');
+        fsSync.renameSync(tmp, dst);
+      }
+    } catch { /* best-effort materialized statusline */ }
+  };
+
+  const maintenanceSweepTimer = setInterval(() => {
+    try { checkExpiredCooldowns(db); } catch {}
+    try { expireStaleApprovals(db); } catch {}
+    writeMaterializedStatusline();
+  }, 30000);
+  maintenanceSweepTimer.unref?.();
+  writeMaterializedStatusline();
+
   const server = http.createServer(async (req, res) => {
+    res.__req = req;
     try {
       const addr = server.address();
       const actualPort = (addr && typeof addr === 'object') ? addr.port : port;
@@ -1610,7 +1835,8 @@ export function createDashboardServer(db, {
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/doctor') {
-        sendJson(res, 200, await runSystemDoctor(db));
+        const forceFresh = url.searchParams.get('fresh') === '1';
+        sendJson(res, 200, await getCachedDoctor({ force: forceFresh }));
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/system/self-check') {
@@ -1727,27 +1953,40 @@ export function createDashboardServer(db, {
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/overview') {
-        checkExpiredCooldowns(db);
-        const [mail, cassStats] = await Promise.all([getCachedMail(), getCachedCass()]);
+        const wantFull = url.searchParams.get('full') === '1';
+        const snapKey = `${getDbSnapshotKey(db)}|${probeEpoch}|${wantFull ? 'full' : 'slim'}`;
+        const cachedSnap = overviewSnapCache.get(snapKey);
+        if (cachedSnap && (Date.now() - cachedSnap.at) < 15000) {
+          // Trigger non-blocking SWR background refresh if probes aged past TTL
+          getCachedMail(false, { swr: true }).catch(() => {});
+          getCachedCass(false, { swr: true }).catch(() => {});
+          sendSnapshotEntry(req, res, cachedSnap);
+          return;
+        }
+        const [mail, cassStats] = await Promise.all([
+          getCachedMail(false, { swr: true }),
+          getCachedCass(false, { swr: true }),
+        ]);
         const members = getMemberStatuses(db);
-        const tasks = db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 100').all().map(parseTaskRow);
-        const batches = buildBatchSummaries(tasks);
+        const rawTasks = getPreparedStmt(db, 'SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 100').all().map(parseTaskRow);
+        const tasks = wantFull ? rawTasks : rawTasks.map(slimTaskForOverview);
+        const batches = buildBatchSummaries(rawTasks);
         const worktrees = listWorktrees(db);
         const notes = listMemoryNotes(db, { limit: 12 });
-        const notesCount = Number(db.prepare('SELECT COUNT(*) AS c FROM memory_notes').get()?.c || notes.length);
-        const metrics = buildMetrics(members, tasks, worktrees, notesCount, cassStats);
+        const notesCount = Number(getPreparedStmt(db, 'SELECT COUNT(*) AS c FROM memory_notes').get()?.c || notes.length);
+        const metrics = buildMetrics(members, rawTasks, worktrees, notesCount, cassStats);
         const telemetry = computeAgentTelemetry(db, { days: 30 });
         const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot });
         const evolution = getEvolutionSummary(db);
         const mcpHubSummary = getCachedMcpSummary();
         const mergeQueue = listMergeQueue(db);
-        const openComments = Number(db.prepare("SELECT COUNT(*) AS c FROM worktree_comments WHERE status = 'open'").get()?.c || 0);
+        const openComments = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM worktree_comments WHERE status = 'open'").get()?.c || 0);
         const liveUsage = getLiveAgentUsage(db, { includeLocalScan: true });
         const dualGraph = computeAssetCoverage(db);
-        const approvalSummary = listApprovalRequests(db, { limit: 10 }).counts;
+        const approvalSummary = listApprovalRequests(db, { limit: 10, skipExpire: true }).counts;
         const stuckLoops = detectStuckPatterns(db);
         const glance = buildGlanceState(db);
-        sendJson(res, 200, {
+        const payloadObj = {
           generated_at: new Date().toISOString(),
           mail_hub: mail,
           toolkit: getCachedToolkitStatus(),
@@ -1781,7 +2020,19 @@ export function createDashboardServer(db, {
           tasks,
           worktrees,
           notes,
-        });
+        };
+        const rawBuf = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+        const entry = {
+          at: Date.now(),
+          raw: rawBuf,
+          etag: `"${createHash('sha256').update(rawBuf).digest('hex').slice(0, 16)}"`,
+          zstd: null,
+          br: null,
+          gzip: null,
+        };
+        if (overviewSnapCache.size >= 8) overviewSnapCache.clear();
+        overviewSnapCache.set(snapKey, entry);
+        sendSnapshotEntry(req, res, entry);
         return;
       }
       // ---- Pillar 1: All-Agent MCP Hub & Meta-MCP Lazy Tool Proxy ----
@@ -2515,6 +2766,7 @@ export function createDashboardServer(db, {
       if (await handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       if (await handleV4Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       if (await handleV5Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders, worktreeWatcher })) return;
+      if (await handleV6Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });
@@ -2525,6 +2777,7 @@ export function createDashboardServer(db, {
   worktreeWatcher?.start();
 
   const cleanupSse = () => {
+    try { clearInterval(maintenanceSweepTimer); } catch {}
     try { worktreeWatcher?.close(); } catch {}
     hubBus.off('hub-event', onHubEvent);
     if (sharedStreamRelay && !relayReleased) {

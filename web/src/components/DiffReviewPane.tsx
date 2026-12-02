@@ -40,6 +40,7 @@ interface DiffReviewPaneProps {
   theme: 'dark' | 'light';
   worktrees: DiffWorktreeOption[];
   onSelectWorktree?: (taskId: string) => void;
+  onOpenTopology?: () => void;
   onRefresh: () => void;
 }
 
@@ -74,6 +75,7 @@ export function DiffReviewPane({
   theme,
   worktrees,
   onSelectWorktree,
+  onOpenTopology,
   onRefresh,
 }: DiffReviewPaneProps) {
   const qc = useQueryClient();
@@ -105,7 +107,8 @@ export function DiffReviewPane({
 
   // Resolve valid worktree task ID cleanly without triggering unneeded 404s on non-worktree tasks.
   const activeTaskId = useMemo(() => {
-    if (taskId && (worktrees.length === 0 || worktrees.some((w) => w.task_id === taskId))) {
+    if (worktrees.length === 0) return null;
+    if (taskId && worktrees.some((w) => w.task_id === taskId)) {
       return taskId;
     }
     return worktrees[0]?.task_id || null;
@@ -295,6 +298,17 @@ export function DiffReviewPane({
             '从左侧选择活跃隔离分支或派发支持 worktree 的任务后，可在此直接逐行审查代码改动并签收合并。',
           )}
         </p>
+        {onOpenTopology && (
+          <button
+            type="button"
+            data-action="empty-open-topology"
+            onClick={onOpenTopology}
+            className="btn-press mt-4 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md ghost-btn text-xs font-medium"
+          >
+            <GitMerge className="w-3.5 h-3.5 text-[var(--sky-accent)]" />
+            {tr(lang, 'Open Spatial Topology (Ctrl+G)', '查看空间拓扑与碰撞矩阵 (Ctrl+G)')}
+          </button>
+        )}
       </div>
     );
   }
@@ -505,6 +519,18 @@ export function DiffReviewPane({
             {manifestQuery.isLoading ? (
               <div className="p-3 text-[11px] text-[var(--text-muted)]">
                 {tr(lang, 'Loading changed files...', '正在读取变更文件列表...')}
+              </div>
+            ) : manifestQuery.isError ? (
+              <div className="p-3 space-y-2 text-[11px] text-[var(--status-err)]">
+                <p>{tr(lang, 'Failed to read branch manifest.', '读取工作树变更清单失败。')}</p>
+                <button
+                  type="button"
+                  onClick={() => manifestQuery.refetch()}
+                  className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded ghost-btn text-[var(--text-primary)]"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {tr(lang, 'Retry', '重试')}
+                </button>
               </div>
             ) : files.length === 0 ? (
               <div className="p-3 text-[11px] text-[var(--text-muted)]">

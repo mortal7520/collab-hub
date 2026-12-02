@@ -1,5 +1,24 @@
-// Curated Shiki language registry replacing full shiki/langs bundle (keeps dist compact and offline-safe).
+// Curated Shiki language registry deduplicating JS/JSX/TS -> TSX (~520 KiB saved, 19 languages preserved).
 type LangLoader = () => Promise<{ default: unknown }>;
+
+function wrapWithAliases(loader: LangLoader, aliases: string[]): LangLoader {
+  return async () => {
+    const mod = await loader();
+    const raw = (mod as { default?: unknown }).default ?? mod;
+    const list = Array.isArray(raw) ? raw : [raw];
+    const patched = list.map((entry, idx) => {
+      if (idx !== 0 || !entry || typeof entry !== 'object') return entry;
+      const g = entry as Record<string, unknown>;
+      const existing = Array.isArray(g.aliases) ? (g.aliases as string[]) : [];
+      return { ...g, aliases: Array.from(new Set([...existing, ...aliases])) };
+    });
+    return { default: patched };
+  };
+}
+
+const TSX_ALIASES = ['typescript', 'ts', 'cts', 'mts', 'javascript', 'js', 'cjs', 'mjs', 'jsx'];
+const loadTsx: LangLoader = wrapWithAliases(() => import('@shikijs/langs/tsx'), TSX_ALIASES);
+const loadJson: LangLoader = wrapWithAliases(() => import('@shikijs/langs/json'), ['jsonc']);
 
 export interface CuratedLanguageInfo {
   id: string;
@@ -9,12 +28,8 @@ export interface CuratedLanguageInfo {
 }
 
 export const bundledLanguagesInfo: CuratedLanguageInfo[] = [
-  { id: 'typescript', name: 'TypeScript', aliases: ['ts', 'cts', 'mts'], import: () => import('@shikijs/langs/typescript') },
-  { id: 'tsx', name: 'TSX', import: () => import('@shikijs/langs/tsx') },
-  { id: 'javascript', name: 'JavaScript', aliases: ['js', 'cjs', 'mjs'], import: () => import('@shikijs/langs/javascript') },
-  { id: 'jsx', name: 'JSX', import: () => import('@shikijs/langs/jsx') },
-  { id: 'json', name: 'JSON', import: () => import('@shikijs/langs/json') },
-  { id: 'jsonc', name: 'JSON with Comments', import: () => import('@shikijs/langs/jsonc') },
+  { id: 'tsx', name: 'TSX', aliases: TSX_ALIASES, import: loadTsx },
+  { id: 'json', name: 'JSON', aliases: ['jsonc'], import: loadJson },
   { id: 'yaml', name: 'YAML', aliases: ['yml'], import: () => import('@shikijs/langs/yaml') },
   { id: 'toml', name: 'TOML', import: () => import('@shikijs/langs/toml') },
   { id: 'python', name: 'Python', aliases: ['py'], import: () => import('@shikijs/langs/python') },

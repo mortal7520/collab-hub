@@ -57,10 +57,52 @@ export function createHotBackup(db, { backupDir = path.join(APP_ROOT, 'backups')
   return { ok: true, backup_path: target, size_bytes: stat.size, retained: Math.min(snaps.length, keepLast), pruned };
 }
 
+const CUSTOM_PROBE_TTL_MS = 30000;
+const CUSTOM_PROBE_STALE_MS = 120000;
+const customProbeCache = new Map();
+const customProbeInFlight = new Map();
+
+function runSingleCustomProbe(probe) {
+  const key = `${probe.id}:${probe.file}:${JSON.stringify(probe.args || [])}`;
+  if (customProbeInFlight.has(key)) return customProbeInFlight.get(key);
+  const timeoutMs = Math.min(Math.max(Number(probe.timeoutMs) || 6000, 1000), 15000);
+  const p = execFileAsync(
+    probe.file,
+    Array.isArray(probe.args) ? probe.args.map(String) : [],
+    { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 },
+  )
+    .then(({ stdout }) => {
+      const parsed = JSON.parse(String(stdout || '').trim() || '{}');
+      const status = ['pass', 'warn', 'fail'].includes(parsed.status)
+        ? parsed.status
+        : (parsed.ok === false ? 'fail' : 'pass');
+      const detail = typeof parsed.detail === 'string' && parsed.detail
+        ? parsed.detail
+        : JSON.stringify(parsed).slice(0, 200);
+      const res = { id: probe.id, status, detail };
+      customProbeCache.set(key, { value: res, at: Date.now() });
+      return res;
+    })
+    .catch((err) => {
+      const res = {
+        id: probe.id,
+        status: probe.required ? 'fail' : 'warn',
+        detail: `${probe.label || probe.id} unavailable: ${err.message}`,
+      };
+      customProbeCache.set(key, { value: res, at: Date.now() });
+      return res;
+    })
+    .finally(() => {
+      customProbeInFlight.delete(key);
+    });
+  customProbeInFlight.set(key, p);
+  return p;
+}
+
 /**
  * Comprehensive 8-point CollabHub system health & integrity diagnostic (`collab_doctor` / `GET /api/doctor`).
  */
-export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR } = {}) {
+export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, force = false, waitCustomMs = 1500 } = {}) {
   const checks = [];
 
   // 1. SQLite integrity
@@ -73,8 +115,52 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
     checks.push({ id: 'sqlite_integrity', status: 'fail', detail: err.message });
   }
 
-  // 2. Agent Mail Hub (:5291)
-  const mail = await probeMailHub({ force: true });
+  // 2 & 4 & 9. Run external I/O probes concurrently with non-blocking SWR for slow custom host probes
+  const customProbes = (INTEGRATIONS.customHealthProbes || []).filter(
+    (probe) => probe && typeof probe.id === 'string' && typeof probe.file === 'string',
+  );
+  const withTimeout = (promise, ms, fallback) => {
+    let timer = null;
+    return Promise.race([
+      promise.finally(() => { if (timer) clearTimeout(timer); }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+        timer.unref?.();
+      }),
+    ]);
+  };
+  const now = Date.now();
+  const [mail, cass, customResults] = await Promise.all([
+    withTimeout(
+      probeMailHub({ force: true }).catch((err) => ({ ok: false, error: err?.message || String(err) })),
+      2500,
+      { ok: false, error: 'probe_timeout' },
+    ),
+    withTimeout(
+      getCassStats({ timeoutMs: 2500 }).catch(() => ({ ok: false })),
+      2800,
+      { ok: false, detail: 'cass_timeout' },
+    ),
+    Promise.all(customProbes.map(async (probe) => {
+      const key = `${probe.id}:${probe.file}:${JSON.stringify(probe.args || [])}`;
+      const cached = customProbeCache.get(key);
+      if (!force && cached && (now - cached.at) < CUSTOM_PROBE_TTL_MS) {
+        return cached.value;
+      }
+      if (!force && cached && (now - cached.at) < CUSTOM_PROBE_STALE_MS) {
+        runSingleCustomProbe(probe).catch(() => {});
+        return cached.value;
+      }
+      const running = runSingleCustomProbe(probe);
+      if (force) return running;
+      return withTimeout(running, Math.max(250, Number(waitCustomMs) || 1500), {
+        id: probe.id,
+        status: 'warn',
+        detail: `${probe.label || probe.id} warming in background (SWR)`,
+      });
+    })),
+  ]);
+
   checks.push({
     id: 'agent_mail_hub',
     status: mail.ok ? 'pass' : 'fail',
@@ -91,7 +177,6 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
   });
 
   // 4. cass session archive on D:
-  const cass = await getCassStats().catch(() => ({ ok: false }));
   checks.push({
     id: 'cass_archive',
     status: cass.ok ? 'pass' : 'warn',
@@ -145,32 +230,8 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
     });
   }
 
-  // 9. Optional host-local custom health probes configured in integrations.json
-  for (const probe of INTEGRATIONS.customHealthProbes || []) {
-    if (!probe || typeof probe.id !== 'string' || typeof probe.file !== 'string') continue;
-    const timeoutMs = Math.min(Math.max(Number(probe.timeoutMs) || 8000, 1000), 15000);
-    try {
-      const { stdout } = await execFileAsync(
-        probe.file,
-        Array.isArray(probe.args) ? probe.args.map(String) : [],
-        { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 },
-      );
-      const parsed = JSON.parse(String(stdout || '').trim() || '{}');
-      const status = ['pass', 'warn', 'fail'].includes(parsed.status)
-        ? parsed.status
-        : (parsed.ok === false ? 'fail' : 'pass');
-      const detail = typeof parsed.detail === 'string' && parsed.detail
-        ? parsed.detail
-        : JSON.stringify(parsed).slice(0, 200);
-      checks.push({ id: probe.id, status, detail });
-    } catch (err) {
-      checks.push({
-        id: probe.id,
-        status: probe.required ? 'fail' : 'warn',
-        detail: `${probe.label || probe.id} unavailable: ${err.message}`,
-      });
-    }
-  }
+  // 9. Optional host-local custom health probes (already executed concurrently above)
+  for (const res of customResults) checks.push(res);
 
   const overall = checks.some((c) => c.status === 'fail')
     ? 'unhealthy'

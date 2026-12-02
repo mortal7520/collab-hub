@@ -445,115 +445,154 @@ export function forkFromTraceCheckpoint(db, {
   let forkedWt = null;
   let checkpointRef = null;
   let checkpointSha = null;
+  let createdCheckpointRef = false;
 
   const sourceWt = db.prepare('SELECT * FROM worktrees WHERE task_id = ? AND state = ?').get(cleanSourceId, 'active');
-  if (reuseWorktreeBase !== false && sourceWt && fs.existsSync(sourceWt.worktree_path)) {
-    const rawSha = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: sourceWt.worktree_path,
-      encoding: 'utf8',
-      windowsHide: true,
-    }).trim();
-    if (!/^[0-9a-f]{7,64}$/i.test(rawSha)) {
-      throw new Error(`Invalid checkpoint HEAD SHA on source worktree: ${rawSha}`);
-    }
-    checkpointSha = rawSha;
-    checkpointRef = `refs/collabhub/checkpoints/${newTaskId}`;
-    execFileSync('git', ['update-ref', checkpointRef, checkpointSha], {
-      cwd: sourceWt.repo_dir,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    forkedWt = createWorktree(db, {
-      taskId: newTaskId,
-      repoDir: sourceWt.repo_dir,
-      member: targetMember,
-      baseRef: sourceWt.base_ref,
-      workspaceRoot,
-      worktreeRoot,
-    });
-    execFileSync('git', ['reset', '--hard', checkpointSha], {
-      cwd: forkedWt.worktree_path,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-  }
 
-  const nowIso = new Date().toISOString();
-  const title = cleanStep
-    ? `[Fork @ ${cleanStep}] ${source.title || cleanSourceId}`
-    : `[Fork] ${source.title || cleanSourceId}`;
-  const evidenceObj = {
-    forked_from_task_id: cleanSourceId,
-    forked_from_step: cleanStep,
-    checkpoint_ref: checkpointRef,
-    checkpoint_sha: checkpointSha,
+  const cleanupPartialFork = () => {
+    if (forkedWt) {
+      try {
+        execFileSync('git', ['--no-optional-locks', 'worktree', 'remove', '--force', forkedWt.worktree_path], {
+          cwd: forkedWt.repo_dir,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+      } catch { /* best-effort worktree cleanup */ }
+      if (forkedWt.branch_name) {
+        try {
+          execFileSync('git', ['--no-optional-locks', 'branch', '-D', forkedWt.branch_name], {
+            cwd: forkedWt.repo_dir,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+        } catch { /* best-effort branch cleanup */ }
+      }
+      try { db.prepare('DELETE FROM worktrees WHERE task_id = ?').run(newTaskId); } catch { /* ignore */ }
+    }
+    if (createdCheckpointRef && checkpointRef && sourceWt?.repo_dir) {
+      try {
+        execFileSync('git', ['--no-optional-locks', 'update-ref', '-d', checkpointRef], {
+          cwd: sourceWt.repo_dir,
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+      } catch { /* best-effort ref cleanup */ }
+    }
   };
-  let steeringNote = null;
 
-  db.exec('BEGIN IMMEDIATE;');
   try {
-    const memberChannel = db.prepare('SELECT channel FROM member_status WHERE member = ?').get(targetMember)?.channel || source.channel || 'manual';
-    db.prepare(`
-      INSERT INTO tasks (
-        task_id, batch_id, parent_task_id, depends_on_json, project_dir,
-        member, role, channel, title, prompt, state,
-        branch_name, worktree_path, evidence_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?)
-    `).run(
-      newTaskId,
-      source.batch_id || null,
-      cleanSourceId,
-      JSON.stringify(Array.isArray(source.depends_on) ? source.depends_on : []),
-      source.project_dir,
-      targetMember,
-      source.role || 'implementer',
-      memberChannel,
-      title.slice(0, 200),
-      promptText,
-      forkedWt?.branch_name || null,
-      forkedWt?.worktree_path || null,
-      JSON.stringify(evidenceObj),
-      nowIso,
-      nowIso,
-    );
-
-    if (cleanSteering) {
-      const steeringId = `str_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-      db.prepare(`
-        INSERT INTO task_steering (steering_id, task_id, actor, priority, instruction, status, created_at)
-        VALUES (?, ?, 'operator', 'high', ?, 'pending', ?)
-      `).run(steeringId, newTaskId, cleanSteering, nowIso);
-      steeringNote = db.prepare('SELECT * FROM task_steering WHERE steering_id = ?').get(steeringId);
+    if (reuseWorktreeBase !== false && sourceWt && fs.existsSync(sourceWt.worktree_path)) {
+      const rawSha = execFileSync('git', ['--no-optional-locks', 'rev-parse', 'HEAD'], {
+        cwd: sourceWt.worktree_path,
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim();
+      if (!/^[0-9a-f]{7,64}$/i.test(rawSha)) {
+        throw new Error(`Invalid checkpoint HEAD SHA on source worktree: ${rawSha}`);
+      }
+      checkpointSha = rawSha;
+      checkpointRef = `refs/collabhub/checkpoints/${newTaskId}`;
+      execFileSync('git', ['--no-optional-locks', 'update-ref', checkpointRef, checkpointSha], {
+        cwd: sourceWt.repo_dir,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      createdCheckpointRef = true;
+      forkedWt = createWorktree(db, {
+        taskId: newTaskId,
+        repoDir: sourceWt.repo_dir,
+        member: targetMember,
+        baseRef: sourceWt.base_ref,
+        workspaceRoot,
+        worktreeRoot,
+      });
+      execFileSync('git', ['--no-optional-locks', 'reset', '--hard', checkpointSha], {
+        cwd: forkedWt.worktree_path,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
     }
 
-    logEvent(db, {
-      eventType: 'task.forked',
-      actor: 'operator',
-      taskId: newTaskId,
-      payload: {
-        task_id: newTaskId,
-        source_task_id: cleanSourceId,
-        from_step: cleanStep,
-        member: targetMember,
-        branch_name: forkedWt?.branch_name || null,
-        checkpoint_ref: checkpointRef,
-        checkpoint_sha: checkpointSha,
-      },
-    });
-    db.exec('COMMIT;');
+    const nowIso = new Date().toISOString();
+    const title = cleanStep
+      ? `[Fork @ ${cleanStep}] ${source.title || cleanSourceId}`
+      : `[Fork] ${source.title || cleanSourceId}`;
+    const evidenceObj = {
+      forked_from_task_id: cleanSourceId,
+      forked_from_step: cleanStep,
+      checkpoint_ref: checkpointRef,
+      checkpoint_sha: checkpointSha,
+    };
+    let steeringNote = null;
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const memberChannel = db.prepare('SELECT channel FROM member_status WHERE member = ?').get(targetMember)?.channel || source.channel || 'manual';
+      db.prepare(`
+        INSERT INTO tasks (
+          task_id, batch_id, parent_task_id, depends_on_json, project_dir,
+          member, role, channel, title, prompt, state,
+          branch_name, worktree_path, evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?)
+      `).run(
+        newTaskId,
+        source.batch_id || null,
+        cleanSourceId,
+        JSON.stringify(Array.isArray(source.depends_on) ? source.depends_on : []),
+        source.project_dir,
+        targetMember,
+        source.role || 'implementer',
+        memberChannel,
+        title.slice(0, 200),
+        promptText,
+        forkedWt?.branch_name || null,
+        forkedWt?.worktree_path || null,
+        JSON.stringify(evidenceObj),
+        nowIso,
+        nowIso,
+      );
+
+      if (cleanSteering) {
+        const steeringId = `str_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+        db.prepare(`
+          INSERT INTO task_steering (steering_id, task_id, actor, priority, instruction, status, created_at)
+          VALUES (?, ?, 'operator', 'high', ?, 'pending', ?)
+        `).run(steeringId, newTaskId, cleanSteering, nowIso);
+        steeringNote = db.prepare('SELECT * FROM task_steering WHERE steering_id = ?').get(steeringId);
+      }
+
+      logEvent(db, {
+        eventType: 'task.forked',
+        actor: 'operator',
+        taskId: newTaskId,
+        payload: {
+          task_id: newTaskId,
+          source_task_id: cleanSourceId,
+          from_step: cleanStep,
+          member: targetMember,
+          branch_name: forkedWt?.branch_name || null,
+          checkpoint_ref: checkpointRef,
+          checkpoint_sha: checkpointSha,
+        },
+      });
+      db.exec('COMMIT;');
+    } catch (txErr) {
+      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw txErr;
+    }
+
+    const task = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(newTaskId));
+    return {
+      task,
+      worktree: forkedWt,
+      checkpoint_ref: checkpointRef,
+      checkpoint_sha: checkpointSha,
+      steering_note: steeringNote,
+    };
   } catch (err) {
-    try { db.exec('ROLLBACK;'); } catch {}
+    cleanupPartialFork();
     throw err;
   }
-
-  const task = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(newTaskId));
-  return {
-    task,
-    worktree: forkedWt,
-    checkpoint_ref: checkpointRef,
-    checkpoint_sha: checkpointSha,
-    steering_note: steeringNote,
-  };
 }
 
 function runGitReadOnly(cwd, args) {

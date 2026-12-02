@@ -207,6 +207,7 @@ export function TodayView({
         theme={theme}
         worktrees={worktrees}
         onSelectWorktree={(wtId) => selectEntity({ kind: 'worktree', id: wtId, taskId: wtId })}
+        onOpenTopology={() => setStageMode('canvas')}
         onRefresh={() => {
           topologyQuery.refetch();
           onRefresh();

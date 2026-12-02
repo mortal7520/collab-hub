@@ -1,6 +1,6 @@
-# CollabHub v3.3.0 — LLM & Agent Index
+# CollabHub v6.0.0 — LLM & Agent Index
 
-> Local-first, zero-npm-dependency multi-agent Mission Control: Dual-Graph Engineering Map (`asset_nodes` + Intent Frontier + Personalized PageRank + Blast Radius + Architecture Graph Health), Headroom-inspired Context Compressor, Caura-inspired Governed Shared Memory (`trust_tier` + `supersedes_slug`), Proof-Gated Verifiable Evidence Receipts, Interrupt-Resume Execution Brakes, 5-Lane Strength Router, Live Cross-Agent Usage & Cost Ledger, and Sticky Native Host Plugins.
+> Ultra-fast, zero-runtime-npm-dependency Multi-Agent Engineering Workbench and AI Management OS (3 to 3,000 agents): 100x hot-path HTTP/SQLite caching (`zstd` + `ETag 304` + SWR + WAL micro-batching), `-68.2%` MIT-clean frontend (`2.76 MiB` raw / `0.53 MiB` Brotli, `@dagrejs/dagre` Worker + 60fps Canvas2D/`d3-force`/`d3-quadtree` + `@pierre/diffs`), Progressive 3-Tier Governance, Constitutional Never-Do Charter, CaMeL Taint Separation, 1% Escalation Storm Compression, 3-Tier Judgment-to-Institution Compiler, Blind-Room Arena & 4-Tier Truth Ladder, Grok Bot War Rooms/Routines/Microapps, Paperclip `409` Fleet Rollups, Prompt Cache Flamegraph, and 4-Protocol Convergence (`ACP v1 + MCP + AG-UI + A2A`).
 
 - Homepage / Live Demo: https://mortal7520.github.io/collab-hub/
 - Standalone Cockpit Demo: https://mortal7520.github.io/collab-hub/cockpit.html
@@ -58,4 +58,11 @@ antigravity, codex, claude-code, claude-desktop, cursor, windsurf, vscode, gemin
 - `GET /api/plugins/plan`, `POST /api/plugins/install` — Cross-IDE native plugin installer
 - `GET /api/setup/plan`, `POST /api/setup/apply` — Guided multi-client onboarding wizard
 - `GET /api/autostart/status`, `POST /api/autostart/install` — Resident daemon autostart
-- `GET /api/webhooks`, `POST /api/webhooks/save|delete|test` — SSRF-guarded HMAC-SHA256 webhooks
+- `GET/POST /api/webhooks`, `POST /api/webhooks/save|delete|test` — SSRF-guarded HMAC-SHA256 webhooks
+- `GET /api/v5/topology`, `GET /api/v5/worktrees/diff`, `GET /api/v5/worktrees/file-diff` — v5 unified spatial topology and decoupled worktree diff manifest / single-file diff
+- `GET /api/v5/tasks/steps`, `GET/PUT /api/v5/ui-layout`, `POST /api/tasks/dependencies`, `POST /api/v4/trace-replay/fork` — Structured execution steps, persistent spatial pins, DAG cycle guard (`409 DAG_CYCLE`), and causal Git checkpoint forking (`refs/collabhub/checkpoints/*`)
+- `GET/POST /api/v5/worktrees/preflight`, `GET /api/v5/worktrees/watcher` — Live speculative `git merge-tree` conflict pre-flight (with `dirtyEpoch` short-circuit cache) and `fs.watch` broadcaster status
+- `GET /api/v6/governance/overview`, `POST /api/v6/governance/charter|tier|pause|worthiness|taint-check|approval-bind` — Progressive 3-Tier Governance, Constitutional Never-Do Charter, CaMeL taint check & revision-bound approvals
+- `GET /api/v6/escalations`, `POST /api/v6/escalations/ingest|decide`, `GET /api/v6/institutions`, `POST /api/v6/institutions/compile|falsify`, `GET /api/v6/institutions/rot-audit` — 1% Escalation Storm batch packets & 3-Tier Institution Compiler
+- `GET /api/v6/fleet/overview|workers`, `POST /api/v6/fleet/worker|heartbeat-batch|checkout|pause` — 2-Tier Execution Pool (Tier A NTFS worktrees + Tier B 3,000 logical workers, `O(clusters)` rollups, Paperclip `409` CAS checkout)
+- `GET /api/v6/arena`, `POST /api/v6/arena/create|candidate|verify|review-round|falsify`, `GET/POST /api/v6/war-rooms*`, `GET/POST /api/v6/routines*`, `GET/POST /api/v6/microapps*`, `GET /api/v6/finops/cache-flamegraph`, `GET /api/v6/protocols`, `POST /api/v6/acp/rpc`, `GET /api/v6/ag-ui/stream` — Blind Arena, Grok Bot Ops, Prompt Cache Flamegraph & ACP/AG-UI Convergence

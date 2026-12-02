@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
@@ -11,16 +11,19 @@ import { Lang, tr, VIEW_ORDER, ViewId } from './lib/i18n';
 import { startWorkbenchSse } from './lib/sseClient';
 import type { MemberStatus, ReviewInbox, TaskRow } from './lib/types';
 import { useWorkbenchStore } from './stores/useWorkbenchStore';
-import { CodeView } from './views/CodeView';
-import { StudioView } from './views/StudioView';
-import { TasksView } from './views/TasksView';
 import { TodayView } from './views/TodayView';
+
+const TasksView = lazy(() => import('./views/TasksView').then((m) => ({ default: m.TasksView })));
+const CodeView = lazy(() => import('./views/CodeView').then((m) => ({ default: m.CodeView })));
+const GovernanceView = lazy(() => import('./views/GovernanceView'));
+const StudioView = lazy(() => import('./views/StudioView').then((m) => ({ default: m.StudioView })));
 
 const SHORTCUT_VIEWS: Record<string, ViewId> = {
   '1': 'today',
   '2': 'tasks',
   '3': 'code',
-  '4': 'studio',
+  '4': 'govern',
+  '5': 'studio',
 };
 
 const LEGACY_HASH_MAP: Record<string, ViewId> = {
@@ -30,6 +33,9 @@ const LEGACY_HASH_MAP: Record<string, ViewId> = {
   rooms: 'tasks',
   graph: 'code',
   worktrees: 'code',
+  governance: 'govern',
+  fleet: 'govern',
+  arena: 'govern',
   analytics: 'studio',
   mcphub: 'studio',
   skills: 'studio',
@@ -50,6 +56,10 @@ export function App() {
   const [activeView, setActiveView] = useState<ViewId>(readInitialView);
   const [lang, setLang] = useState<Lang>(() => {
     try {
+      if (typeof window !== 'undefined') {
+        const qp = new URLSearchParams(window.location.search).get('lang');
+        if (qp === 'en' || qp === 'zh') return qp;
+      }
       const saved = localStorage.getItem('collabhub-lang');
       if (saved === 'en' || saved === 'zh') return saved;
     } catch {
@@ -59,6 +69,10 @@ export function App() {
   });
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
+      if (typeof window !== 'undefined') {
+        const qp = new URLSearchParams(window.location.search).get('theme');
+        if (qp === 'dark' || qp === 'light') return qp;
+      }
       const saved = localStorage.getItem('collabhub-v41-theme');
       if (saved === 'light' || saved === 'dark') return saved;
     } catch {
@@ -316,31 +330,42 @@ export function App() {
         />
       )}
       {activeView === 'tasks' && (
-        <TasksView
-          lang={lang}
-          theme={theme}
-          tasks={filteredTasks}
-          projectDir={projectFilter}
-          onOpenTask={setSelectedTaskId}
-          onRefresh={refreshAll}
-        />
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading tasks...</div>}>
+          <TasksView
+            lang={lang}
+            theme={theme}
+            tasks={filteredTasks}
+            projectDir={projectFilter}
+            onOpenTask={setSelectedTaskId}
+            onRefresh={refreshAll}
+          />
+        </Suspense>
       )}
       {activeView === 'code' && (
-        <CodeView
-          lang={lang}
-          theme={theme}
-          overview={overview}
-          projectDir={projectFilter}
-          onRefresh={refreshAll}
-        />
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading code graph...</div>}>
+          <CodeView
+            lang={lang}
+            theme={theme}
+            overview={overview}
+            projectDir={projectFilter}
+            onRefresh={refreshAll}
+          />
+        </Suspense>
+      )}
+      {activeView === 'govern' && (
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading AI governance...</div>}>
+          <GovernanceView lang={lang} theme={theme} />
+        </Suspense>
       )}
       {activeView === 'studio' && (
-        <StudioView
-          lang={lang}
-          theme={theme}
-          overview={overview}
-          projectDir={projectFilter}
-        />
+        <Suspense fallback={<div className="p-6 text-xs text-[var(--text-muted)]">Loading studio...</div>}>
+          <StudioView
+            lang={lang}
+            theme={theme}
+            overview={overview}
+            projectDir={projectFilter}
+          />
+        </Suspense>
       )}
 
       <CommandPalette
@@ -362,6 +387,16 @@ export function App() {
         onProbeAll={handleProbeAll}
         onToggleTheme={toggleTheme}
         onToggleLang={toggleLang}
+        stageMode={stageMode}
+        onToggleStageMode={() => {
+          if (activeView !== 'today') {
+            navigateView('today');
+            setStageMode('canvas');
+          } else {
+            toggleStageMode();
+          }
+        }}
+        onToggleConsole={toggleBottomOpen}
       />
 
       <DispatchModal

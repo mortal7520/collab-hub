@@ -5,6 +5,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const stubFile = path.resolve(__dirname, 'src/lib/emptyHighlightsStub.ts');
 
 export default defineConfig({
   base: './',
@@ -13,19 +14,21 @@ export default defineConfig({
     'process.env.IS_PREACT': JSON.stringify('false'),
   },
   resolve: {
-    alias: {
-      'shiki/langs': path.resolve(__dirname, 'src/lib/shikiCuratedLangs.ts'),
-      'shiki/wasm': path.resolve(__dirname, 'src/lib/emptyHighlightsStub.ts'),
-      'shiki/engine/oniguruma': path.resolve(__dirname, 'src/lib/emptyHighlightsStub.ts'),
-      '@pierre/highlights/themes/loader': path.resolve(__dirname, 'src/lib/emptyHighlightsStub.ts'),
-      '@pierre/highlights': path.resolve(__dirname, 'src/lib/emptyHighlightsStub.ts'),
-    },
+    alias: [
+      { find: 'shiki/langs', replacement: path.resolve(__dirname, 'src/lib/shikiCuratedLangs.ts') },
+      { find: 'shiki/themes', replacement: path.resolve(__dirname, 'src/lib/shikiCuratedThemes.ts') },
+      { find: /^@shikijs\/themes\/(?!github-light$|github-dark$).+/, replacement: stubFile },
+      { find: 'shiki/wasm', replacement: stubFile },
+      { find: 'shiki/engine/oniguruma', replacement: stubFile },
+      { find: '@pierre/highlights/themes/loader', replacement: stubFile },
+      { find: '@pierre/highlights', replacement: stubFile },
+    ],
   },
   worker: {
     format: 'es',
     rollupOptions: {
       output: {
-        entryFileNames: 'v4-assets/elk-worker-[hash].js',
+        entryFileNames: 'v4-assets/dagre-worker-[hash].js',
       },
     },
   },
@@ -33,7 +36,7 @@ export default defineConfig({
     outDir: path.resolve(__dirname, '../public/dist'),
     emptyOutDir: true,
     assetsDir: 'v4-assets',
-    chunkSizeWarningLimit: 2400,
+    chunkSizeWarningLimit: 1000,
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -46,11 +49,8 @@ export default defineConfig({
           if (id.includes('node_modules/@xyflow/')) {
             return 'xyflow-vendor';
           }
-          if (id.includes('node_modules/echarts/') || id.includes('node_modules/zrender/')) {
-            return 'echarts-vendor';
-          }
-          if (id.includes('node_modules/@antv/g6/')) {
-            return 'g6-vendor';
+          if (id.includes('node_modules/d3-') || id.includes('node_modules/@dagrejs/')) {
+            return 'viz-d3-dagre';
           }
           return undefined;
         },

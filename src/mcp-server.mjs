@@ -74,6 +74,8 @@ import {
 } from './workspace-room.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reconcileWorktreeMerge, reviewWorktree, verifyWorktree } from './worktree.mjs';
+import * as v6Core from './collab-v6.mjs';
+import { getProtocolConvergenceInfo } from './acp-bridge.mjs';
 
 const COCKPIT_TOOL_META = Object.freeze({
   ui: { resourceUri: COCKPIT_RESOURCE_URI },
@@ -1702,6 +1704,12 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       });
     case 'collab_consensus': {
       const act = args.action;
+      if (act === 'arena_create') return { arena: v6Core.createArenaRun(db, args) };
+      if (act === 'arena_candidate') return v6Core.submitBlindCandidate(db, args);
+      if (act === 'arena_verify') return v6Core.verifyTruthLadder(db, args);
+      if (act === 'arena_review_round') return v6Core.recordReviewRound(db, args);
+      if (act === 'arena_falsify') return v6Core.falsifyArenaConsensus(db, args);
+      if (act === 'arena_list') return { runs: v6Core.listArenaRuns(db, { status: args.status || null, limit: args.limit ?? 30, revealBlind: Boolean(args.reveal_blind) }) };
       if (act === 'list') return { rounds: listConsensusRounds(db, { roomId: args.room_id || null, limit: args.limit ?? 20 }) };
       if (act === 'create') {
         if (args.auto_dispatch !== undefined && typeof args.auto_dispatch !== 'boolean') {
@@ -1788,6 +1796,14 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_triggers': {
       const act = args.action;
+      if (act === 'routine_save') return { routine: v6Core.saveRoutine(db, args) };
+      if (act === 'routine_trigger') return v6Core.triggerRoutine(db, args);
+      if (act === 'routine_list') return { routines: v6Core.listRoutines(db, { triggerMode: args.trigger_mode || null, limit: args.limit ?? 50 }) };
+      if (act === 'war_room_create') return { war_room: v6Core.createWarRoom(db, args) };
+      if (act === 'war_room_artifact') return v6Core.postWarRoomArtifact(db, args);
+      if (act === 'war_room_list') return { war_rooms: v6Core.listWarRooms(db, { status: args.status || null, limit: args.limit ?? 50 }) };
+      if (act === 'microapp_save') return { microapp: v6Core.saveMicroapp(db, args) };
+      if (act === 'microapp_list') return { microapps: v6Core.listMicroapps(db, { limit: args.limit ?? 50 }) };
       if (act === 'list') return { triggers: listTriggers(db) };
       if (act === 'save') {
         return {
@@ -1850,11 +1866,18 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           limit: args.limit ?? 50,
         });
       }
+      if (args.action === 'cache_flamegraph') return v6Core.computePromptCacheFlamegraph(db);
+      if (args.action === 'fleet_overview') return v6Core.getFleetOverview(db);
+      if (args.action === 'protocols') return getProtocolConvergenceInfo(`http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`);
       const snap = getLiveAgentUsage(db, { includeLocalScan: args.include_local_scan !== false });
       return args.action === 'summary' ? { scanned_at: snap.scanned_at, totals: snap.totals, privacy_note: snap.privacy_note } : snap;
     }
     case 'collab_evolve': {
       const act = args.action;
+      if (act === 'compile_institution') return { institution: v6Core.compileJudgment(db, args) };
+      if (act === 'list_institutions') return { institutions: v6Core.listInstitutions(db, { status: args.status || null, tier: args.tier || null, limit: args.limit ?? 50 }) };
+      if (act === 'falsify_institution') return { institution: v6Core.falsifyInstitution(db, args) };
+      if (act === 'audit_rule_rot') return v6Core.auditRuleRot(db, { maxFpRate: args.max_fp_rate ?? 0.25, staleDays: args.stale_days ?? 30 });
       if (act === 'list') return { items: listImprovementItems(db, { status: args.status || null, category: args.category || null, limit: args.limit ?? 50 }), summary: getEvolutionSummary(db) };
       if (act === 'record') {
         return {
@@ -2092,7 +2115,10 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_approvals': {
       const act = args.action;
-      const PRIVILEGED_APPROVAL_ACTIONS = new Set(['approve', 'reject', 'approve_and_resume', 'save_brake', 'delete_brake', 'reconcile_merge']);
+      const PRIVILEGED_APPROVAL_ACTIONS = new Set([
+        'approve', 'reject', 'approve_and_resume', 'save_brake', 'delete_brake', 'reconcile_merge',
+        'decide_escalation_cluster', 'toggle_fleet_pause', 'save_charter_rule', 'set_governance_tier',
+      ]);
       if (PRIVILEGED_APPROVAL_ACTIONS.has(act) && opts?.fromMcpProtocol === true && opts?.allowOperatorMutations !== true) {
         throw Object.assign(
           new Error(`OPERATOR_AUTHORITY_REQUIRED: collab_approvals.${act} requires explicit operator authority and cannot be self-authorized by an AI MCP client session (use the HTTP dashboard/CLI or start MCP with --allow-operator-mutations / COLLAB_HUB_MCP_OPERATOR=1).`),
@@ -2102,6 +2128,16 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       const trustedDecider = opts?.fromMcpProtocol === true
         ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
         : (args.decided_by || 'operator');
+      if (act === 'governance_overview') return v6Core.getGovernanceOverview(db, { riskLevel: args.risk_level || 'low' });
+      if (act === 'worthiness_check') return v6Core.evaluateProblemWorthiness(args);
+      if (act === 'taint_check') return v6Core.tagDataTaint(args);
+      if (act === 'escalation_clusters') return v6Core.listEscalationClusters(db, { status: args.status || 'open', severity: args.severity || null, limit: args.limit ?? 50 });
+      if (act === 'ingest_escalation') return v6Core.ingestEscalation(db, args);
+      if (act === 'decide_escalation_cluster') return v6Core.decideEscalationCluster(db, { ...args, decided_by: trustedDecider });
+      if (act === 'toggle_fleet_pause') return v6Core.toggleFleetPause(db, args);
+      if (act === 'set_governance_tier') return v6Core.setGovernanceTierOverride(db, args);
+      if (act === 'save_charter_rule') return { rule: v6Core.saveCharterRule(db, args) };
+      if (act === 'approval_bind') return v6Core.computeRevisionApprovalBinding(args);
       if (act === 'save_brake') {
         return {
           brake: saveExecutionBrake(db, {

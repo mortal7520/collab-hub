@@ -1,4 +1,6 @@
+import { useQuery } from '@tanstack/react-query';
 import { Activity, Cpu, Flame, ShieldAlert } from 'lucide-react';
+import { apiGet } from '../lib/api';
 import { Lang, tr } from '../lib/i18n';
 import type { V5TopologyPayload } from '../lib/types';
 
@@ -9,15 +11,31 @@ interface TelemetryStripProps {
 }
 
 export function TelemetryStrip({ lang, overview, topology }: TelemetryStripProps) {
+  const mcpBudgetQuery = useQuery({
+    queryKey: ['v4-mcp-budget'],
+    queryFn: () =>
+      apiGet<{
+        total_active_tools?: number;
+        option_paralysis_threshold?: number;
+        option_paralysis_warning?: boolean;
+      }>('/api/v4/mcp/token-budget'),
+    staleTime: 60000,
+    retry: false,
+  });
+
   const lu = (overview.live_usage as { totals?: { cache_hit_rate_pct?: number; est_cost_usd_today?: number; est_cache_savings_usd_7d?: number } } | undefined)?.totals;
   const cacheHit = typeof lu?.cache_hit_rate_pct === 'number' ? `${lu.cache_hit_rate_pct.toFixed(1)}%` : '--';
   const saved7d = typeof lu?.est_cache_savings_usd_7d === 'number' ? `$${lu.est_cache_savings_usd_7d.toFixed(0)} saved` : '';
   const spendToday = typeof lu?.est_cost_usd_today === 'number' ? `$${lu.est_cost_usd_today.toFixed(2)}` : '--';
 
-  const mcpBudget = overview.mcp_token_budget as { total_active_tools?: number; option_paralysis_threshold?: number } | undefined;
+  const mcpBudget = mcpBudgetQuery.data ?? (overview.mcp_token_budget as {
+    total_active_tools?: number;
+    option_paralysis_threshold?: number;
+    option_paralysis_warning?: boolean;
+  } | undefined);
   const mcpActive = typeof mcpBudget?.total_active_tools === 'number' ? mcpBudget.total_active_tools : null;
   const mcpThreshold = typeof mcpBudget?.option_paralysis_threshold === 'number' ? mcpBudget.option_paralysis_threshold : 30;
-  const mcpOver = mcpActive !== null && mcpActive > mcpThreshold;
+  const mcpOver = Boolean(mcpBudget?.option_paralysis_warning) || (mcpActive !== null && mcpActive > mcpThreshold);
 
   const taskNodes = (topology?.nodes || []).filter((n) => n.kind === 'task');
   let stepsDone = 0;

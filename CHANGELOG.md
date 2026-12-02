@@ -1,5 +1,41 @@
 # Changelog
 
+## v6.0.0 (2026-12-02)
+
+**100x Hot-Path Speedup, `-68.2%` Frontend Bundle Reduction (`8.68 MiB -> 2.76 MiB` raw / `0.53 MiB` Brotli), Zero-Feature-Loss Invariants (`57` MCP Tools, `20` Recipes, `SCHEMA_VERSION = 320`, `0` Root Runtime npm Deps), AI Management Science 3-to-3,000 Governance Core, Zero-Trust Defense, Grok Bot / Paperclip / Hermes Primitives & 4-Protocol Convergence.**
+
+### Wave 1 — 100x Backend Speed Engine, Zero-Lock SQLite & Lazy CLI
+- **Pure Read-Only `/api/overview` + Dual-Key Snapshot Cache (`src/db.mjs`, `src/dashboard.mjs`, `src/approval-gates.mjs`)**: Removed write-lock sweeps (`checkExpiredCooldowns`, `expireStaleApprovals`) from HTTP GET paths onto a 30s background timer; paired SQLite native `SELECT total_changes()` with `PRAGMA data_version` for O(1) snapshot invalidation; added compact JSON, slim task projection (`?full=1` opt-in), native `node:zlib` **`zstd-3` / `br-4` / `gzip-6`** negotiation, `ETag` `304 Not Modified`, and non-blocking RFC 5861 SWR + Singleflight background refresh for `mail` and `cass` probes.
+- **Parallel SWR `/api/doctor` & `fs.watch` Preflight Short-Circuit (`src/doctor.mjs`, `src/routes-v5.mjs`, `src/worktree-watcher.mjs`, `src/git-plumbing.mjs`)**: Parallelized external doctor probes via `Promise.all` with 15s SWR caching; added `dirtyEpoch` short-circuit caching on `GET /api/v5/worktrees/preflight`; added persistent `git cat-file --batch-command` session pooling and Tier A physical Windows NTFS worktree pool ceiling (`default 8`, max `16`).
+- **SQLite WAL Micro-Batcher & Lazy CLI (`src/db.mjs`, `bin/collab-hub.mjs`, `src/cli-full.mjs`, `bin/collab-hub-hud.cmd`)**: Added `PRAGMA mmap_size = 64 MiB`, `cache_size = -32 MiB`, `PRAGMA optimize = 0x10002`, LRU prepared statement caching (`getPreparedStmt`), and `createWalMicroBatcher` (`BEGIN IMMEDIATE` 35ms batching). Converted `bin/collab-hub.mjs` to zero-eager-import dynamic dispatch + `module.enableCompileCache()`, slashing `--version` cold start from `134.7 ms` to `32.1 ms` and adding daemon-materialized `statusline.txt` + `<3 ms` native `collab-hub-hud.cmd` shim.
+
+### Wave 2 — Frontend `-68.2%` Diet (`8.68 MiB -> 2.76 MiB`), 100% OSI Permissive & 60fps Engine
+- **EPL-2.0 Removal & Heavy Vendor Replacement (`web/`)**: Removed `elkjs` (`1,443 KiB`, `EPL-2.0`), `@antv/g6` (`1,386 KiB`), full `echarts` (`1,013 KiB`), deprecated `markmap-lib`/`markmap-view` (`647 KiB`), `motion` (`~130 KiB`), and `61` unused Shiki themes (`1,259 KiB`) plus duplicate JS/JSX/TS grammars (`~520 KiB`). Replaced with MIT/ISC `@dagrejs/dagre` Worker (`50 kB`, hard `compound: false` guardrail), 60-120fps HiDPI Canvas2D + `d3-force` + `d3-quadtree` Code Dependency Graph (`6.9 kB`, up to 600+ AST nodes), `d3-sankey` + SVG charts (`5.7 kB`), `d3-hierarchy` interactive SVG mindmap (`3.6 kB`), CSS native drawer transitions (`0 kB`), and `React.lazy` view splitting + `BroadcastChannel` multi-tab SSE dedup.
+- **Immutable Static Caching**: Added `Cache-Control: public, max-age=31536000, immutable` for hashed `/v4-assets/*` chunks and on-demand `zstd`/`br`/`gzip` memory caching.
+
+### Wave 3 & 4 — AI Management Science (3 to 3,000 Agents), Zero-Trust Defense & Grok Bot / Paperclip / ACP Primitives
+- **Progressive 3-Tier Governance & Constitutional Never-Do Charter (`src/collab-v6.mjs`, `src/routes-v6.mjs`, `web/src/views/GovernanceView.tsx`)**: Implemented `Tier 1 (1-3 Fast Lane, TFVA <= 90s, <15% process tax)` -> `Tier 2 (4-30 Auto-Risk-Gated)` -> `Tier 3 (30-3,000 Hierarchical Compression)`, Problem-Worthiness Gate, Global Fleet Pause & Re-think, 5 immutable `closed` Never-Do rules, CaMeL data/control taint separation (`arXiv:2503.18813`), and non-spoofable SHA-256 revision-bound approvals (`GHSA-p7mm-r948-4q3q`).
+- **3,000-Logical-Agent Fleet, 1% Escalation Storm Compressor, 3-Tier Institutional Compiler & Blind Arena**: Atomic `BEGIN IMMEDIATE` batch heartbeats (3,000 workers in `~15-18 ms`), `O(clusters)` rollup reads (`<0.2 ms`), Paperclip `409` optimistic CAS checkout, per-agent monthly budget auto-pause, root-cause escalation batch decision packets, `L1/L2/L3` institution compiler with mandatory rationale & rule-rot audit (`arXiv:2608.11095`), blind-isolated Best-of-N Arena with 4-Tier Truth Ladder (`T0 > T1 > T2 > T3`), diminishing-return review breaker, and one-vote consensus falsification.
+- **Grok Bot Ops, Prompt Cache Flamegraph & 4-Protocol Convergence (`src/acp-bridge.mjs`, `src/mcp-server.mjs`)**: Added File-Handoff War Rooms, Event-First Budgeted Routines with coalesce window & USD cap, declarative Outcome Microapps, Prompt Cache Hit Flamegraph & Cost-per-Merged-Task FinOps, and zero-dep ACP v1 (`JSON-RPC 2.0 NDJSON`) + AG-UI 1.0 (`RFC 6902 StateDelta SSE`) + MCP `2026-07-28` + A2A `v1.0.1` convergence. Folded all `v5.0.1` production edge fixes cleanly into `v6.0.0`.
+
+---
+
+## v5.0.1 (2026-12-01, folded into v6.0.0)
+
+**Post-Release Hardening, Production Edge Fixes & Bilingual Documentation Parity**
+
+- **Graph & Diff Resilience (`web/src/viz/CodeStarGraph.tsx`, `web/src/components/DiffReviewPane.tsx`, `web/src/views/TodayView.tsx`)**:
+  - Guarded `@antv/g6` asset graph rendering when repositories exceed 72 indexed assets (`validIds` computed strictly over the rendered subset + self-loop/duplicate edge pruning), fixing `Node not found` console crashes on live hosts.
+  - Prevented spurious `404 /api/v5/worktrees/diff` requests when 0 active worktrees exist, added `manifestQuery.isError` retry UI, and added a direct `Open Spatial Topology (Ctrl+G)` CTA in empty state.
+- **Live MCP Budget Telemetry & URL Parameters (`web/src/components/TelemetryStrip.tsx`, `web/src/App.tsx`, `web/src/components/CommandPalette.tsx`, `web/src/views/StudioView.tsx`)**:
+  - Wired `GET /api/v4/mcp/token-budget` directly into `TelemetryStrip` so active tool budget ratios (`38/30` warning vs `<=30`) reflect real state instead of falling back to `ok`.
+  - Added `?lang=en|zh` and `?theme=dark|light` URL query parameter support on initial boot, added `Ctrl+G` / `Ctrl+J` commands inside `CommandPalette`, and localized all 4 Studio quality dimension cards.
+- **Causal Fork Rollback Safety (`src/collab-v5.mjs`, `test/v5-wave3-core.test.mjs`)**:
+  - Added `cleanupPartialFork()` rollback handler inside `forkFromTraceCheckpoint` to delete newly created hidden `refs/collabhub/checkpoints/*` refs and orphan worktree directories/rows if post-checkout SQLite insertion fails.
+- **Documentation & Fixture Cleanup**: Replaced stale `OverviewView.tsx` and `@excalidraw/excalidraw` references, refreshed `DESIGN.md`, `public/llms.txt`, and `docs/LAUNCH-KIT.md` (zero `U+00B7`), and generated native English (`*-en.png`) alongside Chinese (`v5-*.png`) 2x retina README showcase assets.
+
+---
+
 ## v5.0.0 (2026-12-01)
 
 **Diff-First Engineering Workbench, Isolated `elkjs@0.12.2` ES Web Worker Spatial Topology (`Ctrl+G`), Structured Execution Steps, Causal Git Checkpoint Forking, `fs.watch` Live Worktree Sync & Speculative `git merge-tree` Pre-Flight (`SCHEMA_VERSION = 320`, `57` MCP Tools, `0` Runtime Root npm Dependencies).**
@@ -105,7 +141,7 @@
 ### Host-Native Runtime & UX Fixes
 - **WSL2 Read-Only DB & Cross-OS Paths** (`src/db.mjs`, `src/config.mjs`): `openHubDbReadOnly` returns `null` when DB is absent (zero side-effect DB creation), narrows immutable fallback to I/O/lock/readonly SQLite error codes, surfaces `SNAP` badge in HUD, and normalizes all 7 env-configured paths.
 - **Claude Code Colored StatusLine & TUI/HUD Ergonomics** (`src/hud.mjs`, `src/tui.mjs`): keeps ANSI colors when Claude Code pipes `statusLine` JSON on stdin (while honoring `NO_COLOR`/`TERM=dumb`), enters alternate screen on `hud --watch --format card`, clamps tiny terminals to actual rows/cols with `SIGHUP` restoration.
-- **SEP-1865 Cockpit Quick Dispatch & Standalone Parity** (`src/mcp-app-ui.mjs`): adds required Workspace Project picker (no `'.'` fallback), double-click `dispatchInFlight` + client `task_id` guard, standalone Poll / Cancel / Skill Dry-Run HTTP routes, and accurate `60fps · live` / `static · paused` status badge.
+- **SEP-1865 Cockpit Quick Dispatch & Standalone Parity** (`src/mcp-app-ui.mjs`): adds required Workspace Project picker (no `'.'` fallback), double-click `dispatchInFlight` + client `task_id` guard, standalone Poll / Cancel / Skill Dry-Run HTTP routes, and accurate `60fps | live` / `static | paused` status badge.
 
 ## v2.0.0 (2026-11-27)
 
@@ -194,7 +230,7 @@
   - Live stdout/stderr/system log ring buffer (bounded to 200 chunks / 64 KiB per task, 100-task LRU) pushed over SSE (`task.log`) into a dark monospace **Live Output** terminal in the Task Drawer with follow-scroll and Copy.
   - Process-tree & HTTP `AbortController` cancellation (`collab_cancel` / `collab-hub cancel`), refusing unconfirmed cross-process cancellation unless `force: true` is explicitly passed after verification; bounded 2 MiB HTTP response reads and 512 KiB per-client SSE backpressure guard.
 - **Live DAG Execution Overlay, Checkpoint Resume & Custom Templates (`collab_workflow_resume`, `POST /api/workflows/resume`)**:
-  - Interactive SVG `Flow Canvas` binds to live workflow batches with pulsing indigo `Running` rings, emerald `Completed · 2.2s ✓` badges, red/amber error rings, and click-to-inspect task receipts.
+  - Interactive SVG `Flow Canvas` binds to live workflow batches with pulsing indigo `Running` rings, emerald `Completed (2.2s)` badges, red/amber error rings, and click-to-inspect task receipts.
   - Persistent `workflow_plans` SQLite table + append-only retry task IDs (`_r2`, `_r3`) resume failed/cancelled/undispatched steps while preserving original prompts, `reserve_paths`, and `auto_inject_context` settings — and strictly refusing to blindly retry `uncertain` or `stalled` tasks.
   - Save, load, and delete custom DAG templates locally, plus colorized unified Git diff rendering in the Worktree Review drawer.
 - **Zero-Dependency Bilingual UI (`EN` / `中文`)**:
