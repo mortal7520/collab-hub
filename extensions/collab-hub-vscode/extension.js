@@ -196,7 +196,7 @@ function renderShellHtml() {
       const members = ov.members || [];
       const health = ov.self_improve?.health_score ?? 100;
       const readyCount = members.filter((m) => ['online', 'idle'].includes(m.state)).length;
-      document.getElementById('hudHealthPill').textContent = '♥' + health + ' · ' + readyCount + '/' + members.length;
+      document.getElementById('hudHealthPill').textContent = '♥' + health + ' | ' + readyCount + '/' + members.length;
       document.getElementById('kpiTodayTok').textContent = fmtTok(tot.today_tokens);
       document.getElementById('kpiCostToday').textContent = '$' + Number(tot.est_cost_usd_today || 0).toFixed(2);
       document.getElementById('kpiMcpCalls').textContent = String(tot.mcp_calls_total || 0);
@@ -205,15 +205,15 @@ function renderShellHtml() {
         const pct = Math.max(4, Math.round(((a.total_7d_tokens || a.today_tokens || 0) / maxTok) * 100));
         return '<div class="agent-card">' +
           '<div class="row"><span><span class="dot ' + esc(a.status) + '"></span><strong>' + esc(a.name) + '</strong></span>' +
-          '<span class="mono">' + esc(fmtTok(a.today_tokens)) + ' · $' + esc(Number(a.est_cost_usd_7d || 0).toFixed(2)) + '</span></div>' +
+          '<span class="mono">' + esc(fmtTok(a.today_tokens)) + ' | $' + esc(Number(a.est_cost_usd_7d || 0).toFixed(2)) + '</span></div>' +
           '<div class="bar"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
-          '<div class="sub mono">' + esc(a.last_model || a.transport || 'local') + ' · ' + esc(a.mcp_calls || 0) + ' calls · ' + esc(a.last_tool || '—') + '</div></div>';
+          '<div class="sub mono">' + esc(a.last_model || a.transport || 'local') + ' | ' + esc(a.mcp_calls || 0) + ' calls | ' + esc(a.last_tool || '-') + '</div></div>';
       }).join('') || '<div class="sub">No agent telemetry yet.</div>';
       const r = snap.route?.recommended;
       document.getElementById('routeOutWrap').innerHTML = r
         ? '<div class="route-out"><strong>Best Match: ' + esc(r.name) + '</strong><div class="sub mono">' +
-          esc(snap.route?.task_classification?.category || '') + ' (' + esc(snap.route?.task_classification?.complexity || '') + ') · score ' + esc(r.score) +
-          '</div><div class="sub">' + (r.routing_reasons || []).map(esc).join(' · ') + '</div></div>'
+          esc(snap.route?.task_classification?.category || '') + ' (' + esc(snap.route?.task_classification?.complexity || '') + ') | score ' + esc(r.score) +
+          '</div><div class="sub">' + (r.routing_reasons || []).map(esc).join(' | ') + '</div></div>'
         : '';
     });
     vscode.postMessage({ type: 'ready' });
@@ -279,10 +279,10 @@ function activate(context) {
       const tot = ov.live_usage?.totals || {};
       const health = ov.self_improve?.health_score ?? 100;
       const active = ov.metrics?.tasks_active ?? 0;
-      statusBar.text = `$(pulse) CollabHub ♥${health} · ${tot.connected_agents || 0} agents · ${fmtTok(tot.today_tokens)} ($${Number(tot.est_cost_usd_today || 0).toFixed(2)}) · ${active}⚡`;
+      statusBar.text = `$(pulse) CollabHub ♥${health} | ${tot.connected_agents || 0} agents | ${fmtTok(tot.today_tokens)} ($${Number(tot.est_cost_usd_today || 0).toFixed(2)}) | ${active}⚡`;
       const md = new vscode.MarkdownString(
-        `**CollabHub v${ov.version || '3.0.0'}** — Click to pin beside chat\n\n` +
-        (ov.live_usage?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today · ${a.mcp_calls || 0} MCP calls`).join('\n'),
+        `**CollabHub v${ov.version || '6.0.0'}** — Click to pin beside chat\n\n` +
+        (ov.live_usage?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today | ${a.mcp_calls || 0} MCP calls`).join('\n'),
       );
       statusBar.tooltip = md;
       pushSnapshot();
@@ -343,7 +343,7 @@ function activate(context) {
           const res = await requestLocalJson('GET', `/api/route/recommend?${q.toString()}`);
           const rec = res.data?.recommended;
           stream.markdown(rec
-            ? `**Recommended Agent:** \`${rec.name}\` (${rec.model_tier}, score **${rec.score}**)\n\nCategory: \`${res.data.task_classification?.category}\` · Reasons: ${(rec.routing_reasons || []).join(', ')}`
+            ? `**Recommended Agent:** \`${rec.name}\` (${rec.model_tier}, score **${rec.score}**)\n\nCategory: \`${res.data.task_classification?.category}\` | Reasons: ${(rec.routing_reasons || []).join(', ')}`
             : 'No online agent matched the request.');
         } else if (cmd === 'roster') {
           const res = await requestLocalJson('GET', '/api/overview');
@@ -352,8 +352,8 @@ function activate(context) {
         } else {
           const res = await requestLocalJson('GET', '/api/usage/live');
           const t = res.data?.totals || {};
-          const top = (res.data?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today · $${Number(a.est_cost_usd_7d || 0).toFixed(2)} (7d)`).join('\n');
-          stream.markdown(`### CollabHub Live Usage\n- Today: **${fmtTok(t.today_tokens)}** · Cost: **$${Number(t.est_cost_usd_today || 0).toFixed(2)}** · Burn: **${fmtTok(t.tokens_per_min)}/m**\n\n${top}`);
+          const top = (res.data?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today | $${Number(a.est_cost_usd_7d || 0).toFixed(2)} (7d)`).join('\n');
+          stream.markdown(`### CollabHub Live Usage\n- Today: **${fmtTok(t.today_tokens)}** | Cost: **$${Number(t.est_cost_usd_today || 0).toFixed(2)}** | Burn: **${fmtTok(t.tokens_per_min)}/m**\n\n${top}`);
         }
       } catch (err) {
         stream.markdown(`CollabHub daemon offline (\`127.0.0.1:${getLoopbackPort()}\`). Run \`collab-hub start\`. (${err.message})`);

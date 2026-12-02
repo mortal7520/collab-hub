@@ -36,7 +36,7 @@ jobs:
           node-version: 22
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
-      - name: Build v5 React workbench
+      - name: Build v6 React workbench
         run: npm --prefix web ci && npm --prefix web run build
       - name: Build static interactive demo bundle (+ Standalone Cockpit)
         run: |

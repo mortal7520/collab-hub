@@ -12,7 +12,7 @@
   <a href="https://mortal7520.github.io/collab-hub/?lang=en"><strong>Try Interactive Demo</strong></a> |
   <a href="#quickstart"><strong>30-Second Quickstart</strong></a> |
   <a href="#why-collabhub"><strong>Why CollabHub</strong></a> |
-  <a href="https://mortal7520.github.io/collab-hub/cockpit.html"><strong>Cockpit Preview</strong></a> |
+  <a href="https://mortal7520.github.io/collab-hub/cockpit.html?lang=en"><strong>Cockpit Preview</strong></a> |
   <a href="./README.zh-CN.md"><strong>简体中文</strong></a>
 </p>
 

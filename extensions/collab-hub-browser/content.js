@@ -97,7 +97,7 @@
         <button type="button" class="act" id="btnInsert">Insert into Chat</button>
       </div>
       <div id="routeOut" class="route-card" hidden></div>
-      <div id="note" class="muted">Loopback-only metadata · Zero cookies accessed</div>
+      <div id="note" class="muted">Loopback-only metadata | Zero cookies accessed</div>
     </div>
     <button type="button" class="pill-btn" id="togglePill">
       <span class="dot" id="dot"></span>
@@ -163,14 +163,14 @@
     const health = ov.self_improve?.health_score ?? 100;
     const agents = ov.live_usage?.agents || [];
     dot.className = 'dot ok';
-    pill.textContent = `CollabHub ♥${health} · ${agents.length} agents · ${fmtTok(tot.today_tokens || 0)}`;
+    pill.textContent = `CollabHub ♥${health} | ${agents.length} agents | ${fmtTok(tot.today_tokens || 0)}`;
     $('#kTok').textContent = fmtTok(tot.today_tokens || 0);
     $('#kCost').textContent = `$${Number(tot.est_cost_usd_today || 0).toFixed(2)}`;
     $('#kHealth').textContent = `${health}/100`;
     $('#agentsBox').innerHTML = agents.slice(0, 6).map((a) => `
       <div class="ag">
         <span><strong>${esc(a.name)}</strong> <span class="muted">${esc(a.status)}</span></span>
-        <span class="muted">${esc(fmtTok(a.today_tokens || 0))} · $${esc(Number(a.est_cost_usd_7d || 0).toFixed(2))}</span>
+        <span class="muted">${esc(fmtTok(a.today_tokens || 0))} | $${esc(Number(a.est_cost_usd_7d || 0).toFixed(2))}</span>
       </div>
     `).join('') || '<div class="muted">No live agent telemetry yet.</div>';
   }
@@ -195,7 +195,7 @@
       latestRoute = resp.data;
       const r = resp.data.recommended;
       box.hidden = false;
-      box.innerHTML = `<strong>Best: ${esc(r.name)} (${esc(r.model_tier)}) · ${esc(r.score)}</strong><div class="muted">${esc(resp.data.task_classification?.category || '')} · ${(r.routing_reasons || []).map(esc).join(' · ')}</div>`;
+      box.innerHTML = `<strong>Best: ${esc(r.name)} (${esc(r.model_tier)}) | ${esc(r.score)}</strong><div class="muted">${esc(resp.data.task_classification?.category || '')} | ${(r.routing_reasons || []).map(esc).join(' | ')}</div>`;
     });
   }
 

@@ -71,6 +71,7 @@ export function buildCockpitAppHtml() {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>CollabHub v${APP_VERSION} | Glance Cockpit</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230ea5e9'/%3E%3Ccircle cx='8' cy='8' r='2.6' fill='%23ffffff'/%3E%3C/svg%3E" />
 <style>
 :root, :root[data-theme="dark"] {
   --bg: var(--color-background-primary, #09090b);
@@ -604,7 +605,14 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   const $$ = (s) => Array.from(document.querySelectorAll(s));
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 
-  let lang = 'zh';
+  let lang = (() => {
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      if (q === 'en' || q === 'zh') return q;
+      const nav = (navigator.language || '').toLowerCase();
+      return nav.startsWith('zh') ? 'zh' : 'en';
+    } catch { return 'en'; }
+  })();
   const STR = {
     en: {
       tRadar: 'Glance', tTasks: 'Kanban & Logs', tMcp: 'MCP Hub', tSkills: 'Skills & Rules', tQueue: 'Merge Queue', tRooms: 'Rooms & Ops',
@@ -1809,6 +1817,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }, 5000);
   }
 
+  applyI18n();
   boot();
 })();
 </script>

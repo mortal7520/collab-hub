@@ -119,10 +119,10 @@ export function OnboardingLaunchpad({
   return (
     <div
       data-testid="onboarding-launchpad"
-      className="workbench-pane h-full w-full overflow-y-auto px-5 py-6 sm:px-8 sm:py-8"
+      className="workbench-pane h-full w-full overflow-y-auto px-5 py-4 sm:px-6 sm:py-5"
     >
-      <div className="max-w-2xl mx-auto space-y-5">
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 hairline-b">
+      <div className="max-w-2xl mx-auto space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2.5 pb-3 hairline-b">
           <div className="space-y-1">
             <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
               {tr(lang, 'Quick Launchpad', '快速启动引导')}
@@ -156,9 +156,9 @@ export function OnboardingLaunchpad({
           </div>
         </div>
 
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           {/* Step 1: Detect & Connect AI Tools */}
-          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3">
+          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-3 min-w-0">
                 <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
@@ -243,7 +243,7 @@ export function OnboardingLaunchpad({
           </section>
 
           {/* Step 2: Scan Workspace & Enable Safety Brakes */}
-          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3">
+          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
             <div className="flex items-start gap-3">
               <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
                 02
@@ -290,7 +290,7 @@ export function OnboardingLaunchpad({
           </section>
 
           {/* Step 3: Explore Interactive Sample Mission */}
-          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3">
+          <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
             <div className="flex items-start gap-3">
               <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
                 03

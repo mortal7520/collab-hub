@@ -126,7 +126,7 @@ function printFastHelp() {
     '  benchmark-v6 [--workers 3000]      Run in-memory 3,000-worker WAL batch & rollup benchmark (never touches hub.db)',
     '',
     'Core Operations & Mission Control:',
-    '  start [--port 5290] [--json]       Start Web Workbench, SSE & Streamable HTTP /mcp server',
+    '  start | dashboard [--port 5290] [--json]   Start Web Workbench, SSE & Streamable HTTP /mcp server',
     '  mcp [--profile core|cockpit|full]  Start 57-tool SEP-1865 MCP stdio server',
     '  hook [session-start|post-tool|stop] [--client antigravity|claude] [--mode standard|glance]',
     '  hud [--format statusline|card|json --watch]   Live StatusLine & Cyber-HUD',

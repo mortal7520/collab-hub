@@ -8,7 +8,7 @@ chrome.runtime.sendMessage({ type: 'GET_SNAPSHOT' }, (resp) => {
   }
   const tot = resp.data.live_usage?.totals || {};
   const health = resp.data.self_improve?.health_score ?? 100;
-  box.textContent = `Online · ♥${health}/100 · ${tot.connected_agents || 0} agents · $${Number(tot.est_cost_usd_today || 0).toFixed(2)} today`;
+  box.textContent = `Online | ♥${health}/100 | ${tot.connected_agents || 0} agents | $${Number(tot.est_cost_usd_today || 0).toFixed(2)} today`;
 });
 
 document.getElementById('btnOpen').addEventListener('click', () => {

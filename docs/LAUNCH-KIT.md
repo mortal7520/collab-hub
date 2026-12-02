@@ -5,7 +5,7 @@ All claims below are verified against `v6.0.0` (`package.json`, `web/scripts/bui
 - **Repository**: `https://github.com/mortal7520/collab-hub`
 - **Live Interactive Demo (EN)**: `https://mortal7520.github.io/collab-hub/?lang=en`
 - **Live Interactive Demo (ZH)**: `https://mortal7520.github.io/collab-hub/?lang=zh`
-- **Standalone SEP-1865 Cockpit**: `https://mortal7520.github.io/collab-hub/cockpit.html`
+- **Standalone SEP-1865 Cockpit**: `https://mortal7520.github.io/collab-hub/cockpit.html?lang=en`
 - **Zero-Clone Instant Try**: `npx -y github:mortal7520/collab-hub dashboard`
 - **Verified Visual Assets**:
   - `docs/assets/v6-hero-workbench-en.png` (Light Diff-First Workbench, EN)

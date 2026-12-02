@@ -70,7 +70,7 @@ import { auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } f
 
 const [cmd, ...rawArgs] = process.argv.slice(2);
 
-if (cmd === 'start') {
+if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') {
   ensureRuntimeDirs();
   const db = openHubDb();
   pruneRetentionTables(db);

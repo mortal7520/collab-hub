@@ -12,7 +12,7 @@
   <a href="https://mortal7520.github.io/collab-hub/?lang=zh"><strong>在线打开交互沙箱</strong></a> |
   <a href="#30-秒快速上手"><strong>30 秒快速上手</strong></a> |
   <a href="#适合谁用"><strong>适合谁用</strong></a> |
-  <a href="https://mortal7520.github.io/collab-hub/cockpit.html"><strong>6 标签 Cockpit 演示</strong></a> |
+  <a href="https://mortal7520.github.io/collab-hub/cockpit.html?lang=zh"><strong>6 标签 Cockpit 演示</strong></a> |
   <a href="./README.md"><strong>English</strong></a>
 </p>
 
@@ -27,7 +27,7 @@
 
 <a href="https://mortal7520.github.io/collab-hub/?lang=zh">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/v6-hero-workbench-dark-en.png" />
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/v6-hero-workbench-dark-zh.png" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/v6-hero-workbench-zh.png" />
     <img src="./docs/assets/v6-hero-workbench-zh.png" alt="CollabHub Diff 优先多 Agent 工程工作台" width="100%" />
   </picture>
@@ -99,7 +99,7 @@ npm start
 纯本地统计跨客户端真实消耗与 Prompt 缓存省下的金额（仅读元数据，零提示词外传）。支持给单批任务和单个 Agent 设月度美元硬上限，触达即自动暂停，杜绝失控空烧。
 
 <p align="center">
-  <img src="./docs/assets/v6-studio-en.png" alt="CollabHub 用量与设置 — 7 天 Token 流向桑基图、助手完成率与预算硬封顶" width="100%" />
+  <img src="./docs/assets/v6-studio-zh.png" alt="CollabHub 用量与设置 — 7 天 Token 流向桑基图、助手完成率与预算硬封顶" width="100%" />
 </p>
 
 ### 3. 零密钥泄漏 MCP Hub 与跨端 Skills / Rules 同步
