@@ -1161,7 +1161,6 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
       timer = setTimeout(() => {
         try { flushNow(); } catch { /* rejected per-item */ }
       }, flushMs);
-      timer.unref?.();
     }
   });
 
