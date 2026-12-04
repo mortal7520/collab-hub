@@ -2936,7 +2936,11 @@ async function openDashboardRuntime({
     const urlHost = host.includes(':') ? `[${host}]` : host;
     return { db, server, port: boundPort, url: `http://${urlHost}:${boundPort}`, close: () => closing ??= shutdown() };
   } catch (error) {
-    await shutdown();
+    try {
+      await shutdown();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], error.message, { cause: error });
+    }
     throw error;
   }
 }

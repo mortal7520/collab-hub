@@ -69,8 +69,12 @@ for (const [entry, args] of [['CLI dashboard', [bin, 'start', '--port=0', '--jso
   });
 }
 
-for (const failClose of [false, true]) {
-  test('dashboard handles an early signal' + (failClose ? ' and reports shutdown failure' : ' without announcing readiness'), t => {
+for (const [label, exitCode] of [
+  ['without announcing readiness', 0],
+  ['and reports shutdown failure', 1],
+  ['and allows a second signal to force exit', 130],
+]) {
+  test('dashboard handles an early signal ' + label, t => {
     const { dir, env } = runtime(t);
     const preload = path.join(dir, 'early-signal.mjs');
     const fixture = [
@@ -81,14 +85,15 @@ for (const failClose of [false, true]) {
       "  return listen.apply(this, args);",
       "};",
     ];
-    if (failClose) fixture.push("net.Server.prototype.close = () => { throw new Error('fixture close error'); };");
+    if (exitCode === 1) fixture.push("net.Server.prototype.close = () => { throw new Error('fixture close error'); };");
+    if (exitCode === 130) fixture.push("net.Server.prototype.close = () => setTimeout(() => process.emit('SIGINT'), 25);");
     fs.writeFileSync(preload, fixture.join('\n'));
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, bin, 'start', '--port=0', '--json'], {
       cwd: dir, env, encoding: 'utf8', timeout: 10000,
     });
-    assert.equal(result.status, failClose ? 1 : 0, result.error?.message || result.stderr);
+    assert.equal(result.status, exitCode, result.error?.message || result.stderr);
     assert.equal(result.stdout, '');
-    if (failClose) assert.match(result.stderr, /Dashboard shutdown failed: Error: fixture close error/);
+    if (exitCode === 1) assert.match(result.stderr, /Dashboard shutdown failed: Error: fixture close error/);
   });
 }
 
@@ -111,6 +116,11 @@ test('failed dashboard startup removes its signal handlers', t => {
     "  });",
     "};",
     "await assert.rejects(startDashboardProcess(api.createCollabHub, { port: 0 }), /fixture startup error/);",
+    "assert.deepEqual(profiles(), before);",
+    "net.Server.prototype.close = () => { throw new Error('fixture cleanup error'); };",
+    "await assert.rejects(startDashboardProcess(api.createCollabHub, { port: 0 }), error =>",
+    "  error instanceof AggregateError && error.cause.message === 'fixture startup error'",
+    "    && error.errors[1].message === 'fixture cleanup error');",
     "assert.deepEqual(profiles(), before);",
   ].join('\n'));
   const result = spawnSync(process.execPath, [probe, dashboard, launcher], {

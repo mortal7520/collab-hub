@@ -4,8 +4,8 @@ import { probeAllMembers } from './prober.mjs';
 export async function startDashboardProcess(openRuntime, { port = DASHBOARD_PORT, json = false, cli = false } = {}) {
   const opening = openRuntime({ host: DASHBOARD_HOST, port });
   let stopping = false;
-  const gracefulExit = async () => {
-    if (stopping) return;
+  const gracefulExit = async exitCode => {
+    if (stopping) process.exit(exitCode);
     stopping = true;
     const runtime = await opening.catch(() => null);
     if (!runtime) return;
@@ -17,14 +17,16 @@ export async function startDashboardProcess(openRuntime, { port = DASHBOARD_PORT
     }
     process.exit(0);
   };
-  process.on('SIGINT', gracefulExit);
-  process.on('SIGTERM', gracefulExit);
+  const onInterrupt = () => gracefulExit(130);
+  const onTerminate = () => gracefulExit(143);
+  process.on('SIGINT', onInterrupt);
+  process.on('SIGTERM', onTerminate);
   let runtime;
   try {
     runtime = await opening;
   } catch (error) {
-    process.off('SIGINT', gracefulExit);
-    process.off('SIGTERM', gracefulExit);
+    process.off('SIGINT', onInterrupt);
+    process.off('SIGTERM', onTerminate);
     throw error;
   }
   if (stopping) return;
