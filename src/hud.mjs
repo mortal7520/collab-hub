@@ -543,7 +543,14 @@ export function collectHudSnapshot(db, { worktreeDir, now } = {}) {
 
   /* ----------------------- dual-graph & approvals ---------------------- */
   const assetAgg = safeGet(db, 'SELECT COUNT(*) AS total FROM asset_nodes') || {};
-  const aprAgg = safeGet(db, "SELECT COUNT(*) AS pending FROM approval_requests WHERE status = 'pending' AND expires_at > ?", new Date(nowMs).toISOString()) || {};
+  const nowIso = new Date(nowMs).toISOString();
+  const aprAgg = safeGet(
+    db,
+    "SELECT COUNT(*) AS pending FROM approval_requests WHERE created_at <= ? AND (expires_at IS NULL OR expires_at > ?) AND ((status = 'pending' AND decided_at IS NULL) OR (decided_at IS NOT NULL AND decided_at > ?))",
+    nowIso,
+    nowIso,
+    nowIso,
+  ) || {};
   const graph = {
     assets: toInt(assetAgg.total),
     pending_approvals: toInt(aprAgg.pending),
@@ -1089,13 +1096,15 @@ export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
       tasks = merged;
     } catch { tasks = []; }
     try {
+      const nowIso = new Date(nowMs).toISOString();
       approvals = db.prepare(`
         SELECT approval_id, member, action_type, summary, risk_level, resume_payload_json, created_at
         FROM approval_requests
-        WHERE status = 'pending'
+        WHERE created_at <= ? AND (expires_at IS NULL OR expires_at > ?)
+          AND ((status = 'pending' AND decided_at IS NULL) OR (decided_at IS NOT NULL AND decided_at > ?))
         ORDER BY created_at ASC
         LIMIT 20
-      `).all();
+      `).all(nowIso, nowIso, nowIso);
     } catch { approvals = []; }
     try {
       mergeQueue = db.prepare(`

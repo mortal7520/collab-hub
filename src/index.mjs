@@ -49,7 +49,7 @@ export {
   computeAndSaveSkillCalibration, getSkillCalibrationMap, analyzeEvolutionOpportunities,
   applyEvolutionTuning, dispatchUpgradeTask, verifyUpgradeTask,
   markUpgradesAppliedForWorktree, getEvolutionSummary,
-} from './self-evolution.mjs';
+} from './evolution-api.mjs';
 export {
   ASSET_KINDS, ASSET_EDGE_RELATIONS, ASSET_SCOPE_STATUSES,
   EXPLORATION_NODE_KINDS, EXPLORATION_EDGE_RELATIONS, ANCHOR_ROLES, RECEIPT_KINDS,
@@ -85,25 +85,36 @@ export async function createCollabHub({
 } = {}) {
   ensureRuntimeDirs();
   const db = openHubDb(dbPath);
-  pruneRetentionTables(db);
-  sweepOrphanTasks(db);
-  const server = createDashboardServer(db, { host, port });
-  await new Promise((resolve) => server.listen(port, host, resolve));
-  const poller = autoPoll ? startReadOnlyAutoPoller(db) : null;
-  const triggerSched = triggers ? startTriggerScheduler(db) : null;
-  const webhookDisp = webhooks ? startWebhookDispatcher(db) : null;
-  const addr = server.address();
-  return {
-    db,
-    server,
-    port: addr?.port || port,
-    url: `http://${host}:${addr?.port || port}`,
-    async close() {
-      poller?.stop();
-      triggerSched?.stop();
-      webhookDisp?.stop();
-      await server.shutdown();
-      try { db.close(); } catch {}
-    },
-  };
+  let server;
+  const workers = [];
+  let closing;
+  async function shutdown() {
+    try {
+      for (const worker of workers) worker.stop();
+      await server?.shutdown();
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  }
+  try {
+    pruneRetentionTables(db);
+    sweepOrphanTasks(db);
+    server = createDashboardServer(db, { host, port });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    if (autoPoll) workers.push(startReadOnlyAutoPoller(db));
+    if (triggers) workers.push(startTriggerScheduler(db));
+    if (webhooks) workers.push(startWebhookDispatcher(db));
+    const boundPort = server.address().port;
+    const urlHost = host.includes(':') ? `[${host}]` : host;
+    return { db, server, port: boundPort, url: `http://${urlHost}:${boundPort}`, close: () => closing ??= shutdown() };
+  } catch (error) {
+    await shutdown();
+    throw error;
+  }
 }

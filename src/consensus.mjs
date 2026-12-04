@@ -10,7 +10,7 @@ import { getMemberStatuses, logEvent } from './db.mjs';
 import { dispatchBackgroundTask, pollBatchTasks } from './executors.mjs';
 import { writeMemoryNote } from './memory.mjs';
 import { getAgent } from './registry.mjs';
-import { recordImprovementItem } from './self-evolution.mjs';
+import { recordImprovementItem } from './evolution-api.mjs';
 import { appendRoomLog } from './workspace-room.mjs';
 
 const VALID_STANCES = new Set(['approve', 'reject', 'modify', 'abstain']);

@@ -3,10 +3,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
-  <img src="./docs/assets/logo-light.svg" alt="CollabHub v6.0" width="320" />
+  <img src="./docs/assets/logo-light.svg" alt="CollabHub v8.0" width="320" />
 </picture>
 
-<p><strong>Run Claude Code, Codex, Gemini, and Cursor side by side. Isolated diffs, hard budgets, zero npm dependencies.</strong></p>
+<p><strong>Run Claude Code, Codex, Gemini, and Cursor side by side. Modular detachable micro-kernel, isolated diffs, hard budgets, zero npm dependencies.</strong></p>
 
 <p>
   <a href="https://mortal7520.github.io/collab-hub/?lang=en"><strong>Try Interactive Demo</strong></a> |
@@ -17,7 +17,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml"><img src="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg" alt="CI Matrix (Ubuntu + Windows | Node 22/24)" /></a>
+  <a href="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml"><img src="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg" alt="CI Matrix (Ubuntu + Windows | Node 24/26)" /></a>
   <a href="https://mortal7520.github.io/collab-hub/?lang=en"><img src="https://img.shields.io/badge/Live_Demo-Interactive_Sandbox-0ea5e9?style=flat" alt="Interactive Demo" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/runtime_npm_deps-0-10b981?style=flat" alt="Zero runtime npm dependencies" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-334155?style=flat" alt="MIT License" /></a>
@@ -39,9 +39,19 @@
 
 ---
 
+## Native CLI sessions
+
+Run `collab-hub session providers` to check installed commands and supported flags. Add `--check-login` to query the selected runtime and profile with the official Codex or Claude status command. AGY reports `unsupported` because its CLI has no dedicated login-status command. A real turn verifies account access. Use `session create --provider agy --dir . --prompt "Inspect the release notes"` to start a native CLI conversation. Continue it with `session resume --provider agy --dir . --session-id ID --prompt "Check the CLI example"`. A stable `--request-id` identifies a single turn across retries. Windows uses Windows executables by default. Select `--runtime wsl` for an explicitly configured Linux account.
+
+For implementation, add `--intent implement` in a linked worktree and approve the returned request. For an independent Codex or Claude review, pipe a JSON object containing `spec`, `diff` and `evidence` strings to `collab-hub session review --provider claude --dir .`. The first response contains the review. Later receipt lookups return metadata. Desktop clients can submit these same actions through `collab_dispatch` using `session_action`. Discover each app's own sidebar actions with `collab-hub session providers --surface desktop`.
+
+To add another account or a compatible CLI, add an entry under `cliSessionProviders` in the operator's `integrations.json`. For example, an entry named `review-team` can set `protocol` and `command` to `claude` and `profile_dir` to the absolute path of an existing Claude login directory. Select it with `--provider review-team`. Native Codex and Claude support this account selection. An ACP-compatible program can register its own command with `protocol` set to `acp`. For a WSL installation outside the default user path, set `wsl_path` to the executable and `wsl_path_prefix` to an array of absolute Linux directories containing its runtime. Check the advertised capabilities with `session providers`.
+
+For a persistent session, pipe a JSON object with `stable` project instructions and `dynamic` turn context to `session create --context-stdin --prompt "List the affected files"`, along with your provider and directory. Send the same fields with `session resume --session-id ID`. CollabHub sends changed context and reports the actual prompt size in `sent_bytes`. Set `"reanchor":true` after compaction to send the full frame.
+
 ## How It Works
 
-CollabHub is a **local-first engineering workbench and MCP control plane** built with native Node.js (`>= 22.13`, zero runtime npm packages). Keep your existing AI tools and accounts; CollabHub coordinates them from one place.
+CollabHub is a **local-first engineering workbench and MCP control plane** built with native Node.js (`>= 24.10.0`, zero runtime npm packages). Keep your existing AI tools and accounts; CollabHub coordinates them from one place.
 
 | | Step | What Happens |
 | :---: | :--- | :--- |
@@ -55,7 +65,7 @@ CollabHub is a **local-first engineering workbench and MCP control plane** built
 
 ## 30-Second Quickstart
 
-Requires **Node.js `>= 22.13.0`** and Git. Zero npm runtime dependencies to download.
+Requires **Node.js `>= 24.10.0`** and Git. Zero npm runtime dependencies to download.
 
 ```bash
 # 1. Try immediately without cloning
@@ -134,6 +144,11 @@ Process overhead should match team size, not slow down small tasks:
 - **24-bit TrueColor Terminal UI & `<3 ms` HUD**: `node bin/collab-hub.mjs tui` and Claude Code / shell statusline shim (`bin/collab-hub-hud.cmd`).
 - **IDE Sidebar & Browser Companion**: Native companion plugins in [`extensions/`](./extensions/).
 
+### 6. Modular, Detachable & 5-Pillar Auditable Micro-Kernel
+Every feature pack and external capability slot is declared in one immutable manifest ([`modules.json`](./modules.json)) with zero circular dependencies (`circular_count = 0`), `<= 400` LOC per kernel/pack module, and strict **Spec vs Status separation**:
+- **One-Command Detach & Hot-Swap**: Run `node bin/collab-hub.mjs module disable|enable|swap` (or set `COLLAB_HUB_DISABLE_MODULES` / `COLLAB_SLOT_*` env overrides) without touching tracked `modules.json`; disabled modules degrade cleanly to `DETACHED` with zero false-positive red alerts.
+- **5 Built-In Governance Pillars**: Tamper-evident RFC-8785 + Ed25519 `audit-ledger` (`Agent Trace v0.1.0`), 5-chapter topological `review-lens`, `node:sqlite` `setAuthorizer` + seeded DST `doctor-dst`, `VACUUM INTO` shadow `canary-upgrader` with stale `-wal` quarantine, and `CPVP / PCMA / TEFI` Token-ROI `perf-optimizer`.
+
 ---
 
 ## Fast and Lean by Design
@@ -155,7 +170,7 @@ Zero runtime npm dependencies in the server (`node:sqlite`, `node:http`, `node:z
 | Web bundle (`public/dist/`) | **`2.83 MiB`** raw / **`0.55 MiB`** Brotli (`37` files) | `-67.4%` vs v5 (`8.68 MiB`), zero `EPL-2.0` (`elkjs` removed) |
 | CLI `--version` cold start | **`32.1 ms`** median | Lazy subcommand imports + `module.enableCompileCache()` |
 | `3,000`-worker WAL batch | **`15.7–18.3 ms`** write / **`0.05–0.16 ms`** cluster rollup | Single `BEGIN IMMEDIATE` transaction + `O(clusters)` reads |
-| Root runtime npm deps | **`0`** | Pure `Node >= 22.13.0` built-ins |
+| Root runtime npm deps | **`0`** | Pure `Node >= 24.10.0` built-ins |
 
 ---
 
@@ -175,9 +190,9 @@ Zero runtime npm dependencies in the server (`node:sqlite`, `node:http`, `node:z
 ## Reference & Deep Technical Specs
 
 <details>
-<summary><strong>57 MCP Tools (3 Context-Saving Profiles: core 16 / cockpit 36 / full 57)</strong></summary>
+<summary><strong>57 MCP Tools (4 Context-Saving Profiles: micro 6 / core 16 / cockpit 36 / full 57)</strong></summary>
 
-Configure your client with `--profile core` (16 tools, lightest context footprint), `--profile cockpit` (36 tools, recommended default), or `--profile full` (57 tools) over stdio (`node bin/collab-hub.mjs mcp --profile cockpit`) or Streamable HTTP (`http://127.0.0.1:5290/mcp`).
+Configure your client with `--profile micro` (6 ultra-lean tools + lazy discovery), `--profile core` (16 tools), `--profile cockpit` (36 tools, recommended default), or `--profile full` (57 tools) over stdio (`node bin/collab-hub.mjs mcp --profile cockpit`) or Streamable HTTP (`http://127.0.0.1:5290/mcp`).
 
 | Domain | Tools |
 | :--- | :--- |
@@ -192,8 +207,10 @@ Configure your client with `--profile core` (16 tools, lightest context footprin
 <details>
 <summary><strong>CLI Commands, Protocols & Local Security Guarantees</strong></summary>
 
-- **Everyday CLI**: `dashboard` (`npm start`), `setup --confirm`, `tui`, `cockpit --dock`, `hud`, `glance`, `quality --strict`, `arch-health`, `dogfood`, `doctor`, `bootstrap`, `compress`, `mcp --profile core|cockpit|full`.
-- **v6 Governance & Ops CLI**: `govern`, `fleet`, `war-room`, `routines`, `microapps`, `arena`, `acp`, `benchmark-v6` (runs isolated in `:memory:` SQLite).
+To review uncommitted dependency changes, run `collab-hub arch-health --dir .` from the project. In MCP, `collab_graph` with `action="arch_health"` and `project_dir` reads the working tree. Supplying only `project` reads the stored asset graph. The report identifies the source in `dependency_graph_source` and flags results limited by the scan or query cap in `dependency_graph_truncated`.
+
+- **Everyday CLI**: `dashboard` (`npm start`), `setup --confirm`, `module status|verify|enable|disable|swap|pack-bundle|review-lens|audit-verify|canary-upgrade|roi`, `tui`, `cockpit --dock`, `hud`, `glance`, `quality --strict`, `arch-health`, `dogfood`, `doctor`, `bootstrap`, `compress`, `mcp --profile micro|core|cockpit|full`.
+- **v6/v7 Governance & Ops CLI**: `module`, `govern`, `fleet`, `war-room`, `routines`, `microapps`, `arena`, `acp`, `benchmark-v6` (runs isolated in `:memory:` SQLite).
 - **4-Protocol Endpoints**:
   - MCP Streamable HTTP (`2026-07-28`): `http://127.0.0.1:5290/mcp`
   - ACP v1 (`JSON-RPC 2.0 NDJSON`): `POST http://127.0.0.1:5290/api/v6/acp/rpc` (requires `X-CollabHub-CSRF: 1` on HTTP)
@@ -202,6 +219,31 @@ Configure your client with `--profile core` (16 tools, lightest context footprin
 - **Local-First Security**: Loopback-only (`127.0.0.1`) binding, Host DNS-rebinding `421` guard, cross-origin `403` CSRF protection, strict CSP (`default-src 'self'`), workspace path jails, inline secret redaction, HMAC-SHA256 single-use revision-bound approvals, and zero telemetry phone-home.
 
 </details>
+
+### Provider CLI sessions
+
+Use `collab-hub env create --dir . --role implement` to give a task its own working copy of a Git commit. The default role, `review`, mounts the source read-only. Use the returned ID with `env run --id UUID -- /bin/pwd`, or use `env ask --id UUID --prompt "Inspect the project entry point"` to give native Claude the task's command tool. Other stdio MCP clients can attach to `env mcp --id UUID`. Inspect changes with `env export --id UUID --output task.patch`. Use `env remove --id UUID` to release the environment.
+
+Tasks have separate workspaces, homes and temporary directories. Each command gets its own Linux mount, PID and network namespaces. Windows invokes the backend through WSL2. Linux runs it directly. The backend needs Python 3.12+, Git, bubblewrap and unprivileged user namespaces. The guest has no external network or host account credentials. The model client authenticates on the host. Uncommitted edits stay in the source checkout.
+
+`collab-hub session providers` discovers local CLI providers. Use an explicit project directory and a stable request ID for each submitted turn. Keep the returned provider session ID for continuation.
+
+```sh
+collab-hub session create --provider codex --dir PROJECT --request-id turn-1 --prompt "Review this project"
+collab-hub session list --dir PROJECT
+collab-hub session get --provider codex --dir PROJECT --session-id ID
+collab-hub session resume --provider codex --dir PROJECT --session-id ID --request-id turn-2 --prompt "Summarize the findings"
+```
+
+New turns default to `--intent review`. For implementation, use `--intent implement` with the path of the linked worktree and a provider that supports scoped writes. Every turn submitted through MCP needs operator approval for that project and turn. If a provider exits before returning a session ID, inspect the original request with `session get --provider ID --dir PROJECT --request-id REQUEST`.
+
+For a persistent CLI conversation, pipe `{"stable":"Preserve the public API.","dynamic":"Review the current diff."}` into `session create` or `session resume` with `--context-stdin` alongside the usual `--prompt`. Supply both current strings on each structured turn. An empty string clears that section. Set `"reanchor":true` after provider compaction or an out-of-band change. MCP accepts the same object in `collab_dispatch.turn_context`. For an approved structured turn, resubmit the original object and prompt. The receipt reports `sent_bytes` and the size of the full reminder in `full_bytes`.
+
+When a turn returns `APPROVAL_REQUIRED`, run `collab-hub approvals approve APPROVAL_ID`. Submit the original prompt or review packet again with both `--request-id REQUEST_ID` and `--approval APPROVAL_ID` from the receipt. A one-shot review needs the original packet because CollabHub stores only its approval hash and receipt.
+
+If the receipt has `retryable_before_send: true`, fix the reported problem and repeat the local CLI command with `--retry-before-send`, the same request ID and the original approval, if present. For an uncertain turn, inspect its request ID. After confirming the provider stopped, a local operator can close the record with `collab-hub session reconcile --provider ID --dir PROJECT --request-id REQUEST_ID --outcome abandon --provider-stopped --note "How the stop was verified"`.
+
+Use `--runtime wsl` for an installed WSL provider. All four MCP profiles support `collab_dispatch` with `session_action=providers|list|get|create|resume|review`, using `member` for the provider and an absolute `project_dir`. The full profile also supports queries through `collab_agent_list`. For native sidebar chats, `session providers --surface desktop` lists each host's actions.
 
 - **Full Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
 - **Design Tokens & Visual Contract**: [`DESIGN.md`](./DESIGN.md)

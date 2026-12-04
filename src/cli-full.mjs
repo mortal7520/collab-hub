@@ -1,3 +1,4 @@
+import { parseArgs } from './cli-args.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -34,6 +35,7 @@ import { auditTokenEfficiency, getLiveAgentUsageAsync } from './live-usage.mjs';
 import { installNativePlugins, planPluginInstall } from './plugin-installer.mjs';
 import { planDispatch, probeAllMembers } from './prober.mjs';
 import { buildMcpHubSnapshot, findMcpTools, importDiscoveredMcpServers, probeMcpServer, syncMcpToClient } from './mcp-hub.mjs';
+import { MCP_PROFILE_NAMES } from './mcp-server.mjs';
 import { listMemoryNotes, searchMemoryNotes, writeMemoryNote } from './memory.mjs';
 import { enqueueMergeQueue, listMergeQueue, processMergeQueue, validateMergeQueue } from './merge-queue.mjs';
 import { runPlaybook } from './playbooks.mjs';
@@ -44,7 +46,7 @@ import { encodeToon } from './toon.mjs';
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
   listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
-} from './self-evolution.mjs';
+} from './evolution-api.mjs';
 import { applySelfHeal, diagnoseSystem, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson } from './self-improve.mjs';
 import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { runDogfoodAudit } from './dogfood.mjs';
@@ -71,15 +73,18 @@ import { auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } f
 const [cmd, ...rawArgs] = process.argv.slice(2);
 
 if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') {
+  const portIdx = rawArgs.indexOf('--port');
+  const portEq = rawArgs.find((a) => a.startsWith('--port='));
+  const rawPort = portIdx >= 0 ? rawArgs[portIdx + 1] : portEq?.slice('--port='.length) ?? DASHBOARD_PORT;
+  const port = Number(rawPort);
+  if (!String(rawPort ?? '').trim() || !Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error('Invalid --port. Expected an integer from 0 to 65535.');
+    process.exit(1);
+  }
   ensureRuntimeDirs();
   const db = openHubDb();
   pruneRetentionTables(db);
   sweepOrphanTasks(db);
-  const portIdx = rawArgs.indexOf('--port');
-  const portEq = rawArgs.find((a) => a.startsWith('--port='));
-  const port = portIdx >= 0 && rawArgs[portIdx + 1]
-    ? Number(rawArgs[portIdx + 1])
-    : (portEq ? Number(portEq.slice('--port='.length)) : DASHBOARD_PORT);
   const server = createDashboardServer(db, { host: DASHBOARD_HOST, port });
   let poller = null;
   let triggerSched = null;
@@ -95,7 +100,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
   server.listen(port, DASHBOARD_HOST, () => {
-    const baseUrl = `http://${DASHBOARD_HOST}:${port}`;
+    const baseUrl = `http://${DASHBOARD_HOST}:${server.address().port}`;
     const wantsJson = rawArgs.includes('--json') || !process.stdout.isTTY;
     if (wantsJson) {
       console.log(JSON.stringify({
@@ -124,68 +129,25 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     'hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces',
     'inbox', 'trace', 'worktree-collisions', 'rule-parity', 'handoffs',
   ]);
-  const isReadOnlyCmd = RAW_RO_CMDS.has(cmd)
+  const { positionals, flags } = parseArgs(rawArgs);
+  const readSession = cmd === 'session' && (flags.surface === 'desktop'
+    || ['providers', 'capabilities', 'list', 'get', 'status'].includes(positionals[0] || 'providers'));
+  const isReadOnlyCmd = readSession || RAW_RO_CMDS.has(cmd)
     || (cmd === 'quality' && !rawArgs.includes('--record'))
     || (cmd === 'skills-hub' && rawArgs.includes('guide'));
-  if (!isReadOnlyCmd) ensureRuntimeDirs();
   const useWslHttpBridge = process.platform !== 'win32' && cmd === 'steer' && !process.env.COLLAB_HUB_DB_PATH;
-  const db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
+  let db;
 
-  const BOOLEAN_FLAGS = new Set([
-    'force', 'confirm', 'strict', 'json', 'demo', 'pin', 'dock', 'dry-run',
-    'full', 'active', 'no-record', 'ephemeral', 'help', 'version', 'watch', 'split',
-    'fallback', 'graph-context', 'no-memory', 'backup', 'no-lessons', 'disable',
-    'no-pointers', 'no-git', 'no-overwrite', 'save', 'dispatch', 'poll',
-    'auto-synthesize', 'no-hud', 'no-hooks', 'bootstrap', 'no-clis', 'autostart',
-    'no-start', 'no-launch', 'audit', 'no-scan', 'traces', 'bg', 'squad',
-    'work-order', 'beads', 'no-enqueue', 'allow-approved', 'arch-health',
-    'record', 'write', 'overwrite', 'stdin',
-  ]);
-
-  function parseArgs(argv) {
-    const positionals = [];
-    const flags = {};
-    for (let i = 0; i < argv.length; i++) {
-      const token = argv[i];
-      if (token === '--') {
-        positionals.push(...argv.slice(i + 1));
-        break;
-      }
-      if (token.startsWith('--') && token.length > 2) {
-        const eqIdx = token.indexOf('=');
-        if (eqIdx > 2) {
-          const key = token.slice(2, eqIdx);
-          flags[key] = token.slice(eqIdx + 1);
-          continue;
-        }
-        const key = token.slice(2);
-        if (BOOLEAN_FLAGS.has(key)) {
-          flags[key] = true;
-          continue;
-        }
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
-          i += 1;
-        } else {
-          flags[key] = true;
-        }
-      } else {
-        positionals.push(token);
-      }
-    }
-    return { positionals, flags };
-  }
-
-  const { positionals, flags } = parseArgs(rawArgs);
   const flag = (name, fallback = null) => (flags[name] !== undefined && flags[name] !== true ? flags[name] : fallback);
 
-  try {
-    if (cmd === 'init') {
+  const commands = {
+    init() {
       console.log(JSON.stringify({ ok: true, app_root: APP_ROOT, workspace_root: WORKSPACE_ROOT, initialized: true }, null, 2));
-    } else if (cmd === 'probe' || cmd === 'roster') {
+    },
+    async probe() {
       console.log(JSON.stringify({ ...(await probeAllMembers(db)), toolkit: getToolkitStatus() }, null, 2));
-    } else if (cmd === 'agents' || cmd === 'agent') {
+    },
+    agents() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') {
         console.log(JSON.stringify(listAgents(db, { includeDisabled: true }), null, 2));
@@ -206,7 +168,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown agents subcommand "${sub}". Use: list | add | remove`);
       }
-    } else if (cmd === 'tasks') {
+    },
+    tasks() {
       const taskId = positionals[0] || flag('id');
       if (taskId) {
         const row = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId));
@@ -217,7 +180,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         const rows = db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?').all(lim).map(parseTaskRow);
         console.log(JSON.stringify({ count: rows.length, tasks: rows }, null, 2));
       }
-    } else if (cmd === 'memory') {
+    },
+    memory() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') {
         console.log(JSON.stringify(listMemoryNotes(db, { project: flag('project'), limit: Number(flag('limit', '20')) }), null, 2));
@@ -236,7 +200,44 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown memory subcommand "${sub}". Use: list | search | write`);
       }
-    } else if (cmd === 'dispatch') {
+    },
+    async session() {
+      const { runSessionClient } = await import('./session-client.mjs');
+      const dir = flag('dir');
+      const checkLogin=flags['check-login']===true;
+      if(checkLogin && (!['providers','capabilities'].includes(positionals[0] || 'providers') || flag('surface','cli')!=='cli')) {
+        throw new Error('--check-login requires session providers on the CLI surface');
+      }
+      let packet;
+      const withContext = flags['context-stdin'] === true;
+      if (withContext && !['create','resume','continue'].includes(positionals[0])) throw new Error('--context-stdin requires session create or resume');
+      if (positionals[0] === 'review' || withContext) {
+        if (process.stdin.isTTY) throw new Error(withContext ? 'Pipe a JSON object with stable and dynamic strings into stdin' : 'Pipe a JSON object with spec, diff and evidence into session review');
+        const { MAX_PROMPT_BYTES } = await import('./config.mjs');
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of process.stdin) {
+          bytes += chunk.length;
+          if (bytes > MAX_PROMPT_BYTES) throw new Error('Session input exceeds the prompt limit');
+          chunks.push(chunk);
+        }
+        packet = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
+      }
+      const result = await runSessionClient(db, {
+        review_packet: withContext ? undefined : packet, turn_context: withContext ? packet : undefined,
+        check_login: checkLogin, retry_before_send: flags['retry-before-send'] === true,
+        provider_stopped: flags['provider-stopped'] === true,
+        outcome: flag('outcome') ?? undefined, note: flag('note') ?? undefined,
+        action: positionals[0] || 'providers',
+        provider: flag('provider') ?? undefined, project_dir: dir && !path.isAbsolute(dir) ? path.resolve(dir) : dir,
+        session_id: flag('session-id') ?? undefined, prompt: flag('prompt'),
+        runtime: flag('runtime', 'native'), surface: flag('surface', 'cli'),
+        request_id: flag('request-id'), approval_id: flag('approval'), intent: flag('intent', 'review'),
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (result.ok === false) process.exitCode = 1;
+    },
+    async dispatch() {
       console.log(JSON.stringify(await dispatchBackgroundTask(db, {
         member: flag('member') || 'auto',
         role: flag('role', 'researcher'),
@@ -251,54 +252,66 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         missionId: flag('mission') || null,
         waitSec: Number(flag('wait', '0')),
       }), null, 2));
-    } else if (cmd === 'poll') {
+    },
+    async poll() {
       console.log(JSON.stringify(await pollBackgroundTask(db, positionals[0] || flag('id'), { waitSec: Number(flag('wait', '10')) }), null, 2));
-    } else if (cmd === 'poll-batch') {
+    },
+    async 'poll-batch'() {
       console.log(JSON.stringify(await pollBatchTasks(db, { batchId: positionals[0] || flag('batch'), waitSec: Number(flag('wait', '10')) }), null, 2));
-    } else if (cmd === 'cancel') {
+    },
+    async cancel() {
       console.log(JSON.stringify(await cancelTask(db, positionals[0] || flag('id'), {
         reason: flag('reason', 'Cancelled via CLI'),
         force: Boolean(flags.force),
       }), null, 2));
-    } else if (cmd === 'logs') {
+    },
+    logs() {
       console.log(JSON.stringify(getTaskLogs(positionals[0] || flag('id'), db), null, 2));
-    } else if (cmd === 'resume') {
+    },
+    async resume() {
       console.log(JSON.stringify(await resumeDagWorkflow(db, {
         batchId: positionals[0] || flag('batch'),
         waitSec: Number(flag('wait', '15')),
         saveReportToMemory: !flags['no-memory'],
       }), null, 2));
-    } else if (cmd === 'verify-worktree') {
+    },
+    async 'verify-worktree'() {
       console.log(JSON.stringify(await verifyWorktree(db, {
         taskId: positionals[0] || flag('id'),
         preset: flag('preset', 'auto'),
       }), null, 2));
-    } else if (cmd === 'pack') {
+    },
+    async pack() {
       console.log(JSON.stringify(await packRepoRepomix({
         projectDir: positionals[0] || flag('dir') || process.cwd(),
         include: flag('include'),
         ignore: flag('ignore'),
         maxChars: Number(flag('max-chars', '24000')),
       }), null, 2));
-    } else if (cmd === 'ast') {
+    },
+    async ast() {
       console.log(JSON.stringify(await searchAstGrep({
         projectDir: flag('dir') || process.cwd(),
         pattern: positionals[0] || flag('pattern'),
         lang: flag('lang'),
         maxMatches: Number(flag('max', '40')),
       }), null, 2));
-    } else if (cmd === 'sessions') {
+    },
+    async sessions() {
       const query = positionals.join(' ') || flag('query', '');
       console.log(JSON.stringify(await searchSessionsCass({
         query,
         limit: Number(flag('limit', '8')),
         agent: flag('agent'),
       }), null, 2));
-    } else if (cmd === 'cass-index') {
+    },
+    async 'cass-index'() {
       console.log(JSON.stringify(await reindexSessionsCass({ full: Boolean(flags.full) }), null, 2));
-    } else if (cmd === 'doc2md') {
+    },
+    async doc2md() {
       console.log(JSON.stringify(await convertDocToMd({ filePath: positionals[0] || flag('file'), maxChars: Number(flag('max-chars', '32000')) }), null, 2));
-    } else if (cmd === 'beads') {
+    },
+    async beads() {
       console.log(JSON.stringify(await runBeads({
         projectDir: flag('dir') || process.cwd(),
         action: positionals[0] || 'list',
@@ -306,7 +319,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         description: flag('desc'),
         issueId: flag('id'),
       }), null, 2));
-    } else if (cmd === 'playbook') {
+    },
+    async playbook() {
       const pbName = positionals[0];
       const pbDir = flag('dir') || positionals[1] || process.cwd();
       const membersRaw = flag('members');
@@ -321,15 +335,19 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         docPath: flag('doc'),
         sessionQuery: flag('sessions') || flag('query'),
       }), null, 2));
-    } else if (cmd === 'discover') {
+    },
+    async discover() {
       console.log(JSON.stringify(await discoverLocalAgents(db), null, 2));
-    } else if (cmd === 'doctor') {
+    },
+    async doctor() {
       const rep = await runSystemDoctor(db);
       if (flags.backup) rep.backup = createHotBackup(db);
       console.log(JSON.stringify(rep, null, 2));
-    } else if (cmd === 'self-check') {
+    },
+    'self-check'() {
       console.log(JSON.stringify(diagnoseSystem(db), null, 2));
-    } else if (cmd === 'self-heal') {
+    },
+    'self-heal'() {
       if (flags.apply !== undefined && flags.apply !== true && flags.apply !== 'true' && flags.apply !== 'false') {
         throw new Error('--apply accepts only true/false or bare flag');
       }
@@ -337,7 +355,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         apply: flags.apply === true || flags.apply === 'true',
         recordLessons: flags['no-lessons'] ? false : true,
       }), null, 2));
-    } else if (cmd === 'lessons') {
+    },
+    lessons() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ lessons: listIncidentLessons(db) }, null, 2));
       else if (sub === 'save') {
@@ -354,19 +373,24 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else if (sub === 'toggle') {
         console.log(JSON.stringify({ lesson: toggleIncidentLesson(db, Number(positionals[1] || flag('id')), flags.active !== 'false' && !flags.disable) }, null, 2));
       } else throw new Error(`Unknown lessons subcommand "${sub}". Use: list | save | toggle`);
-    } else if (cmd === 'backup') {
+    },
+    backup() {
       console.log(JSON.stringify(createHotBackup(db), null, 2));
-    } else if (cmd === 'metrics') {
+    },
+    metrics() {
       console.log(JSON.stringify(computeAgentTelemetry(db, { days: Number(flag('days', '30')) }), null, 2));
-    } else if (cmd === 'workspaces') {
+    },
+    workspaces() {
       console.log(JSON.stringify(listWorkspaceProjects(), null, 2));
-    } else if (cmd === 'recipes') {
+    },
+    recipes() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify(listRecipes(db), null, 2));
       else if (sub === 'save') console.log(JSON.stringify(saveRecipe(db, { recipeId: flag('id') || positionals[1], title: flag('title'), role: flag('role', 'researcher'), tags: flag('tags', ''), prompt: flag('prompt') }), null, 2));
       else if (sub === 'delete') console.log(JSON.stringify(deleteRecipe(db, flag('id') || positionals[1]), null, 2));
       else throw new Error(`Unknown recipes subcommand "${sub}". Use: list | save | delete`);
-    } else if (cmd === 'workflow') {
+    },
+    async workflow() {
       const wfFile = positionals[0] || flag('file');
       if (!wfFile) throw new Error('Pass a workflow JSON file path: collab-hub workflow <file.json>');
       const spec = JSON.parse(fs.readFileSync(wfFile, 'utf8'));
@@ -378,13 +402,16 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         waitSec: Number(flag('wait', String(spec.wait_sec ?? 15))),
         saveReportToMemory: spec.save_report_to_memory !== false,
       }), null, 2));
-    } else if (cmd === 'export-batch') {
+    },
+    'export-batch'() {
       const rep = buildBatchMarkdownReport(db, positionals[0] || flag('batch'));
       if (flags.json) console.log(JSON.stringify(rep, null, 2));
       else console.log(rep.markdown);
-    } else if (cmd === 'toolkit') {
+    },
+    async toolkit() {
       console.log(JSON.stringify({ ...getToolkitStatus(), cass_archive: await getCassStats() }, null, 2));
-    } else if (cmd === 'mcp-hub') {
+    },
+    async 'mcp-hub'() {
       const sub = positionals[0] || 'snapshot';
       if (sub === 'snapshot') console.log(JSON.stringify(buildMcpHubSnapshot(db), null, 2));
       else if (sub === 'import') console.log(JSON.stringify(importDiscoveredMcpServers(db, { clientId: flag('client') }), null, 2));
@@ -392,7 +419,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       else if (sub === 'find-tools') console.log(JSON.stringify(findMcpTools(db, { query: positionals.slice(1).join(' ') || flag('q', '') }), null, 2));
       else if (sub === 'sync') console.log(JSON.stringify(syncMcpToClient(db, { clientId: flag('client') || positionals[1], confirmed: flags.confirm === true }), null, 2));
       else throw new Error(`Unknown mcp-hub subcommand "${sub}". Use: snapshot | import | probe | find-tools | sync`);
-    } else if (cmd === 'skills-hub') {
+    },
+    'skills-hub'() {
       const sub = positionals[0] || 'snapshot';
       if (sub === 'snapshot') console.log(JSON.stringify(buildSkillsRulesSnapshot({ projectDir: flag('dir') || WORKSPACE_ROOT }), null, 2));
       else if (sub === 'sync-skill') console.log(JSON.stringify(syncSkillAcrossClients(db, { skillName: flag('skill') || positionals[1], sourceClient: flag('from'), targetClients: flag('to') ? String(flag('to')).split(',') : [], confirmed: flags.confirm === true }), null, 2));
@@ -406,7 +434,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         }), null, 2));
       }
       else throw new Error(`Unknown skills-hub subcommand "${sub}". Use: snapshot | sync-skill | sync-rule | guide`);
-    } else if (cmd === 'tui') {
+    },
+    async tui() {
       await startInteractiveTui(db, {
         demo: Boolean(flags.demo),
         fps: Number(flag('fps', '8')),
@@ -415,7 +444,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         projectDir: flag('dir') || WORKSPACE_ROOT,
         reopenDb: () => openHubDbReadOnly(),
       });
-    } else if (cmd === 'hud') {
+    },
+    async hud() {
       await runHudCli(db, {
         format: flag('format', 'statusline'),
         watch: Boolean(flags.watch),
@@ -423,7 +453,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         width: flag('width') ? Number(flag('width')) : undefined,
         reopenDb: () => openHubDbReadOnly(),
       });
-    } else if (cmd === 'room') {
+    },
+    async room() {
       const sub = positionals[0] || 'list';
       if (sub === 'create') {
         console.log(JSON.stringify(await createCollabRoom(db, {
@@ -487,14 +518,16 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown room subcommand "${sub}". Use: create | list | status | claim | renew | release | log | stage | promote | reconcile-stale`);
       }
-    } else if (cmd === 'handoff') {
+    },
+    handoff() {
       console.log(JSON.stringify(buildHandoffPack(db, {
         projectDir: flag('dir') || WORKSPACE_ROOT,
         roomId: flag('room') || null,
         targetMember: flag('member') || null,
         saveArtifact: Boolean(flags.save),
       }), null, 2));
-    } else if (cmd === 'consensus') {
+    },
+    async consensus() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ rounds: listConsensusRounds(db, { roomId: flag('room') || null }) }, null, 2));
       else if (sub === 'create') console.log(JSON.stringify(await createConsensusRound(db, { roomId: flag('room') || null, topic: flag('topic') || positionals.slice(1).join(' '), autoDispatch: Boolean(flags.dispatch) }), null, 2));
@@ -502,7 +535,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       else if (sub === 'sync') console.log(JSON.stringify(await syncConsensusVotesFromTasks(db, flag('round') || positionals[1], { poll: Boolean(flags.poll), waitSec: Number(flag('wait', '0')), autoSynthesize: Boolean(flags['auto-synthesize']) }), null, 2));
       else if (sub === 'synthesize') console.log(JSON.stringify({ round: synthesizeConsensus(db, flag('round') || positionals[1]) }, null, 2));
       else throw new Error(`Unknown consensus subcommand "${sub}". Use: list | create | vote | sync | synthesize`);
-    } else if (cmd === 'artifacts') {
+    },
+    artifacts() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ artifacts: listArtifacts(db, { roomId: flag('room') || null }) }, null, 2));
       else if (sub === 'get') console.log(JSON.stringify({ artifact: getArtifact(db, positionals[1] || flag('id')) }, null, 2));
@@ -510,28 +544,32 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       else if (sub === 'delete') console.log(JSON.stringify(deleteArtifact(db, positionals[1] || flag('id')), null, 2));
       else if (sub === 'prune') console.log(JSON.stringify(pruneExpiredArtifacts(db), null, 2));
       else throw new Error(`Unknown artifacts subcommand "${sub}". Use: list | get | put | delete | prune`);
-    } else if (cmd === 'budget') {
+    },
+    budget() {
       const sub = positionals[0] || 'evaluate';
       if (sub === 'list') console.log(JSON.stringify({ policies: listBudgetPolicies(db) }, null, 2));
       else if (sub === 'evaluate') console.log(JSON.stringify(evaluateBudget(db, { member: flag('member') || null, projectDir: flag('dir') || null }), null, 2));
       else if (sub === 'set') console.log(JSON.stringify({ policy: setBudgetPolicy(db, { scopeType: flag('scope', 'agent'), scopeId: flag('id', '*'), dailyCallLimit: flag('calls') ? Number(flag('calls')) : null, dailyTokenLimit: flag('tokens') ? Number(flag('tokens')) : null, onExceed: flag('on-exceed', 'warn') }) }, null, 2));
       else if (sub === 'delete') console.log(JSON.stringify(deleteBudgetPolicy(db, positionals[1] || flag('id')), null, 2));
       else throw new Error(`Unknown budget subcommand "${sub}". Use: list | evaluate | set | delete`);
-    } else if (cmd === 'triggers') {
+    },
+    triggers() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ triggers: listTriggers(db) }, null, 2));
       else if (sub === 'save') console.log(JSON.stringify({ trigger: saveTrigger(db, { name: flag('name') || positionals[1], kind: flag('kind', 'interval'), action: flag('action'), intervalSec: Number(flag('interval', '900')), eventMatch: flag('event') || null }) }, null, 2));
       else if (sub === 'run') console.log(JSON.stringify(runTriggerNow(db, positionals[1] || flag('id')), null, 2));
       else if (sub === 'delete') console.log(JSON.stringify(deleteTrigger(db, positionals[1] || flag('id')), null, 2));
       else throw new Error(`Unknown triggers subcommand "${sub}". Use: list | save | run | delete`);
-    } else if (cmd === 'reconcile-stale') {
+    },
+    'reconcile-stale'() {
       console.log(JSON.stringify(reconcileStaleTasks(db, {
         taskIds: flag('ids') ? String(flag('ids')).split(',').map((s) => s.trim()).filter(Boolean) : null,
         resolution: flag('resolution', 'cancelled'),
         note: flag('note', ''),
         confirmed: flags.confirm === true,
       }), null, 2));
-    } else if (cmd === 'setup') {
+    },
+    async setup() {
       const profile = flag('profile', 'cockpit');
       const clients = flag('clients') ? String(flag('clients')).split(',').map((s) => s.trim()).filter(Boolean) : null;
       const installHud = flags['no-hud'] !== true;
@@ -549,7 +587,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         out.autostart = await installAutostart({ confirmed: true, force: flags.force === true });
       }
       console.log(JSON.stringify(out, null, 2));
-    } else if (cmd === 'cockpit' || cmd === 'open') {
+    },
+    async cockpit() {
       const targetPort = Number(flag('port', String(DASHBOARD_PORT))) || DASHBOARD_PORT;
       const baseUrl = `http://${DASHBOARD_HOST}:${targetPort}`;
       const isDock = flags.dock === true || cmd === 'cockpit';
@@ -628,13 +667,15 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         }
         console.log(JSON.stringify({ ok: true, daemon_online: alive, url: targetUrl, mode: isDock ? 'resident-dock' : 'workbench', launcher }, null, 2));
       }
-    } else if (cmd === 'autostart') {
+    },
+    async autostart() {
       const sub = positionals[0] || 'status';
       if (sub === 'status') console.log(JSON.stringify(await getAutostartStatus(), null, 2));
       else if (sub === 'install') console.log(JSON.stringify(await installAutostart({ confirmed: flags.confirm === true, force: flags.force === true }), null, 2));
       else if (sub === 'remove') console.log(JSON.stringify(await removeAutostart({ confirmed: flags.confirm === true }), null, 2));
       else throw new Error(`Unknown autostart subcommand "${sub}". Use: status | install | remove`);
-    } else if (cmd === 'usage') {
+    },
+    async usage() {
       const out = flags.audit
         ? auditTokenEfficiency(db, { includeLocalScan: !flags['no-scan'] })
         : (flags.traces
@@ -648,7 +689,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
             includeOllama: flags.ollama !== false,
           }));
       console.log(flag('format') === 'toon' ? encodeToon(out) : JSON.stringify(out, null, 2));
-    } else if (cmd === 'plan') {
+    },
+    plan() {
       const planPrompt = flag('prompt', positionals.join(' '));
       const planOut = planDispatch(db, {
         role: flag('role', 'researcher'),
@@ -672,7 +714,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         });
       }
       console.log(flag('format') === 'toon' ? encodeToon(planOut) : JSON.stringify(planOut, null, 2));
-    } else if (cmd === 'evolve') {
+    },
+    async evolve() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') {
         console.log(JSON.stringify(listImprovementItems(db, { status: flag('status') || null, category: flag('category') || null, limit: Number(flag('limit', '50')) }), null, 2));
@@ -701,24 +744,28 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown evolve subcommand "${sub}". Use: list | record | analyze | tune | upgrade | verify | resolve`);
       }
-    } else if (cmd === 'install-plugins') {
+    },
+    'install-plugins'() {
       const ides = flag('ides') ? String(flag('ides')).split(',').map((s) => s.trim()).filter(Boolean) : null;
       console.log(JSON.stringify(installNativePlugins({ confirmed: flags.confirm === true, ides }), null, 2));
-    } else if (cmd === 'webhooks') {
+    },
+    async webhooks() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ webhooks: listWebhooks(db), formats: [...VALID_WEBHOOK_FORMATS] }, null, 2));
       else if (sub === 'save') console.log(JSON.stringify({ webhook: await saveWebhook(db, { name: flag('name') || positionals[1], format: flag('format', 'generic'), url: flag('url'), secretEnv: flag('secret-env'), events: flag('events') ? String(flag('events')).split(',') : ['*'] }) }, null, 2));
       else if (sub === 'delete') console.log(JSON.stringify(deleteWebhook(db, positionals[1] || flag('id')), null, 2));
       else if (sub === 'test') console.log(JSON.stringify(await deliverWebhook(db, positionals[1] || flag('id'), { event_type: 'webhook.test', actor: 'cli', payload: { message: 'CollabHub CLI webhook test' } }), null, 2));
       else throw new Error(`Unknown webhooks subcommand "${sub}". Use: list | save | delete | test`);
-    } else if (cmd === 'merge-queue') {
+    },
+    'merge-queue'() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') console.log(JSON.stringify({ queue: listMergeQueue(db) }, null, 2));
       else if (sub === 'enqueue') console.log(JSON.stringify(enqueueMergeQueue(db, { taskId: positionals[1] || flag('task'), priority: Number(flag('priority', '100')) }), null, 2));
       else if (sub === 'validate') console.log(JSON.stringify(validateMergeQueue(db), null, 2));
       else if (sub === 'process') console.log(JSON.stringify(processMergeQueue(db, { confirmed: flags.confirm === true }), null, 2));
       else throw new Error(`Unknown merge-queue subcommand "${sub}". Use: list | enqueue | validate | process`);
-    } else if (cmd === 'graph') {
+    },
+    graph() {
       const sub = positionals[0] || 'coverage';
       if (sub === 'scan') {
         console.log(JSON.stringify(scanProjectAssets(db, {
@@ -764,7 +811,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown graph subcommand "${sub}". Use: scan | coverage | rank | impact | distill | stuck`);
       }
-    } else if (cmd === 'approvals') {
+    },
+    async approvals() {
       const sub = positionals[0] || 'list';
       if (sub === 'list') {
         console.log(JSON.stringify(listApprovalRequests(db, { status: flag('status'), limit: Number(flag('limit', '50')) }), null, 2));
@@ -789,30 +837,35 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       } else {
         throw new Error(`Unknown approvals subcommand "${sub}". Use: list | brakes | approve | reject | resume | expire`);
       }
-    } else if (cmd === 'a2a-card') {
+    },
+    'a2a-card'() {
       console.log(JSON.stringify(buildA2AAgentCard(db), null, 2));
-    } else if (cmd === 'bootstrap') {
+    },
+    bootstrap() {
       console.log(JSON.stringify(bootstrapWorkspace(db, {
         workspaceRoot: flag('dir', WORKSPACE_ROOT),
         maxRepos: Number(flag('max-repos', '6')),
       }), null, 2));
-    } else if (cmd === 'brief') {
+    },
+    brief() {
       const res = buildSessionBrief(db, {
         projectDir: flag('dir') || null,
         client: flag('client', 'cli'),
         mode: flag('mode', 'standard'),
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
-    } else if (cmd === 'glance') {
+    },
+    glance() {
       const res = buildGlanceState(db);
       if (flags.json === true || flag('format') === 'json') {
         console.log(JSON.stringify(res, null, 2));
       } else {
         console.log(res.compact_text);
       }
-    } else if (cmd === 'dogfood') {
+    },
+    async dogfood() {
       const res = await runDogfoodAudit(db, {
-        projectDir: flag('dir') || process.cwd(),
+        projectDir: flag('dir') ? path.resolve(flag('dir')) : process.cwd(),
         baseUrl: flag('url') || null,
         spawnEphemeralServer: flags.ephemeral === true || !flag('url'),
         recordItems: flags['no-record'] !== true,
@@ -820,11 +873,12 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
       if (!res.ok) process.exitCode = 1;
-    } else if (cmd === 'quality') {
+    },
+    quality() {
       const rawFiles = flag('files', '');
       const files = rawFiles ? String(rawFiles).split(',').map((s) => s.trim()).filter(Boolean) : null;
       const res = auditDeliverableQuality(db, {
-        projectDir: flag('dir') || WORKSPACE_ROOT,
+        projectDir: flag('dir') ? path.resolve(flag('dir')) : WORKSPACE_ROOT,
         files,
         project: flag('project') || null,
         maxFiles: Number(flag('max', '160')),
@@ -834,9 +888,10 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         taskId: flag('task') || null,
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
-    } else if (cmd === 'design-md') {
+    },
+    'design-md'() {
       const res = scaffoldDesignSystemMd({
-        projectDir: flag('dir') || null,
+        projectDir: flag('dir') ? path.resolve(flag('dir')) : null,
         projectName: flag('name') || null,
         preset: flag('preset', 'precision-obsidian'),
         outputPath: flag('out', 'DESIGN.md'),
@@ -844,9 +899,10 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         overwrite: flags.overwrite === true,
       });
       console.log(JSON.stringify(res, null, 2));
-    } else if (cmd === 'vibe-spec') {
+    },
+    'vibe-spec'() {
       const res = scaffoldVibeSpecMd({
-        projectDir: flag('dir') || null,
+        projectDir: flag('dir') ? path.resolve(flag('dir')) : null,
         projectName: flag('name') || null,
         goal: flag('goal', positionals.join(' ')),
         outputPath: flag('out', 'SPEC.md'),
@@ -854,15 +910,17 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         overwrite: flags.overwrite === true,
       });
       console.log(JSON.stringify(res, null, 2));
-    } else if (cmd === 'arch-health') {
+    },
+    'arch-health'() {
       const res = analyzeArchitectureHealth(db, {
-        projectDir: flag('dir') || WORKSPACE_ROOT,
+        projectDir: flag('dir') ? path.resolve(flag('dir')) : WORKSPACE_ROOT,
         project: flag('project') || null,
         maxFiles: Number(flag('max', '200')),
         persistScan: false,
       });
       console.log(flag('format') === 'toon' ? encodeToon(res) : JSON.stringify(res, null, 2));
-    } else if (cmd === 'compress') {
+    },
+    compress() {
       const targetFile = flag('file', '');
       let rawInput = flag('text', positionals.join(' '));
       if (targetFile) {
@@ -878,10 +936,12 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         maxChars: Number(flag('max-chars', '12000')),
       });
       console.log(JSON.stringify(res, null, 2));
-    } else if (cmd === 'inbox') {
+    },
+    inbox() {
       const res = buildReviewInbox(db, { projectDir: flag('dir') || process.cwd() });
       console.log(JSON.stringify(res, null, 2));
-    } else if (cmd === 'steer') {
+    },
+    async steer() {
       const idempotencyKey = flag('idempotency-key') || `cli_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
       const expectedSteeringId = computeSteeringIdempotencyKey(idempotencyKey);
       const payload = {
@@ -962,79 +1022,33 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         }
         console.log(JSON.stringify(res, null, 2));
       }
-    } else if (cmd === 'handoffs') {
+    },
+    handoffs() {
       console.log(JSON.stringify({ handoffs: listHandoffContracts(db, { batchId: flag('batch') || null, taskId: flag('task') || null }) }, null, 2));
-    } else if (cmd === 'trace') {
+    },
+    trace() {
       console.log(JSON.stringify(buildTraceReplay(db, { batchId: flag('batch') || null, taskId: flag('task') || null }), null, 2));
-    } else if (cmd === 'worktree-collisions') {
+    },
+    'worktree-collisions'() {
       console.log(JSON.stringify(detectWorktreeCollisions(db, { projectDir: flag('dir') || process.cwd() }), null, 2));
-    } else if (cmd === 'rule-parity') {
+    },
+    'rule-parity'() {
       console.log(JSON.stringify(auditRuleParity({ projectDir: flag('dir') || process.cwd() }), null, 2));
-    } else {
-      console.log([
-        `CollabHub v${APP_VERSION} -- Zero-Dependency Host-Native Multi-Agent Mission Control`,
-        'Commands:',
-        '  govern [overview|pause|rot] | fleet | war-room | routines | microapps | arena | acp | benchmark-v6  v6 governance, 3,000-agent fleet & protocol tools',
-        '  inbox | trace | handoffs | steer | worktree-collisions | rule-parity  v4 multi-agent collaboration tools',
-        '  setup [--profile core|cockpit|full --clients a,b --confirm --bootstrap --autostart]  Auto-detect 14 AI clients, HUD & hooks',
-        '  bootstrap [--dir D --max-repos 6]            Hydrate workspace PageRank assets, 20 recipes, default brakes & triggers',
-        '  brief [--dir D --client C --mode standard|glance --format toon]  Build concise metadata-only Session Brief',
-        '  glance [--json]                              Print low-text live Attention + Agent Herd summary',
-        '  dogfood [--dir D --url U --ephemeral --no-record]  Probe live routes, run quality audit & adversarial brief',
-        '  quality [--dir D --files a,b --strict --record --format toon]  4-dimension anti-slop & quality gate audit',
-        '  arch-health [--dir D --project P --max 200 --format toon]      Check circular imports, complexity hotspots & duplication',
-        '  compress [--file F|--text T|--stdin] [--mode auto|json|logs|diff|text]  Local Headroom-style context compression',
-        '  design-md [--dir D --preset precision-obsidian --name N --out DESIGN.md --write --overwrite]  Scaffold DESIGN.md contract',
-        '  vibe-spec [--dir D --goal G --name N --out SPEC.md --write --overwrite]  Scaffold OpenSpec-style SPEC.md contract',
-        '  hook session-start|post-tool|stop [--client antigravity|claude]  Execute fail-open lifecycle hook',
-        '  cockpit [--dock --port 5290]                 Auto-start hub & pop out Always-On Resident Floating Cockpit',
-        '  autostart [status|install|remove --confirm]  Manage zero-admin OS autostart (LaunchAgent / systemd / Task Scheduler)',
-        '  usage [--audit|--traces --format json|toon]  Real-time cross-agent usage, efficiency audit & OTLP GenAI traces',
-        '  tui [--demo --fps 8]                         Launch 24-bit TrueColor animated Terminal Cockpit (Codex/Claude/DSH)',
-        '  hud [--format statusline|card|json --watch]  Sub-100ms live StatusLine & Cyber-HUD (Claude Code / tmux / WSL)',
-        '  a2a-card                                     Print A2A v1.0 discovery Agent Card JSON',
-        '  graph scan|coverage|rank|impact|distill|stuck  Dual-Graph assets, PageRank map, blast radius & stuck detector',
-        '  approvals list|brakes|approve|reject|resume|expire  Execution brakes, HITL approval queue & interrupt-resume',
-        '  room create|list|status|claim|renew|release|log|stage|promote|reconcile-stale  Living shared room lifecycle',
-        '  handoff [--dir D --room R --save]            Generate sanitized Context Handoff Pack',
-        '  consensus list|create|vote|sync|synthesize   Multi-agent arbitration & consensus verdict',
-        '  artifacts list|get|put|delete|prune          Shared redacted Artifact Vault',
-        '  budget list|evaluate|set|delete              Token & call budget guardrails',
-        '  triggers list|save|run|delete [--event E]    Safe allowlisted periodic & event triggers',
-        '  webhooks list|save|delete|test               Signed outbound webhooks (Slack/Discord/Feishu/DingTalk/Telegram)',
-        '  evolve list|record|analyze|tune|upgrade|verify|resolve  Self-evolution backlog, tuning & upgrade loop',
-        '  reconcile-stale [--confirm --resolution R]   Batch-archive aged non-terminal tasks',
-        '  start [--port 5290]                          Start Web Workbench, SSE & Streamable HTTP /mcp server',
-        '  mcp [--profile core|cockpit|full --tools ..] Start 57-tool SEP-1865 MCP stdio server (AGY/Claude/Codex/14 clients)',
-        '  mcp-hub snapshot|import|probe|find-tools|sync  All-Agent MCP Hub (14 clients) & Meta-MCP tool discovery',
-        '  skills-hub snapshot|sync-skill|sync-rule|guide  Cross-Agent Skills, Rules sync & low-context asset guide',
-        '  merge-queue list|enqueue|validate|process    Speculative Git Merge Queue',
-        '  init                                         Initialize runtime directories & SQLite ledger',
-        '  probe | roster                               Live-probe all agents + Mail Hub + toolkit',
-        '  plan [--prompt P --squad --work-order --format toon]  Preview routing, squad, or selective work-order',
-        '  doctor [--backup]                            8-point system health check (+ optional VACUUM INTO backup)',
-        '  backup                                       Create safe hot SQLite snapshot',
-        '  metrics [--days 30]                          Per-agent success rate, latency & token telemetry',
-        '  discover                                     Auto-discover local Ollama/LM Studio/vLLM models, CLIs & env keys',
-        '  workspaces                                   List projects & Git repos under WORKSPACE_ROOT',
-        '  recipes list|save|delete                     Manage built-in & custom prompt recipes',
-        '  agent(s) list|add|remove                     Manage built-in & custom agents',
-        '  tasks [task_id] [--limit N]                  List tasks or inspect task + audit trail',
-        '  memory list|search|write                     Query or write shared FTS5 + Markdown project memory',
-        '  dispatch --member M|auto --dir D --prompt P  Dispatch background task [--fallback --role R --batch B --graph-context --approval ID --intent ID --mission ID]',
-        '  poll <task_id> [--wait S]                    Poll task receipt without ever re-sending',
-        '  poll-batch <batch_id> [--wait S]             Aggregate batch status',
-        '  cancel <task_id> [--reason R]                Cancel active task & abort local process/HTTP run',
-        '  logs <task_id>                               Inspect recent live streaming log chunks',
-        '  resume <batch_id> [--wait S]                 Resume failed/cancelled DAG workflow from checkpoint',
-        '  verify-worktree <task_id> [--preset auto]    Run allowlisted test gate inside isolated worktree',
-        '  workflow <spec.json> [--dir D --wait S]      Execute multi-stage DAG workflow',
-        '  export-batch <batch_id> [--json]             Export Markdown synthesis report for a batch',
-        '  pack / ast / sessions / cass-index / doc2md / beads / playbook / toolkit',
-      ].join('\n'));
+    },
+  };
+  const aliases = new Map([['roster', 'probe'], ['agent', 'agents'], ['open', 'cockpit']]);
+  try {
+    const name = aliases.get(cmd) || cmd;
+    if (!Object.hasOwn(commands, name)) {
+      throw new Error(`Unknown command "${cmd}". Run collab-hub --help for usage.`);
     }
+    if (!isReadOnlyCmd) ensureRuntimeDirs();
+    db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
+    if (readSession && !db) db = openHubDb(':memory:');
+    await commands[name]();
   } catch (err) {
-    console.error(JSON.stringify({ ok: false, error: String(err.message || err) }, null, 2));
+    console.error(JSON.stringify({ ok: false, error: String(err.message || err),
+      ...(cmd === 'session' && { code: err.code, approval_id: err.approval?.approval_id, request_id: err.request_id, session: err.session }) }, null, 2));
     process.exitCode = 1;
   } finally {
     db?.close();

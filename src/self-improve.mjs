@@ -670,7 +670,7 @@ export function reconcileStaleTasks(db, {
   const rows = db.prepare(`
     SELECT task_id, member, state, title, error_code, updated_at
     FROM tasks
-    WHERE state IN ('stalled', 'uncertain', 'needs_input') AND updated_at <= ?
+    WHERE state IN ('stalled', 'uncertain', 'needs_input') AND updated_at <= ? AND channel NOT LIKE 'cli-session/%'
     ORDER BY updated_at ASC
   `).all(cutoffIso).filter((r) => !idFilter || idFilter.has(r.task_id));
 
@@ -692,7 +692,7 @@ export function reconcileStaleTasks(db, {
   const stmt = db.prepare(`
     UPDATE tasks
     SET state = ?, error_code = COALESCE(error_code, ?), error_message = ?, completed_at = ?, updated_at = ?
-    WHERE task_id = ? AND state IN ('stalled', 'uncertain', 'needs_input') AND updated_at <= ?
+    WHERE task_id = ? AND state IN ('stalled', 'uncertain', 'needs_input') AND updated_at <= ? AND channel NOT LIKE 'cli-session/%'
   `);
   for (const r of rows) {
     const upd = stmt.run(safeRes, 'OPERATOR_BATCH_RECONCILE', safeNote, now, now, r.task_id, cutoffIso);

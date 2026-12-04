@@ -1,0 +1,417 @@
+{
+  "schema_version": "collabhub-modules/v1",
+  "generation": 2,
+  "project": "collab-hub",
+  "version": "8.0.0",
+  "license_policy": {
+    "allowed_spdx": ["MIT", "Apache-2.0", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Unlicense", "CC-BY-4.0"],
+    "forbidden_spdx_prefixes": ["GPL", "AGPL", "LGPL", "SSPL", "BUSL", "EPL"]
+  },
+  "constraints": {
+    "max_pack_file_loc": 400,
+    "forbid_cross_pack_imports": true,
+    "forbid_middle_dot": true,
+    "spec_immutable_at_runtime": true,
+    "status_output_rel": "status/module-status.json",
+    "changelog_output_rel": "status/audit-changelog.jsonl"
+  },
+  "kernel_bridges": {
+    "self-evolution": {
+      "entrypoint": "src/self-evolution.mjs",
+      "detachable": true,
+      "capabilities": [
+        "self-evolution:record-item",
+        "self-evolution:mark-worktree-applied",
+        "self-evolution:export-side-effects"
+      ]
+    }
+  },
+  "capability_slots": {
+    "llm_backend": {
+      "description": "Backend/concurrency/security coding lane",
+      "default_provider": "codex",
+      "allowed_providers": ["codex", "claude", "dsh", "agy", "noop"],
+      "env_override": "COLLAB_SLOT_LLM_BACKEND",
+      "fallback_mode": "graceful_noop"
+    },
+    "ui_craft": {
+      "description": "Frontend UI/CSS/motion specialty lane",
+      "default_provider": "claude",
+      "allowed_providers": ["claude", "agy", "codex", "noop"],
+      "env_override": "COLLAB_SLOT_UI_CRAFT",
+      "fallback_mode": "graceful_noop"
+    },
+    "copy_docs": {
+      "description": "Bilingual EN/ZH copywriting and specification lane",
+      "default_provider": "agy",
+      "allowed_providers": ["agy", "claude", "muse", "noop"],
+      "env_override": "COLLAB_SLOT_COPY_DOCS",
+      "fallback_mode": "graceful_noop"
+    },
+    "ops_test": {
+      "description": "Linux/WSL CLI regression and fast chore lane",
+      "default_provider": "dsh",
+      "allowed_providers": ["dsh", "codex", "noop"],
+      "env_override": "COLLAB_SLOT_OPS_TEST",
+      "fallback_mode": "graceful_noop"
+    },
+    "research_critique": {
+      "description": "External OSS recon and independent adversarial critique lane",
+      "default_provider": "muse",
+      "allowed_providers": ["muse", "agy", "codex", "noop"],
+      "env_override": "COLLAB_SLOT_RESEARCH",
+      "fallback_mode": "graceful_noop"
+    },
+    "vcs_backend": {
+      "description": "Isolated workspace version-control driver",
+      "default_provider": "git-worktree",
+      "allowed_providers": ["git-worktree", "jj-workspace", "noop"],
+      "env_override": "COLLAB_SLOT_VCS_BACKEND",
+      "fallback_mode": "graceful_noop"
+    },
+    "merge_driver": {
+      "description": "Speculative 3-way structural merge engine",
+      "default_provider": "builtin-ast",
+      "allowed_providers": ["builtin-ast", "git-diff3", "sem-sidecar", "noop"],
+      "env_override": "COLLAB_SLOT_MERGE_DRIVER",
+      "fallback_mode": "graceful_noop"
+    },
+    "ast_engine": {
+      "description": "Structural AST search and oracle rule engine",
+      "default_provider": "builtin-plus-ast-grep",
+      "allowed_providers": ["builtin-plus-ast-grep", "builtin-lexer", "noop"],
+      "env_override": "COLLAB_SLOT_AST_ENGINE",
+      "fallback_mode": "graceful_noop"
+    },
+    "session_archive": {
+      "description": "Cross-agent session transcript search sidecar",
+      "default_provider": "cass-sidecar",
+      "allowed_providers": ["cass-sidecar", "sqlite-local", "noop"],
+      "env_override": "COLLAB_SLOT_SESSION_ARCHIVE",
+      "fallback_mode": "graceful_noop"
+    },
+    "mail_broker": {
+      "description": "Advisory file reservation and inter-agent mail broker",
+      "default_provider": "mcp-agent-mail",
+      "allowed_providers": ["mcp-agent-mail", "room-sqlite-only", "noop"],
+      "env_override": "COLLAB_SLOT_MAIL_BROKER",
+      "fallback_mode": "graceful_noop"
+    },
+    "sandbox_runner": {
+      "description": "OS-level execution containment driver",
+      "default_provider": "policy-ifc",
+      "allowed_providers": ["policy-ifc", "win32-restricted-job", "wsl-bwrap", "noop"],
+      "env_override": "COLLAB_SLOT_SANDBOX_RUNNER",
+      "fallback_mode": "graceful_noop"
+    }
+  },
+  "modules": [
+    {
+      "id": "git-plumbing",
+      "category": "engine",
+      "title": "Async Git Cat-File & Batch Plumbing Engine",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/git-plumbing/index.mjs",
+      "capabilities": ["git-plumbing:batch-read", "git-plumbing:exec-async"],
+      "contracts": {
+        "inputs": ["repo_dir", "git_oid_or_args"],
+        "outputs": ["stdout_utf8", "blob_bytes"],
+        "owned_tables": [],
+        "read_grants": ["worktrees"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify git-plumbing",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable git-plumbing",
+      "upstream": { "name": "git-scm-plumbing", "version": "2.47.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 500, "max_error_rate_pct": 5, "auto_action": "fallback_exec_async" }
+    },
+    {
+      "id": "duplex-mux",
+      "category": "engine",
+      "title": "Full-Duplex ACP / Stream-JSON / SEP-1686 Task Switchboard",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/duplex-mux/index.mjs",
+      "capabilities": ["duplex-mux:steer", "duplex-mux:sep1686-envelope", "duplex-mux:session-store"],
+      "contracts": {
+        "inputs": ["session_id", "task_id", "instruction"],
+        "outputs": ["steering_receipt", "sep1686_task"],
+        "owned_tables": ["p_mux_sessions"],
+        "write_grants": ["task_steering"],
+        "read_grants": ["tasks", "task_steering"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify duplex-mux",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable duplex-mux",
+      "upstream": { "name": "agentclientprotocol/agent-client-protocol", "version": "1.35.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 250, "max_error_rate_pct": 5, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "workspace-vcs",
+      "category": "engine",
+      "title": "10-Port Block, Glob WorktreeInclude, CoW Clone & JJ Adapter",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/workspace-vcs/index.mjs",
+      "capabilities": ["workspace-vcs:port-block", "workspace-vcs:filter-includes", "workspace-vcs:vcs-info"],
+      "contracts": {
+        "inputs": ["repo_dir", "worktree_id", "include_patterns"],
+        "outputs": ["port_range", "matched_files", "vcs_driver"],
+        "owned_tables": [],
+        "read_grants": ["worktrees", "tasks"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify workspace-vcs",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable workspace-vcs",
+      "upstream": { "name": "jj-vcs/jj + max-sixty/worktrunk", "version": "0.28.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 800, "max_error_rate_pct": 5, "auto_action": "fallback_git_worktree" }
+    },
+    {
+      "id": "semantic-merge",
+      "category": "engine",
+      "title": "MIT AST/Entity Semistructured 3-Way Merge & Refinery Guard",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/semantic-merge/index.mjs",
+      "capabilities": ["semantic-merge:three-way", "semantic-merge:duplicate-sig-check"],
+      "contracts": {
+        "inputs": ["base_text", "ours_text", "theirs_text", "file_path"],
+        "outputs": ["merged_text", "clean", "strategy", "conflicts"],
+        "owned_tables": [],
+        "read_grants": ["merge_queue", "worktrees"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify semantic-merge",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable semantic-merge",
+      "upstream": { "name": "Ataraxy-Labs/sem-inspired-cleanroom", "version": "0.5.3", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 300, "max_error_rate_pct": 2, "auto_action": "fallback_git_diff3" }
+    },
+    {
+      "id": "code-graph",
+      "category": "engine",
+      "title": "Unbounded Tiered Code Graph & TS/Py/Go/Rust Module Resolver",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/code-graph/index.mjs",
+      "capabilities": ["code-graph:resolve-specifier", "code-graph:extract-polyglot", "code-graph:blast-radius"],
+      "contracts": {
+        "inputs": ["project_dir", "source_text", "specifier"],
+        "outputs": ["resolved_path", "tiered_edges", "blast_radius"],
+        "owned_tables": [],
+        "read_grants": ["asset_nodes", "asset_edges"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify code-graph",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable code-graph",
+      "upstream": { "name": "gersteinlab/LocAgent + ast-grep", "version": "0.51.3", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 1200, "max_error_rate_pct": 5, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "cache-context",
+      "category": "engine",
+      "title": "KV-Cache-Safe Frozen Prefix & Content-Addressed Vault Offloader",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/cache-context/index.mjs",
+      "capabilities": ["cache-context:assemble-prompt", "cache-context:offload-vault", "cache-context:micro-tools"],
+      "contracts": {
+        "inputs": ["static_blocks", "dynamic_tail", "raw_output"],
+        "outputs": ["assembled_prompt", "prefix_sha256", "vault_stub"],
+        "owned_tables": ["p_vault_blobs"],
+        "read_grants": ["shared_artifacts"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify cache-context",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable cache-context",
+      "upstream": { "name": "headroomlabs-ai/headroom", "version": "1.0.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 100, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "ifc-sandbox",
+      "category": "engine",
+      "title": "Rule-of-Two Capability IFC, MCP Rug-Pull Pinning & OS Sandbox Spec",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/ifc-sandbox/index.mjs",
+      "capabilities": ["ifc-sandbox:evaluate-rule-of-two", "ifc-sandbox:pin-mcp-tools", "ifc-sandbox:build-sandbox-spec"],
+      "contracts": {
+        "inputs": ["session_flags", "tool_name", "args", "tools_list"],
+        "outputs": ["allowed", "violation", "pin_sha256", "sandbox_plan"],
+        "owned_tables": ["p_mcp_tool_pins"],
+        "read_grants": ["v6_governance_state", "v6_governance_charter"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify ifc-sandbox",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable ifc-sandbox",
+      "upstream": { "name": "microsoft/fides + sunblaze-ucb/progent", "version": "1.0.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 50, "max_error_rate_pct": 1, "auto_action": "fail_closed_warn" }
+    },
+    {
+      "id": "mutation-gate",
+      "category": "engine",
+      "title": "AST Test-Oracle Integrity Auditor & Diff Micro-Mutator",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/mutation-gate/index.mjs",
+      "capabilities": ["mutation-gate:audit-oracle", "mutation-gate:generate-mutants"],
+      "contracts": {
+        "inputs": ["diff_text", "modified_symbols", "source_snippet"],
+        "outputs": ["oracle_findings", "mutants"],
+        "owned_tables": [],
+        "read_grants": ["evidence_receipts"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify mutation-gate",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable mutation-gate",
+      "upstream": { "name": "stryker-mutator/stryker-js-inspired", "version": "8.0.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 5000, "max_error_rate_pct": 5, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "temporal-memory",
+      "category": "engine",
+      "title": "Bi-Temporal CJK Bigram RRF Memory & Sleep-Time Deduplicator",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/temporal-memory/index.mjs",
+      "capabilities": ["temporal-memory:upsert-fact", "temporal-memory:query-rrf", "temporal-memory:normalize-fingerprint"],
+      "contracts": {
+        "inputs": ["project_scope", "src_entity", "rel_type", "dst_entity", "query"],
+        "outputs": ["ranked_edges", "canonical_fingerprint"],
+        "owned_tables": ["p_temporal_edges"],
+        "read_grants": ["memory_notes", "improvement_items"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify temporal-memory",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable temporal-memory",
+      "upstream": { "name": "getzep/graphiti-inspired", "version": "0.17.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 100, "max_error_rate_pct": 3, "auto_action": "fallback_fts_memory" }
+    },
+    {
+      "id": "bandit-finops",
+      "category": "engine",
+      "title": "Multi-Label Thompson Router, Pre-Reserved Budgets & AGY Transcript Tailer",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/bandit-finops/index.mjs",
+      "capabilities": ["bandit-finops:score-intents", "bandit-finops:reserve-budget", "bandit-finops:settle-budget"],
+      "contracts": {
+        "inputs": ["prompt", "scope_id", "reserve_cents"],
+        "outputs": ["intent_weights", "reservation_id", "remaining_cents"],
+        "owned_tables": ["p_budget_reservations"],
+        "read_grants": ["budget_policies", "agent_skill_calibration", "client_usage_telemetry"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify bandit-finops",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable bandit-finops",
+      "upstream": { "name": "paperclipai/paperclip + lm-sys/RouteLLM", "version": "1.0.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 80, "max_error_rate_pct": 3, "auto_action": "fallback_static_router" }
+    },
+    {
+      "id": "repo-contracts",
+      "category": "engine",
+      "title": "WORKFLOW.md Repo Contract Parser & 14-Client Zero-Drift Dialect Compiler",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/repo-contracts/index.mjs",
+      "capabilities": ["repo-contracts:parse-workflow", "repo-contracts:compile-client-rules"],
+      "contracts": {
+        "inputs": ["workflow_markdown", "active_modules", "app_version"],
+        "outputs": ["workflow_spec", "compiled_dialects"],
+        "owned_tables": [],
+        "read_grants": ["recipes"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify repo-contracts",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable repo-contracts",
+      "upstream": { "name": "openai/symphony + agentsmd/agents.md", "version": "1.0.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 200, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "audit-ledger",
+      "category": "governance",
+      "title": "RFC-8785 Hash-Chained Ed25519 Flight Recorder & Agent Trace v0.1 Exporter",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/audit-ledger/index.mjs",
+      "capabilities": ["audit-ledger:append", "audit-ledger:verify", "audit-ledger:agent-trace"],
+      "contracts": {
+        "inputs": ["actor", "action_kind", "target_ref", "payload"],
+        "outputs": ["entry_hash", "ed25519_sig", "agent_trace_record"],
+        "owned_tables": ["p_audit_ledger"],
+        "write_grants": ["hub_meta"],
+        "read_grants": ["events", "evidence_receipts", "hub_meta"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify audit-ledger",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable audit-ledger",
+      "upstream": { "name": "cursor/agent-trace", "version": "0.1.0", "license": "CC-BY-4.0" },
+      "kill_switch": { "max_p99_latency_ms": 100, "max_error_rate_pct": 1, "auto_action": "log_stderr_alert" }
+    },
+    {
+      "id": "review-lens",
+      "category": "governance",
+      "title": "5-Chapter Call-Graph Topological Diff Slicer & 400-LOC Boundary Fitness Gate",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/review-lens/index.mjs",
+      "capabilities": ["review-lens:slice-diff", "review-lens:check-fitness"],
+      "contracts": {
+        "inputs": ["unified_diff", "repo_dir"],
+        "outputs": ["five_chapters", "fitness_report"],
+        "owned_tables": [],
+        "read_grants": ["asset_nodes", "asset_edges", "worktree_comments"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify review-lens",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable review-lens",
+      "upstream": { "name": "fallow-rs/fallow + sheriff-arch/sheriff", "version": "1.0.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 600, "max_error_rate_pct": 3, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "doctor-dst",
+      "category": "governance",
+      "title": "Compile-Time SQL Authorizer, EQP Scan Gate & Deterministic Simulation Harness",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/doctor-dst/index.mjs",
+      "capabilities": ["doctor-dst:verify-sql", "doctor-dst:run-sim"],
+      "contracts": {
+        "inputs": ["sql_registry", "seed"],
+        "outputs": ["lineage_report", "eqp_violations", "sim_digest"],
+        "owned_tables": [],
+        "read_grants": ["*"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify doctor-dst",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable doctor-dst",
+      "upstream": { "name": "nodejs/sqlite-authorizer + tigerbeetle-dst-pattern", "version": "22.13.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 1000, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "canary-upgrader",
+      "category": "governance",
+      "title": "Per-Pack Expand/Contract Migrations, Contract Lock & Shadow Canary Rollback",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/canary-upgrader/index.mjs",
+      "required_files": ["src/packs/canary-upgrader/recover.mjs"],
+      "capabilities": ["canary-upgrader:migrate-pack", "canary-upgrader:shadow-canary", "canary-upgrader:safe-restore"],
+      "contracts": {
+        "inputs": ["pack_id", "migrations", "db_path", "snapshot_path"],
+        "outputs": ["migration_receipt", "canary_verdict", "restored"],
+        "owned_tables": ["_pack_migrations"],
+        "read_grants": ["hub_meta"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify canary-upgrader",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable canary-upgrader",
+      "upstream": { "name": "sqlite-vacuum-into + oasdiff-pattern", "version": "3.46.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 3000, "max_error_rate_pct": 1, "auto_action": "abort_cutover" }
+    },
+    {
+      "id": "perf-optimizer",
+      "category": "governance",
+      "title": "SLO Burn-Rate Histogram, Domain Dirty Epochs & CPVP/PCMA/TEFI Token-ROI Engine",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/perf-optimizer/index.mjs",
+      "capabilities": ["perf-optimizer:record-latency", "perf-optimizer:token-roi", "perf-optimizer:dirty-epoch"],
+      "contracts": {
+        "inputs": ["route_or_tool", "duration_ms", "turn_telemetry"],
+        "outputs": ["slo_report", "cpvp_pcma_tefi", "domain_epochs"],
+        "owned_tables": ["p_token_roi_turns"],
+        "read_grants": ["tasks", "client_usage_telemetry"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify perf-optimizer",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable perf-optimizer",
+      "upstream": { "name": "nodejs/perf_hooks + open-telemetry/semantic-conventions-genai", "version": "1.29.0", "license": "Apache-2.0" },
+      "kill_switch": { "max_p99_latency_ms": 50, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
+    }
+  ]
+}

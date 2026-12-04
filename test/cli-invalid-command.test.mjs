@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const bin = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
+
+function runtime(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'collabhub-command-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const env = { ...process.env, PATH: dir, COLLAB_HUB_MAIL_PORT: '0', COLLAB_HUB_APP_ROOT: home,
+    COLLAB_HUB_DB_PATH: path.join(home, 'data', 'hub.db'), COLLAB_HUB_WORKSPACE_ROOT: dir,
+    COLLAB_HUB_INTEGRATIONS_PATH: path.join(dir, 'integrations.json'),
+    COLLAB_HUB_POLICY_PATH: path.join(home, 'policy.json') };
+  return { dir, home, env };
+}
+
+test('CLI rejects unknown commands, inherited object keys and invalid ports before opening the ledger', (t) => {
+  const { dir, home, env } = runtime(t);
+  for (const args of [['no-such-command'], ['toString'], ['__proto__'], ['start','--port'], ['start','--port=65536']]) {
+    const result = spawnSync(process.execPath, [bin, ...args], { cwd: dir, env, encoding: 'utf8', timeout: 10000 });
+    assert.equal(result.status, 1, result.error?.message);
+    assert.match(result.stderr, args[0] === 'start' ? /Invalid --port/ : /Unknown command/);
+    assert.equal(fs.existsSync(home), false);
+  }
+  const call = (...args) => spawnSync(process.execPath, [bin, ...args], { cwd: dir, env, encoding: 'utf8', timeout: 10000 });
+  assert.equal(JSON.parse(call('init').stdout).initialized,true);
+  assert.deepEqual(JSON.parse(call('agent','list').stdout),JSON.parse(call('agents','list').stdout));
+});
+
+test('dashboard announces a reachable kernel-assigned port', async (t) => {
+  const { dir, env } = runtime(t);
+  const child = spawn(process.execPath, [bin, 'start', '--port=0', '--json'], {
+    cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const closed = once(child, 'close');
+  const input = readline.createInterface({ input: child.stdout });
+  child.stderr.resume();
+  try {
+    const [line] = await Promise.race([
+      once(input, 'line', { signal: AbortSignal.timeout(10000) }),
+      closed.then(([code]) => { throw new Error('Dashboard exited before listening: ' + code); }),
+    ]);
+    const event = JSON.parse(line);
+    assert.equal(event.event, 'dashboard.listening');
+    assert.ok(Number(new URL(event.url).port) > 0);
+    const response = await fetch(event.url + '/.well-known/agent-card.json', { signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, 200);
+    assert.ok((await response.json()).name);
+  } finally {
+    input.close();
+    child.kill('SIGKILL');
+    await closed;
+  }
+});

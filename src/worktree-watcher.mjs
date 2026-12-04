@@ -21,6 +21,7 @@ function shouldIgnoreRelPath(rawName) {
   for (const seg of segments) {
     if (IGNORED_DIRS.has(seg)) return true;
   }
+  if (segments.slice(0, -1).some(seg => seg.startsWith('.collabhub-tmp-'))) return true;
   const base = segments[segments.length - 1] || '';
   if (
     base.endsWith('.tmp')
@@ -141,7 +142,10 @@ export function createWorktreeWatcher(db, {
       if (rel) {
         try {
           if (fs.statSync(path.join(dir, rel)).isDirectory()) return;
-        } catch { /* deleted path still notifies */ }
+        } catch {
+          // A completed turn can remove its mkdtemp directory before this event arrives.
+          if (/^\.collabhub-tmp-[a-zA-Z0-9]{6}$/.test(path.basename(rel))) return;
+        }
       } else {
         return;
       }

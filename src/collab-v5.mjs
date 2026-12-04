@@ -43,7 +43,7 @@ export function buildV5Topology(db, { projectDir = null, batchId = null } = {}) 
 
   const pendingSteers = new Map();
   try {
-    for (const r of db.prepare("SELECT task_id, COUNT(*) AS cnt FROM steering_notes WHERE status = 'pending' GROUP BY task_id").all()) {
+    for (const r of db.prepare("SELECT task_id, COUNT(*) AS cnt FROM task_steering WHERE status = 'pending' GROUP BY task_id").all()) {
       pendingSteers.set(r.task_id, Number(r.cnt || 0));
     }
   } catch { /* ignore */ }

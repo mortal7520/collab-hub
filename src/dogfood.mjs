@@ -8,11 +8,10 @@
  */
 import path from 'node:path';
 import { WORKSPACE_ROOT } from './config.mjs';
-import { createDashboardServer } from './dashboard.mjs';
 import { buildGlanceState } from './hud.mjs';
 import { detectInlineSecret } from './mcp-hub.mjs';
 import { auditDeliverableQuality, buildAdversarialReviewBrief } from './quality-gate.mjs';
-import { recordImprovementItem } from './self-evolution.mjs';
+import { recordImprovementItem } from './evolution-api.mjs';
 
 const PROBE_ROUTES = [
   { path: '/', kind: 'html', slowMs: 1200 },
@@ -105,6 +104,7 @@ export async function runDogfoodAudit(db, {
 
   try {
     if (!effectiveUrl && spawnEphemeralServer) {
+      const { createDashboardServer } = await import('./dashboard.mjs');
       ephemeralServer = createDashboardServer(db, { host: '127.0.0.1', port: 0, dispatchDeps: { workspaceRoot: projectDir } });
       await new Promise((resolve, reject) => {
         ephemeralServer.once('error', reject);

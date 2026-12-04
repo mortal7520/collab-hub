@@ -7,9 +7,10 @@
  */
 import { approveAndResume } from './approval-gates.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
-import { dispatchUpgradeTask } from './self-evolution.mjs';
+import { dispatchUpgradeTask } from './evolution-api.mjs';
 import { promoteInboxFile } from './workspace-room.mjs';
 import { mergeWorktree } from './worktree.mjs';
+import { runCliSession } from './cli-sessions.mjs';
 
 export async function approveAndResumeWithRuntime(db, {
   approvalId,
@@ -23,7 +24,9 @@ export async function approveAndResumeWithRuntime(db, {
     note,
     allowAlreadyApproved,
   }, {
-    task_dispatch: (payload, { approvalId: aid }) => dispatchBackgroundTask(db, {
+    task_dispatch: (payload, { approvalId: aid }) => payload.cliSession
+      ? runCliSession(db, { ...payload.cliSession, approval_id: aid }, deps.cliSessions)
+      : dispatchBackgroundTask(db, {
       ...payload,
       approvalId: aid,
     }, deps),

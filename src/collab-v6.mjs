@@ -363,6 +363,21 @@ function getGovState(db, key, fallback = null) {
   return safeJsonParse(row.value_json, fallback);
 }
 
+function readStrictGlobalPause(db) {
+  const row = getPreparedStmt(db, "SELECT value_json FROM v6_governance_state WHERE key = 'global_pause'").get();
+  if (!row) return { paused: false, reason: '' };
+  let parsed;
+  try {
+    parsed = JSON.parse(String(row.value_json ?? ''));
+  } catch (err) {
+    throw makeError(`FLEET_PAUSE_STATE_CORRUPT: Invalid JSON in global_pause (${err.message})`, 500, { code: 'FLEET_PAUSE_STATE_CORRUPT' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.paused !== 'boolean') {
+    throw makeError('FLEET_PAUSE_STATE_CORRUPT: global_pause must decode to an object with a boolean paused field', 500, { code: 'FLEET_PAUSE_STATE_CORRUPT' });
+  }
+  return parsed;
+}
+
 function setGovState(db, key, value) {
   const now = nowIso();
   getPreparedStmt(db, `
@@ -1072,7 +1087,7 @@ export function evaluateConstitutionalGate(db, input = {}) {
   const approvalBinding = input.approvalBinding ?? input.approval_binding ?? null;
   const currentPlanRevisionSha = input.currentPlanRevisionSha ?? input.current_plan_revision_sha ?? '';
 
-  const globalPause = getGovState(db, 'global_pause', { paused: false, reason: '' });
+  const globalPause = readStrictGlobalPause(db);
   const combinedText = `${actionType}\n${command}\n${payloadStr}`;
   const taint = tagDataTaint({ content: combinedText, sourceKind });
 
@@ -2399,8 +2414,8 @@ export function checkoutLogicalTaskAtomic(db, {
 
   const now = nowIso();
   runInImmediateTx(db, () => {
-    const globalPause = getGovState(db, 'global_pause', { paused: false });
-    if (globalPause?.paused) {
+    const globalPause = readStrictGlobalPause(db);
+    if (globalPause.paused) {
       throw makeError('Global fleet pause is active; checkout rejected.', 409, { code: 'GLOBAL_FLEET_PAUSED' });
     }
 
@@ -3394,8 +3409,8 @@ export function triggerRoutine(db, {
     const row = getPreparedStmt(db, 'SELECT * FROM v6_routines WHERE routine_id = ?').get(id);
     if (!row) throw makeError(`Routine not found: ${id}`, 404);
 
-    const globalPause = getGovState(db, 'global_pause', { paused: false });
-    if (globalPause?.paused) {
+    const globalPause = readStrictGlobalPause(db);
+    if (globalPause.paused) {
       return { fired: false, status: 'skipped_global_pause', routine: formatRoutineRow(row) };
     }
     if (row.paused) {

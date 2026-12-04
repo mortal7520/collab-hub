@@ -18,6 +18,7 @@ import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { awaitActiveRuns, cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, reconcileTask, sweepOrphanTasks } from './executors.mjs';
 import { buildA2AAgentCard } from './interop.mjs';
 import { buildGlanceState } from './hud.mjs';
+import { ensureKernelPacksInitialized } from './kernel/index.mjs';
 import { getLiveAgentUsage } from './live-usage.mjs';
 import { releaseMailPaths } from './mail-sync.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
@@ -36,14 +37,15 @@ import { runPlaybook } from './playbooks.mjs';
 import { planDispatch, probeAllMembers, probeMailHub } from './prober.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { getAgent, probeCustomAgent, registerAgent, removeAgent } from './registry.mjs';
-import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
+import { approvalRequiredBody, handleStreamableMcpHttp, handleV3Routes, isAllowedBrowserOrigin } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
 import { handleV5Routes } from './routes-v5.mjs';
 import { handleV6Routes } from './routes-v6.mjs';
+import { handleV7Routes } from './routes-v7.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
-import { getEvolutionSummary } from './self-evolution.mjs';
+import { getEvolutionSummary } from './evolution-api.mjs';
 import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
@@ -1603,17 +1605,6 @@ export function createDashboardServer(db, {
     return h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}` || h === `[::1]:${actualPort}`;
   };
 
-  const isAllowedBrowserOrigin = (req, actualPort) => {
-    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
-    const origin = req.headers.origin;
-    if (origin) {
-      const okOrigins = new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`, `http://[::1]:${actualPort}`]);
-      if (!okOrigins.has(String(origin).toLowerCase())) return false;
-    }
-    return true;
-  };
-
   const isAllowedPostOrigin = (req, actualPort) => {
     if (!isAllowedBrowserOrigin(req, actualPort)) return false;
     const ct = String(req.headers['content-type'] || '').toLowerCase();
@@ -1694,6 +1685,11 @@ export function createDashboardServer(db, {
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '') && !isAllowedPostOrigin(req, actualPort)) {
         sendJson(res, 403, { error: 'Forbidden: cross-origin or missing CSRF/JSON headers' });
         return;
+      }
+
+      // v7 routes initialize their prospective configuration, so a broken pack can still be disabled.
+      if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/v7/') && url.pathname !== '/api/health') {
+        ensureKernelPacksInitialized({ db });
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
@@ -1977,7 +1973,8 @@ export function createDashboardServer(db, {
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        const mail = await getCachedMail(true);
+        const forceProbe = url.searchParams.get('probe') === '1';
+        const mail = await getCachedMail(forceProbe, { swr: !forceProbe });
         sendJson(res, 200, { ok: true, version: APP_VERSION, pid: process.pid, uptime_s: Math.round(process.uptime()), db_path: DB_PATH, mail_hub: mail, toolkit: getToolkitStatus() });
         return;
       }
@@ -2594,13 +2591,7 @@ export function createDashboardServer(db, {
             try { cleanupWorktree(db, { taskId: createdWt.task_id, force: true, deleteBranch: true }); } catch {}
           }
           if (err?.code === 'APPROVAL_REQUIRED') {
-            sendJson(res, 202, {
-              ok: false,
-              code: err.code,
-              error: String(err.message || err),
-              approval: err.approval || null,
-              gate: err.gate || null,
-            });
+            sendJson(res, 202, approvalRequiredBody(err));
           } else {
             const status = err?.code === 'BATCH_BUDGET_EXCEEDED' ? 409 : 400;
             sendJson(res, status, {
@@ -2718,13 +2709,7 @@ export function createDashboardServer(db, {
           sendJson(res, 200, merged);
         } catch (err) {
           if (err?.code === 'APPROVAL_REQUIRED') {
-            sendJson(res, 202, {
-              ok: false,
-              code: err.code,
-              error: String(err.message || err),
-              approval: err.approval || null,
-              gate: err.gate || null,
-            });
+            sendJson(res, 202, approvalRequiredBody(err));
           } else {
             sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
           }
@@ -2853,6 +2838,7 @@ export function createDashboardServer(db, {
         MAX_SSE_CLIENTS,
         MAX_SSE_BACKPRESSURE_BYTES,
       })) return;
+      if (await handleV7Routes(req, res, url, db, { readBoundedJson, sendJson })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });

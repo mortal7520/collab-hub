@@ -10,12 +10,12 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { assertValidGitRef, assertValidTaskId } from './config.mjs';
+import { APP_ROOT, assertValidGitRef, assertValidTaskId } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
-import { recordImprovementItem } from './self-evolution.mjs';
 import { tryLogProjectRoom } from './workspace-room.mjs';
 import { mergeWorktree, reviewWorktree } from './worktree.mjs';
+import { callCapabilitySync, resolveEffectiveSlotProvider } from './kernel/index.mjs';
 
 const VALID_SIDES = new Set(['new', 'old', 'file']);
 const VALID_COMMENT_STATUSES = new Set(['open', 'sent', 'resolved']);
@@ -280,6 +280,23 @@ export function removeMergeQueueItem(db, { taskId }) {
  * Tests merging `headSha` onto `baseTreeOrCommit` without touching any files or refs!
  */
 export function speculativeMergeTree(repoDir, baseCommit, headSha) {
+  const mergeSlot = resolveEffectiveSlotProvider('merge_driver');
+  if (mergeSlot.provider === 'noop') {
+    return {
+      clean: false,
+      skipped: true,
+      provider: 'noop',
+      tree_oid: null,
+      conflict_files: [],
+      error: 'MERGE_DRIVER_NOOP: merge_driver capability slot is swapped to "noop"',
+    };
+  }
+  if (mergeSlot.provider !== 'builtin-ast' && mergeSlot.provider !== 'git-diff3') {
+    throw Object.assign(
+      new Error(`MERGE_DRIVER_UNSUPPORTED: merge_driver provider "${mergeSlot.provider}" is not supported on this host`),
+      { code: 'MERGE_DRIVER_UNSUPPORTED', slot: mergeSlot },
+    );
+  }
   try {
     const out = runGit(repoDir, ['merge-tree', '--write-tree', '--name-only', baseCommit, headSha]);
     const treeOid = out.split(/\r?\n/)[0]?.trim() || null;
@@ -314,6 +331,24 @@ export function speculativeMergeTree(repoDir, baseCommit, headSha) {
  * so cross-worktree collisions are detected before any merge touches `main`.
  */
 export function validateMergeQueue(db) {
+  const now = new Date().toISOString();
+  const mergeSlot = resolveEffectiveSlotProvider('merge_driver');
+  if (mergeSlot.provider === 'noop') {
+    return {
+      validated_at: now,
+      skipped: true,
+      provider: 'noop',
+      reason: 'merge_driver capability slot is swapped to noop',
+      results: [],
+      queue: listMergeQueue(db),
+    };
+  }
+  if (mergeSlot.provider !== 'builtin-ast' && mergeSlot.provider !== 'git-diff3') {
+    throw Object.assign(
+      new Error(`MERGE_DRIVER_UNSUPPORTED: merge_driver provider "${mergeSlot.provider}" is not supported on this host`),
+      { code: 'MERGE_DRIVER_UNSUPPORTED', slot: mergeSlot },
+    );
+  }
   const items = listMergeQueue(db).filter((q) => ['queued', 'ready', 'conflict', 'failed'].includes(q.status));
   const byRepoBase = new Map();
   for (const item of items) {
@@ -323,7 +358,6 @@ export function validateMergeQueue(db) {
   }
 
   const results = [];
-  const now = new Date().toISOString();
 
   for (const group of byRepoBase.values()) {
     const { repo_dir: repoDir, base_ref: baseRef } = group[0];
@@ -385,7 +419,8 @@ export function validateMergeQueue(db) {
         if (upd.changes) {
           results.push({ task_id: item.task_id, status: 'conflict', summary, conflict_files: check.conflict_files });
           try {
-            recordImprovementItem(db, {
+            callCapabilitySync('self-evolution:record-item', {
+              db,
               source: 'merge_conflict',
               category: 'merge_conflict',
               severity: 'medium',
@@ -393,7 +428,7 @@ export function validateMergeQueue(db) {
               title: `Merge queue conflict on ${item.task_id} (${check.conflict_files.slice(0, 3).join(', ') || 'overlap'})`,
               evidenceSummary: summary,
               proposedFix: 'Acquire non-overlapping room path claims before parallel worktree edits.',
-            });
+            }, { fallback: null });
           } catch {}
         }
       }
@@ -426,6 +461,19 @@ export function processMergeQueue(db, {
   confirmed = false, requireVerified = false, cleanup = true, stopOnFailure = true, approvalIds = null,
 } = {}) {
   const preflight = validateMergeQueue(db);
+  if (preflight?.skipped === true) {
+    return {
+      mode: 'skipped',
+      skipped: true,
+      provider: preflight.provider || 'noop',
+      reason: preflight.reason || 'merge_driver capability slot is swapped to noop',
+      applied: false,
+      preflight: [],
+      merged: [],
+      failed: [],
+      queue: preflight.queue,
+    };
+  }
   if (confirmed !== true) {
     return {
       mode: 'dry_run',

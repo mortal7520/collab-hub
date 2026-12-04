@@ -14,7 +14,7 @@ import { createHotBackup } from './doctor.mjs';
 import { expireStaleIntentLeases } from './dual-graph.mjs';
 import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { validateMergeQueue } from './merge-queue.mjs';
-import { analyzeEvolutionOpportunities, recordImprovementItem } from './self-evolution.mjs';
+import { analyzeEvolutionOpportunities, recordImprovementItem } from './evolution-api.mjs';
 import { applySelfHeal, diagnoseSystem } from './self-improve.mjs';
 import { buildSkillsRulesSnapshot } from './skills-hub.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';

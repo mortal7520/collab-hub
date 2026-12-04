@@ -3,10 +3,10 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
-  <img src="./docs/assets/logo-light.svg" alt="CollabHub v6.0" width="320" />
+  <img src="./docs/assets/logo-light.svg" alt="CollabHub v8.0" width="320" />
 </picture>
 
-<p><strong>同时指挥 Claude Code、Codex、Gemini 和 Cursor 写代码 —— 独立分支审 Diff、硬上限防烧钱、零运行时 npm 依赖。</strong></p>
+<p><strong>同时指挥 Claude Code、Codex、Gemini 和 Cursor 写代码 —— 模块化可拆卸微内核、独立分支审 Diff、硬上限防烧钱、零运行时 npm 依赖。</strong></p>
 
 <p>
   <a href="https://mortal7520.github.io/collab-hub/?lang=zh"><strong>在线打开交互沙箱</strong></a> |
@@ -17,7 +17,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml"><img src="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg" alt="跨平台 CI 矩阵 (Ubuntu + Windows | Node 22/24)" /></a>
+  <a href="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml"><img src="https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg" alt="跨平台 CI 矩阵 (Ubuntu + Windows | Node 24/26)" /></a>
   <a href="https://mortal7520.github.io/collab-hub/?lang=zh"><img src="https://img.shields.io/badge/在线体验-可交互演示沙箱-0ea5e9?style=flat" alt="在线体验" /></a>
   <a href="./package.json"><img src="https://img.shields.io/badge/运行时_npm_依赖-0-10b981?style=flat" alt="零运行时依赖" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-334155?style=flat" alt="MIT 开源协议" /></a>
@@ -39,9 +39,25 @@
 
 ---
 
+## 从 CLI 和桌面端发起会话
+
+用 `collab-hub session providers` 查看已安装的命令和支持的参数。加 `--check-login` 可用 Codex 或 Claude 的官方命令核对所选运行环境与配置目录的登录状态，AGY 当前缺少独立登录状态命令，会返回 `unsupported`。在项目内运行 `collab-hub session create --provider agy --dir . --prompt "检查发布说明"`，返回引擎自己的会话 ID。用 `session resume --provider agy --dir . --session-id ID --prompt "再检查命令示例"` 可以接着工作。重试同一轮时使用相同的 `--request-id`。Windows 默认启动本机程序，需要指定 Linux 账号时使用 `--runtime wsl`。
+
+写代码时在关联工作树使用 `--intent implement` 并批准返回的请求。独立审核时，把含 `spec`、`diff`、`evidence` 三个字符串字段的 JSON 管道传给 `collab-hub session review --provider claude --dir .`。首次响应包含审查结论，随后可按请求 ID 查回执。桌面端已连接的 MCP 客户端可通过 `collab_dispatch` 的 `session_action` 发起相同操作。查看各家桌面侧栏本身的会话控制能力，用 `collab-hub session providers --surface desktop`。
+
+要接入另一个账号或兼容 CLI，在操作者的 `integrations.json` 的 `cliSessionProviders` 下添加条目。例如命名为 `review-team`，把 `protocol` 和 `command` 设为 `claude`，把 `profile_dir` 指向已登录 Claude 配置目录的绝对路径，然后使用 `--provider review-team`。本机 Codex 和 Claude 支持这种账号选择。兼容 ACP 的程序可用 `protocol: "acp"` 注册自己的命令。各引擎实际支持的模式可用 `session providers` 查看。
+
+持续会话支持把项目约定和每轮任务分开传入。例如在 PowerShell 中运行：
+
+```powershell
+'{"stable":"保持已有导出接口","dynamic":"这一轮检查 CLI"}' | collab-hub session create --provider agy --dir . --context-stdin --prompt "列出涉及的文件"
+```
+
+续聊时用 `session resume --session-id ID` 传同一份约定。CollabHub 会省略已发送的部分。会话压缩后，可在 JSON 中设置 `"reanchor":true` 重发完整约定。回执中的 `sent_bytes` 是本轮实际发送的提示词字节数。
+
 ## 三步看懂 CollabHub
 
-CollabHub 是一个**本地优先的多 Agent 工程工作台与 MCP 控制平面**，后端仅用原生 Node.js（`>= 22.13`，零第三方 npm 运行时依赖）。不用换账号、不用迁 API Key，直接把你手头已有的编程助手管起来。
+CollabHub 是一个**本地优先的多 Agent 工程工作台与 MCP 控制平面**，后端仅用原生 Node.js（`>= 24.10.0`，零第三方 npm 运行时依赖）。不用换账号、不用迁 API Key，直接把你手头已有的编程助手管起来。
 
 | | 步骤 | 你得到的体验 |
 | :---: | :--- | :--- |
@@ -53,7 +69,7 @@ CollabHub 是一个**本地优先的多 Agent 工程工作台与 MCP 控制平�
 
 ## 30 秒快速上手
 
-仅需 **Node.js `>= 22.13.0`** 与 Git，无需安装任何数据库或第三方运行时依赖。
+仅需 **Node.js `>= 24.10.0`** 与 Git，无需安装任何数据库或第三方运行时依赖。
 
 ```bash
 # 方式 1：免克隆直接试跑
@@ -130,6 +146,11 @@ npm start
 - **24-bit 真彩终端 TUI 与 `<3 ms` 状态条**：`node bin/collab-hub.mjs tui` 与零 Node 开销终端状态条（`bin/collab-hub-hud.cmd`）。
 - **IDE 侧栏与浏览器伴侣**：开箱即用的轻量扩展位于 [`extensions/`](./extensions/)。
 
+### 6. 模块化、可拆卸与五维可审计微内核
+16 个核心与治理能力包及 11 个外部能力插槽统一声明在不可变清单 [`modules.json`](./modules.json) 中，全仓 `0` 循环依赖、内核/模块单文件严格 `<= 400` 行，并强制执行 **静态配置与动态状态读写分离（Spec vs Status）**：
+- **一键拔插与无损热替换**：通过 `node bin/collab-hub.mjs module disable|enable|swap` 或环境变量 `COLLAB_HUB_DISABLE_MODULES` / `COLLAB_SLOT_*` 即可停用或替换任意组件，不污染受 Git 跟踪的 `modules.json`，巡检与构建自动降级为 `DETACHED` 且零误报红灯。
+- **五大治理支柱开箱即用**：防篡改 RFC-8785 + Ed25519 哈希链审计账本（`audit-ledger`，兼容 `Agent Trace v0.1.0`）、五章拓扑故事线审查（`review-lens`）、`node:sqlite` `setAuthorizer` 表级权限校验与确定性种子仿真（`doctor-dst`）、`VACUUM INTO` 影子金丝雀与陈旧 `-wal` 隔离回滚（`canary-upgrader`），以及 `CPVP / PCMA / TEFI` 效能核算（`perf-optimizer`）。
+
 ---
 
 ## 为什么快得离谱又足够克制
@@ -151,7 +172,7 @@ npm start
 | 前端产物（`public/dist/`） | **`2.83 MiB`** raw / **`0.55 MiB`** Brotli（`37` 文件） | 较 v5（`8.68 MiB`）瘦身 `67.4%`，100% 宽松 MIT/ISC 协议 |
 | CLI `--version` 冷启动 | **`32.1 ms`** 中位数 | 懒加载子命令 + `module.enableCompileCache()` |
 | `3,000` 逻辑体 WAL 批写 | **`15.7–18.3 ms`** 入库 / **`0.05–0.16 ms`** 集群汇总 | 单事务 `BEGIN IMMEDIATE` + `O(clusters)` 聚合 |
-| 根项目运行时 npm 依赖 | **`0`** | 纯原生 `Node >= 22.13.0` |
+| 根项目运行时 npm 依赖 | **`0`** | 纯原生 `Node >= 24.10.0` |
 
 ---
 
@@ -171,9 +192,9 @@ npm start
 ## 深入参考与技术细则
 
 <details>
-<summary><strong>57 个 MCP 工具（3 档省上下文配置：core 16 / cockpit 36 / full 57）</strong></summary>
+<summary><strong>57 个 MCP 工具（4 档省上下文配置：micro 6 / core 16 / cockpit 36 / full 57）</strong></summary>
 
-支持按需选择 `--profile core`（16 个工具，最省上下文）、`--profile cockpit`（36 个工具，推荐默认）或 `--profile full`（57 个工具），兼容 stdio（`node bin/collab-hub.mjs mcp --profile cockpit`）与 Streamable HTTP（`http://127.0.0.1:5290/mcp`）。
+支持按需选择 `--profile micro`（6 个极简核心工具 + 按需懒加载）、`--profile core`（16 个工具）、`--profile cockpit`（36 个工具，推荐默认）或 `--profile full`（57 个工具），兼容 stdio（`node bin/collab-hub.mjs mcp --profile cockpit`）与 Streamable HTTP（`http://127.0.0.1:5290/mcp`）。
 
 | 分组 | 工具清单 |
 | :--- | :--- |
@@ -188,8 +209,10 @@ npm start
 <details>
 <summary><strong>CLI 子命令、四协议端点与本地安全边界</strong></summary>
 
-- **高频 CLI**：`dashboard`（`npm start`）、`setup --confirm`、`tui`、`cockpit --dock`、`hud`、`glance`、`quality --strict`、`arch-health`、`dogfood`、`doctor`、`bootstrap`、`compress`、`mcp --profile core|cockpit|full`。
-- **v6 治理与运维 CLI**：`govern`、`fleet`、`war-room`、`routines`、`microapps`、`arena`、`acp`、`benchmark-v6`（默认在 `:memory:` SQLite 隔离运行，不污染线上库）。
+在项目目录运行 `collab-hub arch-health --dir .` 可检查尚未提交的依赖变化。通过 MCP 调用 `collab_graph` 的 `arch_health` 时，传入 `project_dir` 会读取工作树；只传 `project` 会读取已保存的资产图。`dependency_graph_source` 标明数据来源，`dependency_graph_truncated` 表明扫描或查询上限是否截断了结果。
+
+- **高频 CLI**：`dashboard`（`npm start`）、`setup --confirm`、`module status|verify|enable|disable|swap|pack-bundle|review-lens|audit-verify|canary-upgrade|roi`、`tui`、`cockpit --dock`、`hud`、`glance`、`quality --strict`、`arch-health`、`dogfood`、`doctor`、`bootstrap`、`compress`、`mcp --profile micro|core|cockpit|full`。
+- **v6/v7 治理与运维 CLI**：`module`、`govern`、`fleet`、`war-room`、`routines`、`microapps`、`arena`、`acp`、`benchmark-v6`（默认在 `:memory:` SQLite 隔离运行，不污染线上库）。
 - **四协议端点**：
   - MCP Streamable HTTP（`2026-07-28`）：`http://127.0.0.1:5290/mcp`
   - ACP v1（`JSON-RPC 2.0 NDJSON`）：`POST http://127.0.0.1:5290/api/v6/acp/rpc`（HTTP 需带 `X-CollabHub-CSRF: 1`）
@@ -198,6 +221,39 @@ npm start
 - **本地优先安全防线**：仅监听 `127.0.0.1`、Host DNS 重绑定 `421` 拦截、跨站 `403` CSRF 校验、严格 CSP（`default-src 'self'`）、工作区路径牢笼、明文密钥脱敏、HMAC-SHA256 一次性修订绑定审批，零外联遥测。
 
 </details>
+
+### 从 CLI 或 Desktop 继续同一会话
+
+要给每个任务一套独立环境，用 `env create` 从指定 Git 提交创建私有源码副本。默认角色 `review` 以只读方式挂载源码。下面的 PowerShell 示例创建可写环境，在里面执行命令，并导出补丁。
+
+```powershell
+$task = (collab-hub env create --dir . --role implement | ConvertFrom-Json).task
+collab-hub env run --id $task.id -- /bin/pwd
+collab-hub env ask --id $task.id --prompt "检查项目入口，并说明你在环境中读了哪些文件"
+collab-hub env export --id $task.id --output task.patch
+git apply --check task.patch
+```
+
+Windows 使用本机 CLI 协调，隔离命令在 WSL2 中运行。Linux 直接使用本机内核。后端需要 Python 3.12+、Git、bubblewrap 和普通用户命名空间。每个任务有自己的工作目录、HOME 和临时目录；每次命令运行在独立的挂载、进程与网络命名空间中。项目快照来自提交，未提交的编辑保留在原工作区。任务内没有宿主账号，也没有外网。Claude 的 Windows 登录留在宿主，模型通过绑定这一个任务的 MCP 工具执行命令。其他支持 stdio MCP 的客户端可连接 `collab-hub env mcp --id UUID`。结束时可用 `env remove --id UUID` 释放文件。
+
+要使用本机提供商自己的会话，运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
+
+```sh
+collab-hub session create --provider codex --dir PROJECT --request-id turn-1 --prompt "检查这个项目"
+collab-hub session list --dir PROJECT
+collab-hub session get --provider codex --dir PROJECT --session-id ID
+collab-hub session resume --provider codex --dir PROJECT --session-id ID --request-id turn-2 --prompt "总结检查结果"
+```
+
+默认采用 `--intent review`。开发任务使用 `--intent implement`、已分配的 Git worktree 路径及支持范围写入的引擎。通过 MCP 发起或继续对话，每轮都需要对该项目的操作员审批。如果引擎在返回会话 ID 前退出，可用 `session get --provider ID --dir PROJECT --request-id REQUEST` 查询原请求。
+
+持久会话可将 `{"stable":"保留公开 API","dynamic":"本轮审查暂存区改动"}` 通过管道传给 `session create` 或 `session resume`，同时传 `--context-stdin` 和原有的 `--prompt`。每次都填写两段的当前值；空字符串会清空对应段。提供方压缩历史或会话在其他客户端发生变动后，传 `"reanchor":true` 重发完整指令。MCP 的 `collab_dispatch.turn_context` 接收相同对象。审批通过后，原样重提两段和任务。回执中的 `sent_bytes`、`full_bytes` 分别记录本次发送字节与完整提醒字节。
+
+继续会话时使用上次返回的原生会话 ID。收到 `APPROVAL_REQUIRED` 时，运行 `collab-hub approvals approve APPROVAL_ID`，再按原样提交提示词或审核材料，并同时带上回执中的 `--request-id REQUEST_ID` 和 `--approval APPROVAL_ID`。一次性审核只保留审批摘要和回执，重提时需要原始材料。
+
+若回执有 `retryable_before_send: true`，修复提示的问题后，在原 CLI 命令中加 `--retry-before-send`，保留原请求编号以及当时使用的审批编号。若状态为 `uncertain`，先按请求编号查看原记录。操作员确认提供方已停止后，可执行 `collab-hub session reconcile --provider ID --dir PROJECT --request-id REQUEST_ID --outcome abandon --provider-stopped --note "已核对的停机证据"` 关闭该条记录。
+
+默认使用宿主机 CLI，可用 `--runtime wsl` 指定 WSL。四种 MCP 配置均支持 `collab_dispatch` 的 `session_action=providers|list|get|create|resume|review`，其中 `member` 指定引擎，`project_dir` 传项目绝对路径。full 配置也可通过 `collab_agent_list` 查询会话。`session providers --surface desktop` 列出各原生侧栏拥有的操作。
 
 - **完整更新日志**：[`CHANGELOG.md`](./CHANGELOG.md)
 - **视觉与设计契约**：[`DESIGN.md`](./DESIGN.md)

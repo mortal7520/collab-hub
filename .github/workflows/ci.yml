@@ -12,53 +12,48 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: [22, 24]
+        node-version: [24, 26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Syntax check CLI & modules
-        run: node --check bin/collab-hub.mjs && node --check src/cli-full.mjs && node --check extensions/collab-hub-vscode/extension.js && node --check src/dual-graph.mjs && node --check src/approval-gates.mjs && node --check public/graph-studio.js && node --check src/toon.mjs && node --check src/interop.mjs && node --check src/session-hooks.mjs && node --check src/bootstrap.mjs && node --check src/quality-gate.mjs && node --check src/collab-v5.mjs && node --check src/routes-v5.mjs && node --check src/step-parser.mjs && node --check src/worktree-watcher.mjs && node --check src/collab-v6.mjs && node --check src/routes-v6.mjs && node --check src/acp-bridge.mjs && node --check src/git-plumbing.mjs
+      - name: Check server, CLI and companion scripts
+        shell: bash
+        run: git ls-files -z -- 'src/*.mjs' 'bin/*.mjs' 'extensions/*.js' 'public/*.js' ':!public/dist' | xargs -0 -n1 node --check
       - name: Configure git identity for test repositories
         run: |
           git config --global user.name "CollabHub CI"
           git config --global user.email "ci@collab-hub.local"
-      - name: Run zero-dependency test suite
-        run: node --test test/*.test.mjs
-      - name: Verify MCP stdio handshake (57 tools + core/cockpit profiles + SEP-1865 MCP App resource)
+      - run: npm test
+      - name: Exercise the published package from a clean directory
+        shell: bash
         run: |
-          node --input-type=module -e "
-          import { spawn } from 'node:child_process';
-          import readline from 'node:readline';
-          function verify(args, expectedCount) {
-            return new Promise((resolve, reject) => {
-              const c = spawn(process.execPath, ['src/mcp-server.mjs', ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
-              const rl = readline.createInterface({ input: c.stdout });
-              const out = [];
-              const timer = setTimeout(() => { try { c.kill(); } catch {} reject(new Error('timeout ' + args.join(' '))); }, 8000);
-              rl.on('line', (l) => {
-                out.push(JSON.parse(l));
-                if (out.length === 4) {
-                  clearTimeout(timer);
-                  try {
-                    if (out[1].result.tools.length !== expectedCount) throw new Error('expected ' + expectedCount + ', got ' + out[1].result.tools.length);
-                    if (!out[2].result.resources.some((r) => r.uri === 'ui://collab-hub/cockpit.html')) throw new Error('missing cockpit resource');
-                    if (out[3].result.contents[0].mimeType !== 'text/html;profile=mcp-app') throw new Error('bad mimeType');
-                    c.kill();
-                    resolve({ server: out[0].result.serverInfo, count: out[1].result.tools.length });
-                  } catch (e) { c.kill(); reject(e); }
-                }
-              });
-              c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'ci', version: '1' } } }) + '\n');
-              c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-              c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} }) + '\n');
-              c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://collab-hub/cockpit.html' } }) + '\n');
-            });
-          }
-          const full = await verify([], 57);
-          const core = await verify(['--profile', 'core'], 16);
-          const cockpit = await verify(['--profile', 'cockpit'], 36);
-          console.log('MCP v6.0 verified:', { full, core, cockpit });
-          "
+          target="$(mktemp -d)"
+          archive="$(npm pack --silent --pack-destination "$target")"
+          tar -xzf "$target/$archive" -C "$target"
+          export COLLAB_HUB_TEST_PACKAGE_ROOT="$(cd "$target/package" && node -p 'process.cwd()')"
+          node --test test/package-entrypoints.test.mjs
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web run typecheck
+      - run: node --test web/test/*.test.mjs
+      - run: npm --prefix web run build
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t collabhub-check .
+      - name: Exercise the installed image as its runtime user
+        run: docker run --rm -e COLLAB_HUB_TEST_PACKAGE_ROOT=/app -v "$PWD/test/package-entrypoints.test.mjs:/tmp/check.test.mjs:ro" collabhub-check node --test /tmp/check.test.mjs

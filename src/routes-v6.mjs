@@ -515,6 +515,164 @@ function buildAgUiLiveSnapshot(db, baseUrl) {
   };
 }
 
+// JSON query handlers use a separate demo projection so offline requests never touch the live database.
+const queryRoutes = new Map();
+const commandRoutes = new Map();
+const routes = {
+  get(pathname, handler) { queryRoutes.set(pathname, handler); },
+  post(pathname, handler) { commandRoutes.set(pathname, handler); },
+};
+
+routes.get('/api/v6/governance/overview', {
+  demo: data => data.governance_overview,
+  live: (db, query) => getGovernanceOverview(db, { riskLevel: query.get('risk_level') || 'low' }),
+});
+routes.get('/api/v6/escalations', {
+  demo: data => data.escalations,
+  live: (db, query) => listEscalationClusters(db, {
+    status: query.get('status') || 'open',
+    severity: query.get('severity') || null,
+    limit: Number(query.get('limit') || '100'),
+  }),
+});
+routes.get('/api/v6/institutions', {
+  demo: data => ({ institutions: data.institutions }),
+  live: (db, query) => ({ institutions: listInstitutions(db, {
+    status: query.get('status') || null,
+    tier: query.get('tier') || null,
+    limit: Number(query.get('limit') || '100'),
+  }) }),
+});
+routes.get('/api/v6/institutions/rot-audit', {
+  demo: data => data.rot_audit,
+  live: (db, query) => auditRuleRot(db, {
+    maxFpRate: Number(query.get('max_fp_rate') || '0.25'),
+    staleDays: Number(query.get('stale_days') || '30'),
+  }),
+});
+routes.get('/api/v6/fleet/overview', {
+  demo: data => data.fleet_overview,
+  live: db => getFleetOverview(db),
+});
+routes.get('/api/v6/fleet/workers', {
+  demo: data => data.fleet_workers,
+  live: (db, query) => listLogicalWorkers(db, {
+    clusterKey: query.get('cluster_key') || null,
+    poolTier: query.get('pool_tier') || null,
+    state: query.get('state') || null,
+    chiefId: query.get('chief_id') || null,
+    limit: Number(query.get('limit') || '100'),
+    offset: Number(query.get('offset') || '0'),
+  }),
+});
+routes.get('/api/v6/arena', {
+  demo: data => ({ runs: data.arena_runs, weights: TRUTH_LADDER_WEIGHTS }),
+  live: (db, query, req) => ({
+    runs: listArenaRuns(db, {
+      status: query.get('status') || null,
+      limit: Number(query.get('limit') || '50'),
+      revealBlind: query.get('reveal') === '1' && req.headers['x-collabhub-csrf'] === '1',
+    }),
+    weights: TRUTH_LADDER_WEIGHTS,
+  }),
+});
+routes.get('/api/v6/war-rooms', {
+  demo: data => ({ war_rooms: data.war_rooms }),
+  live: (db, query) => ({ war_rooms: listWarRooms(db, {
+    status: query.get('status') || null,
+    limit: Number(query.get('limit') || '50'),
+  }) }),
+});
+routes.get('/api/v6/routines', {
+  demo: data => ({ routines: data.routines }),
+  live: (db, query) => ({ routines: listRoutines(db, {
+    triggerMode: query.get('trigger_mode') || null,
+    limit: Number(query.get('limit') || '100'),
+  }) }),
+});
+routes.get('/api/v6/microapps', {
+  demo: data => ({ microapps: data.microapps }),
+  live: (db, query) => ({ microapps: listMicroapps(db, {
+    slug: query.get('slug') || null,
+    limit: Number(query.get('limit') || '50'),
+  }) }),
+});
+routes.get('/api/v6/finops/cache-flamegraph', {
+  demo: data => data.finops_flamegraph,
+  live: (db, query) => computePromptCacheFlamegraph(db, { includeLocalScan: query.get('local_scan') === '1' }),
+});
+
+routes.post('/api/v6/governance/charter', (db, body) => body?.mode === 'evaluate'
+  ? evaluateConstitutionalGate(db, body)
+  : { ok: true, rule: saveCharterRule(db, body) });
+routes.post('/api/v6/governance/tier', (db, body) => body?.mode === 'evaluate'
+  ? evaluateGovernanceTier({
+    agentCount: body.agent_count ?? body.agentCount ?? 1,
+    riskLevel: body.risk_level ?? body.riskLevel ?? 'low',
+    overrideTier: body.override_tier ?? body.overrideTier ?? null,
+  })
+  : { ok: true, ...setGovernanceTierOverride(db, {
+    tier: body.tier ?? null,
+    reason: body.reason || '',
+    actor: body.actor || 'operator',
+  }) });
+routes.post('/api/v6/governance/pause', (db, body) => ({ ok: true, ...toggleFleetPause(db, {
+  paused: body.paused,
+  reason: body.reason || '',
+  actor: body.actor || 'operator',
+  cascadeWorkers: Boolean(body.cascade_workers ?? body.cascadeWorkers),
+}) }));
+routes.post('/api/v6/governance/worthiness', (_db, body) => evaluateProblemWorthiness(body));
+routes.post('/api/v6/governance/taint-check', (_db, body) => tagDataTaint(body));
+routes.post('/api/v6/governance/approval-bind', (db, body) => body?.mode === 'verify' || body?.binding
+  ? verifyRevisionApprovalBinding(body.binding, {
+    db,
+    currentPlanRevisionSha: body.current_plan_revision_sha ?? body.currentPlanRevisionSha ?? '',
+    approverActor: body.approver_actor ?? body.approverActor ?? '',
+    expectedActionType: body.expected_action_type ?? body.expectedActionType ?? null,
+    expectedPayload: body.expected_payload ?? body.expectedPayload,
+    consume: Boolean(body.consume),
+  })
+  : computeRevisionApprovalBinding(db, body));
+routes.post('/api/v6/escalations/ingest', (db, body) => {
+  const items = Array.isArray(body) ? body : (Array.isArray(body?.items) ? body.items : [body]);
+  checkBatchLimit(items.length, 'Escalation');
+  return { ok: true, ...ingestEscalation(db, body) };
+});
+routes.post('/api/v6/escalations/decide', decideEscalationCluster);
+routes.post('/api/v6/institutions/compile', (db, body) => ({ ok: true, institution: compileJudgment(db, body) }));
+routes.post('/api/v6/institutions/falsify', (db, body) => ({ ok: true, institution: falsifyInstitution(db, body) }));
+routes.post('/api/v6/fleet/worker', (db, body) => ({ ok: true, worker: upsertLogicalWorker(db, body) }));
+routes.post('/api/v6/fleet/heartbeat-batch', (db, body) => {
+  const items = Array.isArray(body) ? body : (body.workers || body.items || []);
+  if (!Array.isArray(items)) throw new Error('workers or items must be an array');
+  checkBatchLimit(items.length, 'Heartbeat');
+  return { ok: true, ...heartbeatLogicalWorkersBatch(db, items) };
+});
+routes.post('/api/v6/fleet/checkout', checkoutLogicalTaskAtomic);
+routes.post('/api/v6/fleet/pause', (db, body) => ({ ok: true, worker: pauseLogicalWorker(db, body) }));
+routes.post('/api/v6/arena/create', (db, body) => ({ ok: true, arena: createArenaRun(db, body) }));
+routes.post('/api/v6/arena/candidate', (db, body) => ({ ok: true, ...submitBlindCandidate(db, body) }));
+routes.post('/api/v6/arena/verify', (db, body) => ({ ok: true, ...verifyTruthLadder(db, body) }));
+routes.post('/api/v6/arena/review-round', (db, body) => ({ ok: true, ...recordReviewRound(db, body) }));
+routes.post('/api/v6/arena/falsify', (db, body) => ({ ok: true, ...falsifyArenaConsensus(db, body) }));
+routes.post('/api/v6/war-rooms/create', (db, body) => ({ ok: true, war_room: createWarRoom(db, body) }));
+routes.post('/api/v6/war-rooms/artifact', (db, body) => ({ ok: true, ...postWarRoomArtifact(db, body) }));
+routes.post('/api/v6/routines/save', (db, body) => ({ ok: true, routine: saveRoutine(db, body) }));
+routes.post('/api/v6/routines/trigger', (db, body) => ({ ok: true, ...triggerRoutine(db, body) }));
+routes.post('/api/v6/microapps/save', (db, body) => ({ ok: true, microapp: saveMicroapp(db, body) }));
+
+const largeBatchRoutes = new Set(['/api/v6/escalations/ingest', '/api/v6/fleet/heartbeat-batch']);
+
+function checkBatchLimit(size, kind) {
+  if (size > MAX_LOGICAL_FLEET_SIZE) {
+    throw Object.assign(new Error(`${kind} batch size (${size}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`), {
+      code: 'BATCH_LIMIT_EXCEEDED',
+      cap: MAX_LOGICAL_FLEET_SIZE,
+    });
+  }
+}
+
 export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpers = {}) {
   const { sendJson, readBoundedJson, baseHeaders = {} } = helpers;
   if (!url?.pathname?.startsWith('/api/v6/')) return false;
@@ -528,492 +686,23 @@ export async function handleV6Routes(req, res, url, db, dispatchDeps = {}, helpe
     return true;
   }
 
-  // 2. Governance Overview & Controls
-  if (req.method === 'GET' && url.pathname === '/api/v6/governance/overview') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).governance_overview);
-      return true;
-    }
-    try {
-      const riskLevel = url.searchParams.get('risk_level') || 'low';
-      sendJson(res, 200, getGovernanceOverview(db, { riskLevel }));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
+  const query = req.method === 'GET' && queryRoutes.get(url.pathname);
+  if (query && isDemo) {
+    sendJson(res, 200, query.demo(buildV6DemoBundle(baseUrl)));
     return true;
   }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/charter') {
-    const parsed = await readBoundedJson(req);
-    try {
-      if (parsed?.mode === 'evaluate') {
-        sendJson(res, 200, evaluateConstitutionalGate(db, parsed));
-      } else {
-        sendJson(res, 200, { ok: true, rule: saveCharterRule(db, parsed) });
-      }
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/tier') {
-    const parsed = await readBoundedJson(req);
-    try {
-      if (parsed?.mode === 'evaluate') {
-        sendJson(res, 200, evaluateGovernanceTier({
-          agentCount: parsed.agent_count ?? parsed.agentCount ?? 1,
-          riskLevel: parsed.risk_level ?? parsed.riskLevel ?? 'low',
-          overrideTier: parsed.override_tier ?? parsed.overrideTier ?? null,
-        }));
-      } else {
-        sendJson(res, 200, {
-          ok: true,
-          ...setGovernanceTierOverride(db, {
-            tier: parsed.tier ?? null,
-            reason: parsed.reason || '',
-            actor: parsed.actor || 'operator',
-          }),
-        });
-      }
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/pause') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        ok: true,
-        ...toggleFleetPause(db, {
-          paused: parsed.paused,
-          reason: parsed.reason || '',
-          actor: parsed.actor || 'operator',
-          cascadeWorkers: Boolean(parsed.cascade_workers ?? parsed.cascadeWorkers),
-        }),
-      });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/worthiness') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, evaluateProblemWorthiness(parsed));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/taint-check') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, tagDataTaint(parsed));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/governance/approval-bind') {
-    const parsed = await readBoundedJson(req);
-    try {
-      if (parsed?.mode === 'verify' || parsed?.binding) {
-        sendJson(res, 200, verifyRevisionApprovalBinding(parsed.binding, {
-          db,
-          currentPlanRevisionSha: parsed.current_plan_revision_sha ?? parsed.currentPlanRevisionSha ?? '',
-          approverActor: parsed.approver_actor ?? parsed.approverActor ?? '',
-          expectedActionType: parsed.expected_action_type ?? parsed.expectedActionType ?? null,
-          expectedPayload: parsed.expected_payload ?? parsed.expectedPayload,
-          consume: Boolean(parsed.consume),
-        }));
-      } else {
-        sendJson(res, 200, computeRevisionApprovalBinding(db, parsed));
-      }
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 3. 1% Escalation Storm Compressor
-  if (req.method === 'GET' && url.pathname === '/api/v6/escalations') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).escalations);
-      return true;
+  const command = req.method === 'POST' && commandRoutes.get(url.pathname);
+  if (command || query) {
+    // Preserve the HTTP layer's 400/413 framing for malformed and oversized bodies.
+    let body;
+    if (command) {
+      body = largeBatchRoutes.has(url.pathname)
+        ? await readBoundedJson(req, 2 * 1024 * 1024)
+        : await readBoundedJson(req);
     }
     try {
-      sendJson(res, 200, listEscalationClusters(db, {
-        status: url.searchParams.get('status') || 'open',
-        severity: url.searchParams.get('severity') || null,
-        limit: Number(url.searchParams.get('limit') || '100'),
-      }));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/escalations/ingest') {
-    const parsed = await readBoundedJson(req, 2 * 1024 * 1024);
-    try {
-      const items = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : [parsed]);
-      if (items.length > MAX_LOGICAL_FLEET_SIZE) {
-        sendJson(res, 400, {
-          error: `Escalation batch size (${items.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
-          code: 'BATCH_LIMIT_EXCEEDED',
-          cap: MAX_LOGICAL_FLEET_SIZE,
-        });
-        return true;
-      }
-      sendJson(res, 200, { ok: true, ...ingestEscalation(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/escalations/decide') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, decideEscalationCluster(db, parsed));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 4. 3-Tier Judgment-to-Institution Compiler & Rule-Rot Auditor
-  if (req.method === 'GET' && url.pathname === '/api/v6/institutions') {
-    if (isDemo) {
-      sendJson(res, 200, { institutions: buildV6DemoBundle(baseUrl).institutions });
-      return true;
-    }
-    try {
-      const institutions = listInstitutions(db, {
-        status: url.searchParams.get('status') || null,
-        tier: url.searchParams.get('tier') || null,
-        limit: Number(url.searchParams.get('limit') || '100'),
-      });
-      sendJson(res, 200, { institutions });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/institutions/compile') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, institution: compileJudgment(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/institutions/falsify') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, institution: falsifyInstitution(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/v6/institutions/rot-audit') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).rot_audit);
-      return true;
-    }
-    try {
-      const maxFpRate = url.searchParams.get('max_fp_rate') ? Number(url.searchParams.get('max_fp_rate')) : 0.25;
-      const staleDays = url.searchParams.get('stale_days') ? Number(url.searchParams.get('stale_days')) : 30;
-      sendJson(res, 200, auditRuleRot(db, { maxFpRate, staleDays }));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 5. 3,000-Logical-Agent Hierarchical Fleet & Paperclip 409 Checkout
-  if (req.method === 'GET' && url.pathname === '/api/v6/fleet/overview') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).fleet_overview);
-      return true;
-    }
-    try {
-      sendJson(res, 200, getFleetOverview(db));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/v6/fleet/workers') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).fleet_workers);
-      return true;
-    }
-    try {
-      sendJson(res, 200, listLogicalWorkers(db, {
-        clusterKey: url.searchParams.get('cluster_key') || null,
-        poolTier: url.searchParams.get('pool_tier') || null,
-        state: url.searchParams.get('state') || null,
-        chiefId: url.searchParams.get('chief_id') || null,
-        limit: Number(url.searchParams.get('limit') || '100'),
-        offset: Number(url.searchParams.get('offset') || '0'),
-      }));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/fleet/worker') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, worker: upsertLogicalWorker(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/fleet/heartbeat-batch') {
-    const parsed = await readBoundedJson(req, 2 * 1024 * 1024);
-    try {
-      const items = Array.isArray(parsed) ? parsed : (parsed.workers || parsed.items || []);
-      if (!Array.isArray(items)) {
-        sendJson(res, 400, { error: 'workers or items must be an array' });
-        return true;
-      }
-      if (items.length > MAX_LOGICAL_FLEET_SIZE) {
-        sendJson(res, 400, {
-          error: `Heartbeat batch size (${items.length}) exceeds maximum of ${MAX_LOGICAL_FLEET_SIZE}.`,
-          code: 'BATCH_LIMIT_EXCEEDED',
-          cap: MAX_LOGICAL_FLEET_SIZE,
-        });
-        return true;
-      }
-      sendJson(res, 200, { ok: true, ...heartbeatLogicalWorkersBatch(db, items) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/fleet/checkout') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, checkoutLogicalTaskAtomic(db, parsed));
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/fleet/pause') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, worker: pauseLogicalWorker(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 6. Blind-Room Arena, 4-Tier Truth Ladder & Review Breaker
-  if (req.method === 'GET' && url.pathname === '/api/v6/arena') {
-    if (isDemo) {
-      sendJson(res, 200, { runs: buildV6DemoBundle(baseUrl).arena_runs, weights: TRUTH_LADDER_WEIGHTS });
-      return true;
-    }
-    try {
-      const wantsReveal = url.searchParams.get('reveal') === '1';
-      const hasOperatorHeader = req.headers['x-collabhub-csrf'] === '1';
-      const runs = listArenaRuns(db, {
-        status: url.searchParams.get('status') || null,
-        limit: Number(url.searchParams.get('limit') || '50'),
-        revealBlind: wantsReveal && hasOperatorHeader,
-      });
-      sendJson(res, 200, { runs, weights: TRUTH_LADDER_WEIGHTS });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/arena/create') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, arena: createArenaRun(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/arena/candidate') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...submitBlindCandidate(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/arena/verify') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...verifyTruthLadder(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/arena/review-round') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...recordReviewRound(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/arena/falsify') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...falsifyArenaConsensus(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 7. Grok Bot Primitives: War Rooms, Routines, Microapps
-  if (req.method === 'GET' && url.pathname === '/api/v6/war-rooms') {
-    if (isDemo) {
-      sendJson(res, 200, { war_rooms: buildV6DemoBundle(baseUrl).war_rooms });
-      return true;
-    }
-    try {
-      sendJson(res, 200, {
-        war_rooms: listWarRooms(db, {
-          status: url.searchParams.get('status') || null,
-          limit: Number(url.searchParams.get('limit') || '50'),
-        }),
-      });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/war-rooms/create') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, war_room: createWarRoom(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/war-rooms/artifact') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...postWarRoomArtifact(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/v6/routines') {
-    if (isDemo) {
-      sendJson(res, 200, { routines: buildV6DemoBundle(baseUrl).routines });
-      return true;
-    }
-    try {
-      sendJson(res, 200, {
-        routines: listRoutines(db, {
-          triggerMode: url.searchParams.get('trigger_mode') || null,
-          limit: Number(url.searchParams.get('limit') || '100'),
-        }),
-      });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/routines/save') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, routine: saveRoutine(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/routines/trigger') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, ...triggerRoutine(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/v6/microapps') {
-    if (isDemo) {
-      sendJson(res, 200, { microapps: buildV6DemoBundle(baseUrl).microapps });
-      return true;
-    }
-    try {
-      sendJson(res, 200, {
-        microapps: listMicroapps(db, {
-          slug: url.searchParams.get('slug') || null,
-          limit: Number(url.searchParams.get('limit') || '50'),
-        }),
-      });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v6/microapps/save') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, { ok: true, microapp: saveMicroapp(db, parsed) });
-    } catch (err) {
-      sendRouteError(sendJson, res, err);
-    }
-    return true;
-  }
-
-  // 8. Prompt Cache Flamegraph FinOps
-  if (req.method === 'GET' && url.pathname === '/api/v6/finops/cache-flamegraph') {
-    if (isDemo) {
-      sendJson(res, 200, buildV6DemoBundle(baseUrl).finops_flamegraph);
-      return true;
-    }
-    try {
-      const includeLocalScan = url.searchParams.get('local_scan') === '1';
-      sendJson(res, 200, computePromptCacheFlamegraph(db, { includeLocalScan }));
+      const payload = command ? command(db, body) : query.live(db, url.searchParams, req);
+      sendJson(res, 200, payload);
     } catch (err) {
       sendRouteError(sendJson, res, err);
     }

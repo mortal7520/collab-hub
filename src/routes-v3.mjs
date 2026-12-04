@@ -12,16 +12,11 @@ import { approveAndResumeWithRuntime } from './approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
 import { APP_VERSION, normalizeRole } from './config.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
-import {
-  analyzeArchitectureHealth, anchorNodeToAsset, claimIntent, completeIntent, computeAssetCoverage,
-  computeBlastRadius, distillGraphContext, getMissionGraph, linkAssets, linkExplorationNodes,
-  listEvidenceReceipts, rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset,
-  upsertExplorationNode, verifyFindingWithReceipt,
-} from './dual-graph.mjs';
+import { analyzeArchitectureHealth, scanProjectAssets } from './dual-graph.mjs';
+import { evidenceActions, graphActions } from './graph-actions.mjs';
 import { compressContextPayload } from './context-compressor.mjs';
-import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
-import { handleMcpJsonRpcMessage } from './mcp-server.mjs';
+import { MCP_PROFILE_NAMES, handleMcpJsonRpcMessage, resolveEffectiveMcpScope } from './mcp-server.mjs';
 import { getAutostartStatus, installAutostart } from './autostart.mjs';
 import { getMemberStatuses } from './db.mjs';
 import { getLiveAgentUsageAsync, auditTokenEfficiency, getLiveAgentUsage } from './live-usage.mjs';
@@ -32,7 +27,7 @@ import { TASK_CATEGORIES, buildCapabilityMatrix, decomposeFirstPrinciplesSquad, 
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
   getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
-} from './self-evolution.mjs';
+} from './evolution-api.mjs';
 import { reconcileStaleTasks } from './self-improve.mjs';
 import { bootstrapWorkspace } from './bootstrap.mjs';
 import { buildSessionBrief } from './session-hooks.mjs';
@@ -47,6 +42,13 @@ import {
 import { reconcileWorktreeMerge } from './worktree.mjs';
 import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
 
+const graphNodeMutations = new Map([
+  ['link', graphActions.link_nodes],
+  ['anchor', graphActions.anchor],
+  ['claim_intent', graphActions.claim_intent],
+  ['complete_intent', graphActions.complete_intent],
+]);
+
 const HTTP_MCP_SESSIONS = new Map();
 const HTTP_MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 
@@ -58,7 +60,11 @@ function pruneExpiredMcpSessions(now = Date.now()) {
   }
 }
 
-function isAllowedMcpHttpOrigin(req, actualPort) {
+export function approvalRequiredBody(err) {
+  return { ok: false, code: err.code, error: String(err.message || err), approval: err.approval || null, gate: err.gate || null };
+}
+
+export function isAllowedBrowserOrigin(req, actualPort) {
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
   const origin = req.headers.origin;
@@ -76,7 +82,7 @@ function isAllowedMcpHttpOrigin(req, actualPort) {
 export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, readBoundedJson, baseHeaders, sendJson }) {
   if (url.pathname !== '/mcp') return false;
 
-  if (!isAllowedMcpHttpOrigin(req, actualPort)) {
+  if (!isAllowedBrowserOrigin(req, actualPort)) {
     sendJson(res, 403, { error: 'Forbidden: cross-origin /mcp request rejected' });
     return true;
   }
@@ -106,7 +112,7 @@ export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, r
       version: APP_VERSION,
       transport: 'streamable-http',
       endpoint: '/mcp',
-      profiles: ['core', 'cockpit', 'full'],
+      profiles: [...MCP_PROFILE_NAMES],
     });
     return true;
   }
@@ -132,27 +138,29 @@ export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, r
   const messages = Array.isArray(parsed) ? parsed : [parsed];
   const hasInitialize = messages.some((m) => m && m.method === 'initialize');
 
-  const PROFILE_RANK = { core: 1, cockpit: 2, full: 3 };
-  const serverMaxProfile = PROFILE_RANK[process.env.COLLAB_HUB_MCP_PROFILE] ? process.env.COLLAB_HUB_MCP_PROFILE : 'full';
   const serverMaxTools = process.env.COLLAB_HUB_MCP_TOOLS !== undefined
     ? process.env.COLLAB_HUB_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
     : null;
-  const clampProfile = (reqProf) => {
-    const p = PROFILE_RANK[reqProf] ? reqProf : serverMaxProfile;
-    return PROFILE_RANK[p] <= PROFILE_RANK[serverMaxProfile] ? p : serverMaxProfile;
-  };
-  const clampAllowlist = (reqTools) => {
-    if (!Array.isArray(serverMaxTools)) return reqTools;
-    if (!Array.isArray(reqTools)) return [...serverMaxTools];
-    const allow = new Set(serverMaxTools);
-    return reqTools.filter((t) => allow.has(t));
-  };
-  const reqProfile = clampProfile(url.searchParams.get('profile'));
   const toolsParam = url.searchParams.get('tools');
   const parsedReqTools = toolsParam !== null
     ? toolsParam.split(',').map((s) => s.trim()).filter(Boolean)
     : null;
-  const reqAllowlist = clampAllowlist(parsedReqTools);
+  let scope;
+  try {
+    scope = resolveEffectiveMcpScope({
+      serverMaxProfile: process.env.COLLAB_HUB_MCP_PROFILE,
+      reqProfile: url.searchParams.get('profile'),
+      serverAllowlist: serverMaxTools,
+      reqAllowlist: parsedReqTools,
+    });
+  } catch (scopeErr) {
+    const status = scopeErr?.code === 'INVALID_MCP_PROFILE' ? 400 : 500;
+    sendJson(res, status, { error: String(scopeErr.message || scopeErr), code: scopeErr?.code || 'INVALID_MCP_SERVER_PROFILE' });
+    return true;
+  }
+  const serverMaxProfile = scope.server_max_profile;
+  const reqProfile = scope.profile;
+  const reqAllowlist = scope.allowlist;
 
   let sessState;
   if (incomingSessionId) {
@@ -235,6 +243,16 @@ export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, r
 }
 
 export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders = {} }) {
+  async function postJson(action, errorStatus = 400) {
+    const parsed = await readBoundedJson(req);
+    try {
+      sendJson(res, 200, await action(parsed));
+    } catch (error) {
+      sendJson(res, errorStatus, { error: String(error.message || error) });
+    }
+    return true;
+  }
+
   const sendToonOrJson = (payload) => {
     if (url.searchParams.get('format') === 'toon') {
       const toon = encodeToon(payload);
@@ -286,17 +304,13 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/stage') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, stageInboxFile(db, {
-        roomId: parsed.room_id || parsed.name || parsed.project_dir,
-        agent: parsed.agent || parsed.owner_agent,
-        relPath: parsed.rel_path,
-        content: parsed.content,
-        overwrite: parsed.overwrite !== false,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => stageInboxFile(db, {
+      roomId: parsed.room_id || parsed.name || parsed.project_dir,
+      agent: parsed.agent || parsed.owner_agent,
+      relPath: parsed.rel_path,
+      content: parsed.content,
+      overwrite: parsed.overwrite !== false,
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/claim') {
     const parsed = await readBoundedJson(req);
@@ -317,36 +331,24 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/renew') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        claim: renewRoomClaim(db, { claimId: parsed.claim_id, ownerAgent: parsed.owner_agent, ttlMinutes: parsed.ttl_minutes ?? 30 }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      claim: renewRoomClaim(db, { claimId: parsed.claim_id, ownerAgent: parsed.owner_agent, ttlMinutes: parsed.ttl_minutes ?? 30 }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/release') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        claim: releaseRoomClaim(db, {
-          claimId: parsed.claim_id || null,
-          roomId: parsed.room_id || parsed.name || null,
-          pathGlob: parsed.path_glob || null,
-          ownerAgent: parsed.owner_agent,
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      claim: releaseRoomClaim(db, {
+        claimId: parsed.claim_id || null,
+        roomId: parsed.room_id || parsed.name || null,
+        pathGlob: parsed.path_glob || null,
+        ownerAgent: parsed.owner_agent,
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/log') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        entry: appendRoomLog(db, { roomId: parsed.room_id || parsed.name, actor: parsed.actor || 'cockpit', kind: parsed.kind || 'note', message: parsed.message }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      entry: appendRoomLog(db, { roomId: parsed.room_id || parsed.name, actor: parsed.actor || 'cockpit', kind: parsed.kind || 'note', message: parsed.message }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/promote') {
     const parsed = await readBoundedJson(req);
@@ -366,13 +368,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }));
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
@@ -423,25 +419,18 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/artifacts/delete') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, deleteArtifact(db, parsed.artifact_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deleteArtifact(db, parsed.artifact_id || parsed.id), 404);
   }
   if (req.method === 'POST' && url.pathname === '/api/handoff-pack') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, buildHandoffPack(db, {
-        projectDir: parsed.project_dir || undefined,
-        roomId: parsed.room_id || null,
-        targetMember: parsed.target_member || null,
-        saveArtifact: Boolean(parsed.save_artifact),
-        maxBytes: parsed.max_bytes ?? 24000,
-        workspaceRoot: dispatchDeps.workspaceRoot,
-        extraRoots: dispatchDeps.extraRoots,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => buildHandoffPack(db, {
+      projectDir: parsed.project_dir || undefined,
+      roomId: parsed.room_id || null,
+      targetMember: parsed.target_member || null,
+      saveArtifact: Boolean(parsed.save_artifact),
+      maxBytes: parsed.max_bytes ?? 24000,
+      workspaceRoot: dispatchDeps.workspaceRoot,
+      extraRoots: dispatchDeps.extraRoots,
+    }));
   }
 
   // ---- Multi-Agent Consensus ----
@@ -473,37 +462,26 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/consensus/vote') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        round: recordConsensusVote(db, {
-          roundId: parsed.round_id,
-          member: parsed.member,
-          stance: parsed.stance,
-          confidence: parsed.confidence ?? 0.85,
-          rationale: parsed.rationale || '',
-          blockers: parsed.blockers || [],
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      round: recordConsensusVote(db, {
+        roundId: parsed.round_id,
+        member: parsed.member,
+        stance: parsed.stance,
+        confidence: parsed.confidence ?? 0.85,
+        rationale: parsed.rationale || '',
+        blockers: parsed.blockers || [],
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/consensus/sync') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, await syncConsensusVotesFromTasks(db, parsed.round_id, {
-        poll: Boolean(parsed.poll),
-        waitSec: parsed.wait_sec ?? 0,
-        autoSynthesize: Boolean(parsed.auto_synthesize),
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => syncConsensusVotesFromTasks(db, parsed.round_id, {
+      poll: Boolean(parsed.poll),
+      waitSec: parsed.wait_sec ?? 0,
+      autoSynthesize: Boolean(parsed.auto_synthesize),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/consensus/synthesize') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, { round: synthesizeConsensus(db, parsed.round_id) }); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({ round: synthesizeConsensus(db, parsed.round_id) }), 404);
   }
 
   // ---- Budgets, Triggers & Stale Reconcile ----
@@ -518,28 +496,21 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/budget/policy') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        policy: setBudgetPolicy(db, {
-          policyId: parsed.policy_id || null,
-          scopeType: parsed.scope_type || 'agent',
-          scopeId: parsed.scope_id || '*',
-          dailyTokenLimit: parsed.daily_token_limit ?? null,
-          dailyCallLimit: parsed.daily_call_limit ?? null,
-          softWarnPct: parsed.soft_warn_pct ?? 80,
-          onExceed: parsed.on_exceed || 'warn',
-          enabled: parsed.enabled !== false,
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      policy: setBudgetPolicy(db, {
+        policyId: parsed.policy_id || null,
+        scopeType: parsed.scope_type || 'agent',
+        scopeId: parsed.scope_id || '*',
+        dailyTokenLimit: parsed.daily_token_limit ?? null,
+        dailyCallLimit: parsed.daily_call_limit ?? null,
+        softWarnPct: parsed.soft_warn_pct ?? 80,
+        onExceed: parsed.on_exceed || 'warn',
+        enabled: parsed.enabled !== false,
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/budget/delete') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, deleteBudgetPolicy(db, parsed.policy_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deleteBudgetPolicy(db, parsed.policy_id || parsed.id), 404);
   }
   if (req.method === 'GET' && url.pathname === '/api/triggers') {
     sendJson(res, 200, {
@@ -549,33 +520,23 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/triggers/save') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        trigger: saveTrigger(db, {
-          triggerId: parsed.trigger_id || null,
-          name: parsed.name,
-          kind: parsed.kind || 'interval',
-          action: parsed.action || parsed.trigger_action,
-          intervalSec: parsed.interval_sec ?? 900,
-          eventMatch: parsed.event_match || null,
-          enabled: parsed.enabled !== false,
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      trigger: saveTrigger(db, {
+        triggerId: parsed.trigger_id || null,
+        name: parsed.name,
+        kind: parsed.kind || 'interval',
+        action: parsed.action || parsed.trigger_action,
+        intervalSec: parsed.interval_sec ?? 900,
+        eventMatch: parsed.event_match || null,
+        enabled: parsed.enabled !== false,
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/triggers/delete') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, deleteTrigger(db, parsed.trigger_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deleteTrigger(db, parsed.trigger_id || parsed.id), 404);
   }
   if (req.method === 'POST' && url.pathname === '/api/triggers/run') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, runTriggerNow(db, parsed.trigger_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => runTriggerNow(db, parsed.trigger_id || parsed.id), 404);
   }
   if (req.method === 'POST' && url.pathname === '/api/tasks/reconcile-stale') {
     const parsed = await readBoundedJson(req);
@@ -600,38 +561,27 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/webhooks/save') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        webhook: await saveWebhook(db, {
-          webhookId: parsed.webhook_id || null,
-          name: parsed.name,
-          format: parsed.format || 'generic',
-          url: parsed.url,
-          secretEnv: parsed.secret_env || null,
-          events: parsed.events || ['*'],
-          enabled: parsed.enabled !== false,
-        }, dispatchDeps.webhookDeps || {}),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(async parsed => ({
+      webhook: await saveWebhook(db, {
+        webhookId: parsed.webhook_id || null,
+        name: parsed.name,
+        format: parsed.format || 'generic',
+        url: parsed.url,
+        secretEnv: parsed.secret_env || null,
+        events: parsed.events || ['*'],
+        enabled: parsed.enabled !== false,
+      }, dispatchDeps.webhookDeps || {}),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/webhooks/delete') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, deleteWebhook(db, parsed.webhook_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deleteWebhook(db, parsed.webhook_id || parsed.id), 404);
   }
   if (req.method === 'POST' && url.pathname === '/api/webhooks/test') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, await deliverWebhook(db, parsed.webhook_id || parsed.id, {
-        event_type: 'webhook.test',
-        actor: 'collab-hub',
-        payload: { message: 'CollabHub v3.0 webhook delivery test' },
-      }, dispatchDeps.webhookDeps || {}));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deliverWebhook(db, parsed.webhook_id || parsed.id, {
+      event_type: 'webhook.test',
+      actor: 'collab-hub',
+      payload: { message: 'CollabHub v3.0 webhook delivery test' },
+    }, dispatchDeps.webhookDeps || {}));
   }
 
   // ---- v3.0 Guided Setup Wizard ----
@@ -699,16 +649,12 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/system/bootstrap') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, bootstrapWorkspace(db, {
-        ...(Number.isFinite(Number(parsed.max_repos)) ? { maxRepos: Number(parsed.max_repos) } : {}),
-        ...(parsed.install_default_brakes !== undefined ? { installDefaultBrakes: Boolean(parsed.install_default_brakes) } : {}),
-        ...(parsed.install_default_triggers !== undefined ? { installDefaultTriggers: Boolean(parsed.install_default_triggers) } : {}),
-        ...(parsed.seed_project_memory !== undefined ? { seedProjectMemory: Boolean(parsed.seed_project_memory) } : {}),
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => bootstrapWorkspace(db, {
+      ...(Number.isFinite(Number(parsed.max_repos)) ? { maxRepos: Number(parsed.max_repos) } : {}),
+      ...(parsed.install_default_brakes !== undefined ? { installDefaultBrakes: Boolean(parsed.install_default_brakes) } : {}),
+      ...(parsed.install_default_triggers !== undefined ? { installDefaultTriggers: Boolean(parsed.install_default_triggers) } : {}),
+      ...(parsed.seed_project_memory !== undefined ? { seedProjectMemory: Boolean(parsed.seed_project_memory) } : {}),
+    }));
   }
   if (req.method === 'GET' && url.pathname === '/api/autostart/status') {
     sendJson(res, 200, await getAutostartStatus());
@@ -781,13 +727,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
@@ -857,24 +797,20 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/route/recommend') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, planDispatch(db, {
-        role: normalizeRole(parsed.role || 'researcher'),
-        prefer: Array.isArray(parsed.prefer) ? parsed.prefer : [],
-        exclude: Array.isArray(parsed.exclude) ? parsed.exclude : [],
-        prompt: parsed.prompt || '',
-        title: parsed.title || '',
-        taskCategory: parsed.task_category || null,
-        complexity: parsed.complexity || null,
-        strategy: parsed.strategy || 'balanced',
-        requireLocalFiles: Boolean(parsed.require_local_files),
-        requireLinux: Boolean(parsed.require_linux),
-        requireBackgroundAuto: Boolean(parsed.require_background_auto),
-        projectDir: typeof parsed.project_dir === 'string' && parsed.project_dir.trim() ? parsed.project_dir.trim() : null,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => planDispatch(db, {
+      role: normalizeRole(parsed.role || 'researcher'),
+      prefer: Array.isArray(parsed.prefer) ? parsed.prefer : [],
+      exclude: Array.isArray(parsed.exclude) ? parsed.exclude : [],
+      prompt: parsed.prompt || '',
+      title: parsed.title || '',
+      taskCategory: parsed.task_category || null,
+      complexity: parsed.complexity || null,
+      strategy: parsed.strategy || 'balanced',
+      requireLocalFiles: Boolean(parsed.require_local_files),
+      requireLinux: Boolean(parsed.require_linux),
+      requireBackgroundAuto: Boolean(parsed.require_background_auto),
+      projectDir: typeof parsed.project_dir === 'string' && parsed.project_dir.trim() ? parsed.project_dir.trim() : null,
+    }));
   }
   if (req.method === 'GET' && url.pathname === '/api/plugins/plan') {
     const ides = url.searchParams.get('ides') ? url.searchParams.get('ides').split(',').map((s) => s.trim()).filter(Boolean) : null;
@@ -897,83 +833,56 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
   }
 
   // ---- v3.2 Dual-Graph, Evidence Receipts & Runtime Approval Gates ----
+  function graphQuery() {
+    return { project: url.searchParams.get('project'), mission_id: url.searchParams.get('mission_id') };
+  }
+  function graphFocus() {
+    return (url.searchParams.get('focus') || '').split(',').map(s => s.trim()).filter(Boolean);
+  }
   if (req.method === 'GET' && url.pathname === '/api/graph/overview') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, getMissionGraph(db, { project, missionId }));
+    sendJson(res, 200, graphActions.graph(db, graphQuery()));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/coverage') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, computeAssetCoverage(db, { project, missionId }));
+    sendJson(res, 200, graphActions.coverage(db, graphQuery()));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/distill') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    const maxChars = Number(url.searchParams.get('max_chars')) || 1800;
-    const focus = url.searchParams.get('focus') ? url.searchParams.get('focus').split(',').map((s) => s.trim()).filter(Boolean) : [];
-    sendJson(res, 200, { markdown: distillGraphContext(db, { project, missionId, focusFiles: focus, maxChars }) });
+    sendJson(res, 200, graphActions.distill(db, {
+      ...graphQuery(), focus_files: graphFocus(), max_chars: Number(url.searchParams.get('max_chars')) || 1800,
+    }));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/rank') {
-    const project = url.searchParams.get('project') || null;
-    const focus = url.searchParams.get('focus') ? url.searchParams.get('focus').split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const limit = Number(url.searchParams.get('limit')) || 50;
-    sendJson(res, 200, rankAssetsPageRank(db, { project, focusAssets: focus, limit }));
+    sendJson(res, 200, graphActions.rank_assets(db, {
+      project: url.searchParams.get('project'), focus_assets: graphFocus(), limit: Number(url.searchParams.get('limit')) || 50,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/graph/blast-radius') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, computeBlastRadius(db, {
-        project: parsed.project || null,
-        targetAssets: parsed.target_assets || (parsed.asset_id ? [parsed.asset_id] : []),
-        maxDepth: parsed.max_depth ?? 4,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => graphActions.blast_radius(db, parsed));
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/stuck') {
-    const windowMinutes = Number(url.searchParams.get('window_minutes')) || 120;
-    const project = url.searchParams.get('project') || null;
-    const batchId = url.searchParams.get('batch_id') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, detectStuckPatterns(db, { windowMinutes, project, batchId, missionId }));
+    sendJson(res, 200, graphActions.stuck_check(db, {
+      ...graphQuery(), batch_id: url.searchParams.get('batch_id'), window_minutes: Number(url.searchParams.get('window_minutes')) || 120,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/graph/scan-assets') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, scanProjectAssets(db, {
-        projectDir: parsed.project_dir || dispatchDeps.workspaceRoot || undefined,
-        project: parsed.project || null,
-        maxFiles: parsed.max_files ?? 200,
-        workspaceRoot: dispatchDeps.workspaceRoot || undefined,
-        extraRoots: dispatchDeps.extraRoots || undefined,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => scanProjectAssets(db, {
+      projectDir: parsed.project_dir || dispatchDeps.workspaceRoot || undefined,
+      project: parsed.project || null,
+      maxFiles: parsed.max_files ?? 200,
+      workspaceRoot: dispatchDeps.workspaceRoot || undefined,
+      extraRoots: dispatchDeps.extraRoots || undefined,
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/graph/assets') {
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'upsert').trim();
     try {
-      if (act === 'link') {
-        sendJson(res, 200, { edge: linkAssets(db, { fromAssetId: parsed.from_asset_id, toAssetId: parsed.to_asset_id, relation: parsed.relation || 'contains' }) });
-      } else {
-        sendJson(res, 200, {
-          asset: upsertAsset(db, {
-            project: parsed.project || '*',
-            kind: parsed.kind,
-            name: parsed.name,
-            refPath: parsed.ref_path || '',
-            parentAssetId: parsed.parent_asset_id || null,
-            scopeStatus: parsed.scope_status || 'in_scope',
-          }),
-        });
-      }
+      const run = act === 'link' ? graphActions.link_assets : graphActions.upsert_asset;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
     return true;
   }
@@ -981,106 +890,27 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'upsert').trim();
     try {
-      if (act === 'link') {
-        sendJson(res, 200, {
-          edge: linkExplorationNodes(db, {
-            missionId: parsed.mission_id || null,
-            fromNodeId: parsed.from_node_id,
-            toNodeId: parsed.to_node_id,
-            relation: parsed.relation || 'spawns',
-          }),
-        });
-      } else if (act === 'anchor') {
-        sendJson(res, 200, {
-          anchor: anchorNodeToAsset(db, {
-            missionId: parsed.mission_id || null,
-            nodeId: parsed.node_id,
-            assetId: parsed.asset_id,
-            anchorRole: parsed.anchor_role || 'targets',
-          }),
-        });
-      } else if (act === 'claim_intent') {
-        sendJson(res, 200, {
-          intent: claimIntent(db, {
-            nodeId: parsed.node_id,
-            ownerAgent: parsed.owner_agent,
-            ttlMinutes: parsed.ttl_minutes ?? 30,
-          }),
-        });
-      } else if (act === 'complete_intent') {
-        if (parsed.force !== undefined && typeof parsed.force !== 'boolean') {
-          sendJson(res, 400, { error: 'force must be a strict boolean' });
-          return true;
-        }
-        sendJson(res, 200, completeIntent(db, {
-          nodeId: parsed.node_id,
-          ownerAgent: parsed.owner_agent || null,
-          status: parsed.status || 'completed',
-          outcomeSummary: parsed.outcome_summary || '',
-          yieldedNodes: parsed.yielded_nodes || [],
-          receipt: parsed.receipt || null,
-          force: parsed.force === true,
-        }));
-      } else {
-        sendJson(res, 200, {
-          node: upsertExplorationNode(db, {
-            nodeId: parsed.node_id || null,
-            missionId: parsed.mission_id,
-            project: parsed.project || '*',
-            kind: parsed.kind,
-            title: parsed.title,
-            detail: parsed.detail || '',
-            status: parsed.status || null,
-            priority: parsed.priority ?? 50,
-            severity: parsed.severity || 'info',
-            ownerAgent: parsed.owner_agent || null,
-            linkedTaskId: parsed.linked_task_id || null,
-            verifiedReceiptId: parsed.verified_receipt_id || null,
-            dedupeKey: parsed.dedupe_key || null,
-          }),
-        });
-      }
+      const run = graphNodeMutations.get(act) || graphActions.upsert_node;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined }); }
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/evidence') {
-    const missionId = url.searchParams.get('mission_id') || null;
-    const project = url.searchParams.get('project') || null;
-    const nodeId = url.searchParams.get('node_id') || null;
-    const assetId = url.searchParams.get('asset_id') || null;
-    const taskId = url.searchParams.get('task_id') || null;
-    const limit = Number(url.searchParams.get('limit')) || 50;
-    sendJson(res, 200, { receipts: listEvidenceReceipts(db, { missionId, project, nodeId, assetId, taskId, limit }) });
+    sendJson(res, 200, evidenceActions.list(db, {
+      ...graphQuery(),
+      node_id: url.searchParams.get('node_id'),
+      asset_id: url.searchParams.get('asset_id'),
+      task_id: url.searchParams.get('task_id'),
+      limit: Number(url.searchParams.get('limit')) || 50,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/evidence') {
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'record').trim();
     try {
-      if (act === 'verify_finding') {
-        sendJson(res, 200, verifyFindingWithReceipt(db, {
-          findingNodeId: parsed.finding_node_id,
-          receiptId: parsed.receipt_id,
-          actor: parsed.actor || 'collab-hub',
-          note: parsed.note || '',
-        }));
-      } else {
-        sendJson(res, 200, {
-          receipt: recordEvidenceReceipt(db, {
-            missionId: parsed.mission_id || null,
-            project: parsed.project || '*',
-            taskId: parsed.task_id || null,
-            nodeId: parsed.node_id || null,
-            assetId: parsed.asset_id || null,
-            kind: parsed.kind || 'command_output',
-            actor: parsed.actor || 'collab-hub',
-            summary: parsed.summary,
-            commandOrRef: parsed.command_or_ref || '',
-            exitCode: parsed.exit_code ?? null,
-            payloadText: parsed.payload_text || '',
-          }),
-        });
-      }
+      const run = act === 'verify_finding' ? evidenceActions.verify_finding : evidenceActions.record;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined }); }
     return true;
   }
@@ -1094,52 +924,41 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/approvals/brakes') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        brake: saveExecutionBrake(db, {
-          brakeId: parsed.brake_id || null,
-          name: parsed.name,
-          kind: parsed.kind,
-          scopeProject: parsed.scope_project || '*',
-          targetPattern: parsed.target_pattern || '*',
-          actionTypes: parsed.action_types || ['*'],
-          riskLevel: parsed.risk_level || 'high',
-          threshold: parsed.threshold ?? null,
-          effect: parsed.effect || null,
-          reason: parsed.reason || '',
-          enabled: parsed.enabled !== false,
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      brake: saveExecutionBrake(db, {
+        brakeId: parsed.brake_id || null,
+        name: parsed.name,
+        kind: parsed.kind,
+        scopeProject: parsed.scope_project || '*',
+        targetPattern: parsed.target_pattern || '*',
+        actionTypes: parsed.action_types || ['*'],
+        riskLevel: parsed.risk_level || 'high',
+        threshold: parsed.threshold ?? null,
+        effect: parsed.effect || null,
+        reason: parsed.reason || '',
+        enabled: parsed.enabled !== false,
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/approvals/brakes/delete') {
-    const parsed = await readBoundedJson(req);
-    try { sendJson(res, 200, deleteExecutionBrake(db, parsed.brake_id || parsed.id)); }
-    catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => deleteExecutionBrake(db, parsed.brake_id || parsed.id), 404);
   }
   if (req.method === 'POST' && url.pathname === '/api/approvals/request') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
-        approval: createApprovalRequest(db, {
-          actionType: parsed.action_type || 'task_dispatch',
-          riskLevel: parsed.risk_level || 'high',
-          actor: parsed.actor || 'collab-hub',
-          member: parsed.member || null,
-          projectDir: parsed.project_dir || '',
-          batchId: parsed.batch_id || null,
-          summary: parsed.summary,
-          payloadSha256: parsed.payload_sha256 || '',
-          payloadPreview: parsed.payload_preview || {},
-          matchedBrakeId: parsed.matched_brake_id || null,
-          ttlMinutes: parsed.ttl_minutes ?? 60,
-        }),
-      });
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
+    return postJson(parsed => ({
+      approval: createApprovalRequest(db, {
+        actionType: parsed.action_type || 'task_dispatch',
+        riskLevel: parsed.risk_level || 'high',
+        actor: parsed.actor || 'collab-hub',
+        member: parsed.member || null,
+        projectDir: parsed.project_dir || '',
+        batchId: parsed.batch_id || null,
+        summary: parsed.summary,
+        payloadSha256: parsed.payload_sha256 || '',
+        payloadPreview: parsed.payload_preview || {},
+        matchedBrakeId: parsed.matched_brake_id || null,
+        ttlMinutes: parsed.ttl_minutes ?? 60,
+      }),
+    }));
   }
   if (req.method === 'POST' && url.pathname === '/api/approvals/decide') {
     const parsed = await readBoundedJson(req);
@@ -1166,13 +985,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }, dispatchDeps));
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }

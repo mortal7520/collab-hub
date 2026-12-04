@@ -14,12 +14,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-try {
-  if (typeof moduleApi.enableCompileCache === 'function') {
-    moduleApi.enableCompileCache();
-  }
-} catch { /* compile cache optional */ }
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const [cmd, ...rawArgs] = process.argv.slice(2);
@@ -115,6 +109,12 @@ function printFastHelp() {
     '  collab-hub setup --confirm         Auto-detect AI clients, MCP profiles, HUD & lifecycle hooks',
     '  collab-hub cockpit                 Auto-start daemon and open Resident Floating Cockpit',
     '',
+    'v7 Modular Kernel, Detachable Packs & 5-Pillar Governance:',
+    '  module [list|status|verify]        Inspect modules.json, Spec-vs-Status receipts & 5-pillar fitness gates',
+    '  module enable|disable <id>         Hot-toggle detachable capability packs via local override',
+    '  module swap <slot> <provider>      Hot-swap capability slot provider without mutating modules.json',
+    '  module sync-clients [--confirm]    Compile zero-drift plugin/AGENTS.md/SKILL.md dialects',
+    '',
     'v6 Governance, Fleet, Arena & Protocols:',
     '  govern [overview|pause|rot]        Constitutional charter, 3-tier governance, emergency pause & rule-rot audit',
     '  fleet                              O(clusters) logical fleet overview (3 to 3,000 workers)',
@@ -127,7 +127,7 @@ function printFastHelp() {
     '',
     'Core Operations & Mission Control:',
     '  start | dashboard [--port 5290] [--json]   Start Web Workbench, SSE & Streamable HTTP /mcp server',
-    '  mcp [--profile core|cockpit|full]  Start 57-tool SEP-1865 MCP stdio server',
+    '  mcp [--profile micro|core|cockpit|full]  Start 57-tool SEP-1865 MCP stdio server',
     '  hook [session-start|post-tool|stop] [--client antigravity|claude] [--mode standard|glance]',
     '  hud [--format statusline|card|json --watch]   Live StatusLine & Cyber-HUD',
     '  tui [--demo --fps 8]               Launch 24-bit TrueColor Terminal Cockpit',
@@ -135,12 +135,22 @@ function printFastHelp() {
     '  doctor [--backup] | backup         System health diagnostic & hot SQLite VACUUM INTO backup',
     '  usage [--audit|--traces]           Real-time cross-agent token, cost, cache & OTLP traces',
     '  plan | dispatch | poll | tasks | cancel | logs | resume | workflow',
+    '  env create|run|ask|mcp|export|status|list|remove   Work in an independent task environment (env help)',
+    '  session providers [--provider ID] [--runtime native|wsl] [--check-login]',
+    '  session list|get|create|resume|review|reconcile --provider ID --dir PATH [--session-id ID] [--prompt TEXT]',
     '  graph | quality | arch-health | compress | approvals | room | consensus | evolve | merge-queue',
     '  --version | --help                 Print version or this help screen (zero SQLite / zero disk writes)',
   ].join('\n'));
 }
 
-if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+// Resolve help before any command can start services, open the ledger or change fleet state.
+const optionEnd = rawArgs.indexOf('--');
+const options = optionEnd < 0 ? rawArgs : rawArgs.slice(0, optionEnd);
+const shortHelp = options.includes('-h') && (await import('../src/cli-args.mjs')).parseArgs(options).positionals.includes('-h');
+if (cmd === 'env' && (options.includes('--help') || shortHelp)) {
+  process.exit(await (await import('../src/task-env.mjs')).taskEnvCli(['help']));
+}
+if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help' || options.includes('--help') || shortHelp) {
   printFastHelp();
   process.exit(0);
 }
@@ -149,6 +159,12 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   console.log(readPkgVersion());
   process.exit(0);
 }
+
+try {
+  if (typeof moduleApi.enableCompileCache === 'function') {
+    moduleApi.enableCompileCache();
+  }
+} catch { /* compile cache optional */ }
 
 if (
   cmd === 'hud'
@@ -227,6 +243,16 @@ if (cmd === 'mcp') {
   } finally {
     try { db?.close(); } catch {}
   }
+} else if (cmd === 'env') {
+  try {
+    process.exitCode = await (await import('../src/task-env.mjs')).taskEnvCli(rawArgs);
+  } catch (error) {
+    console.error(JSON.stringify({ok:false,error:error.message}));
+    process.exitCode = 1;
+  }
+} else if (cmd === 'module' || cmd === 'modules') {
+  const { runModuleCli } = await import('../src/cli-module.mjs');
+  await runModuleCli(rawArgs);
 } else if (cmd === 'acp') {
   const [{ DASHBOARD_HOST, DASHBOARD_PORT }, acp] = await Promise.all([
     import('../src/config.mjs'),

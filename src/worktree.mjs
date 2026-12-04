@@ -7,12 +7,12 @@ import {
   claimApprovalForExecutionTx, computeApprovalPayloadHash, consumeApprovalTx, createApprovalRequest,
   evaluateExecutionGates, finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
 } from './approval-gates.mjs';
-import { WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
+import { APP_ROOT, WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
 import { isProcessAlive, isRegisteredAgent, logEvent } from './db.mjs';
 import { TEST_FILE_RE, scanDiffForTestTampering } from './diff-guards.mjs';
 import { recordEvidenceReceipt } from './dual-graph.mjs';
 import { auditDeliverableQuality } from './quality-gate.mjs';
-import { exportAppliedUpgradeSideEffects, markUpgradesAppliedForWorktreeTx } from './self-evolution.mjs';
+import { callCapabilitySync, ensureKernelPacksBooted, resolveEffectiveSlotProvider } from './kernel/index.mjs';
 import { tryLogProjectRoom } from './workspace-room.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -255,6 +255,19 @@ function withRepoLock(repoDir, fn) {
 export function createWorktree(db, {
   repoDir, taskId, member, baseRef = null, worktreeRoot = WORKTREE_DIR, workspaceRoot,
 }) {
+  const vcsSlot = resolveEffectiveSlotProvider('vcs_backend');
+  if (vcsSlot.provider === 'noop') {
+    throw Object.assign(
+      new Error('VCS_BACKEND_NOOP: vcs_backend capability slot is swapped to "noop"; git worktree creation disabled'),
+      { code: 'VCS_BACKEND_NOOP', slot: vcsSlot },
+    );
+  }
+  if (vcsSlot.provider !== 'git-worktree') {
+    throw Object.assign(
+      new Error(`VCS_BACKEND_UNSUPPORTED: vcs_backend provider "${vcsSlot.provider}" is not available on this host`),
+      { code: 'VCS_BACKEND_UNSUPPORTED', slot: vcsSlot },
+    );
+  }
   const safeTask = assertValidTaskId(taskId, 'task_id');
   const safeMember = assertValidAgentId(member);
   if (!isRegisteredAgent(db, safeMember)) throw new Error(`Unknown or disabled agent: ${safeMember}`);
@@ -820,6 +833,8 @@ export function mergeWorktree(db, { taskId, confirmed = false, cleanup = true, r
   if (confirmed !== true) {
     throw new Error('Merging a worktree into the main repository requires confirmed=true after reviewing diff and tests.');
   }
+  // Boot kernel packs & bridges BEFORE locking repo, running Git reads, or creating approvals so invalid overrides fail cleanly
+  ensureKernelPacksBooted();
   const safeTask = assertValidTaskId(taskId, 'task_id');
   const row = db.prepare('SELECT * FROM worktrees WHERE task_id = ?').get(safeTask);
   if (!row) throw new Error(`Worktree not found for task_id=${safeTask}`);
@@ -966,13 +981,13 @@ export function mergeWorktree(db, { taskId, confirmed = false, cleanup = true, r
         finalizeApprovalExecutionTx(db, { approvalId });
       }
       db.prepare(`UPDATE worktrees SET state = 'merged', updated_at = ? WHERE task_id = ?`).run(now, safeTask);
-      appliedUpgrades = markUpgradesAppliedForWorktreeTx(db, safeTask);
+      appliedUpgrades = callCapabilitySync('self-evolution:mark-worktree-applied', { db, taskId: safeTask }, { fallback: [] });
       db.exec('COMMIT;');
     } catch (err) {
       try { db.exec('ROLLBACK;'); } catch {}
       throw err;
     }
-    exportAppliedUpgradeSideEffects(db, appliedUpgrades, safeTask, { repoDir: row.repo_dir });
+    callCapabilitySync('self-evolution:export-side-effects', { db, upgrades: appliedUpgrades, taskId: safeTask, opts: { repoDir: row.repo_dir } }, { fallback: null });
     const mergeMarker = buildMergeReceiptMarker({ repoDir: row.repo_dir, baseRef, targetSha: wtHead });
     let receiptId = null;
     try {
@@ -1225,6 +1240,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
       let latestWasCleaned = false;
       let transitionedToMerged = false;
       let appliedUpgrades = [];
+      ensureKernelPacksBooted();
       db.exec('BEGIN IMMEDIATE;');
       try {
         if (execApr) {
@@ -1240,7 +1256,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
               .run(now, safeTask);
             transitionedToMerged = Number(upd.changes || 0) === 1;
           }
-          appliedUpgrades = markUpgradesAppliedForWorktreeTx(db, safeTask);
+          appliedUpgrades = callCapabilitySync('self-evolution:mark-worktree-applied', { db, taskId: safeTask }, { fallback: [] });
         }
         db.exec('COMMIT;');
       } catch (err) {
@@ -1265,7 +1281,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
         };
       }
 
-      exportAppliedUpgradeSideEffects(db, appliedUpgrades, safeTask, { repoDir: row.repo_dir });
+      callCapabilitySync('self-evolution:export-side-effects', { db, upgrades: appliedUpgrades, taskId: safeTask, opts: { repoDir: row.repo_dir } }, { fallback: null });
 
       let receiptId = null;
       let cleaned = false;

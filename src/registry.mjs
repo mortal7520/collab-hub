@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_MEMBER_SEEDS, VALID_DRIVERS, VALID_ROLES, assertValidAgentId,
 } from './config.mjs';
-import { logEvent } from './db.mjs';
+import { emitAuditEvent } from './event-bus.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -233,7 +233,7 @@ export function registerAgent(db, {
     safeId, defaultChannel, `Registered (${driver})`, now,
   );
 
-  logEvent(db, { eventType: 'agent.registered', actor: safeId, payload: { driver, roles: cleanRoles } });
+  emitAuditEvent(db, { eventType: 'agent.registered', actor: safeId, payload: { driver, roles: cleanRoles } });
   return getAgent(db, safeId);
 }
 
@@ -244,12 +244,12 @@ export function removeAgent(db, agentId) {
   if (existing.builtin) {
     // Built-in core agents are disabled rather than hard-deleted so history stays intact
     db.prepare('UPDATE agents SET enabled = 0, updated_at = ? WHERE agent_id = ?').run(new Date().toISOString(), safeId);
-    logEvent(db, { eventType: 'agent.disabled', actor: safeId });
+    emitAuditEvent(db, { eventType: 'agent.disabled', actor: safeId });
     return { agent_id: safeId, removed: false, disabled: true };
   }
   db.prepare('DELETE FROM agents WHERE agent_id = ?').run(safeId);
   db.prepare('DELETE FROM member_status WHERE member = ?').run(safeId);
-  logEvent(db, { eventType: 'agent.removed', actor: safeId });
+  emitAuditEvent(db, { eventType: 'agent.removed', actor: safeId });
   return { agent_id: safeId, removed: true };
 }
 

@@ -1,0 +1,22 @@
+# CollabHub Architecture (`v8.0.0` Modular Micro-Kernel)
+
+## Layered Topology
+
+- **L0 Surfaces (`bin/`, `src/dashboard.mjs`, `src/mcp-server.mjs`, `src/tui.mjs`, `web/`)**:
+  - Web Workbench (`:5290`), SEP-1865 MCP App Cockpit (`ui://collab-hub/cockpit.html`), 24-bit TUI, `<3 ms` HUD shim, and 4-tier MCP Gateway (`micro=6` KV-cache-safe frozen prefix | `core=16` | `cockpit=36` | `full=57`).
+- **L1 Micro-Kernel (`src/kernel/`, `<= 400` LOC per file, zero circular deps)**:
+  - `contracts.mjs`: Canonical RFC-8785 JSON serialization, module/slot schema validation, license firewall (blocks GPL/AGPL), and local overlay loader (`<APP_ROOT>/local/`).
+  - `capability-bus.mjs`: Decoupled sync/async capability registry (`registerCapability`, `callCapability`, `callCapabilitySync`) with automatic graceful fallback (`{ status: "detached" }`) when a pack is disabled or removed.
+  - `registry-loader.mjs`: Reads immutable `modules.json`, merges non-mutating env/local overrides, and writes K8s-style `observed_generation` status conditions + append-only changelogs to `<DATA_DIR>/status/`.
+  - `sql-authorizer.mjs`: Wraps Node.js `node:sqlite` `db.setAuthorizer()` + `EXPLAIN QUERY PLAN` for compile-time SQL table/column verification, bipartite table liveness proofs, and per-pack table write sandboxing.
+  - `pack-archive.mjs`: Deterministic `.chpack` JSON/ZIP-manifest bundler and SHA-256 integrity verifier (zero `U+00B7`/`U+30FB`, fixed timestamps).
+- **L2 Core Engine Packs (`src/packs/<id>/`, 11 Detachable Packs)**:
+  - `git-plumbing`, `duplex-mux`, `workspace-vcs`, `semantic-merge`, `code-graph`, `cache-context`, `ifc-sandbox`, `mutation-gate`, `temporal-memory`, `bandit-finops`, `repo-contracts`.
+- **L3 Governance & Evolution Packs (`src/packs/<id>/`, 5 Engineering Pillars)**:
+  - `audit-ledger` (RFC-8785 SHA-256 hash chain + Ed25519 signatures + SQLite `RAISE(ABORT)` immutability triggers + `Agent Trace v0.1.0`).
+  - `review-lens` (5-Chapter Call-Graph Topological Diff Slicer + `<= 400 LOC` & pack-boundary fitness checks).
+  - `doctor-dst` (Compile-time SQL/EQP verifier + dead-wiring check + seeded `db.serialize()` Deterministic Simulation Testing).
+  - `canary-upgrader` (Per-pack `_pack_migrations` Expand/Contract linter + `contracts.lock.json` + `VACUUM INTO` shadow canary & stale `-wal`/`-shm` quarantine rollback).
+  - `perf-optimizer` (Native `perf_hooks` `burnRate(0.99)` + `statement.stat` + **CPVP / PCMA / TEFI** Token-ROI ledger + domain-partitioned dirty epochs).
+- **L4 Private Local Overlay (`<APP_ROOT>/local/`)**:
+  - Stores machine-specific workspace allowlists (`config.json`), runtime module/slot overrides (`module-overrides.json`), and custom probes outside the tracked MIT repository.

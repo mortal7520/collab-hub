@@ -423,7 +423,8 @@ export async function resumeDagWorkflow(db, {
   const rootOf = (task) => {
     let cur = task;
     const seen = new Set();
-    while (cur.parent_task_id && byId.has(cur.parent_task_id) && !seen.has(cur.task_id)) {
+    while (cur.parent_task_id && byId.has(cur.parent_task_id)) {
+      if (seen.has(cur.task_id)) throw new Error(`Cycle in workflow retry history at task ${cur.task_id}`);
       seen.add(cur.task_id);
       cur = byId.get(cur.parent_task_id);
     }
@@ -432,47 +433,42 @@ export async function resumeDagWorkflow(db, {
 
   const latestByRoot = new Map();
   const attemptCount = new Map();
+  const parents = new Set(allRows.map(row => row.parent_task_id).filter(Boolean));
+  const resumableStates = new Set(['failed', 'cancelled']);
   for (const row of allRows) {
-    const r = rootOf(row);
-    latestByRoot.set(r, row);
-    attemptCount.set(r, (attemptCount.get(r) || 0) + 1);
+    const rootId = rootOf(row);
+    attemptCount.set(rootId, (attemptCount.get(rootId) || 0) + 1);
+    if (parents.has(row.task_id)) continue;
+    // Parent links survive clock changes. An outstanding sibling still owns its delivery receipt.
+    const previous = latestByRoot.get(rootId);
+    if (!previous || TERMINAL_STATES.has(previous.state) || !TERMINAL_STATES.has(row.state)) latestByRoot.set(rootId, row);
   }
 
   const latestTasks = [...latestByRoot.entries()].map(([rootId, row]) => ({ rootId, row }));
-
-  // Strictly retry ONLY confirmed terminal failures/cancellations — NEVER resend uncertain or stalled tasks!
-  const resumableStates = new Set(['failed', 'cancelled']);
-  const blockedUncertain = latestTasks.filter((x) => ['uncertain', 'stalled', 'needs_input'].includes(x.row.state)).map((x) => x.row.task_id);
-  const toRetryRoots = new Set(latestTasks.filter((x) => resumableStates.has(x.row.state)).map((x) => x.rootId));
-
-  // Propagate retry flag to any downstream non-completed task that depended on a retried root
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const item of latestTasks) {
-      if (toRetryRoots.has(item.rootId) || item.row.state === 'completed') continue;
-      if (['uncertain', 'stalled', 'needs_input'].includes(item.row.state)) continue;
-      const depRoots = (item.row.depends_on || []).map((depId) => (byId.has(depId) ? rootOf(byId.get(depId)) : depId));
-      if (depRoots.some((dr) => toRetryRoots.has(dr))) {
-        toRetryRoots.add(item.rootId);
-        changed = true;
-      }
-    }
-  }
-
+  const findTask = db.prepare('SELECT * FROM tasks WHERE task_id = ?');
   // Assign deterministic append-only retry task_ids for failed/cancelled steps AND pick up undispatched plan steps
   const effectiveTaskIdByRoot = new Map();
   const retryPlan = [];
   for (const item of latestTasks) {
-    if (!toRetryRoots.has(item.rootId)) {
+    if (!resumableStates.has(item.row.state)) {
       effectiveTaskIdByRoot.set(item.rootId, item.row.task_id);
     } else {
       const nextAttempt = (attemptCount.get(item.rootId) || 1) + 1;
       const suffix = `_r${nextAttempt}`;
       const base = item.rootId.slice(0, Math.max(1, 60 - suffix.length));
       let candidate = assertValidTaskId(`${base}${suffix}`, 'task_id');
-      while (db.prepare('SELECT 1 FROM tasks WHERE task_id = ?').get(candidate)) {
-        candidate = assertValidTaskId(`${item.rootId.slice(0, 52)}_${randomUUID().slice(0, 6)}`, 'task_id');
+      let owner = findTask.get(candidate);
+      let collision = 0;
+      while (planStepsByTaskId.has(candidate) || (owner && (owner.batch_id !== safeBatch || owner.parent_task_id !== item.row.task_id))) {
+        // Different logical steps may have colliding truncated IDs. Concurrent resumers must pick the same alternative.
+        const digest = sha256Hex(JSON.stringify([safeBatch, item.row.task_id, nextAttempt, collision++])).slice(0, 16);
+        candidate = assertValidTaskId(`${item.rootId.slice(0, 42)}_${digest}`, 'task_id');
+        owner = findTask.get(candidate);
+      }
+      if (owner) {
+        item.row = parseTaskRow(owner);
+        effectiveTaskIdByRoot.set(item.rootId, candidate);
+        continue;
       }
       effectiveTaskIdByRoot.set(item.rootId, candidate);
       const origStep = planStepsByTaskId.get(item.rootId);
@@ -517,11 +513,10 @@ export async function resumeDagWorkflow(db, {
     });
   }
 
-  const stateByRoot = new Map(latestTasks.map((x) => [x.rootId, toRetryRoots.has(x.rootId) ? 'pending' : x.row.state]));
-  for (const s of retryPlan) {
-    if (!stateByRoot.has(s.rootId)) stateByRoot.set(s.rootId, 'pending');
-  }
+  const stateByRoot = new Map(latestTasks.map(x => [x.rootId, x.row.state]));
+  for (const step of retryPlan) stateByRoot.set(step.rootId, 'pending');
 
+  const blockedUncertain = latestTasks.filter(x => ['uncertain', 'stalled', 'needs_input'].includes(x.row.state)).map(x => x.row.task_id);
   const skippedCompleted = latestTasks.filter((x) => x.row.state === 'completed').map((x) => x.row.task_id);
   if (retryPlan.length === 0) {
     return {
@@ -546,7 +541,7 @@ export async function resumeDagWorkflow(db, {
   for (let wave = 0; wave < retryPlan.length + 1; wave++) {
     const ready = retryPlan.filter((s) => {
       if (dispatched.has(s.rootId)) return false;
-      return s.depRoots.every((dr) => stateByRoot.get(dr) === 'completed' || db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(dr)?.state === 'completed');
+      return s.depRoots.every(dr => (stateByRoot.has(dr) ? stateByRoot.get(dr) : findTask.get(dr)?.state) === 'completed');
     });
 
     if (ready.length > 0) {
@@ -577,8 +572,13 @@ export async function resumeDagWorkflow(db, {
           stateByRoot.set(s.rootId, res.value.state);
           retriedSteps.push({ previous_task_id: s.previousTaskId, task_id: res.value.task_id, member: res.value.member, state: res.value.state });
         } else {
-          stateByRoot.set(s.rootId, 'failed');
-          errors.push({ previous_task_id: s.previousTaskId, task_id: s.newTaskId, error: String(res.reason?.message || res.reason) });
+          const owner = findTask.get(s.newTaskId);
+          const sameAttempt = owner?.batch_id === safeBatch && owner.parent_task_id === s.previousTaskId;
+          stateByRoot.set(s.rootId, sameAttempt ? owner.state : 'failed');
+          const error = String(res.reason?.message || res.reason);
+          if (!sameAttempt || !error.startsWith(`Task ${s.newTaskId} already exists in state=`)) {
+            errors.push({ previous_task_id: s.previousTaskId, task_id: s.newTaskId, error });
+          }
         }
       });
     }

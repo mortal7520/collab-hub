@@ -14,7 +14,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactArtifactSecrets } from './artifacts.mjs';
 import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
-import { logEvent } from './db.mjs';
+import { getPreparedStmt, logEvent } from './db.mjs';
+import { cachedGraphQuery } from './graph-query-cache.mjs';
+import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs';
 
 export const ASSET_KINDS = Object.freeze(['repo', 'module', 'service', 'endpoint', 'table', 'test', 'doc', 'config', 'workflow']);
 export const ASSET_EDGE_RELATIONS = Object.freeze(['contains', 'depends_on', 'exposes', 'verifies', 'reads_writes']);
@@ -34,7 +36,7 @@ const VALID_ANCHOR_ROLES = new Set(ANCHOR_ROLES);
 const VALID_RECEIPT_KINDS = new Set(RECEIPT_KINDS);
 
 const MAX_RECEIPT_BYTES = 32 * 1024;
-const MAX_SCAN_FILE_BYTES = 40 * 1024;
+const MAX_SCAN_FILE_BYTES = 512 * 1024;
 const SKIP_SCAN_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '_site', '.next', 'coverage', '.venv', '__pycache__']);
 const CODE_EXTENSIONS = new Set(['.mjs', '.js', '.ts', '.tsx', '.jsx', '.py', '.go', '.rs']);
 
@@ -183,7 +185,7 @@ function allocateFreeAssetId(db, assetKey) {
   let candidate = `ast_${sha256Hex(assetKey).slice(0, 12)}`;
   let salt = 1;
   while (true) {
-    const held = db.prepare('SELECT asset_key FROM asset_nodes WHERE asset_id = ?').get(candidate);
+    const held = getPreparedStmt(db, 'SELECT asset_key FROM asset_nodes WHERE asset_id = ?').get(candidate);
     if (!held || held.asset_key === assetKey) return candidate;
     candidate = `ast_${sha256Hex(`${assetKey}#${salt}`).slice(0, 12)}`;
     salt += 1;
@@ -198,6 +200,7 @@ export function upsertAsset(db, {
   parentAssetId = null,
   scopeStatus = 'in_scope',
   meta = {},
+  allowTruncatedMigration = false,
 } = {}) {
   const cleanKind = String(kind || '').trim();
   if (!VALID_ASSET_KINDS.has(cleanKind)) {
@@ -210,7 +213,7 @@ export function upsertAsset(db, {
   const cleanName = String(name || '').trim().slice(0, 180);
   if (!cleanName) throw new Error('Asset name is required');
   const cleanProj = String(project || '*').trim().slice(0, 120) || '*';
-  const cleanRef = String(refPath || cleanName).trim().replaceAll('\\', '/').slice(0, 320);
+  const cleanRef = String(refPath || cleanName).trim().replaceAll('\\', '/').slice(0, 4096);
   const assetKey = canonicalAssetKey(cleanProj, cleanKind, cleanRef);
   const legacyProj = cleanProj.toLowerCase().replaceAll('\\', '/').replace(/\/+$/, '') || '*';
   const legacyRef = cleanRef.replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
@@ -223,7 +226,7 @@ export function upsertAsset(db, {
   const ownTx = !db.isTransaction;
   if (ownTx) db.exec('BEGIN IMMEDIATE;');
   try {
-    let existingByKey = db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey);
+    let existingByKey = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey);
     // Reverse migration guard: if a pre-Round-5 legacy row from a different case project (e.g. Équipe)
     // is still parked on the lowercase key (équipe::...), evacuate it to its canonical key in place
     // before inserting the distinct lowercase project's asset!
@@ -234,24 +237,24 @@ export function upsertAsset(db, {
         existingByKey.ref_path || existingByKey.name,
       );
       let evacKey = ownerCanonicalKey;
-      if (evacKey === existingByKey.asset_key || db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
+      if (evacKey === existingByKey.asset_key || getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
         evacKey = `${ownerCanonicalKey}::legacy::${existingByKey.asset_id}`;
         let suffix = 1;
-        while (evacKey === existingByKey.asset_key || db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
+        while (evacKey === existingByKey.asset_key || getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
           evacKey = `${ownerCanonicalKey}::legacy::${existingByKey.asset_id}#${suffix}`;
           suffix += 1;
         }
       }
-      db.prepare('UPDATE asset_nodes SET asset_key = ?, updated_at = ? WHERE asset_id = ?')
+      getPreparedStmt(db, 'UPDATE asset_nodes SET asset_key = ?, updated_at = ? WHERE asset_id = ?')
         .run(evacKey, now, existingByKey.asset_id);
       existingByKey = null;
     }
 
     let migratedLegacy = false;
     if (!existingByKey && legacyAssetKey !== assetKey) {
-      const legacyRow = db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(legacyAssetKey);
+      const legacyRow = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(legacyAssetKey);
       if (legacyRow && normProjectForAssetKey(legacyRow.project) === cleanProjNorm) {
-        db.prepare(`
+        getPreparedStmt(db, `
           UPDATE asset_nodes
           SET asset_key = ?,
               name = ?,
@@ -274,9 +277,44 @@ export function upsertAsset(db, {
         migratedLegacy = true;
       }
     }
+    if (!existingByKey && !migratedLegacy && allowTruncatedMigration && cleanRef.length > 320) {
+      const truncRef = cleanRef.slice(0, 320);
+      const truncKey = canonicalAssetKey(cleanProj, cleanKind, truncRef);
+      const truncLegacyRef = truncRef.replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
+      const truncLegacyKey = `${legacyProj}::${cleanKind.toLowerCase()}::${truncLegacyRef}`;
+      const truncCandidates = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key IN (?, ?)').all(truncKey, truncLegacyKey)
+        .filter((r) => normProjectForAssetKey(r.project) === cleanProjNorm && r.kind === cleanKind && String(r.ref_path || '').length === 320);
+      if (truncCandidates.length === 1) {
+        const fullSiblings = getPreparedStmt(db, 'SELECT project, ref_path FROM asset_nodes WHERE kind = ?').all(cleanKind)
+          .filter((r) => normProjectForAssetKey(r.project) === cleanProjNorm && String(r.ref_path || '').length > 320 && canonicalAssetKey(cleanProj, cleanKind, String(r.ref_path || '').slice(0, 320)) === truncKey);
+        if (fullSiblings.length === 0) {
+          getPreparedStmt(db, `
+            UPDATE asset_nodes
+            SET asset_key = ?,
+                name = ?,
+                ref_path = ?,
+                parent_asset_id = COALESCE(?, parent_asset_id),
+                scope_status = ?,
+                meta_json = ?,
+                updated_at = ?
+            WHERE asset_id = ?
+          `).run(
+            assetKey,
+            cleanName,
+            cleanRef,
+            parentAssetId || null,
+            cleanScope,
+            metaJson,
+            now,
+            truncCandidates[0].asset_id,
+          );
+          migratedLegacy = true;
+        }
+      }
+    }
     if (!migratedLegacy) {
       const targetAssetId = existingByKey ? existingByKey.asset_id : allocateFreeAssetId(db, assetKey);
-      db.prepare(`
+      getPreparedStmt(db, `
         INSERT INTO asset_nodes (asset_id, project, asset_key, kind, name, ref_path, parent_asset_id, scope_status, meta_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(asset_key) DO UPDATE SET
@@ -301,7 +339,7 @@ export function upsertAsset(db, {
       );
     }
 
-    row = parseAssetRow(db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey));
+    row = parseAssetRow(getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey));
     if (ownTx) db.exec('COMMIT;');
   } catch (err) {
     if (ownTx) {
@@ -318,30 +356,62 @@ export function upsertAsset(db, {
   return row;
 }
 
-export function linkAssets(db, { fromAssetId, toAssetId, relation = 'contains', meta = {} } = {}) {
+export function linkAssets(db, { fromAssetId, toAssetId, relation = 'contains', meta = {}, preserveManual = false } = {}) {
   const cleanRel = String(relation || '').trim();
   if (!VALID_ASSET_RELATIONS.has(cleanRel)) {
     throw new Error(`Invalid asset relation "${relation}". Allowed: ${ASSET_EDGE_RELATIONS.join(', ')}`);
   }
   if (!fromAssetId || !toAssetId) throw new Error('from_asset_id and to_asset_id are required');
-  const fromRow = db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(fromAssetId);
-  const toRow = db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(toAssetId);
+  const fromRow = getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(fromAssetId);
+  const toRow = getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(toAssetId);
   if (!fromRow) throw new Error(`Source asset not found: ${fromAssetId}`);
   if (!toRow) throw new Error(`Target asset not found: ${toAssetId}`);
 
-  const edgeId = `ae_${sha256Hex(`${fromAssetId}:${toAssetId}:${cleanRel}`).slice(0, 12)}`;
+  if (preserveManual) {
+    const existingEdge = getPreparedStmt(db, 'SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel);
+    if (existingEdge) {
+      let existingMeta = {};
+      try { existingMeta = JSON.parse(existingEdge.meta_json || '{}'); } catch { existingMeta = {}; }
+      if (existingMeta?.scanner_owned !== true) return parseAssetEdgeRow(existingEdge);
+    }
+  }
+  writeAssetEdge(db, fromAssetId, toAssetId, cleanRel, JSON.stringify(meta && typeof meta === 'object' ? meta : {}));
+  return parseAssetEdgeRow(getPreparedStmt(db, 'SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel));
+}
+
+function writeAssetEdge(db, fromAssetId, toAssetId, relation, metaJson) {
+  const edgeId = `ae_${sha256Hex(`${fromAssetId}:${toAssetId}:${relation}`).slice(0, 12)}`;
   const now = new Date().toISOString();
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO asset_edges (edge_id, from_asset_id, to_asset_id, relation, meta_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(from_asset_id, to_asset_id, relation) DO UPDATE SET meta_json = excluded.meta_json
-  `).run(edgeId, fromAssetId, toAssetId, cleanRel, JSON.stringify(meta && typeof meta === 'object' ? meta : {}), now);
-  return parseAssetEdgeRow(db.prepare('SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel));
+  `).run(edgeId, fromAssetId, toAssetId, relation, metaJson, now);
 }
 
-export function listAssets(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 } = {}) {
-  const cap = Math.max(1, Math.min(5000, Number(limit) || 200));
-  const edgeCap = Math.max(1, Math.min(100000, Number(edgeLimit) || 10000));
+// The scanner only counts links. Check both endpoints and ownership in one
+// statement, and avoid fetching the just-written edge solely to discard it.
+function linkScannedAssets(db, fromAssetId, toAssetId, relation) {
+  const edge = getPreparedStmt(db, `
+    SELECT source.asset_id AS source_id, target.asset_id AS target_id, edge.from_asset_id AS existing, edge.meta_json
+    FROM (SELECT ? AS src, ? AS dst, ? AS rel) AS requested
+    LEFT JOIN asset_nodes AS source ON source.asset_id = requested.src
+    LEFT JOIN asset_nodes AS target ON target.asset_id = requested.dst
+    LEFT JOIN asset_edges AS edge ON edge.from_asset_id = requested.src
+      AND edge.to_asset_id = requested.dst AND edge.relation = requested.rel
+  `).get(fromAssetId, toAssetId, relation);
+  if (!edge.source_id) throw new Error(`Source asset not found: ${fromAssetId}`);
+  if (!edge.target_id) throw new Error(`Target asset not found: ${toAssetId}`);
+  if (edge.existing != null && parseJsonSafe(edge.meta_json, {}).scanner_owned !== true) return;
+  writeAssetEdge(db, fromAssetId, toAssetId, relation, '{"scanner_owned":true}');
+}
+
+export function listAssets(db, options = {}) {
+  return readAssetGraph(db, options, false);
+}
+
+function readAssetNodes(db, { project = null, kind = null, limit = 200 }) {
+  const cap = Math.max(1, Math.min(5000, Math.trunc(Number(limit) || 200)));
   const conds = [];
   const params = [];
   const projLow = project ? normalizeProjectKey(project) : null;
@@ -354,32 +424,35 @@ export function listAssets(db, { project = null, kind = null, limit = 200, edgeL
     params.push(String(kind).trim());
   }
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-  const totalAssets = Number(db.prepare(`SELECT COUNT(*) AS c FROM asset_nodes ${where}`).get(...params)?.c || 0);
-  const assets = db.prepare(`SELECT * FROM asset_nodes ${where} ORDER BY updated_at DESC, asset_id ASC LIMIT ?`).all(...params, cap).map(parseAssetRow);
+  const assetRows = db.prepare(`SELECT * FROM asset_nodes ${where} ORDER BY updated_at DESC, asset_id ASC LIMIT ?`).all(...params, cap + 1);
+  const assetsTruncated = assetRows.length > cap;
+  if (assetsTruncated) assetRows.pop();
+  const totalAssets = assetsTruncated
+    ? Number(db.prepare(`SELECT COUNT(*) AS c FROM asset_nodes ${where}`).get(...params).c)
+    : assetRows.length;
+  return { assets: assetRows.map(parseAssetRow), total_assets: totalAssets, assets_truncated: assetsTruncated };
+}
+
+function readAssetGraph(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 }, linksOnly) {
+  const { assets, total_assets: totalAssets, assets_truncated: assetsTruncated } = readAssetNodes(db, { project, kind, limit });
+  const edgeCap = Math.max(1, Math.min(100000, Math.trunc(Number(edgeLimit) || 10000)));
+  const projLow = project ? normalizeProjectKey(project) : null;
   const idSet = new Set(assets.map((a) => a.asset_id));
-  const totalEdges = projLow
-    ? Number(db.prepare(`
-        SELECT COUNT(*) AS c FROM asset_edges e
-        JOIN asset_nodes a1 ON a1.asset_id = e.from_asset_id
-        JOIN asset_nodes a2 ON a2.asset_id = e.to_asset_id
-        WHERE LOWER(a1.project) = ? AND LOWER(a2.project) = ?
-      `).get(projLow, projLow)?.c || 0)
-    : Number(db.prepare('SELECT COUNT(*) AS c FROM asset_edges').get()?.c || 0);
-  const rawEdges = projLow
-    ? db.prepare(`
-        SELECT e.* FROM asset_edges e
-        JOIN asset_nodes a1 ON a1.asset_id = e.from_asset_id
-        JOIN asset_nodes a2 ON a2.asset_id = e.to_asset_id
-        WHERE LOWER(a1.project) = ? AND LOWER(a2.project) = ?
-        ORDER BY e.created_at DESC
-        LIMIT ?
-      `).all(projLow, projLow, edgeCap)
-    : db.prepare('SELECT * FROM asset_edges ORDER BY created_at DESC LIMIT ?').all(edgeCap);
-  const edges = rawEdges
-    .map(parseAssetEdgeRow)
-    .filter((e) => idSet.has(e.from_asset_id) && idSet.has(e.to_asset_id));
-  const assetsTruncated = totalAssets > assets.length;
-  const edgesTruncated = totalEdges > rawEdges.length;
+  const edgeFrom = projLow ? `FROM asset_edges e
+      JOIN asset_nodes a1 ON a1.asset_id = e.from_asset_id
+      JOIN asset_nodes a2 ON a2.asset_id = e.to_asset_id
+      WHERE LOWER(a1.project) = ? AND LOWER(a2.project) = ?` : 'FROM asset_edges e';
+  const edgeParams = projLow ? [projLow, projLow] : [];
+  const columns = linksOnly ? 'e.from_asset_id, e.to_asset_id, e.relation' : 'e.*';
+  const rawEdges = db.prepare(`SELECT ${columns} ${edgeFrom}
+    ORDER BY e.created_at DESC, e.rowid ASC LIMIT ?`).all(...edgeParams, edgeCap + 1);
+  const edgesTruncated = rawEdges.length > edgeCap;
+  if (edgesTruncated) rawEdges.pop();
+  const totalEdges = edgesTruncated
+    ? Number(db.prepare(`SELECT COUNT(*) AS c ${edgeFrom}`).get(...edgeParams).c)
+    : rawEdges.length;
+  const visibleEdges = rawEdges.filter((e) => idSet.has(e.from_asset_id) && idSet.has(e.to_asset_id));
+  const edges = linksOnly ? visibleEdges : visibleEdges.map(parseAssetEdgeRow);
   return {
     assets,
     edges,
@@ -426,7 +499,120 @@ function classifyFileAssetKind(relPath) {
   return null;
 }
 
-function extractCodeAssets(content) {
+const MAX_GO_MOD_BYTES = 64 * 1024;
+
+function readContainedRegularFileBounded(realRoot, fullPath, maxBytes) {
+  try {
+    const lst = fs.lstatSync(fullPath, { bigint: true });
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const parentReal = (fs.realpathSync.native || fs.realpathSync)(path.dirname(fullPath));
+    const fileReal = (fs.realpathSync.native || fs.realpathSync)(fullPath);
+    const pRel = path.relative(realRoot, parentReal);
+    const fRel = path.relative(realRoot, fileReal);
+    if (pRel === '..' || pRel.startsWith(`..${path.sep}`) || path.isAbsolute(pRel)) return null;
+    if (fRel === '..' || fRel.startsWith(`..${path.sep}`) || path.isAbsolute(fRel)) return null;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    const fd = fs.openSync(fileReal, openFlags);
+    try {
+      const fstat = fs.fstatSync(fd, { bigint: true });
+      const postReal = (fs.realpathSync.native || fs.realpathSync)(fileReal);
+      const postRel = path.relative(realRoot, postReal);
+      if (
+        !fstat.isFile()
+        || fstat.dev !== lst.dev
+        || fstat.ino !== lst.ino
+        || postReal !== fileReal
+        || postRel === '..'
+        || postRel.startsWith(`..${path.sep}`)
+        || path.isAbsolute(postRel)
+      ) return null;
+      const size = Number(fstat.size) || 0;
+      if (size <= 0) return { text: '', size: 0, truncated: false };
+      const len = Math.min(maxBytes, size);
+      const buf = Buffer.alloc(len);
+      let totalRead = 0;
+      while (totalRead < len) {
+        const n = fs.readSync(fd, buf, totalRead, len - totalRead, totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      return { text: buf.toString('utf8', 0, totalRead), size, truncated: size > maxBytes || totalRead < len };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch { return null; }
+}
+
+function decodeGoInterpretedString(inner) {
+  const bytes = [];
+  const pushUtf8 = (str) => { for (const b of Buffer.from(str, 'utf8')) bytes.push(b); };
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] !== '\\') { pushUtf8(inner[i]); continue; }
+    const nx = inner[i + 1];
+    if (nx === undefined) return null;
+    if (nx === 'x') {
+      const hex = inner.slice(i + 2, i + 4);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+      bytes.push(parseInt(hex, 16)); i += 3;
+    } else if (nx === 'u') {
+      const hex = inner.slice(i + 2, i + 6);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+      pushUtf8(String.fromCodePoint(parseInt(hex, 16))); i += 5;
+    } else if (nx === 'U') {
+      const hex = inner.slice(i + 2, i + 10);
+      if (!/^[0-9a-fA-F]{8}$/.test(hex)) return null;
+      const cp = parseInt(hex, 16);
+      if (cp > 0x10ffff) return null;
+      pushUtf8(String.fromCodePoint(cp)); i += 9;
+    } else if (/[0-7]/.test(nx)) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (!/^[0-7]{3}$/.test(oct)) return null;
+      const v = parseInt(oct, 8);
+      if (v > 255) return null;
+      bytes.push(v); i += 3;
+    } else {
+      const map = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', '"': '"' };
+      if (!Object.prototype.hasOwnProperty.call(map, nx)) return null;
+      pushUtf8(map[nx]); i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function decodeGoModuleDirective(text) {
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('//')) continue;
+    const m = /^module\s+(?:"((?:\\.|[^"\\\r\n])+)"|`([^`\r\n]+)`|([^\s]+))/.exec(line);
+    if (!m) continue;
+    if (m[1] !== undefined) {
+      const decoded = decodeGoInterpretedString(m[1]);
+      return decoded ? decoded.trim() || null : null;
+    }
+    if (m[2] !== undefined) return m[2].trim() || null;
+    return m[3].replace(/\/\/.*$/, '').trim() || null;
+  }
+  return null;
+}
+
+function readGoModulePath(projectRoot) {
+  if (!projectRoot) return { modulePath: null, incomplete: false };
+  try {
+    const goModPath = path.join(projectRoot, 'go.mod');
+    let hasGoMod = false;
+    try { hasGoMod = fs.lstatSync(goModPath).isFile(); } catch (stErr) {
+      if (stErr?.code === 'ENOENT' || stErr?.code === 'ENOTDIR') return { modulePath: null, incomplete: false };
+      return { modulePath: null, incomplete: true };
+    }
+    if (!hasGoMod) return { modulePath: null, incomplete: false };
+    const realRoot = (fs.realpathSync.native || fs.realpathSync)(projectRoot);
+    const res = readContainedRegularFileBounded(realRoot, goModPath, MAX_GO_MOD_BYTES);
+    if (!res || res.truncated) return { modulePath: res ? decodeGoModuleDirective(res.text) : null, incomplete: true };
+    return { modulePath: decodeGoModuleDirective(res.text), incomplete: false };
+  } catch { return { modulePath: null, incomplete: true }; }
+}
+
+function extractCodeAssets(content, fileExt = '') {
   const endpoints = new Set();
   const tables = new Set();
   const exports = new Set();
@@ -458,20 +644,35 @@ function extractCodeAssets(content) {
   for (const re of exportPatterns) {
     let em;
     while ((em = re.exec(content)) !== null) {
-      if (em[1] && exports.size < 15) exports.add(em[1]);
+      if (em[1] && exports.size < 60) exports.add(em[1]);
     }
   }
 
-  const importPatterns = [
-    /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g,
-    /import\s+['"](\.[^'"]+)['"]/g,
-    /require\(\s*['"](\.[^'"]+)['"]\s*\)/g,
-    /from\s+(\.+[A-Za-z0-9_.]*)\s+import/g,
-  ];
-  for (const re of importPatterns) {
-    let im;
-    while ((im = re.exec(content)) !== null) {
-      if (im[1]) relativeImports.add(im[1]);
+  const normExt = String(fileExt || '').trim().toLowerCase();
+  if (normExt !== '.go') {
+    const importPatterns = [
+      /(?:import|export)\s+[^'"]*?\s+from\s+['"]((?:\.|@\/|~\/)[^'"]+)['"]/g,
+      /import\s+['"]((?:\.|@\/|~\/)[^'"]+)['"]/g,
+      /require\(\s*['"]((?:\.|@\/|~\/)[^'"]+)['"]\s*\)/g,
+      /from\s+(\.+[A-Za-z0-9_.]*)\s+import/g,
+    ];
+    for (const re of importPatterns) {
+      let im;
+      while ((im = re.exec(content)) !== null) {
+        if (im[1]) relativeImports.add(im[1]);
+      }
+    }
+  }
+  let providerDetached = false;
+  if (normExt === '.py' || normExt === '.rs' || normExt === '.go') {
+    const poly = callCapabilitySync(
+      'code-graph:extract-polyglot',
+      { source_text: content, ext: normExt },
+      { fallback: { specifiers: [], detached: true } },
+    );
+    if (poly?.detached === true) providerDetached = true;
+    for (const sp of Array.isArray(poly?.specifiers) ? poly.specifiers : []) {
+      relativeImports.add(sp);
     }
   }
 
@@ -480,12 +681,60 @@ function extractCodeAssets(content) {
     tables: [...tables],
     exports: [...exports],
     relativeImports: [...relativeImports],
+    providerDetached,
   };
 }
 
-function resolveRelativeImportAsset(fromRelPosix, spec, scannedMap) {
+// Only the built-in JS/TS extractor is a pure function of the decoded source.
+// Read the file under the normal containment checks every time. A fresh digest
+// also handles same-size edits that restore the original modification time.
+const jsExtractions = new WeakMap();
+const jsExtractionExtensions = new Set(['.js', '.mjs', '.ts', '.tsx', '.jsx']);
+const extractionBudgetBytes = 16 * 1024 * 1024;
+
+function extractScannedCode(db, text, ext) {
+  if (!jsExtractionExtensions.has(ext)) return extractCodeAssets(text, ext);
+  let cache = jsExtractions.get(db);
+  if (!cache) {
+    cache = { entries: new Map(), sourceBytes: 0 };
+    jsExtractions.set(db, cache);
+  }
+  const key = ext + ':' + sha256Hex(text);
+  const existing = cache.entries.get(key);
+  if (existing) {
+    cache.entries.delete(key);
+    cache.entries.set(key, existing);
+    return existing.value;
+  }
+  const value = extractCodeAssets(text, ext);
+  // Substrings can retain the backing source string. Bound the source size as
+  // well as the number of parsed files retained by each database connection.
+  const bytes = text.length * 2;
+  if (bytes > extractionBudgetBytes) return value;
+  while (cache.entries.size >= 1024 || cache.sourceBytes + bytes > extractionBudgetBytes) {
+    const oldest = cache.entries.keys().next().value;
+    cache.sourceBytes -= cache.entries.get(oldest).bytes;
+    cache.entries.delete(oldest);
+  }
+  cache.sourceBytes += bytes;
+  cache.entries.set(key, { value, bytes });
+  return value;
+}
+
+function resolveRelativeImportAsset(fromRelPosix, spec, scannedMap, goModulePath = null) {
   let cleanSpec = String(spec || '').trim().replaceAll('\\', '/');
   if (!cleanSpec) return null;
+  const polyResolved = callCapabilitySync(
+    'code-graph:resolve-specifier',
+    {
+      from_rel_posix: fromRelPosix,
+      specifier: cleanSpec,
+      module_by_path: scannedMap,
+      go_module_path: goModulePath,
+    },
+    { fallback: null },
+  );
+  if (polyResolved?.asset) return polyResolved.asset;
   if (cleanSpec.startsWith('.') && !cleanSpec.includes('/')) {
     const pyDots = cleanSpec.match(/^(\.+)(.*)$/);
     if (pyDots) {
@@ -540,6 +789,10 @@ export function scanProjectAssets(db, {
   const countsByKind = {};
   const bumpKind = (k) => { countsByKind[k] = (countsByKind[k] || 0) + 1; };
 
+  ensureKernelPacksBooted();
+  const startedBatchTx = Boolean(db && !db.isTransaction);
+  if (startedBatchTx) db.exec('BEGIN IMMEDIATE;');
+  try {
   const repoAsset = upsertAsset(db, {
     project: projName,
     kind: 'repo',
@@ -552,10 +805,17 @@ export function scanProjectAssets(db, {
 
   const queue = [{ dir: rootDir, rel: '', depth: 0 }];
   let scannedFiles = 0;
+  let hitCap = false;
+  let scanHadReadError = false;
+  const unreadableRelPaths = new Set();
+  const truncatedRelPaths = new Set();
   const scannedMap = new Map();
   const pendingImportLinks = [];
 
-  while (queue.length > 0 && scannedFiles < cap) {
+  const discoveredFiles = [];
+  let discoveredCount = 0;
+  while (queue.length > 0) {
+    if (discoveredCount >= cap) { hitCap = true; break; }
     const cur = queue.shift();
     let entries = [];
     try {
@@ -566,25 +826,27 @@ export function scanProjectAssets(db, {
       if (curRel === '..' || curRel.startsWith(`..${path.sep}`) || path.isAbsolute(curRel)) continue;
       entries = fs.readdirSync(curReal, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
+      scanHadReadError = true;
       continue;
     }
 
     for (const ent of entries) {
-      if (scannedFiles >= cap) break;
+      if (discoveredCount >= cap) { hitCap = true; break; }
       const fullPath = path.join(cur.dir, ent.name);
       const relPosix = cur.rel ? `${cur.rel}/${ent.name}` : ent.name;
 
       if (ent.isSymbolicLink()) continue;
 
       if (ent.isDirectory()) {
-        if (SKIP_SCAN_DIRS.has(ent.name)) continue;
+        if (SKIP_SCAN_DIRS.has(ent.name) || ent.name.startsWith('.collabhub-tmp-')) continue;
         try {
           const subStat = fs.lstatSync(fullPath);
           if (subStat.isSymbolicLink() || !subStat.isDirectory()) continue;
           const subReal = (fs.realpathSync.native || fs.realpathSync)(fullPath);
           const subRel = path.relative(realRoot, subReal);
           if (subRel === '..' || subRel.startsWith(`..${path.sep}`) || path.isAbsolute(subRel)) continue;
-        } catch {
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') scanHadReadError = true;
           continue;
         }
         if (cur.depth < 5) {
@@ -597,121 +859,181 @@ export function scanProjectAssets(db, {
       const kind = classifyFileAssetKind(relPosix);
       if (!kind) continue;
 
-      let fileLstat;
-      let fileReal;
-      try {
-        fileLstat = fs.lstatSync(fullPath, { bigint: true });
-        if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) continue;
-        const parentReal = (fs.realpathSync.native || fs.realpathSync)(path.dirname(fullPath));
-        fileReal = (fs.realpathSync.native || fs.realpathSync)(fullPath);
-        const pRel = path.relative(realRoot, parentReal);
-        const fRel = path.relative(realRoot, fileReal);
-        if (pRel === '..' || pRel.startsWith(`..${path.sep}`) || path.isAbsolute(pRel)) continue;
-        if (fRel === '..' || fRel.startsWith(`..${path.sep}`) || path.isAbsolute(fRel)) continue;
-      } catch {
+      discoveredCount += 1;
+      discoveredFiles.push({ fullPath, relPosix, entName: ent.name, kind, ext: path.posix.extname(relPosix).toLowerCase() });
+    }
+  }
+
+  const truncPrefixCounts = new Map();
+  const exactKeySet = new Set();
+  for (const item of discoveredFiles) {
+    exactKeySet.add(canonicalAssetKey(projName, item.kind, item.relPosix));
+    if (item.relPosix.length > 320) {
+      const pk = canonicalAssetKey(projName, item.kind, item.relPosix.slice(0, 320));
+      truncPrefixCounts.set(pk, (truncPrefixCounts.get(pk) || 0) + 1);
+    }
+  }
+
+  const preparedItems = [];
+  for (const item of discoveredFiles) {
+    const { fullPath, relPosix, kind, ext } = item;
+    let extracted = null;
+    let wasTruncated = false;
+    if (CODE_EXTENSIONS.has(ext) && (kind === 'module' || kind === 'test')) {
+      const readRes = readContainedRegularFileBounded(realRoot, fullPath, MAX_SCAN_FILE_BYTES);
+      if (!readRes) {
+        let stillPresent = false;
+        try { fs.lstatSync(fullPath); stillPresent = true; } catch (stErr) { stillPresent = stErr?.code !== 'ENOENT'; }
+        if (stillPresent) {
+          unreadableRelPaths.add(relPosix.toLowerCase());
+          scanHadReadError = true;
+        }
         continue;
       }
-      scannedFiles += 1;
+      wasTruncated = Boolean(readRes.truncated);
+      if (wasTruncated) truncatedRelPaths.add(relPosix.toLowerCase());
+      extracted = extractScannedCode(db, readRes.text, ext);
+      if (extracted.providerDetached) truncatedRelPaths.add(relPosix.toLowerCase());
+    }
+    preparedItems.push({ item, extracted, wasTruncated });
+  }
 
-      const ext = path.posix.extname(relPosix).toLowerCase();
-      let extracted = null;
-      if (CODE_EXTENSIONS.has(ext) && (kind === 'module' || kind === 'test')) {
-        try {
-          const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-          const fd = fs.openSync(fileReal, openFlags);
-          let text = '';
-          let validFd = false;
-          try {
-            const fstat = fs.fstatSync(fd, { bigint: true });
-            const postReal = (fs.realpathSync.native || fs.realpathSync)(fileReal);
-            const postRel = path.relative(realRoot, postReal);
-            if (
-              fstat.isFile()
-              && fstat.dev === fileLstat.dev
-              && fstat.ino === fileLstat.ino
-              && postReal === fileReal
-              && postRel !== '..'
-              && !postRel.startsWith(`..${path.sep}`)
-              && !path.isAbsolute(postRel)
-            ) {
-              const len = Math.min(MAX_SCAN_FILE_BYTES, Number(fstat.size) || MAX_SCAN_FILE_BYTES);
-              const buf = Buffer.alloc(len);
-              const read = fs.readSync(fd, buf, 0, len, 0);
-              text = buf.toString('utf8', 0, read);
-              validFd = true;
-            }
-          } finally {
-            fs.closeSync(fd);
-          }
-          if (!validFd) continue;
-          extracted = extractCodeAssets(text);
-        } catch {
-          extracted = null;
-        }
+  for (const { item, extracted, wasTruncated } of preparedItems) {
+    const { relPosix, entName, kind } = item;
+    scannedFiles += 1;
+
+    const pk = relPosix.length > 320 ? canonicalAssetKey(projName, kind, relPosix.slice(0, 320)) : null;
+    let exactTruncOnDisk = false;
+    if (pk) { try { exactTruncOnDisk = fs.existsSync(path.join(rootDir, relPosix.slice(0, 320))); } catch { exactTruncOnDisk = true; } }
+    const allowTruncMig = Boolean(!hitCap && !scanHadReadError && pk && truncPrefixCounts.get(pk) === 1 && !exactKeySet.has(pk) && !exactTruncOnDisk);
+    const fileAsset = upsertAsset(db, {
+      project: projName,
+      kind,
+      name: entName,
+      refPath: relPosix,
+      parentAssetId: repoAsset.asset_id,
+      meta: extracted?.exports?.length ? { exports: extracted.exports } : {},
+      allowTruncatedMigration: allowTruncMig,
+    });
+    assetsUpserted += 1;
+    bumpKind(kind);
+    scannedMap.set(relPosix.toLowerCase(), fileAsset);
+
+    getPreparedStmt(db,
+      "DELETE FROM asset_edges WHERE to_asset_id = ? AND from_asset_id != ? AND relation = 'contains' AND json_extract(meta_json, '$.scanner_owned') = 1",
+    ).run(fileAsset.asset_id, repoAsset.asset_id);
+    linkScannedAssets(db, repoAsset.asset_id, fileAsset.asset_id, 'contains');
+    edgesUpserted += 1;
+
+    if (extracted) {
+      if (extracted.relativeImports.length > 0) {
+        pendingImportLinks.push({ relPosix, fileAsset, relativeImports: extracted.relativeImports });
       }
-
-      const fileAsset = upsertAsset(db, {
-        project: projName,
-        kind,
-        name: ent.name,
-        refPath: relPosix,
-        parentAssetId: repoAsset.asset_id,
-        meta: extracted?.exports?.length ? { exports: extracted.exports } : {},
-      });
-      assetsUpserted += 1;
-      bumpKind(kind);
-      scannedMap.set(relPosix.toLowerCase(), fileAsset);
-
-      linkAssets(db, { fromAssetId: repoAsset.asset_id, toAssetId: fileAsset.asset_id, relation: 'contains' });
-      edgesUpserted += 1;
-
-      if (extracted) {
-        if (extracted.relativeImports.length > 0) {
-          pendingImportLinks.push({ relPosix, fileAsset, relativeImports: extracted.relativeImports });
+      if (!wasTruncated) {
+        getPreparedStmt(db,
+          "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('exposes', 'reads_writes') AND json_extract(meta_json, '$.scanner_owned') = 1",
+        ).run(fileAsset.asset_id);
+      }
+      if (kind === 'module') {
+        for (const ep of extracted.endpoints) {
+          const epAsset = upsertAsset(db, {
+            project: projName,
+            kind: 'endpoint',
+            name: ep,
+            refPath: ep,
+            parentAssetId: fileAsset.asset_id,
+            meta: { source_file: relPosix },
+          });
+          assetsUpserted += 1;
+          bumpKind('endpoint');
+          linkScannedAssets(db, fileAsset.asset_id, epAsset.asset_id, 'exposes');
+          edgesUpserted += 1;
         }
-        if (kind === 'module') {
-          for (const ep of extracted.endpoints) {
-            const epAsset = upsertAsset(db, {
-              project: projName,
-              kind: 'endpoint',
-              name: ep,
-              refPath: ep,
-              parentAssetId: fileAsset.asset_id,
-              meta: { source_file: relPosix },
-            });
-            assetsUpserted += 1;
-            bumpKind('endpoint');
-            linkAssets(db, { fromAssetId: fileAsset.asset_id, toAssetId: epAsset.asset_id, relation: 'exposes' });
-            edgesUpserted += 1;
-          }
-          for (const tbl of extracted.tables) {
-            const tblAsset = upsertAsset(db, {
-              project: projName,
-              kind: 'table',
-              name: tbl,
-              refPath: `table:${tbl}`,
-              parentAssetId: fileAsset.asset_id,
-              meta: { source_file: relPosix },
-            });
-            assetsUpserted += 1;
-            bumpKind('table');
-            linkAssets(db, { fromAssetId: fileAsset.asset_id, toAssetId: tblAsset.asset_id, relation: 'reads_writes' });
-            edgesUpserted += 1;
-          }
+        for (const tbl of extracted.tables) {
+          const tblAsset = upsertAsset(db, {
+            project: projName,
+            kind: 'table',
+            name: tbl,
+            refPath: `table:${tbl}`,
+            parentAssetId: fileAsset.asset_id,
+            meta: { source_file: relPosix },
+          });
+          assetsUpserted += 1;
+          bumpKind('table');
+          linkScannedAssets(db, fileAsset.asset_id, tblAsset.asset_id, 'reads_writes');
+          edgesUpserted += 1;
         }
       }
     }
   }
 
-  for (const pending of pendingImportLinks) {
-    for (const spec of pending.relativeImports) {
-      const targetAsset = resolveRelativeImportAsset(pending.relPosix, spec, scannedMap);
-      if (!targetAsset || targetAsset.asset_id === pending.fileAsset.asset_id) continue;
-      const relation = pending.fileAsset.kind === 'test' && targetAsset.kind === 'module' ? 'verifies' : 'depends_on';
-      linkAssets(db, { fromAssetId: pending.fileAsset.asset_id, toAssetId: targetAsset.asset_id, relation });
-      edgesUpserted += 1;
-      importEdgesLinked += 1;
+  const clearScannerDepEdgesStmt = getPreparedStmt(db,
+    "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('depends_on', 'verifies') AND json_extract(meta_json, '$.scanner_owned') = 1",
+  );
+  const clearAbsentOutEdgesStmt = getPreparedStmt(db,
+    "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('depends_on', 'verifies', 'exposes', 'reads_writes') AND json_extract(meta_json, '$.scanner_owned') = 1",
+  );
+  const clearAbsentContainsStmt = getPreparedStmt(db,
+    "DELETE FROM asset_edges WHERE to_asset_id = ? AND relation = 'contains' AND json_extract(meta_json, '$.scanner_owned') = 1",
+  );
+  const resolutionMap = new Map(scannedMap);
+  const existingProjectNodes = getPreparedStmt(db,
+    "SELECT asset_id, ref_path, kind, name FROM asset_nodes WHERE LOWER(project) = ? AND kind NOT IN ('repo', 'endpoint', 'table')",
+  ).all(normalizeProjectKey(projName));
+  for (const oldNode of existingProjectNodes) {
+    const oldKey = String(oldNode.ref_path || '').replaceAll('\\', '/').toLowerCase();
+    if (!oldKey || scannedMap.has(oldKey)) continue;
+    const parts = String(oldNode.ref_path || '').replaceAll('\\', '/').split('/');
+    if (parts.slice(0, -1).some(part => part.startsWith('.collabhub-tmp-'))) {
+      getPreparedStmt(db, `DELETE FROM asset_edges WHERE (from_asset_id = ? OR to_asset_id = ?)
+        AND json_extract(meta_json, '$.scanner_owned') = 1`).run(oldNode.asset_id, oldNode.asset_id);
+      continue;
     }
+    let provenAbsent = false;
+    if (!hitCap && !unreadableRelPaths.has(oldKey)) {
+      try { fs.lstatSync(path.join(rootDir, oldNode.ref_path)); } catch (absErr) {
+        if (absErr?.code === 'ENOENT' || absErr?.code === 'ENOTDIR') provenAbsent = true;
+      }
+    }
+    if (provenAbsent) {
+      clearAbsentOutEdgesStmt.run(oldNode.asset_id);
+      clearAbsentContainsStmt.run(oldNode.asset_id);
+    } else if ((oldNode.kind === 'module' || oldNode.kind === 'test') && !resolutionMap.has(oldKey)) {
+      resolutionMap.set(oldKey, oldNode);
+    }
+  }
+  const goModInfo = readGoModulePath(rootDir);
+  const goModulePath = goModInfo.modulePath;
+  if (goModInfo.incomplete) {
+    for (const relKey of scannedMap.keys()) if (relKey.endsWith('.go')) truncatedRelPaths.add(relKey);
+  }
+  const resolverProbe = callCapabilitySync('code-graph:resolve-specifier', { from_rel_posix: '', specifier: '', module_by_path: new Map() }, { fallback: { detached: true } });
+  const resolverDetached = Boolean(resolverProbe?.detached);
+  const resolvedPendingLinks = [];
+  for (const pending of pendingImportLinks) {
+    const relKey = pending.relPosix.toLowerCase();
+    let unresolvedWithDetachedProvider = false;
+    for (const spec of pending.relativeImports) {
+      const targetAsset = resolveRelativeImportAsset(pending.relPosix, spec, resolutionMap, goModulePath);
+      if (targetAsset && targetAsset.asset_id !== pending.fileAsset.asset_id) {
+        resolvedPendingLinks.push({ pending, targetAsset });
+      } else if (resolverDetached) {
+        unresolvedWithDetachedProvider = true;
+      }
+    }
+    if (unresolvedWithDetachedProvider) truncatedRelPaths.add(relKey);
+  }
+  for (const [relKey, fileAsset] of scannedMap.entries()) {
+    const ext = path.posix.extname(relKey).toLowerCase();
+    if (!truncatedRelPaths.has(relKey) && CODE_EXTENSIONS.has(ext) && (fileAsset.kind === 'module' || fileAsset.kind === 'test')) {
+      clearScannerDepEdgesStmt.run(fileAsset.asset_id);
+    }
+  }
+  for (const { pending, targetAsset } of resolvedPendingLinks) {
+    const relation = pending.fileAsset.kind === 'test' && targetAsset.kind === 'module' ? 'verifies' : 'depends_on';
+    linkScannedAssets(db, pending.fileAsset.asset_id, targetAsset.asset_id, relation);
+    edgesUpserted += 1;
+    importEdgesLinked += 1;
   }
 
   logEvent(db, {
@@ -725,6 +1047,7 @@ export function scanProjectAssets(db, {
       import_edges_linked: importEdgesLinked,
     },
   });
+  if (startedBatchTx) db.exec('COMMIT;');
 
   return {
     project: projName,
@@ -736,6 +1059,12 @@ export function scanProjectAssets(db, {
     counts_by_kind: countsByKind,
     repo_asset: repoAsset,
   };
+  } catch (scanErr) {
+    if (startedBatchTx) {
+      try { db.exec('ROLLBACK;'); } catch { /* rollback */ }
+    }
+    throw scanErr;
+  }
 }
 
 function assertReceiptCompatibleWithFinding(db, {
@@ -1343,7 +1672,7 @@ export function completeIntent(db, {
 }
 
 export function computeAssetCoverage(db, { project = null, missionId = null, limit = 5000 } = {}) {
-  const assetRes = listAssets(db, { project, limit });
+  const assetRes = readAssetNodes(db, { project, limit });
   const assets = assetRes.assets;
   const projLow = project ? normalizeProjectKey(project) : null;
 
@@ -1662,7 +1991,17 @@ export function rankAssetsPageRank(db, {
   iterations = 20,
   limit = 50,
 } = {}) {
-  const { assets, edges, assets_truncated, edges_truncated, truncated } = listAssets(db, { project, limit: 5000, edgeLimit: 100000 });
+  const queries = Array.isArray(focusAssets) ? focusAssets : [focusAssets].filter(Boolean);
+  const d = Math.max(0.5, Math.min(0.95, Number(damping) || 0.85));
+  const iters = Math.max(5, Math.min(50, Math.round(Number(iterations) || 20)));
+  const cap = Math.max(1, Math.min(500, Number(limit) || 50));
+  const compute = () => computePageRank(db, project, queries, d, iters, cap);
+  if ((project !== null && typeof project !== 'string') || !queries.every(q => typeof q === 'string')) return compute();
+  return cachedGraphQuery(db, JSON.stringify(['rank', project, queries, d, iters, cap]), compute);
+}
+
+function computePageRank(db, project, focusQueries, d, iters, cap) {
+  const { assets, edges, assets_truncated, edges_truncated, truncated } = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
   const coverage = computeAssetCoverage(db, { project, limit: 5000 });
   const covMap = new Map(coverage.assets.map((a) => [a.asset_id, a.coverage_status]));
   const n = assets.length;
@@ -1682,7 +2021,6 @@ export function rankAssetsPageRank(db, {
     inDegree[v] += 1;
   }
 
-  const focusQueries = Array.isArray(focusAssets) ? focusAssets : [focusAssets].filter(Boolean);
   const focusIdx = [];
   for (let i = 0; i < n; i += 1) {
     if (focusQueries.length > 0 && matchAssetTokens(assets[i], focusQueries)) focusIdx.push(i);
@@ -1694,8 +2032,6 @@ export function rankAssetsPageRank(db, {
     for (const fi of focusIdx) personal[fi] += boost;
   }
 
-  const d = Math.max(0.5, Math.min(0.95, Number(damping) || 0.85));
-  const iters = Math.max(5, Math.min(50, Math.round(Number(iterations) || 20)));
   let rank = new Array(n).fill(1 / n);
 
   for (let step = 0; step < iters; step += 1) {
@@ -1716,7 +2052,6 @@ export function rankAssetsPageRank(db, {
     rank = next;
   }
 
-  const cap = Math.max(1, Math.min(500, Number(limit) || 50));
   const ranked = assets
     .map((a, i) => ({
       asset_id: a.asset_id,
@@ -1755,7 +2090,14 @@ export function computeBlastRadius(db, { project = null, targetAssets = [], maxD
     throw new Error('target_assets must contain at least one asset_id, ref_path, or name');
   }
 
-  const { assets, edges, assets_truncated, edges_truncated, truncated } = listAssets(db, { project, limit: 5000, edgeLimit: 100000 });
+  const depthCap = Math.max(1, Math.min(8, Math.round(Number(maxDepth) || 4)));
+  const compute = () => traverseBlastRadius(db, project, queries, depthCap);
+  if ((project !== null && typeof project !== 'string') || !queries.every(q => typeof q === 'string')) return compute();
+  return cachedGraphQuery(db, JSON.stringify(['blast', project, queries, depthCap]), compute);
+}
+
+function traverseBlastRadius(db, project, queries, depthCap) {
+  const { assets, edges, assets_truncated, edges_truncated, truncated } = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
   const assetById = new Map(assets.map((a) => [a.asset_id, a]));
   const targets = assets.filter((a) => matchAssetTokens(a, queries));
   if (targets.length === 0) {
@@ -1778,14 +2120,13 @@ export function computeBlastRadius(db, { project = null, targetAssets = [], maxD
     }
   }
 
-  const depthCap = Math.max(1, Math.min(8, Math.round(Number(maxDepth) || 4)));
   const visited = new Set(targets.map((t) => t.asset_id));
   const bfsQueue = targets.map((t) => ({ id: t.asset_id, depth: 0 }));
   const directDependents = [];
   const transitiveDependents = [];
 
-  while (bfsQueue.length > 0) {
-    const cur = bfsQueue.shift();
+  for (let i = 0; i < bfsQueue.length; i++) {
+    const cur = bfsQueue[i];
     if (cur.depth >= depthCap) continue;
     const callers = reverseDepends.get(cur.id) || [];
     for (const cid of callers) {
@@ -1919,10 +2260,8 @@ export function distillGraphContext(db, { missionId = null, project = null, focu
   return `${clean.slice(0, Math.max(0, cap - 16))}\n... [truncated]`;
 }
 
-const ARCH_COMPLEXITY_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.py']);
+const ARCH_COMPLEXITY_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.py', '.go']);
 const ARCH_TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__)\/|(?:\.test|\.spec)\.[^.]+$/i;
-const ARCH_DECISION_TOKEN_RE = /\b(?:if|for|while|case|catch)\b|\belse\s+if\b|&&|\|\||\?/g;
-const ARCH_JS_FN_RE = /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>)/;
 
 function findCyclesKosaraju(nodesMap, adjMap) {
   const nodes = [...nodesMap.keys()].sort();
@@ -1988,16 +2327,23 @@ function findCyclesKosaraju(nodesMap, adjMap) {
 
 function collectArchSourceFiles(rootDir, maxFiles = 200) {
   const results = [];
-  const cap = Math.max(1, Math.min(800, Number(maxFiles) || 200));
+  const cap = Math.max(1, Math.min(800, Math.trunc(Number(maxFiles) || 200)));
+  let realRoot;
+  try { realRoot = (fs.realpathSync.native || fs.realpathSync)(rootDir); } catch { return { files: results, truncated: false }; }
 
   function walk(dir) {
-    if (results.length >= cap) return;
+    if (results.length > cap) return;
     let entries = [];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+      const curReal = (fs.realpathSync.native || fs.realpathSync)(dir);
+      const curRel = path.relative(realRoot, curReal);
+      if (curRel === '..' || curRel.startsWith(`..${path.sep}`) || path.isAbsolute(curRel)) return;
+      entries = fs.readdirSync(curReal, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch { return; }
     for (const ent of entries) {
-      if (results.length >= cap) return;
+      if (results.length > cap) return;
       if (ent.isSymbolicLink()) continue;
       const fullPath = path.join(dir, ent.name);
       const relPosix = path.relative(rootDir, fullPath).replaceAll('\\', '/');
@@ -2009,129 +2355,134 @@ function collectArchSourceFiles(rootDir, maxFiles = 200) {
       if (!ent.isFile() || ARCH_TEST_PATH_RE.test(relPosix)) continue;
       const ext = path.extname(ent.name).toLowerCase();
       if (!ARCH_COMPLEXITY_EXTS.has(ext)) continue;
-      try {
-        const st = fs.statSync(fullPath);
-        if (st.size > 256 * 1024) continue;
-        const text = fs.readFileSync(fullPath, 'utf8');
-        if (text.includes('\0')) continue;
-        results.push({ fullPath, relPosix, ext, text });
-      } catch { /* skip unreadable file */ }
+      const readRes = readContainedRegularFileBounded(realRoot, fullPath, 256 * 1024);
+      if (!readRes || readRes.size > 256 * 1024 || readRes.text.includes('\0')) continue;
+      results.push({ fullPath, relPosix, ext, text: readRes.text });
     }
   }
 
   walk(rootDir);
-  return results;
+  return { files: results.slice(0, cap), truncated: results.length > cap };
 }
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
-  'new', 'else', 'do', 'yield', 'await',
-]);
-const REGEX_PRECEDING_CHARS = new Set(['(', '[', '{', ',', ';', ':', '=', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
+const ARCH_CODE_TOKEN = /\s+|\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[A-Za-z_$][\w$]*|[0-9][\w.]*|=>|\+\+|--|&&|\|\||\?\?|\?\.|[^\s]/y;
+const ARCH_TEMPLATE_TOKEN = /(?:\\[\s\S]|[^`\\$]|\$(?!\{))+|`|\$\{|\\/y;
+const ARCH_REGEX_LITERAL = /\/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/iy;
+const ARCH_PREFIX_WORD = /^(?:return|case|throw|in|of|typeof|void|delete|new|else|do|yield|await)$/;
+const ARCH_DECISION = /^(?:if|for|while|case|catch|&&|\|\||\?)$/;
 
-function scanJsLineBraces(line, state = { inBlockComment: false }) {
-  let open = 0;
-  let close = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inTick = false;
-  let inRegex = false;
-  let inRegexClass = false;
-  let escaped = false;
-  let canStartRegex = true;
-
-  for (let i = 0; i < line.length; i += 1) {
-    const c = line[i];
-    const next = line[i + 1];
-
-    if (state.inBlockComment) {
-      if (c === '*' && next === '/') {
-        state.inBlockComment = false;
-        i += 1;
+// Track token lines and delimiter pairs once. Template text is opaque, interpolations are code.
+function architectureJsTokens(source) {
+  const tokens = [], stack = [];
+  let inTemplate = false, canStartRegex = true, line = 1, pos = 0;
+  while (pos < source.length) {
+    const scanner = inTemplate ? ARCH_TEMPLATE_TOKEN : ARCH_CODE_TOKEN;
+    scanner.lastIndex = pos;
+    const match = scanner.exec(source);
+    if (!match) break;
+    let raw = match[0], value = raw, opens = '', closes = '';
+    if (!inTemplate && raw === '/' && canStartRegex) {
+      ARCH_REGEX_LITERAL.lastIndex = pos;
+      const regex = ARCH_REGEX_LITERAL.exec(source);
+      if (regex) { raw = regex[0]; value = 'literal'; }
+    }
+    const startLine = line;
+    for (let i = 0; i < raw.length; i++) if (raw.charCodeAt(i) === 10) line++;
+    pos += raw.length;
+    if (inTemplate) {
+      if (raw === '`') { closes = 'template'; value = ')'; }
+      else if (raw === '${') { opens = 'interpolation'; value = '('; }
+      else continue;
+      inTemplate = false;
+    } else if (/^\s|^\/\/|^\/\*/.test(raw)) {
+      continue;
+    } else if (raw === '`') {
+      opens = 'template'; value = '('; inTemplate = true;
+    } else if (raw.startsWith('"') || raw.startsWith("'")) {
+      value = 'literal';
+    } else if (raw === '(' || raw === '[' || raw === '{') {
+      opens = raw;
+    } else if (raw === ')' || raw === ']' || raw === '}') {
+      closes = raw === ')' ? '(' : raw === ']' ? '[' : '{';
+      if (raw === '}' && stack.at(-1)?.kind === 'interpolation') {
+        closes = 'interpolation'; value = ')'; inTemplate = true;
       }
-      continue;
     }
-
-    if (inRegex) {
-      if (escaped) { escaped = false; continue; }
-      if (c === '\\') { escaped = true; continue; }
-      if (c === '[') { inRegexClass = true; continue; }
-      if (c === ']' && inRegexClass) { inRegexClass = false; continue; }
-      if (c === '/' && !inRegexClass) {
-        inRegex = false;
-        canStartRegex = false;
-      }
-      continue;
-    }
-
-    if (inSingle || inDouble || inTick) {
-      if (escaped) { escaped = false; continue; }
-      if (c === '\\') { escaped = true; continue; }
-      if (inSingle && c === '\'') { inSingle = false; canStartRegex = false; continue; }
-      if (inDouble && c === '"') { inDouble = false; canStartRegex = false; continue; }
-      if (inTick && c === '`') { inTick = false; canStartRegex = false; continue; }
-      continue;
-    }
-
-    if (c === ' ' || c === '\t' || c === '\r') continue;
-    if (c === '/' && next === '/') break;
-    if (c === '/' && next === '*') {
-      state.inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (c === '\'') { inSingle = true; continue; }
-    if (c === '"') { inDouble = true; continue; }
-    if (c === '`') { inTick = true; continue; }
-    if (c === '/' && canStartRegex) {
-      inRegex = true;
-      inRegexClass = false;
-      escaped = false;
-      continue;
-    }
-    if (c === '{') {
-      open += 1;
-      canStartRegex = true;
-      continue;
-    }
-    if (c === '}') {
-      close += 1;
-      canStartRegex = true;
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      let j = i + 1;
-      while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) j += 1;
-      const word = line.slice(i, j);
-      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
-      i = j - 1;
-      continue;
-    }
-    if (/[0-9]/.test(c)) {
-      let j = i + 1;
-      while (j < line.length && /[0-9a-fA-FxXoObB._eE]/.test(line[j])) j += 1;
-      canStartRegex = false;
-      i = j - 1;
-      continue;
-    }
-    if (c === ')' || c === ']') {
-      canStartRegex = false;
-      continue;
-    }
-    if (REGEX_PRECEDING_CHARS.has(c)) {
-      canStartRegex = true;
-      continue;
-    }
-    canStartRegex = false;
+    const index = tokens.length;
+    tokens.push({ value, line: startLine, endLine: line });
+    if (opens) stack.push({ kind: opens, index });
+    const pair = closes && stack.at(-1)?.kind === closes ? stack.pop() : null;
+    if (pair) tokens[pair.index].end = index;
+    const afterControl = closes === '(' && pair && /^(?:if|while|for|with)$/.test(tokens[pair.index - 1]?.value);
+    canStartRegex = afterControl || ARCH_PREFIX_WORD.test(value) ||
+      (!/^[\w$]|^(?:\+\+|--|[)\]}])$/.test(value));
   }
+  return tokens;
+}
 
-  return { delta: open - close, hasOpen: open > 0 };
+function scanJsHotspots(fileObj, complexityThreshold, maxFunctionLines) {
+  const tokens = architectureJsTokens(fileObj.text);
+  const hotspots = [];
+  const word = (i) => tokens[i]?.value;
+  for (let i = 0; i < tokens.length; i++) {
+    let head = i;
+    if (word(head) === 'export') head++;
+    if (word(head) === 'default') head++;
+    if (word(head) === 'async') head++;
+    const declaration = word(head) === 'function';
+    if (!declaration && !/^(?:const|let|var)$/.test(word(head))) continue;
+    const name = word(head + 1);
+    if (!name || !/^[A-Za-z_$][\w$]*$/.test(name)) continue;
+    let body = head + 2;
+    if (!declaration) {
+      if (word(body++) !== '=') continue;
+      if (word(body) === 'async' && word(body + 1) !== '=>') body++;
+    }
+    if (word(body) === '(' && tokens[body].end !== undefined) body = tokens[body].end + 1;
+    else if (!declaration && word(body + 1) === '=>') body++;
+    else continue;
+    if (word(body) === ':') {
+      // Skip a TypeScript return annotation, including a balanced object type before the body.
+      body++;
+      while (body < tokens.length && ![';', '=>'].includes(word(body))) {
+        if (word(body) === '{' && !['{', '=>', '&', '|'].includes(word(tokens[body].end + 1))) break;
+        body = (tokens[body].end ?? body) + 1;
+      }
+    }
+    if (!declaration && word(body++) !== '=>') continue;
+    let end = body;
+    if (word(body) === '{') {
+      end = tokens[body].end;
+      if (end === undefined) continue;
+    } else if (declaration || !tokens[body]) {
+      continue;
+    } else {
+      // A concise arrow may return a multiline call, grouped expression, array or template.
+      while (tokens[end]) {
+        end = tokens[end].end ?? end;
+        const next = tokens[end + 1];
+        if (!next || /^[;,)\]}]$/.test(next.value)) break;
+        if (next.line > tokens[end].endLine &&
+            !/^(?:[.?:+\-*/%=&|]|&&|\|\||\?\?|\?\.)$/.test(next.value) &&
+            !/^(?:[?:+\-*/%=&|]|&&|\|\||\?\?)$/.test(word(end))) break;
+        end++;
+      }
+    }
+    const lines = tokens[end].endLine - tokens[i].line + 1;
+    let cyclomatic = 1;
+    for (let j = i; j <= end; j++) if (ARCH_DECISION.test(word(j))) cyclomatic++;
+    if (cyclomatic >= complexityThreshold || lines >= maxFunctionLines) {
+      hotspots.push({ file: fileObj.relPosix, name, start_line: tokens[i].line, lines, cyclomatic });
+    }
+    i = end;
+  }
+  return hotspots;
 }
 
 function scanFunctionHotspots(fileObj, complexityThreshold, maxFunctionLines) {
   const hotspots = [];
-  const lines = fileObj.text.split(/\r?\n/);
   if (fileObj.ext === '.py') {
+    const lines = fileObj.text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const m = /^([ \t]*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(lines[i]);
       if (!m) continue;
@@ -2156,33 +2507,7 @@ function scanFunctionHotspots(fileObj, complexityThreshold, maxFunctionLines) {
     return hotspots;
   }
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const m = ARCH_JS_FN_RE.exec(lines[i]);
-    if (!m) continue;
-    const fnName = m[1] || m[2] || 'anonymous';
-    const braceState = { inBlockComment: false };
-    const firstScan = scanJsLineBraces(lines[i], braceState);
-    let depth = firstScan.delta;
-    let seenOpen = firstScan.hasOpen;
-    let endIdx = i;
-    let decisions = (lines[i].match(ARCH_DECISION_TOKEN_RE) || []).length;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      const step = scanJsLineBraces(lines[j], braceState);
-      if (step.hasOpen) seenOpen = true;
-      depth += step.delta;
-      decisions += (lines[j].match(ARCH_DECISION_TOKEN_RE) || []).length;
-      endIdx = j;
-      if (seenOpen && depth <= 0) break;
-      if (!seenOpen && j - i > 6) break;
-    }
-    const span = endIdx - i + 1;
-    const cyclomatic = 1 + decisions;
-    if (cyclomatic >= complexityThreshold || span >= maxFunctionLines) {
-      hotspots.push({ file: fileObj.relPosix, name: fnName, start_line: i + 1, lines: span, cyclomatic });
-    }
-    if (endIdx > i) i = endIdx;
-  }
-  return hotspots;
+  return scanJsHotspots(fileObj, complexityThreshold, maxFunctionLines);
 }
 
 function detectDuplicateBlocks(files, dupBlockLines = 8) {
@@ -2232,7 +2557,14 @@ function detectDuplicateBlocks(files, dupBlockLines = 8) {
  * Analyze structural codebase health (circular imports, cyclomatic complexity hotspots,
  * duplicated code blocks, and high fan-out god modules) with zero runtime dependencies.
  */
-export function analyzeArchitectureHealth(db = null, {
+export function analyzeArchitectureHealth(db = null, options = {}) {
+  if (!db || options.projectDir) return computeArchitectureHealth(db, options);
+  // Indexed-only health uses the project and no filesystem inputs.
+  const project = normalizeProjectKey(options.project || 'workspace');
+  return cachedGraphQuery(db, JSON.stringify(['health', project]), () => computeArchitectureHealth(db, options));
+}
+
+function computeArchitectureHealth(db, {
   project = null,
   projectDir = null,
   workspaceRoot = WORKSPACE_ROOT,
@@ -2251,47 +2583,43 @@ export function analyzeArchitectureHealth(db = null, {
   const nodesMap = new Map();
   const adjMap = new Map();
   let scannedFilesList = [];
-
-  if (db && (persistScan !== false || !resolvedDir)) {
-    const existing = listAssets(db, { project: projName, limit: 500 });
-    if (existing.assets.length === 0 && resolvedDir && persistScan && !db.__collabHubSnapshot) {
-      scanProjectAssets(db, { projectDir: resolvedDir, project: projName, maxFiles, workspaceRoot, extraRoots });
-    }
-    const graphSnap = listAssets(db, { project: projName, limit: 500 });
-    for (const a of graphSnap.assets) {
-      nodesMap.set(a.asset_id, a.ref_path || a.name);
-      adjMap.set(a.asset_id, []);
-    }
-    for (const e of graphSnap.edges) {
-      if (e.relation !== 'depends_on') continue;
-      if (nodesMap.has(e.from_asset_id) && nodesMap.has(e.to_asset_id)) {
-        adjMap.get(e.from_asset_id).push(e.to_asset_id);
-      }
-    }
-  }
+  let dependencyGraphTruncated = false;
 
   if (resolvedDir) {
-    scannedFilesList = collectArchSourceFiles(resolvedDir, maxFiles);
-    if (nodesMap.size === 0 || persistScan === false) {
-      const memMap = new Map();
-      const pending = [];
-      for (const f of scannedFilesList) {
-        const fakeId = f.relPosix;
-        nodesMap.set(fakeId, f.relPosix);
-        adjMap.set(fakeId, []);
-        memMap.set(f.relPosix.toLowerCase(), { asset_id: fakeId, ref_path: f.relPosix, kind: 'module' });
-        const extd = extractCodeAssets(f.text);
-        if (extd.relativeImports.length > 0) {
-          pending.push({ relPosix: f.relPosix, asset_id: fakeId, relativeImports: extd.relativeImports });
-        }
+    // The index may describe a previous checkout. Use one set of files for both
+    // structural findings and code metrics whenever the caller supplies a directory.
+    if (db && persistScan && !db.__collabHubSnapshot) {
+      const indexed = db.prepare('SELECT 1 FROM asset_nodes WHERE LOWER(project) = ? LIMIT 1').get(projName);
+      if (!indexed) scanProjectAssets(db, { projectDir: resolvedDir, project: projName, maxFiles, workspaceRoot, extraRoots });
+    }
+    ensureKernelPacksBooted();
+    const { modulePath: goModulePath } = readGoModulePath(resolvedDir);
+    const scan = collectArchSourceFiles(resolvedDir, maxFiles);
+    scannedFilesList = scan.files;
+    dependencyGraphTruncated = scan.truncated;
+    const moduleByPath = new Map();
+    for (const { relPosix } of scannedFilesList) {
+      nodesMap.set(relPosix, relPosix);
+      moduleByPath.set(relPosix.toLowerCase(), { asset_id: relPosix, ref_path: relPosix, kind: 'module' });
+    }
+    for (const { relPosix, ext, text } of scannedFilesList) {
+      const dependencies = [];
+      for (const spec of extractCodeAssets(text, ext).relativeImports) {
+        const target = resolveRelativeImportAsset(relPosix, spec, moduleByPath, goModulePath);
+        if (target) dependencies.push(target.asset_id);
       }
-      for (const p of pending) {
-        for (const spec of p.relativeImports) {
-          const target = resolveRelativeImportAsset(p.relPosix, spec, memMap);
-          if (target && target.asset_id !== p.asset_id) {
-            adjMap.get(p.asset_id).push(target.asset_id);
-          }
-        }
+      adjMap.set(relPosix, dependencies);
+    }
+  } else if (db) {
+    const graph = readAssetGraph(db, { project: projName, limit: 500 }, true);
+    dependencyGraphTruncated = graph.truncated;
+    for (const asset of graph.assets) {
+      nodesMap.set(asset.asset_id, asset.ref_path || asset.name);
+      adjMap.set(asset.asset_id, []);
+    }
+    for (const edge of graph.edges) {
+      if (edge.relation === 'depends_on' && nodesMap.has(edge.from_asset_id) && nodesMap.has(edge.to_asset_id)) {
+        adjMap.get(edge.from_asset_id).push(edge.to_asset_id);
       }
     }
   }
@@ -2342,7 +2670,9 @@ export function analyzeArchitectureHealth(db = null, {
   return {
     project: projName,
     project_dir: resolvedDir,
-    scanned_files: scannedFilesList.length || nodesMap.size,
+    dependency_graph_source: resolvedDir ? 'working_tree' : (db ? 'asset_index' : 'none'),
+    dependency_graph_truncated: dependencyGraphTruncated,
+    scanned_files: resolvedDir ? scannedFilesList.length : nodesMap.size,
     health_score: healthScore,
     grade,
     circular_count: circularDependencies.length,

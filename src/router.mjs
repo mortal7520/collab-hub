@@ -173,29 +173,48 @@ const BUILTIN_DEFAULTS = {
   muse: { family: 'cloud-muse-research', tier: 'fast', cost_tier: 'low', strengths: { coding: 45, security_audit: 72, architecture: 74, frontend_ui: 50, copywriting: 60, long_context: 86, linux_ops: 40, debugging: 50, research: 96, fast_cheap: 84 } },
 };
 
-export function classifyTaskIntent({
-  prompt = '',
-  title = '',
-  role = 'researcher',
-  taskCategory = null,
-  complexity = null,
-} = {}) {
+export function classifyTaskIntent(rawInput = {}) {
+  const {
+    prompt = '',
+    title = '',
+    role = 'researcher',
+    taskCategory = null,
+    complexity = null,
+  } = typeof rawInput === 'string' ? { prompt: rawInput } : (rawInput || {});
   const combined = `${title || ''} ${prompt || ''}`.trim();
   const signals = [];
+  const weightMap = new Map();
 
   let category = TASK_CATEGORIES.includes(taskCategory) ? taskCategory : null;
   if (!category && combined) {
-    for (const rule of CATEGORY_SIGNALS) {
-      if (rule.re.test(combined)) {
-        category = rule.category;
-        signals.push(`matched:${rule.category}`);
-        break;
+    CATEGORY_SIGNALS.forEach((rule, idx) => {
+      const globalRe = new RegExp(rule.re.source, 'gi');
+      const uniqMatches = new Set(Array.from(combined.matchAll(globalRe), (m) => m[0].toLowerCase()));
+      if (uniqMatches.size > 0) {
+        const prev = weightMap.get(rule.category) || { score: 0, firstIdx: idx };
+        weightMap.set(rule.category, {
+          score: prev.score + uniqMatches.size,
+          firstIdx: Math.min(prev.firstIdx, idx),
+        });
       }
+    });
+    const ranked = [...weightMap.entries()]
+      .sort((a, b) => b[1].score - a[1].score || a[1].firstIdx - b[1].firstIdx);
+    if (ranked.length > 0) {
+      category = ranked[0][0];
+      signals.push(`matched:${category}`);
     }
   }
   if (!category) {
     category = ROLE_TO_CATEGORY[role] || 'research';
     signals.push(`role_default:${role}->${category}`);
+  }
+  const secondaryCategories = [...weightMap.entries()]
+    .sort((a, b) => b[1].score - a[1].score || a[1].firstIdx - b[1].firstIdx)
+    .map(([cat]) => cat)
+    .filter((cat) => cat !== category);
+  if (secondaryCategories.length > 0) {
+    signals.push(`secondary:${secondaryCategories.join(',')}`);
   }
 
   let level = ['low', 'medium', 'high'].includes(complexity) ? complexity : null;
@@ -216,7 +235,13 @@ export function classifyTaskIntent({
     }
   }
 
-  return { category, complexity: level, signals };
+  const intentObj = { category, complexity: level, signals };
+  Object.defineProperty(intentObj, 'secondary_categories', {
+    value: secondaryCategories,
+    enumerable: secondaryCategories.length > 0,
+    configurable: true,
+  });
+  return intentObj;
 }
 
 const CATEGORY_TO_LANE = Object.freeze({

@@ -60,12 +60,16 @@ export function writeMemoryNote(db, {
   const safeProject = sanitizeSegment(project, 'workspace');
   const safeSlug = sanitizeSegment(slug || title, `note-${Date.now()}`);
   const safeTrustTier = normalizeTrustTier(trustTier, 'observed');
-  const safeSupersedes = (supersedesSlug !== undefined && supersedesSlug !== null && String(supersedesSlug).trim())
+  const rawSupersedes = (supersedesSlug !== undefined && supersedesSlug !== null && String(supersedesSlug).trim())
     ? sanitizeSegment(supersedesSlug, '')
     : null;
-  if (safeSupersedes && safeSupersedes === safeSlug) {
-    throw new Error(`Memory note "${safeSlug}" cannot supersede itself`);
+  if (rawSupersedes && rawSupersedes === safeSlug) {
+    const existingSelf = db.prepare('SELECT 1 FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug);
+    if (!existingSelf) {
+      throw new Error(`Memory note "${safeSlug}" cannot supersede itself`);
+    }
   }
+  const safeSupersedes = (rawSupersedes && rawSupersedes !== safeSlug) ? rawSupersedes : null;
   const normTitle = String(title).trim();
   const tagStr = Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).join(', ') : String(tags || '');
   const normAuthor = String(author || 'coordinator');
@@ -109,6 +113,7 @@ export function writeMemoryNote(db, {
     activeSavepoint = true;
   }
   let supersededTargetFound = false;
+  let effectiveSupersedes = safeSupersedes;
   try {
     db.prepare(`
       INSERT INTO memory_notes (project, slug, title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, superseded_at, updated_at)
@@ -120,11 +125,13 @@ export function writeMemoryNote(db, {
         file_path = excluded.file_path,
         content = excluded.content,
         trust_tier = excluded.trust_tier,
-        supersedes_slug = excluded.supersedes_slug,
+        supersedes_slug = COALESCE(excluded.supersedes_slug, memory_notes.supersedes_slug),
         superseded_by = NULL,
         superseded_at = NULL,
         updated_at = excluded.updated_at
     `).run(safeProject, safeSlug, normTitle, tagStr, normAuthor, filePath, normContent, safeTrustTier, safeSupersedes, now);
+    const storedSup = db.prepare('SELECT supersedes_slug FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug);
+    effectiveSupersedes = storedSup?.supersedes_slug ?? safeSupersedes;
     if (safeSupersedes) {
       const supRes = db.prepare(`
         UPDATE memory_notes
@@ -167,7 +174,7 @@ export function writeMemoryNote(db, {
         slug: safeSlug,
         title: normTitle,
         trust_tier: safeTrustTier,
-        supersedes_slug: safeSupersedes,
+        supersedes_slug: effectiveSupersedes,
       },
     });
     if (startedTx) {
@@ -284,15 +291,15 @@ export function writeMemoryNote(db, {
     tags: tagStr,
     author: normAuthor,
     trust_tier: safeTrustTier,
-    supersedes_slug: safeSupersedes,
+    supersedes_slug: effectiveSupersedes,
     superseded_target_found: supersededTargetFound,
     file_path: filePath,
     updated_at: now,
   };
 }
 
-export function listMemoryNotes(db, { project = null, limit = 30, includeSuperseded = false, minTrustTier = null } = {}) {
-  if (db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
+export function listMemoryNotes(db, { project = null, limit = 30, includeSuperseded = false, minTrustTier = null, flushPending = true } = {}) {
+  if (flushPending && db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
     flushPendingMemoryExports(db, { bestEffort: true });
   }
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 30));
@@ -325,10 +332,7 @@ export function listMemoryNotes(db, { project = null, limit = 30, includeSuperse
 export function searchMemoryNotes(db, { query, project = null, limit = 15, includeSuperseded = false, minTrustTier = null } = {}) {
   const q = String(query || '').trim();
   const minTier = normalizeTrustTier(minTrustTier, null);
-  if (!q) return listMemoryNotes(db, { project, limit, includeSuperseded, minTrustTier: minTier });
-  if (db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
-    flushPendingMemoryExports(db, { bestEffort: true });
-  }
+  if (!q) return listMemoryNotes(db, { project, limit, includeSuperseded, minTrustTier: minTier, flushPending: false });
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
   const safeProject = project ? sanitizeSegment(project) : null;
   const minRank = minTier ? TRUST_TIER_RANK[minTier] : 0;
