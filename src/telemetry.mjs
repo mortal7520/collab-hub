@@ -48,6 +48,18 @@ function makeBucket(member, channel = null) {
   };
 }
 
+function tokenCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function freezeReport(object) {
+  for (const value of Object.values(object)) {
+    if (value && typeof value === 'object') freezeReport(value);
+  }
+  return Object.freeze(object);
+}
+
 function parseTaskMetrics(row, nowMs) {
   const createdMs = Date.parse(row.created_at);
   const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
@@ -59,14 +71,14 @@ function parseTaskMetrics(row, nowMs) {
     const ev = JSON.parse(row.evidence_json);
     const usage = ev?.usage;
     if (!usage || typeof usage !== 'object') return metrics;
-    const prompt = Number(usage.prompt_tokens || usage.input_tokens || 0);
-    const completion = Number(usage.completion_tokens || usage.output_tokens || 0);
-    const cached = Math.max(0, Number(usage.cache_read_input_tokens ?? usage.cached_tokens
-      ?? usage.cached_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0) || 0);
-    const cacheCreation = Math.max(0, Number(usage.cache_creation_input_tokens || 0) || 0);
+    const prompt = tokenCount(usage.prompt_tokens || usage.input_tokens);
+    const completion = tokenCount(usage.completion_tokens || usage.output_tokens);
+    const cached = tokenCount(usage.cache_read_input_tokens ?? usage.cached_tokens
+      ?? usage.cached_input_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    const cacheCreation = tokenCount(usage.cache_creation_input_tokens);
     const anthropicCache = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
-    const input = anthropicCache ? Math.max(0, prompt) + cached + cacheCreation : Math.max(0, prompt, cached);
-    const total = Number(usage.total_tokens || (input + Math.max(0, completion)));
+    const input = anthropicCache ? prompt + cached + cacheCreation : Math.max(prompt, cached);
+    const total = tokenCount(usage.total_tokens) || input + completion;
     metrics.model = String(ev.model || usage.model || '').trim().slice(0, 64) || '__default__';
     metrics.tokens = {
       prompt_tokens: prompt,
@@ -210,9 +222,10 @@ const READ_TASK_TELEMETRY = `
 const MS_PER_DAY = 86400000;
 
 export function computeAgentTelemetry(db, { days = 30 } = {}) {
-  return computeTelemetryWindows(db, [days]).values().next().value;
+  return structuredClone(computeTelemetryWindows(db, [days]).values().next().value);
 }
 
+// Report keys use the normalized day count, and the report values are read-only.
 export function computeTelemetryWindows(db, daysList) {
   const now = Date.now();
   const version = getGraphReadVersion(db);
@@ -230,14 +243,15 @@ export function computeTelemetryWindows(db, daysList) {
     const cutoffs = missing.map(cutoff);
     const columns = missing.map((_, index) => `created_at >= ? AS window_${index}`).join(', ');
     // Let SQLite retain the ledger's comparison rules for every window.
-    const shared = sig && missing.length > 1
-      ? getPreparedStmt(db, READ_TASK_TELEMETRY.replace('updated_at', 'updated_at, ' + columns))
+    const prepare = sql => sig ? getPreparedStmt(db, sql) : db.prepare(sql);
+    const shared = missing.length > 1
+      ? prepare(READ_TASK_TELEMETRY.replace('updated_at', 'updated_at, ' + columns))
         .all(...cutoffs, cutoff(Math.max(...missing))).map(row => parseTaskMetrics(row, now))
       : null;
     for (const [index, day] of missing.entries()) {
       const rows = shared ? shared.filter(metrics => metrics.row['window_' + index])
-        : db.prepare(READ_TASK_TELEMETRY).all(cutoffs[index]).map(row => parseTaskMetrics(row, now));
-      const result = summarizeTelemetry(rows, day);
+        : prepare(READ_TASK_TELEMETRY).all(cutoffs[index]).map(row => parseTaskMetrics(row, now));
+      const result = freezeReport(summarizeTelemetry(rows, day));
       if (sig && cached.windows.size < 32) cached.windows.set(day, result);
       windows.set(day, result);
     }

@@ -672,8 +672,7 @@ test('v3.0 chat-adjacent embedding: inline chat-strip MCP App, GET /api/route/re
   }
 });
 
-
-test('overlapping telemetry windows share the ledger and obey authorization and writer changes', t => {
+test('overlapping telemetry windows share the ledger and obey authorization and writer changes', async t => {
   const tmp = makeTempDir();
   const dbPath = path.join(tmp.dir, 'hub.db');
   const db = openHubDb(dbPath);
@@ -692,23 +691,30 @@ test('overlapping telemetry windows share the ledger and obey authorization and 
   add('month', 20, 'failed', { usage: { total_tokens: 3 } });
   const read = () => computeTelemetryWindows(db, [30, 14, 7, 1]);
   const windows = read();
+  const report = computeAgentTelemetry(db);
+  report.agents.claude.total_tokens = 0;
+  assert.equal(read().get(30).agents.claude.total_tokens, 25);
+  assert.throws(() => { windows.get(30).agents.claude.total_tokens = 0; }, TypeError);
   assert.deepEqual([...windows.values()].map(x => [x.total_tasks, x.total_tokens]), [[3, 25], [2, 22], [2, 22], [1, 12]]);
   assert.equal(windows.get(1).agents.claude.models.__proto__.runs, 1);
   assert.equal(Object.prototype.runs, undefined);
   assert.equal(getLiveAgentUsage(db, { includeLocalScan: false }, windows).totals.today_tokens, 12);
-  add('another', 0, 'running', {});
+  assert.equal(getLiveAgentUsage(db, { includeLocalScan: false }, new Map()).totals.today_tokens, 12);
+  assert.deepEqual([...computeTelemetryWindows(writer, [30, 14, 7, 1])], [...windows]);
+  add('another', 0, 'running', { usage: { input_tokens: 'invalid', cached_tokens: 6, output_tokens: 2 } });
   assert.equal(read().get(1).agents.claude.active, 1);
+  assert.equal(read().get(1).agents.claude.total_tokens, 20);
   db.exec('BEGIN');
   db.exec("DELETE FROM tasks WHERE task_id = 'month'");
   assert.equal(read().get(30).total_tasks, 3);
   db.exec('ROLLBACK');
   assert.equal(read().get(30).total_tasks, 4);
-  if (typeof db.setAuthorizer === 'function') {
+  await t.test('a changed authorizer bypasses cached telemetry', { skip: typeof db.setAuthorizer !== 'function' }, () => {
     db.setAuthorizer((op, table) => op === constants.SQLITE_READ && table === 'tasks'
       ? constants.SQLITE_DENY : constants.SQLITE_OK);
     assert.throws(() => read(), /prohibited|authorized/i);
     assert.throws(() => computeAgentTelemetry(db), /prohibited|authorized/i);
     db.setAuthorizer(null);
     assert.deepEqual(computeAgentTelemetry(db), read().get(30));
-  }
+  });
 });

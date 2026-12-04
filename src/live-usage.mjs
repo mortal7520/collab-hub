@@ -610,7 +610,7 @@ export function getLiveAgentUsage(db, {
   }
 
   // 3. Task ledger telemetry for overlapping windows.
-  const windows = telemetry ?? computeTelemetryWindows(db, [7, 1]);
+  const windows = telemetry?.has(7) && telemetry.has(1) ? telemetry : computeTelemetryWindows(db, [7, 1]);
   const taskTel = windows.get(7);
   const todayAgents = windows.get(1).agents;
   for (const m of Object.values(taskTel?.agents || {})) {

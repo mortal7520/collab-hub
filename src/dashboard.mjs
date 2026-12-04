@@ -2046,7 +2046,7 @@ export function createDashboardServer(db, {
         const metrics = buildMetrics(members, rawTasks, worktrees, notesCount, cassStats);
         const telemetryWindows = computeTelemetryWindows(db, [30, 14, 7, 1]);
         const telemetry = telemetryWindows.get(30);
-        const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot });
+        const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot, taskTelemetry: telemetryWindows.get(14) });
         const evolution = getEvolutionSummary(db);
         const mcpHubSummary = getCachedMcpSummary();
         const mergeQueue = listMergeQueue(db);
