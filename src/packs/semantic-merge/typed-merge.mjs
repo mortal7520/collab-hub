@@ -18,15 +18,19 @@ function* patternNames(node) {
 // and declaration merging. Check the names that survive at runtime.
 function validateRuntimeExports(program) {
   const names = new Map();
+  let assignments = 0, star = false;
+  function incompatible(name) {
+    const error = new SyntaxError('Incompatible runtime export: '+name);
+    error.code = 'DUPLICATE_RUNTIME_EXPORT';
+    throw error;
+  }
   function add(name, kind) {
     const previous = names.get(name);
     // Multiple enum declarations emit a single binding. A namespace can
     // augment an earlier namespace, enum, class or function of the same name.
     if (previous && !(previous === kind && kind === 'TSEnumDeclaration') &&
         !(kind === 'TSModuleDeclaration' && ['TSModuleDeclaration','TSEnumDeclaration','ClassDeclaration','FunctionDeclaration'].includes(previous))) {
-      const error = new SyntaxError('Duplicate runtime export: '+name);
-      error.code = 'DUPLICATE_RUNTIME_EXPORT';
-      throw error;
+      incompatible(name);
     }
     names.set(name, kind);
   }
@@ -34,7 +38,10 @@ function validateRuntimeExports(program) {
     if (node.exportKind === 'type') continue;
     const decl = node.declaration;
     if (decl?.declare || erased.has(decl?.type) || decl?.type === 'TSDeclareFunction') continue;
-    if (node.type === 'ExportDefaultDeclaration') add('default', 'default');
+    if (node.type === 'TSExportAssignment') assignments++;
+    else if (node.type === 'ExportAllDeclaration') star = true;
+    else if (node.type === 'TSImportEqualsDeclaration' && node.isExport && node.importKind !== 'type') add(node.id.name,node.type);
+    else if (node.type === 'ExportDefaultDeclaration') add('default', 'default');
     else if (node.type === 'ExportNamedDeclaration') {
       if (decl?.type === 'VariableDeclaration') {
         for (const binding of decl.declarations) for (const name of patternNames(binding.id)) add(name,decl.type);
@@ -44,13 +51,32 @@ function validateRuntimeExports(program) {
       }
     }
   }
+  if (assignments > 1 || (assignments && (star || names.size))) incompatible('export =');
+}
+
+function syntax(source, plugins, validateExports) {
+  let program;
+  try {
+    program = parseTypedModule(source, [...plugins,'decorators']);
+  } catch (err) {
+    if (err.reasonCode !== 'UnsupportedParameterDecorator') throw err;
+    program = parseTypedModule(source, [...plugins,'decorators-legacy']);
+  }
+  if (validateExports && !plugins.some(plugin => Array.isArray(plugin) && plugin[1].dts)) validateRuntimeExports(program);
+  return program;
 }
 
 function inspect(source, plugins, validateExports = false) {
-  const program = parseTypedModule(source, plugins);
-  if (validateExports && !plugins.some(plugin => Array.isArray(plugin) && plugin[1].dts)) validateRuntimeExports(program);
+  const program = syntax(source,plugins,validateExports);
   let extended = false, dynamicScope = false;
-  const units = [], named = new Map();
+  const units = [], named = new Map(), dependencies = new Map();
+  const controls = new Map(), first = (program.directives[0] ?? program.body[0])?.start ?? Infinity;
+  for (const node of [program,...program.body]) for (const key of ['leadingComments','innerComments','trailingComments']) {
+    for (const comment of node[key] ?? []) if (comment.start < first &&
+        /^(?:\/\s*<(?:reference|amd-module|amd-dependency)\b)|@(?:jsx(?:Frag|Runtime|ImportSource)?|ts-(?:no)?check)\b/i.test(comment.value)) {
+      controls.set(comment.start,comment.value);
+    }
+  }
   for (const node of program.body) {
     const decl = node.declaration ?? node;
     const variable = decl.type === 'VariableDeclaration' && decl.kind === 'const' && decl.declarations.length === 1
@@ -59,11 +85,14 @@ function inspect(source, plugins, validateExports = false) {
     const typeImport = node.type === 'ImportDeclaration' && node.importKind === 'type';
     const name = typeImport ? '\0import-type:' + node.source.value : id?.type === 'Identifier' ? id.name : null;
     if (typeImport) extended = true;
-    const bindings = typeImport ? node.specifiers.map(specifier => specifier.local.name) : name ? [name] : [];
+    const bindings = decl.type === 'VariableDeclaration' ? decl.declarations.flatMap(v=>[...patternNames(v.id)]) :
+      node.type === 'ImportDeclaration' ? node.specifiers.map(specifier => specifier.local.name) : name ? [name] : [];
+    let jsx=false;
     const names = new Set(), stack = [node];
     while (stack.length) {
       const child = stack.pop();
-      if (child.type.startsWith('TS') || child.type.startsWith('JSX')) extended = true;
+      if (child.type.startsWith('JSX')) { jsx=true; names.add('React'); }
+      if (jsx || child.type.startsWith('TS') || child.type==='Decorator' || child.importKind==='type' || child.exportKind==='type') extended=true;
       if (child.type === 'Identifier' || child.type === 'JSXIdentifier') {
         names.add(child.name);
         if (child.name === 'eval') dynamicScope = true;
@@ -76,11 +105,28 @@ function inspect(source, plugins, validateExports = false) {
     }
     const passive = !!name && !decl.decorators?.length && !decl.declare &&
       (typeImport || primitive.has(variable?.init?.type) || decl.type === 'FunctionDeclaration' || erased.has(decl.type));
-    const unit = { name, names, bindings, passive, start: node.start, end: node.end, text: source.slice(node.start, node.end) };
+    const unit = { name, names, bindings, passive, jsx, functionBody:decl.type==='FunctionDeclaration',
+      start: node.start, end: node.end, text: source.slice(node.start, node.end) };
+    for (const binding of bindings) {
+      if (!dependencies.has(binding)) dependencies.set(binding,new Set());
+      for (const ref of names) dependencies.get(binding).add(ref);
+    }
     if (name) named.set(name, named.has(name) ? null : unit);
     units.push(unit);
   }
-  return { source, units, named, extended, dynamicScope };
+  const eager = new Set(units.filter(u=>!u.passive).flatMap(u=>[...u.names]));
+  for (const binding of eager) for (const ref of dependencies.get(binding) ?? []) eager.add(ref);
+  const directives=JSON.stringify([program.interpreter?.value,program.directives.map(d=>d.value.value),
+    [...controls].sort(([a],[b])=>a-b).map(([,v])=>v)]);
+  const external=program.body.some(n=>/^(?:Export|ImportDeclaration|TSExport|TSImportEquals|TSNamespaceExport)/.test(n.type));
+  return {source,units,named,extended,dynamicScope,dependencies,eager,directives,external};
+}
+
+function editedUnits(before,after) {
+  let start=0, left=before.length, right=after.length;
+  while(start<left && start<right && before[start].text===after[start].text) start++;
+  while(left>start && right>start && before[left-1].text===after[right-1].text){left--;right--;}
+  return [before.slice(start,left),after.slice(start,right)];
 }
 
 // Replay an independent edit onto the other branch, preserving the carrier's
@@ -104,7 +150,7 @@ function replay(base, edit, carrier, plugins) {
   if (!edit.source.startsWith(reconstructed)) return null;
   const tail = edit.source.slice(reconstructed.length);
   const additions = edit.units.slice(base.units.length);
-  if (tail && (!additions.length || !/^[^\S\r\n]*[\r\n]/.test(tail))) return null;
+  if (tail && (!additions.length || !(/[\r\n]\s*$/.test(reconstructed) || /^[^\S\r\n]*[\r\n]/.test(tail) || !reconstructed))) return null;
   for (const added of additions) {
     if (!added.passive || added.start < reconstructed.length || carrier.named.has(added.name) ||
         base.named.has(added.name) || edit.named.get(added.name) !== added) return null;
@@ -125,13 +171,23 @@ function replay(base, edit, carrier, plugins) {
   }
   // Check outbound references as well. A type or a lazy function may depend
   // on a changed import, overload or another declaration through local helpers.
-  const modified = new Set(), unchanged = new Set(carrier.units.map(u => u.text));
-  const original = new Set(base.units.map(u => u.text));
-  for (const [version, comparison] of [[base, unchanged], [carrier, original]]) {
-    for (const unit of version.units) if (!comparison.has(unit.text)) {
+  const modified=new Set(), [removed,inserted]=editedUnits(base.units,carrier.units);
+  const edited=[...changes.values()], opposite=[...removed,...inserted];
+  // JSX compilation may use a project-defined factory absent from the AST.
+  // Independent, existing lazy components can still change their JSX markup.
+  if (edited.some(u=>u.jsx) || opposite.some(u=>u.jsx)) {
+    const lazyComponent=u=>u.jsx && u.functionBody && base.named.has(u.name) &&
+      !base.eager.has(u.name) && !edit.eager.has(u.name) && !carrier.eager.has(u.name);
+    if (![...edited,...opposite].every(lazyComponent)) return null;
+  }
+  for (const [version, touched] of [[base,removed],[carrier,inserted]]) {
+    for (const unit of touched) {
       // Lazy function internals and erased declarations cannot mutate another
       // binding at module initialization. Their declared names can still change.
-      for (const ref of unit.passive ? unit.bindings : unit.names) modified.add(ref);
+      const active=!unit.passive || version.eager.has(unit.name);
+      const refs=new Set(active?unit.names:unit.bindings);
+      for (const ref of refs) if(active) for(const dep of version.dependencies.get(ref) ?? []) refs.add(dep);
+      for (const ref of refs) modified.add(ref);
     }
   }
   for (const changed of changes.values()) {
@@ -139,8 +195,7 @@ function replay(base, edit, carrier, plugins) {
     for (const ref of pending) {
       if (ref === changed.name) continue;
       if (modified.has(ref)) return null;
-      const local = carrier.named.get(ref);
-      if (local) for (const dependency of local.names) pending.add(dependency);
+      for (const dependency of carrier.dependencies.get(ref) ?? []) pending.add(dependency);
     }
   }
   const parts = [], expected = [];
@@ -154,8 +209,9 @@ function replay(base, edit, carrier, plugins) {
   parts.push(carrier.source.slice(from), tail);
   for (const unit of additions) expected.push(unit.text);
   const merged = parts.join('');
-  const actual = inspect(merged, plugins, true).units;
-  return actual.length === expected.length && actual.every((unit, i) => unit.text === expected[i]) ? merged : null;
+  const actual = inspect(merged, plugins, true);
+  return actual.directives===carrier.directives && actual.external===carrier.external &&
+    actual.units.length === expected.length && actual.units.every((unit, i) => unit.text === expected[i]) ? merged : null;
 }
 
 export function typedMerge(file, ...sources) {
@@ -164,7 +220,17 @@ export function typedMerge(file, ...sources) {
   if (/\.[jt]sx$/i.test(file)) plugins.push('jsx');
   let reason = 'interacting_typed_declarations';
   try {
+    const [b,l,r]=sources;
+    const quick=l===r?'identical':l===b?'fast_forward_theirs':r===b?'fast_forward_ours':null;
+    if (quick) {
+      const text=quick==='fast_forward_theirs'?r:l;
+      syntax(text,plugins,true);
+      return {clean:true,merged_text:text,strategy:quick,conflicts:[]};
+    }
     const [base, left, right] = sources.map(source => inspect(source, plugins));
+    if (left.directives!==right.directives || left.external!==right.external) {
+      return {clean:false,merged_text:null,strategy:'entity-3way',conflicts:[{entity:'module',reason:'divergent_typed_module_context'}]};
+    }
     if (!base.extended && !left.extended && !right.extended) return null;
     const text = replay(base, right, left, plugins) ?? replay(base, left, right, plugins);
     if (text !== null) return { clean: true, merged_text: text, strategy: 'entity-3way', conflicts: [] };

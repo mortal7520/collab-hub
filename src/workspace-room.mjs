@@ -60,12 +60,7 @@ function isExactArchivedMovedRow(lineStr, movedLogRows, dbId) {
   if (dbId && tagDbId !== dbId) return false;
   const body = lineStr.slice(0, m.index);
   return movedLogRows.some(
-    (r) => Number(r?.id || 0) === tagId && formatLegacyRoomLogLine({
-      createdAt: r.created_at,
-      actor: r.actor,
-      kind: r.kind,
-      message: r.message,
-    }) === body,
+    (r) => Number(r?.id || 0) === tagId && formatLegacyRoomLogLine(r) === body,
   );
 }
 
@@ -114,14 +109,7 @@ function isPotentialMovedRoomLogPrefix(tailBuf, movedLogRows, dbId, allMovedRows
   for (const r of movedLogRows) {
     const id = Number(r?.id || 0);
     if (!id) continue;
-    const expected = formatTaggedRoomLogLine({
-      dbId,
-      id,
-      createdAt: r.created_at,
-      actor: r.actor,
-      kind: r.kind,
-      message: r.message,
-    });
+    const expected = formatTaggedRoomLogLine(r, dbId);
     const expBuf = Buffer.from(expected, 'utf8');
     if (tailBuf.length <= expBuf.length) {
       if (expBuf.subarray(0, tailBuf.length).equals(tailBuf)) return true;
@@ -519,6 +507,14 @@ function findSameDirRoomIdsNoUnrelatedStat(prep, roomId, realDir, { includeSelf 
   return [...found];
 }
 
+function* sqlIdBatches(ids) {
+  const batchSize = 400;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    const chunk = ids.slice(i, i + batchSize);
+    yield { chunk, placeholders: chunk.map(() => '?').join(', ') };
+  }
+}
+
 function expireStaleClaimsTx(db, roomIdOrIds = null, now = new Date().toISOString()) {
   const roomIds = Array.isArray(roomIdOrIds)
     ? [...new Set(roomIdOrIds.filter(Boolean))]
@@ -540,13 +536,10 @@ function expireStaleClaimsTx(db, roomIdOrIds = null, now = new Date().toISOStrin
     }
     const affected = [];
     if (roomIds) {
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < roomIds.length; i += CHUNK_SIZE) {
-        const chunk = roomIds.slice(i, i + CHUNK_SIZE);
-        const ph = chunk.map(() => '?').join(', ');
+      for (const { chunk, placeholders } of sqlIdBatches(roomIds)) {
         for (const row of prep(`
           SELECT DISTINCT room_id FROM room_claims
-          WHERE room_id IN (${ph}) AND status = 'active' AND lease_expires_at <= ?
+          WHERE room_id IN (${placeholders}) AND status = 'active' AND lease_expires_at <= ?
         `).all(...chunk, now)) {
           if (row?.room_id) affected.push(row.room_id);
         }
@@ -561,14 +554,11 @@ function expireStaleClaimsTx(db, roomIdOrIds = null, now = new Date().toISOStrin
     }
     let changes = 0;
     if (roomIds) {
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < roomIds.length; i += CHUNK_SIZE) {
-        const chunk = roomIds.slice(i, i + CHUNK_SIZE);
-        const ph = chunk.map(() => '?').join(', ');
+      for (const { chunk, placeholders } of sqlIdBatches(roomIds)) {
         changes += prep(`
           UPDATE room_claims
           SET status = 'expired', updated_at = ?
-          WHERE room_id IN (${ph}) AND status = 'active' AND lease_expires_at <= ?
+          WHERE room_id IN (${placeholders}) AND status = 'active' AND lease_expires_at <= ?
         `).run(now, ...chunk, now).changes || 0;
       }
     } else {
@@ -596,11 +586,8 @@ function expireStaleClaimsTx(db, roomIdOrIds = null, now = new Date().toISOStrin
   if (roomIds && roomIds.length === 1) {
     hasExpired = Boolean(rawPrepare("SELECT 1 FROM room_claims WHERE room_id = ? AND status = 'active' AND lease_expires_at <= ? LIMIT 1").get(roomIds[0], now));
   } else if (roomIds) {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < roomIds.length; i += CHUNK_SIZE) {
-      const chunk = roomIds.slice(i, i + CHUNK_SIZE);
-      const ph = chunk.map(() => '?').join(', ');
-      if (rawPrepare(`SELECT 1 FROM room_claims WHERE room_id IN (${ph}) AND status = 'active' AND lease_expires_at <= ? LIMIT 1`).get(...chunk, now)) {
+    for (const { chunk, placeholders } of sqlIdBatches(roomIds)) {
+      if (rawPrepare(`SELECT 1 FROM room_claims WHERE room_id IN (${placeholders}) AND status = 'active' AND lease_expires_at <= ? LIMIT 1`).get(...chunk, now)) {
         hasExpired = true;
         break;
       }
@@ -835,13 +822,13 @@ function recordSupersededLegacyClaimSigTx(db, roomId, priorRow, now = new Date()
   }
 }
 
-function loadStoredLegacyClaimSignatures(prep, roomId, ownUntaggedSignatures, nowMs = Date.now()) {
+function forEachStoredLegacyClaimSignature(prep, roomId, nowMs, visit) {
   const ingestItem = (item) => {
     if (!item || typeof item.sig !== 'string' || !item.sig) return;
     const expMs = Date.parse(String(item.exp || ''));
     if (Number.isFinite(expMs) && expMs <= nowMs) return;
     for (const expanded of expandStoredLegacySignature(item.sig)) {
-      ownUntaggedSignatures.add(expanded);
+      visit(expanded, item.exp);
     }
   };
   const rawSigs = prep('SELECT value FROM hub_meta WHERE key = ?').get(`room_claim_legacy_sigs:${roomId}`)?.value;
@@ -1050,15 +1037,12 @@ function findSameDirSiblingRoomIdsForClaims(
     }
     if (observedClaimIds.size > 0) {
       const ids = [...observedClaimIds];
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
-        const chunk = ids.slice(i, i + CHUNK_SIZE);
-        const ph = chunk.map(() => '?').join(', ');
+      for (const { chunk, placeholders } of sqlIdBatches(ids)) {
         const rows = prep(`
           SELECT DISTINCT cr.room_id, cr.room_dir
           FROM room_claims rc
           JOIN collab_rooms cr ON cr.room_id = rc.room_id
-          WHERE rc.claim_id IN (${ph}) AND cr.room_id != ?
+          WHERE rc.claim_id IN (${placeholders}) AND cr.room_id != ?
         `).all(...chunk, roomId);
         for (const r of rows) {
           if (!r?.room_id || siblingIds.has(r.room_id) || !r?.room_dir) continue;
@@ -1099,13 +1083,10 @@ function renderClaimsMarkdown(db, room, prepareFn = null, { existingClaimsText =
   const siblingActiveClaims = [];
   if (siblingRoomIds.length > 0) {
     const nowIso = new Date().toISOString();
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < siblingRoomIds.length; i += CHUNK_SIZE) {
-      const chunk = siblingRoomIds.slice(i, i + CHUNK_SIZE);
-      const ph = chunk.map(() => '?').join(', ');
+    for (const { chunk, placeholders } of sqlIdBatches(siblingRoomIds)) {
       const rows = prep(`
         SELECT * FROM room_claims
-        WHERE room_id IN (${ph}) AND status = 'active' AND lease_expires_at > ?
+        WHERE room_id IN (${placeholders}) AND status = 'active' AND lease_expires_at > ?
         ORDER BY updated_at DESC, claim_id ASC
       `).all(...chunk, nowIso);
       for (const r of rows) siblingActiveClaims.push(r);
@@ -1127,13 +1108,10 @@ function renderClaimsMarkdown(db, room, prepareFn = null, { existingClaimsText =
     `).all(room.room_id);
   } else {
     const collectedInactive = [];
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < allDirRoomIds.length; i += CHUNK_SIZE) {
-      const chunk = allDirRoomIds.slice(i, i + CHUNK_SIZE);
-      const ph = chunk.map(() => '?').join(', ');
+    for (const { chunk, placeholders } of sqlIdBatches(allDirRoomIds)) {
       const rows = prep(`
         SELECT * FROM room_claims
-        WHERE room_id IN (${ph}) AND status != 'active'
+        WHERE room_id IN (${placeholders}) AND status != 'active'
         ORDER BY CASE status WHEN 'expired' THEN 0 ELSE 1 END, updated_at DESC, claim_id ASC
         LIMIT 60
       `).all(...chunk);
@@ -1153,11 +1131,8 @@ function renderClaimsMarkdown(db, room, prepareFn = null, { existingClaimsText =
   let preservedForeignRows = [];
   if (existingClaimsText) {
     const ownUntaggedSignatures = new Set();
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < allDirRoomIds.length; i += CHUNK_SIZE) {
-      const chunk = allDirRoomIds.slice(i, i + CHUNK_SIZE);
-      const ph = chunk.map(() => '?').join(', ');
-      const allOwn = prep(`SELECT path_glob, owner_agent, task_scope, lease_expires_at, notes FROM room_claims WHERE room_id IN (${ph})`).all(...chunk);
+    for (const { chunk, placeholders } of sqlIdBatches(allDirRoomIds)) {
+      const allOwn = prep(`SELECT path_glob, owner_agent, task_scope, lease_expires_at, notes FROM room_claims WHERE room_id IN (${placeholders})`).all(...chunk);
       for (const r of allOwn) {
         for (const sig of collectClaimLegacySignatures(r.path_glob, r.owner_agent, r.task_scope, r.lease_expires_at, r.notes)) {
           ownUntaggedSignatures.add(sig);
@@ -1166,7 +1141,7 @@ function renderClaimsMarkdown(db, room, prepareFn = null, { existingClaimsText =
     }
     const nowMs = Date.now();
     for (const rid of allDirRoomIds) {
-      loadStoredLegacyClaimSignatures(prep, rid, ownUntaggedSignatures, nowMs);
+      forEachStoredLegacyClaimSignature(prep, rid, nowMs, sig => ownUntaggedSignatures.add(sig));
     }
     if (effectiveRealDir) {
       loadStoredDirMovedLegacyClaimSignatures(prep, effectiveRealDir, ownUntaggedSignatures, nowMs);
@@ -1211,13 +1186,14 @@ function renderClaimsMarkdown(db, room, prepareFn = null, { existingClaimsText =
   ].join('\n');
 }
 
-function formatLegacyRoomLogLine({ createdAt, actor, kind, message }) {
+function formatLegacyRoomLogLine({ created_at: createdAt, actor, kind, message }) {
   return `- \`${createdAt}\` [${actor}] (${kind}) ${message}`;
 }
 
-function formatTaggedRoomLogLine({ dbId, id, createdAt, actor, kind, message }) {
+function formatTaggedRoomLogLine(row, dbId) {
+  const id = Number(row.id);
   const tag = dbId ? `${dbId}:${id}` : `${id}`;
-  return `${formatLegacyRoomLogLine({ createdAt, actor, kind, message })} <!-- room_log_id:${tag} -->`;
+  return `${formatLegacyRoomLogLine(row)} <!-- room_log_id:${tag} -->`;
 }
 
 function sameCanonicalDir(a, b) {
@@ -2145,11 +2121,8 @@ function resolveSameDirRoomIdSet(rawPrepare, roomId, realDir, candidateRoomIds) 
   if (!realDir || !candidateRoomIds) return allowed;
   const toCheck = [...candidateRoomIds].filter((id) => id && id !== roomId);
   if (toCheck.length === 0) return allowed;
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < toCheck.length; i += CHUNK_SIZE) {
-    const chunk = toCheck.slice(i, i + CHUNK_SIZE);
-    const ph = chunk.map(() => '?').join(', ');
-    const rows = rawPrepare(`SELECT room_id, room_dir FROM collab_rooms WHERE room_id IN (${ph})`).all(...chunk);
+  for (const { chunk, placeholders } of sqlIdBatches(toCheck)) {
+    const rows = rawPrepare(`SELECT room_id, room_dir FROM collab_rooms WHERE room_id IN (${placeholders})`).all(...chunk);
     for (const r of rows) {
       if (!r?.room_id || !r?.room_dir) continue;
       if (sameCanonicalDir(r.room_dir, realDir)) {
@@ -2172,14 +2145,11 @@ function hasConflictingObservedOwnTags(rawPrepare, roomId, realDir, observedById
   const ids = [...observedById.keys()];
   const dbRowsById = new Map();
   const otherRoomIds = new Set();
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
-    const chunk = ids.slice(i, i + CHUNK_SIZE);
-    const ph = chunk.map(() => '?').join(', ');
+  for (const { chunk, placeholders } of sqlIdBatches(ids)) {
     const rows = rawPrepare(`
       SELECT id, room_id, created_at, actor, kind, message, file_synced
       FROM room_log
-      WHERE id IN (${ph})
+      WHERE id IN (${placeholders})
     `).all(...chunk);
     for (const r of rows) {
       dbRowsById.set(Number(r.id), r);
@@ -2192,12 +2162,7 @@ function hasConflictingObservedOwnTags(rawPrepare, roomId, realDir, observedById
     if (!dbRow || !allowedRoomIds.has(dbRow.room_id)) return true;
     if (!entry || entry.count !== 1 || entry.bodies.size !== 1) return true;
     if (disallowOwnSynced && dbRow.room_id === roomId && Number(dbRow.file_synced) === 1) return true;
-    const expectedBody = formatLegacyRoomLogLine({
-      createdAt: dbRow.created_at,
-      actor: dbRow.actor,
-      kind: dbRow.kind,
-      message: dbRow.message,
-    });
+    const expectedBody = formatLegacyRoomLogLine(dbRow);
     if (!entry.bodies.has(expectedBody)) return true;
   }
   return false;
@@ -2340,12 +2305,7 @@ function reconcileRoomLogFileAtomicallyLocked(rawPrepare, room, realDir, myDbId,
     for (const r of allRows) {
       const nid = Number(r.id);
       rowById.set(nid, r);
-      rowExpectedBody.set(nid, formatLegacyRoomLogLine({
-        createdAt: r.created_at,
-        actor: r.actor,
-        kind: r.kind,
-        message: r.message,
-      }));
+      rowExpectedBody.set(nid, formatLegacyRoomLogLine(r));
     }
 
     const candidateSiblingLogIds = new Set();
@@ -2363,14 +2323,11 @@ function reconcileRoomLogFileAtomicallyLocked(rawPrepare, room, realDir, myDbId,
       const candIds = [...candidateSiblingLogIds];
       const fetched = [];
       const candRoomIds = new Set();
-      const CHUNK_SIZE = 400;
-      for (let i = 0; i < candIds.length; i += CHUNK_SIZE) {
-        const chunk = candIds.slice(i, i + CHUNK_SIZE);
-        const ph = chunk.map(() => '?').join(', ');
+      for (const { chunk, placeholders } of sqlIdBatches(candIds)) {
         const rows = rawPrepare(`
           SELECT id, room_id, created_at, actor, kind, message
           FROM room_log
-          WHERE id IN (${ph})
+          WHERE id IN (${placeholders})
         `).all(...chunk);
         for (const sr of rows) {
           fetched.push(sr);
@@ -2382,12 +2339,7 @@ function reconcileRoomLogFileAtomicallyLocked(rawPrepare, room, realDir, myDbId,
         if (!allowedSiblingRooms.has(sr.room_id)) continue;
         siblingRowExpectedBody.set(
           Number(sr.id),
-          formatLegacyRoomLogLine({
-            createdAt: sr.created_at,
-            actor: sr.actor,
-            kind: sr.kind,
-            message: sr.message,
-          }),
+          formatLegacyRoomLogLine(sr),
         );
       }
     }
@@ -2530,14 +2482,7 @@ function reconcileRoomLogFileAtomicallyLocked(rawPrepare, room, realDir, myDbId,
         const nid = Number(r.id);
         const preservedInit = preservedInitLineByRowId.get(nid);
         if (preservedInit) return preservedInit;
-        return formatTaggedRoomLogLine({
-          dbId: myDbId,
-          id: nid,
-          createdAt: r.created_at,
-          actor: r.actor,
-          kind: r.kind,
-          message: r.message,
-        });
+        return formatTaggedRoomLogLine(r, myDbId);
       };
       const matchedRowsSorted = allRows.filter((r) => matchedRowIds.has(Number(r.id)));
       const beforeSlotRows = new Map();
@@ -2761,17 +2706,46 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
         let retryDir = null;
         try {
           withRoomFileLock(targetDir, '.ROOM-LOG.md.lock', () => {
-            const roomSnap = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
+            function readLockedRoom() {
+              const row = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
+              if (!row) return null;
+              const realDir = safeRoomRealDir(row.room_dir);
+              if (!realDir) failedRooms.add(cand.room_id);
+              else if (sameCanonicalDir(realDir, targetDir)) return row;
+              else retryDir = realDir;
+              return null;
+            }
+
+            function reconcile(room, options) {
+              const result = reconcileRoomLogFileAtomicallyLocked(rawPrepare, room, targetDir, myDbId, options);
+              if (result.ok) synced += Number(result.syncedCount || 0);
+              else failedRooms.add(cand.room_id);
+            }
+
+            // Re-read after BEGIN: another process may have moved or removed
+            // the room before SQLite granted the write lock on this connection.
+            function reconcileInTransaction(action = reconcile) {
+              let started = false;
+              try {
+                rawExec('BEGIN IMMEDIATE;');
+                started = true;
+                const room = readLockedRoom();
+                if (room) action(room);
+                rawExec(retryDir ? 'ROLLBACK;' : 'COMMIT;');
+                return Boolean(room);
+              } catch (err) {
+                retryDir = null;
+                if (started) {
+                  try { rawExec('ROLLBACK;'); } catch { /* Preserve the initial error. */ }
+                }
+                failedRooms.add(cand.room_id);
+                errors.push({ room_id: cand.room_id, error: err });
+                return false;
+              }
+            }
+
+            const roomSnap = readLockedRoom();
             if (!roomSnap) return;
-            const snapRealDir = safeRoomRealDir(roomSnap.room_dir);
-            if (!snapRealDir) {
-              failedRooms.add(cand.room_id);
-              return;
-            }
-            if (!sameCanonicalDir(snapRealDir, targetDir)) {
-              retryDir = snapRealDir;
-              return;
-            }
 
             // Phase A: reconcile under physical lock before Hub DB transaction
             let phaseAState = null;
@@ -2811,29 +2785,7 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
             }
             const hasMissingOrGenMismatch = Boolean(checkMissingFiles && (phaseAState?.needsReconcile || suffixScanNeedsReconcile));
             if (Number(roomSnap.room_log_reconcile_needed || 0) === 1 || hasMissingOrGenMismatch) {
-              let startedRecTx = false;
-              try {
-                rawExec('BEGIN IMMEDIATE;');
-                startedRecTx = true;
-                const freshRoom = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
-                if (!freshRoom) {
-                  rawExec('COMMIT;');
-                  startedRecTx = false;
-                  return;
-                }
-                const freshRealDir = safeRoomRealDir(freshRoom.room_dir);
-                if (!freshRealDir) {
-                  rawExec('COMMIT;');
-                  startedRecTx = false;
-                  failedRooms.add(cand.room_id);
-                  return;
-                }
-                if (!sameCanonicalDir(freshRealDir, targetDir)) {
-                  rawExec('ROLLBACK;');
-                  startedRecTx = false;
-                  retryDir = freshRealDir;
-                  return;
-                }
+              const checked = reconcileInTransaction(freshRoom => {
                 const explicitReconcile = Number(freshRoom.room_log_reconcile_needed || 0) === 1;
                 let freshNeedsReconcile = explicitReconcile;
                 if (!freshNeedsReconcile && checkMissingFiles && Boolean(rawPrepare('SELECT 1 FROM room_log WHERE room_id = ? LIMIT 1').get(cand.room_id))) {
@@ -2854,25 +2806,10 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
                   }
                 }
                 if (freshNeedsReconcile) {
-                  const res = reconcileRoomLogFileAtomicallyLocked(rawPrepare, freshRoom, targetDir, myDbId, {
-                    allowHeaderlessAdopt: !explicitReconcile,
-                  });
-                  if (res.ok) {
-                    synced += Number(res.syncedCount || 0);
-                  } else {
-                    failedRooms.add(cand.room_id);
-                  }
+                  reconcile(freshRoom, { allowHeaderlessAdopt: !explicitReconcile });
                 }
-                rawExec('COMMIT;');
-                startedRecTx = false;
-              } catch (recErr) {
-                if (startedRecTx) {
-                  try { rawExec('ROLLBACK;'); } catch {}
-                }
-                failedRooms.add(cand.room_id);
-                errors.push({ room_id: cand.room_id, error: recErr });
-                return;
-              }
+              });
+              if (!checked) return;
             }
 
             // Phase B: sync unsynced room_log rows under physical lock
@@ -2880,62 +2817,15 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
             const hasUnsyncedRoom = rawPrepare('SELECT 1 FROM room_log WHERE room_id = ? AND file_synced != 1 LIMIT 1').get(cand.room_id);
             if (!hasUnsyncedRoom) return;
 
-            const roomSnap2 = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
+            const roomSnap2 = readLockedRoom();
             if (!roomSnap2) return;
-            const snap2RealDir = safeRoomRealDir(roomSnap2.room_dir);
-            if (!snap2RealDir) {
-              failedRooms.add(cand.room_id);
-              return;
-            }
-            if (!sameCanonicalDir(snap2RealDir, targetDir)) {
-              retryDir = snap2RealDir;
-              return;
-            }
 
             const logPath = path.join(targetDir, 'ROOM-LOG.md');
             if (!pathExistsNoFollow(logPath)) {
               const hasSyncedHistory = rawPrepare('SELECT 1 FROM room_log WHERE room_id = ? AND file_synced = 1 LIMIT 1').get(cand.room_id);
               if (hasSyncedHistory) {
-                let startedMissTx = false;
-                try {
-                  rawExec('BEGIN IMMEDIATE;');
-                  startedMissTx = true;
-                  const txRoom = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
-                  if (!txRoom) {
-                    rawExec('COMMIT;');
-                    startedMissTx = false;
-                    return;
-                  }
-                  const txRealDir = safeRoomRealDir(txRoom.room_dir);
-                  if (!txRealDir) {
-                    rawExec('COMMIT;');
-                    startedMissTx = false;
-                    failedRooms.add(cand.room_id);
-                    return;
-                  }
-                  if (!sameCanonicalDir(txRealDir, targetDir)) {
-                    rawExec('ROLLBACK;');
-                    startedMissTx = false;
-                    retryDir = txRealDir;
-                    return;
-                  }
-                  const res = reconcileRoomLogFileAtomicallyLocked(rawPrepare, txRoom, targetDir, myDbId);
-                  if (res.ok) {
-                    synced += Number(res.syncedCount || 0);
-                  } else {
-                    failedRooms.add(cand.room_id);
-                  }
-                  rawExec('COMMIT;');
-                  startedMissTx = false;
-                  return;
-                } catch (missErr) {
-                  if (startedMissTx) {
-                    try { rawExec('ROLLBACK;'); } catch {}
-                  }
-                  failedRooms.add(cand.room_id);
-                  errors.push({ room_id: cand.room_id, error: missErr });
-                  return;
-                }
+                reconcileInTransaction();
+                return;
               }
               try {
                 fs.writeFileSync(logPath, buildRoomLogHeaderMarkdown({ name: roomSnap2.name || cand.room_id }), { encoding: 'utf8', flag: 'wx' });
@@ -2978,69 +2868,18 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
                 .run(cand.room_id, roomSnap2.room_dir, dbLastSyncedSize);
             }
             if (needsHistoryReconcile) {
-              let startedGenTx = false;
-              try {
-                rawExec('BEGIN IMMEDIATE;');
-                startedGenTx = true;
-                const txRoom = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
-                if (!txRoom) {
-                  rawExec('COMMIT;');
-                  startedGenTx = false;
-                  return;
-                }
-                const txRealDir = safeRoomRealDir(txRoom.room_dir);
-                if (!txRealDir) {
-                  rawExec('COMMIT;');
-                  startedGenTx = false;
-                  failedRooms.add(cand.room_id);
-                  return;
-                }
-                if (!sameCanonicalDir(txRealDir, targetDir)) {
-                  rawExec('ROLLBACK;');
-                  startedGenTx = false;
-                  retryDir = txRealDir;
-                  return;
-                }
-                const res = reconcileRoomLogFileAtomicallyLocked(rawPrepare, txRoom, targetDir, myDbId);
-                if (res.ok) {
-                  synced += Number(res.syncedCount || 0);
-                } else {
-                  failedRooms.add(cand.room_id);
-                }
-                rawExec('COMMIT;');
-                startedGenTx = false;
-                return;
-              } catch (genErr) {
-                if (startedGenTx) {
-                  try { rawExec('ROLLBACK;'); } catch {}
-                }
-                failedRooms.add(cand.room_id);
-                errors.push({ room_id: cand.room_id, error: genErr });
-                return;
-              }
+              reconcileInTransaction();
+              return;
             }
 
             let startedAppTx = false;
             try {
               rawExec('BEGIN IMMEDIATE;');
               startedAppTx = true;
-              const txRoom = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
+              const txRoom = readLockedRoom();
               if (!txRoom) {
-                rawExec('COMMIT;');
+                rawExec(retryDir ? 'ROLLBACK;' : 'COMMIT;');
                 startedAppTx = false;
-                return;
-              }
-              const txRealDir = safeRoomRealDir(txRoom.room_dir);
-              if (!txRealDir) {
-                rawExec('COMMIT;');
-                startedAppTx = false;
-                failedRooms.add(cand.room_id);
-                return;
-              }
-              if (!sameCanonicalDir(txRealDir, targetDir)) {
-                rawExec('ROLLBACK;');
-                startedAppTx = false;
-                retryDir = txRealDir;
                 return;
               }
 
@@ -3059,14 +2898,7 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
               }
 
               const exactBatchBytes = rows.reduce((sum, r) => sum + Buffer.byteLength(
-                formatTaggedRoomLogLine({
-                  dbId: myDbId,
-                  id: Number(r.id),
-                  createdAt: r.created_at,
-                  actor: r.actor,
-                  kind: r.kind,
-                  message: r.message,
-                }),
+                formatTaggedRoomLogLine(r, myDbId),
                 'utf8',
               ) + 2, 0);
               const checkHeadSystemInit = rows.some((r) => Number(r.is_system_init) === 1);
@@ -3090,35 +2922,7 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
                 startedAppTx = false;
                 rawPrepare('UPDATE collab_rooms SET room_log_last_size = 0, room_log_reconcile_needed = 1 WHERE room_id = ? AND room_dir = ?')
                   .run(cand.room_id, txRoom.room_dir);
-                let startedConflictTx = false;
-                try {
-                  rawExec('BEGIN IMMEDIATE;');
-                  startedConflictTx = true;
-                  const conflictRoom = rawPrepare('SELECT * FROM collab_rooms WHERE room_id = ?').get(cand.room_id);
-                  if (conflictRoom) {
-                    const cDir = safeRoomRealDir(conflictRoom.room_dir);
-                    if (!cDir) {
-                      failedRooms.add(cand.room_id);
-                    } else if (!sameCanonicalDir(cDir, targetDir)) {
-                      rawExec('ROLLBACK;');
-                      startedConflictTx = false;
-                      retryDir = cDir;
-                      return;
-                    } else {
-                      const res = reconcileRoomLogFileAtomicallyLocked(rawPrepare, conflictRoom, targetDir, myDbId);
-                      if (res.ok) synced += Number(res.syncedCount || 0);
-                      else failedRooms.add(cand.room_id);
-                    }
-                  }
-                  rawExec('COMMIT;');
-                  startedConflictTx = false;
-                } catch (conflictErr) {
-                  if (startedConflictTx) {
-                    try { rawExec('ROLLBACK;'); } catch {}
-                  }
-                  failedRooms.add(cand.room_id);
-                  errors.push({ room_id: cand.room_id, error: conflictErr });
-                }
+                reconcileInTransaction();
                 return;
               }
 
@@ -3131,33 +2935,16 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
               const appendedChunks = [];
               for (const row of rows) {
                 const numericId = Number(row.id);
-                const expectedBody = formatLegacyRoomLogLine({
-                  createdAt: row.created_at,
-                  actor: row.actor,
-                  kind: row.kind,
-                  message: row.message,
-                });
-                if (st.presentById.get(numericId)?.has(expectedBody)) {
-                  markSyncedStmt.run(row.id);
-                  synced += 1;
-                  syncedInBatch += 1;
-                  continue;
-                }
-                if (Number(row.is_system_init) === 1 && st.hasUntaggedSystemInit) {
+                const expectedBody = formatLegacyRoomLogLine(row);
+                if (st.presentById.get(numericId)?.has(expectedBody)
+                    || (Number(row.is_system_init) === 1 && st.hasUntaggedSystemInit)) {
                   markSyncedStmt.run(row.id);
                   synced += 1;
                   syncedInBatch += 1;
                   continue;
                 }
                 try {
-                  const taggedLine = formatTaggedRoomLogLine({
-                    dbId: myDbId,
-                    id: numericId,
-                    createdAt: row.created_at,
-                    actor: row.actor,
-                    kind: row.kind,
-                    message: row.message,
-                  });
+                  const taggedLine = formatTaggedRoomLogLine(row, myDbId);
                   const prefix = st.needsLeadingNewline ? '\n' : '';
                   const lineText = `${prefix}${taggedLine}\n`;
                   fs.appendFileSync(st.logPath, lineText, 'utf8');
@@ -3221,6 +3008,7 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
               rawExec('COMMIT;');
               startedAppTx = false;
             } catch (txErr) {
+              retryDir = null;
               if (startedAppTx) {
                 try { rawExec('ROLLBACK;'); } catch {}
                 startedAppTx = false;
@@ -3258,11 +3046,8 @@ function syncCommittedRoomLogsToFile(db, roomId = null, { bestEffort = true, che
 function checkDirClaimsFileNeedsSync(prep, myDbId, targetDir, dirRoomIds, nowIso) {
   const claimsPath = path.join(targetDir, 'CLAIMS.md');
   if (!pathExistsNoFollow(claimsPath)) {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < dirRoomIds.length; i += CHUNK_SIZE) {
-      const chunk = dirRoomIds.slice(i, i + CHUNK_SIZE);
-      const ph = chunk.map(() => '?').join(', ');
-      if (prep(`SELECT 1 FROM room_claims WHERE room_id IN (${ph}) LIMIT 1`).get(...chunk)) {
+    for (const { chunk, placeholders } of sqlIdBatches(dirRoomIds)) {
+      if (prep(`SELECT 1 FROM room_claims WHERE room_id IN (${placeholders}) LIMIT 1`).get(...chunk)) {
         return true;
       }
     }
@@ -3271,13 +3056,10 @@ function checkDirClaimsFileNeedsSync(prep, myDbId, targetDir, dirRoomIds, nowIso
   const st = fs.lstatSync(claimsPath);
   if (st.isSymbolicLink() || !st.isFile()) return false;
   const expectedOwnActiveByTag = new Map();
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < dirRoomIds.length; i += CHUNK_SIZE) {
-    const chunk = dirRoomIds.slice(i, i + CHUNK_SIZE);
-    const ph = chunk.map(() => '?').join(', ');
+  for (const { chunk, placeholders } of sqlIdBatches(dirRoomIds)) {
     const activeRows = prep(`
       SELECT claim_id, path_glob, owner_agent, task_scope, lease_expires_at, notes FROM room_claims
-      WHERE room_id IN (${ph}) AND status = 'active' AND lease_expires_at > ?
+      WHERE room_id IN (${placeholders}) AND status = 'active' AND lease_expires_at > ?
     `).all(...chunk, nowIso);
     for (const c of activeRows) {
       const safeId = String(c.claim_id || '').replace(/[^a-zA-Z0-9._-]/g, '');
@@ -3335,11 +3117,8 @@ function syncDirtyClaimsMarkdownFiles(db, roomId = null, { bestEffort = true, ch
           const dirRoomIds = findSameDirRoomIdsNoUnrelatedStat(rawPrepare, targetRoom.room_id, rDir, { includeSelf: true });
           let hasDirty = Number(targetRoom.claims_file_dirty || 0) === 1;
           if (!hasDirty && dirRoomIds.length > 1) {
-            const CHUNK_SIZE = 400;
-            for (let i = 0; i < dirRoomIds.length; i += CHUNK_SIZE) {
-              const chunk = dirRoomIds.slice(i, i + CHUNK_SIZE);
-              const ph = chunk.map(() => '?').join(', ');
-              if (rawPrepare(`SELECT 1 FROM collab_rooms WHERE room_id IN (${ph}) AND claims_file_dirty = 1 LIMIT 1`).get(...chunk)) {
+            for (const { chunk, placeholders } of sqlIdBatches(dirRoomIds)) {
+              if (rawPrepare(`SELECT 1 FROM collab_rooms WHERE room_id IN (${placeholders}) AND claims_file_dirty = 1 LIMIT 1`).get(...chunk)) {
                 hasDirty = true;
                 break;
               }
@@ -3678,28 +3457,7 @@ function collectRoomLegacyClaimSigItems(prep, roomId, nowMs = Date.now()) {
       addItem(sig, exp);
     }
   }
-  const ingestStored = (item) => {
-    if (!item || typeof item.sig !== 'string' || !item.sig) return;
-    const expMs = Date.parse(String(item.exp || ''));
-    if (Number.isFinite(expMs) && expMs <= nowMs) return;
-    for (const expanded of expandStoredLegacySignature(item.sig)) {
-      addItem(expanded, item.exp || '');
-    }
-  };
-  const legacyRaw = prep('SELECT value FROM hub_meta WHERE key = ?').get(`room_claim_legacy_sigs:${roomId}`)?.value;
-  if (typeof legacyRaw === 'string' && legacyRaw) {
-    try {
-      const parsed = JSON.parse(legacyRaw);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) ingestStored(item);
-      }
-    } catch {}
-  }
-  const { prefix, upper } = claimLegacySigPrefixRange(roomId);
-  for (const row of prep('SELECT key, value FROM hub_meta WHERE key >= ? AND key < ?').all(prefix, upper)) {
-    if (!row?.key?.startsWith(prefix) || typeof row.value !== 'string' || !row.value) continue;
-    try { ingestStored(JSON.parse(row.value)); } catch {}
-  }
+  forEachStoredLegacyClaimSignature(prep, roomId, nowMs, addItem);
   return [...byKey.values()];
 }
 

@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, {after} from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runGenericCliDriver } from '../src/executor-drivers.mjs';
+const app=mkdtempSync(path.join(tmpdir(),'collab-cli-runtime-'));
+process.env.COLLAB_HUB_APP_ROOT=app;
+const {runGenericCliDriver}=await import('../src/executor-drivers.mjs');
+after(()=>rmSync(app,{recursive:true,force:true}));
 
 const fixture = () => mkdtempSync(path.join(tmpdir(), 'collab-cli-fixture-'));
 const run = (cwd, prompt, command, args) => runGenericCliDriver({

@@ -27,7 +27,7 @@ test('native review preserves account inputs and hides unrelated environment and
       {type:'system',subtype:'init',session_id:id}, {type:'assistant',message:{content:[{type:'text',text}]}},
       {type:'result',subtype:'success',session_id:id,result:''},
     ];
-    process.stderr.write('diagnostic belongs to stderr\\n');
+    process.stderr.write('x'.repeat(9 * 1024 * 1024));
     for (const message of messages) console.log(JSON.stringify(message));
   `);
   const previous=process.env.HUB_ENV_CANARY;
@@ -157,7 +157,7 @@ test('AGY needs plan and sandbox in top-level help and customization control in 
     console.error(help.replace(missing,''));
   `);
   for(const missing of ['nothing','--mode','--include-default-customizations']){
-    const result=await probeCliProvider('agy',{protocol:'acp',command:'agy'},'native',
+    const result=await probeCliProvider('team-agy',{protocol:'acp',command:'local-provider',native_path:path.join(dir,'agy.exe')},'native',
       ()=>({exe:process.execPath,prefix:[script,missing],cwd:dir}));
     assert.equal(result.available,missing==='nothing');
   }

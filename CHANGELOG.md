@@ -5,6 +5,7 @@
 - Start and resume provider-native CLI sessions from the command line or an existing Desktop MCP connection. Dispatch receipts track retries and the original provider session.
 - Run independent reviews with a specification, diff and test evidence. Implementation turns are scoped to linked worktrees. Each live CLI receives private scratch storage.
 - Preserve original source ranges when merging TypeScript and JSX. Improve database recovery, pack verification, bridge initialization and indexed temporal search.
+- Reuse graph query results across reads. On a Windows fixture of 511 nodes and 1,292 edges, 60 interleaved samples of the CLI blast-radius query had a median of 4.00 ms on the baseline and 0.030 ms on a warm handle. A larger result improved from 4.20 ms to 0.102 ms. Run `node bench/graph-read.mjs` from a checkout to compare fresh and warm handles on the same data. Supply `--baseline PATH` to include another checkout.
 
 ## v7.0.0 (2026-12-02)
 

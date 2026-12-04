@@ -1,3 +1,4 @@
+import { reclaimTurnDirectories } from './turn-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -3006,6 +3007,7 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
  * whose recorded `owner_pid` is dead and transitions them cleanly to `failed` (`OWNER_PROCESS_DEAD`).
  */
 export function sweepOrphanTasks(db) {
+  reclaimTurnDirectories();
   const preSendRecovery = reconcilePreSendDispatchRollbacks(db);
   const candidates = db.prepare(`
     SELECT task_id, member, channel, owner_pid

@@ -89,3 +89,57 @@ test('overload signatures, erased type exports and unaliased star exports leave 
     assert.equal(spawnSync(process.execPath,['--input-type=module','--check'],{input:js}).status,0);
   });
 });
+
+test('typed readers protect eager mutations, mutable aliases and occurrence order', async () => {
+  const fixtures = [
+    ['const source="ok";\nlet alias=source;\nexport function read(): string { return ""; }\n','return "";','return alias.toUpperCase();','="ok"','=42'],
+    ['const source="ok";\nlet box={v:source}, other=3;\nlet {v: alias}=box;\nexport function read(): string { return ""; }\n','return "";','return alias.toUpperCase();','="ok"','=42'],
+    ['const items=["ok"];\nfunction prep(){void items;}\nprep();\nexport function read(): string { return ""; }\n','void items','items.pop()','return "";','return items[0].toUpperCase();'],
+    ['const items:string[]=[];\nitems.pop();\nitems.push("ok");\nexport function read(): string { return ""; }\n',
+      'items.pop();\nitems.push("ok");','items.push("ok");\nitems.pop();','return "";','return items[0].toUpperCase();'],
+  ];
+  async function run(source) {
+    const module=await import('data:text/javascript,'+encodeURIComponent(stripTypeScriptTypes(source)));
+    return module.read();
+  }
+  for(const [base,fromA,toA,fromB,toB] of fixtures) {
+    const a=base.replace(fromA,toA), b=base.replace(fromB,toB);
+    await run(a); await run(b);
+    await assert.rejects(run(a.replace(fromB,toB)),TypeError);
+    bothOrders('reader.ts',base,a,b,result=>{assert.equal(result.clean,false);assert.equal(result.merged_text,null);});
+  }
+});
+
+test('preserve compiler context for JSX factories, ambient modules, reference directives and export assignments',()=>{
+  for(const factory of ['React','h']){
+    const base='export {};\n';
+    bothOrders('init.tsx',base,base+'export const view=<div/>;\n',base+'const '+factory+'=0;\n',
+      result=>assert.equal(result.clean,false));
+  }
+  for (const [file,base,a,b] of [
+    ['directive.ts','','/// <reference path="./ambient.d.ts" />\nexport type A=Ambient;\n','export const b=2;\n'],
+    ['ambient.d.ts','','interface Widget {name:string}\n','export {};\n'],
+    ['augment.d.ts','','declare module "virtual" {interface Thing{}}\n','import type { T } from "./types";\n'],
+    ['assignment.cts','type T=0;\n','export = 1;\n','export const other=3;\n'],
+    ['aliases.ts','type T=0;\nconst a=1;\n','export {a as "shared"};\n','export const shared=3;\n'],
+  ]) bothOrders(file,base,base+a,base+b,result=>{assert.equal(result.clean,false,file);assert.equal(result.merged_text,null);});
+});
+
+test('type specifiers, TS decorators and newline-terminated append use the typed parser in every path',()=>{
+  for(const preamble of [
+    'import { type T } from "./types";','export type { T } from "./types";',
+    'declare const sealed:any;\n@sealed class C {}','declare const d:any;\nclass C { m(@d x:number){} }',
+    'declare const sealed:any;\nexport @sealed class C {}',
+  ]){
+    const base=preamble+'\nconst a=0;\nconst b=0;\n';
+    const left=base.replace('a=0','a=1'),right=base.replace('b=0','b=2');
+    bothOrders('fixture.ts',base,left,right,result=>assert.equal(result.merged_text,left.replace('b=0','b=2')));
+  }
+  const base='export type T=0;\n';
+  bothOrders('fixture.ts',base,base+'export const a=1;\n',base+'export const b=2;\n',result=>{
+    assert.equal(result.clean,true);assert.match(result.merged_text,/const a=1/);assert.match(result.merged_text,/const b=2/);
+  });
+  const bad='export const x: = ;';
+  bothOrders('fixture.ts','','',bad,result=>assert.equal(result.clean,false));
+  bothOrders('fixture.ts','',bad,bad,result=>assert.equal(result.clean,false));
+});

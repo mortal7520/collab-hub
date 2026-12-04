@@ -47,6 +47,14 @@
 
 要接入另一个账号或兼容 CLI，在操作者的 `integrations.json` 的 `cliSessionProviders` 下添加条目。例如命名为 `review-team`，把 `protocol` 和 `command` 设为 `claude`，把 `profile_dir` 指向已登录 Claude 配置目录的绝对路径，然后使用 `--provider review-team`。本机 Codex 和 Claude 支持这种账号选择。兼容 ACP 的程序可用 `protocol: "acp"` 注册自己的命令。各引擎实际支持的模式可用 `session providers` 查看。
 
+持续会话支持把项目约定和每轮任务分开传入。例如在 PowerShell 中运行：
+
+```powershell
+'{"stable":"保持已有导出接口","dynamic":"这一轮检查 CLI"}' | collab-hub session create --provider agy --dir . --context-stdin --prompt "列出涉及的文件"
+```
+
+续聊时用 `session resume --session-id ID` 传同一份约定。CollabHub 会省略已发送的部分。会话压缩后，可在 JSON 中设置 `"reanchor":true` 重发完整约定。回执中的 `sent_bytes` 是本轮实际发送的提示词字节数。
+
 ## 三步看懂 CollabHub
 
 CollabHub 是一个**本地优先的多 Agent 工程工作台与 MCP 控制平面**，后端仅用原生 Node.js（`>= 24.10.0`，零第三方 npm 运行时依赖）。不用换账号、不用迁 API Key，直接把你手头已有的编程助手管起来。

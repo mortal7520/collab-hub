@@ -282,7 +282,8 @@ export function queryTemporalFactsRrf({
 
   // Match the ranked SQL path for current facts even if ANALYZE changes the
   // access plan. Historical replay keeps its transaction-time scan order.
-  const ordered = !txIso && source === 'p_temporal_edges'
+  const rankedFallback = qTokens.length > 64 && Number.isSafeInteger(limit) && limit >= 0;
+  const ordered = rankedFallback && !txIso && source === 'p_temporal_edges'
     ? visible + ' ORDER BY valid_at, rowid' : visible;
   const hasQuery = Boolean(String(query ?? '').trim());
   const args = txIso ? [project_scope, txIso, txIso, asOfIso, asOfIso] : [project_scope, asOfIso, asOfIso];

@@ -312,14 +312,14 @@ function mergeSources({ base_text = '', ours_text = '', theirs_text = '', file_p
     } catch (err) { void err; }
     return { clean: false, merged_text: null, strategy: 'json-entity-3way', conflicts: [{ entity: 'invalid_or_duplicate_json' }] };
   }
-  if (ours === theirs) return { clean: true, merged_text: ours, strategy: 'identical', conflicts: [] };
-  if (ours === base) return { clean: true, merged_text: theirs, strategy: 'fast_forward_theirs', conflicts: [] };
-  if (theirs === base) return { clean: true, merged_text: ours, strategy: 'fast_forward_ours', conflicts: [] };
   const typed = /\.(?:[cm]?ts|tsx|jsx)$/i.test(file_path);
   if (typed) {
     const result = typedMerge(file_path, base, ours, theirs);
     if (result) return result;
   }
+  if (ours === theirs) return { clean: true, merged_text: ours, strategy: 'identical', conflicts: [] };
+  if (ours === base) return { clean: true, merged_text: theirs, strategy: 'fast_forward_theirs', conflicts: [] };
+  if (theirs === base) return { clean: true, merged_text: ours, strategy: 'fast_forward_ours', conflicts: [] };
   const javascript = typed || /\.(?:[cm]?js)$/i.test(file_path) || (!file_path && [base, ours, theirs].every(validModule));
   if (javascript) {
     const appended = independentPrivateAdditions(base, ours, theirs);

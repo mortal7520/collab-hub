@@ -7,6 +7,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { privateTurnDirectory } from './turn-directory.mjs';
 import readline from 'node:readline';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { APP_VERSION, INTEGRATIONS, toWslPath } from './config.mjs';
 import { validateDriverConfig } from './registry.mjs';
@@ -312,12 +313,17 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
   }
 
   return new Promise((resolve, reject) => {
-    const { directory, removeTemp } = privateTurnDirectory(cwd ?? '.');
+    const {directory,removeTemp,registerChild} = privateTurnDirectory(cwd ?? '.',{recoverable:true});
+    const env={...childEnv,TEMP:directory,TMP:directory,TMPDIR:directory};
+    if(process.platform==='win32' && /^wsl(?:\.exe)?$/i.test(path.win32.basename(command))) {
+      const forwarded=String(env.WSLENV??'').split(':').filter(key=>key && !/^(?:temp|tmp|tmpdir)(?:\/|$)/i.test(key));
+      env.WSLENV=[...forwarded,'TEMP/up','TMP/up','TMPDIR/up'].join(':');
+    }
     let child;
     try {
       child = spawn(command, argv, {
         cwd,
-        env: { ...childEnv, TEMP: directory, TMP: directory, TMPDIR: directory },
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -326,8 +332,24 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
       removeTemp();
       throw error;
     }
-    // The timeout settles the result before the OS necessarily closes the child.
-    child.once('close', removeTemp);
+    // A descendant may retain stdout after the registered launcher exits.
+    let drainTimer;
+    child.once('close', () => {clearTimeout(drainTimer);removeTemp();});
+    try { registerChild(child.pid); }
+    catch(error) {
+      killProcessTree(child);
+      child.on('error',removeTemp);
+      reject(error);
+      return;
+    }
+    child.once('exit', () => {
+      removeTemp();
+      drainTimer=setTimeout(()=>{
+        finish(reject,Object.assign(new Error('Output pipes remained open after the CLI exited'),{code:'GENERIC_CLI_OUTPUT_OPEN'}));
+        child.stdout.destroy(); child.stderr.destroy();
+      },1500);
+      drainTimer.unref();
+    });
     let stdout = '';
     let stderr = '';
     let settled = false;

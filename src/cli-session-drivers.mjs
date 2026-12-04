@@ -104,21 +104,31 @@ function profileEnvironment(config,runtime) {
   } catch { throw failure('INVALID_CLI_PROFILE','Configured CLI profile directory is unavailable'); }
 }
 
+function usesAgy(config, runtime) {
+  const executable = runtime === 'wsl' ? config.wsl_path : config.native_path;
+  return config.protocol === 'acp' && (config.command === 'agy' || /^agy(?:\.exe)?$/i.test(path.win32.basename(executable || config.command)));
+}
+
 export function cliIsolationTier(config,runtime,intent='review') {
   if (config.protocol==='codex') return 'codex-'+runtime+'-'+(intent==='implement'?'workspace-write':'read-only');
   if (config.protocol==='claude') return 'claude-restricted-file-tools';
-  return config.command==='agy'?'agy-plan-terminal-sandbox':'acp-client-permissions';
+  return usesAgy(config,runtime)?'agy-plan-terminal-sandbox':'acp-client-permissions';
 }
 
 function launchSpec(config,runtime,dir) {
   if (runtime === 'native') return { exe:nativeExecutable(config), prefix:[], cwd:dir?.path };
   if (runtime !== 'wsl' || process.platform !== 'win32') throw failure('RUNTIME_UNAVAILABLE','WSL requires a Windows host');
+  if (!process.env.SystemRoot) throw failure('RUNTIME_UNAVAILABLE','Windows system directory is unavailable');
   const distro=INTEGRATIONS.wslDistro, user=INTEGRATIONS.wslUser;
   if (!distro || !user || user === 'root') throw failure('RUNTIME_UNAVAILABLE','Configure the WSL distribution and ordinary user');
   const command=config.wsl_path || `/home/${user}/.local/bin/${config.command}`;
+  const prefix = config.wsl_path_prefix ?? [];
+  if (!Array.isArray(prefix) || prefix.some(dir => typeof dir !== 'string' || !path.posix.isAbsolute(dir) || /[:\0\r\n]/.test(dir))) {
+    throw failure('INVALID_CLI_REGISTRY','Expected absolute directories in wsl_path_prefix');
+  }
   if (!path.posix.isAbsolute(command)) throw failure('INVALID_CLI_REGISTRY','Expected absolute wsl_path');
   return {exe:path.join(process.env.SystemRoot,'System32','wsl.exe'),cwd:dir?.path,prefix:['-d',distro,'-u',user,...(dir?['--cd',dir.wsl]:[]),'--exec','/usr/bin/env','-i',
-    'HOME=/home/'+user,'USER='+user,'LOGNAME='+user,'LANG=C.UTF-8',`PATH=/home/${user}/.local/bin:/usr/local/bin:/usr/bin:/bin`],wslCommand:command};
+    'HOME=/home/'+user,'USER='+user,'LOGNAME='+user,'LANG=C.UTF-8',`PATH=${[...prefix, '/home/'+user+'/.local/bin','/usr/local/bin','/usr/bin','/bin'].join(':')}`],wslCommand:command};
 }
 
 // Framed stdout stays separate from diagnostics. Never store provider logs,
@@ -146,7 +156,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     const decoder=new StringDecoder('utf8');
     let buffer='',diagnostic='',bytes=0,error=null,settled=false;
     const diagnosticDecoder=new StringDecoder('utf8');
-    let sandboxSetupFailed=false, tail='';
+    let sandboxSetupFailed=false, tail='', diagnosticBytes=0;
     function finish(err,value) {
       if(settled) return;
       settled=true;clearTimeout(timer);
@@ -169,10 +179,11 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     const timer=setTimeout(()=>stop(failure('CLI_TIMEOUT','CLI deadline exceeded; query the original request before retrying')),timeout);
     child.stdin.on('error',err=>{if(err.code!=='EPIPE') stop(err);});
     child.stderr.on('data',part=>{
-      bytes+=part.length;
-      if(bytes>cap) return stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));
-      if(raw) diagnostic+=diagnosticDecoder.write(part);
-      else if(spec.windowsCodex && !sandboxSetupFailed) {
+      if(raw && diagnosticBytes < cap) {
+        const slice = part.subarray(0, cap - diagnosticBytes);
+        diagnostic += diagnosticDecoder.write(slice);
+        diagnosticBytes += slice.length;
+      } else if(spec.windowsCodex && !sandboxSetupFailed) {
         const line=tail+part.toString('utf8');
         sandboxSetupFailed=missingWindowsSandbox.test(line);
         tail=line.slice(-220);
@@ -208,12 +219,12 @@ export async function probeCliProvider(provider,config,runtime,resolveLaunch=lau
   try {
     const spec={...resolveLaunch(config,runtime),protocol:config.protocol,profile:profileEnvironment(config,runtime)};
     const probe=args=>interact(spec,args,{timeout:6000,begin:s=>s.end(),raw:true,cap:256*1024});
-    const subcommand = config.protocol==='codex'?'exec':config.command==='agy'?'acp':null;
+    const subcommand = config.protocol==='codex'?'exec':usesAgy(config,runtime)?'acp':null;
     const [version,help,topHelp]=await Promise.all([probe(['--version']),probe(subcommand?[subcommand,'--help']:['--help']),
-      config.command==='agy'?probe(['--help']):null]);
+      usesAgy(config,runtime)?probe(['--help']):null]);
     const flags=config.protocol==='codex'?['--json','--ignore-user-config','--skip-git-repo-check']:
       config.protocol==='claude'?['--output-format','--safe-mode','--restricted','--permission-prompts']:
-      config.command==='agy'?['--include-default-customizations']:['acp'];
+      usesAgy(config,runtime)?['--include-default-customizations']:['acp'];
     const supported=flags.every(flag=>help.includes(flag)) && (topHelp === null ||
       /^\s*(?:-\w,\s*)?--mode\b/m.test(topHelp) && /^\s*--sandbox\b/m.test(topHelp) && /^\s*acp\s+\S/m.test(topHelp));
     return {provider,runtime,protocol:config.protocol,available:supported,version:version.trim().slice(0,180),
@@ -243,7 +254,7 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
   if(config.protocol==='acp') {
     const cwd=runtime==='wsl'?dir.wsl:dir.path;
     const request=(stream,id,method,params)=>stream.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
-    const args=config.command==='agy'?['--sandbox','--mode','plan','acp','--include-default-customizations=false']:['acp'];
+    const args=usesAgy(config,runtime)?['--sandbox','--mode','plan','acp','--include-default-customizations=false']:['acp'];
     let expected=1;
     return interact(spec,args,{timeout,result,onSpawn,begin:s=>request(s,1,'initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'CollabHub',version:'1'}}),
       event(v,s){
