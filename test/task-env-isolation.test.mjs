@@ -375,8 +375,10 @@ test('desktop attachments stay pinned to the original task instance and store', 
   assert.equal(attachment.task.role,'review');
   assert.equal(entry.env.COLLAB_HUB_ENV_STORE,env.COLLAB_HUB_ENV_STORE);
   if (process.platform === 'win32') assert.ok(entry.env.COLLAB_HUB_ENV_DISTRO);
+  assert.equal(path.basename(entry.args[0]),'task-env-mcp.mjs');
   const configArgs = entry.args.slice(1);
-  assert.deepEqual(configArgs.slice(0,5),['env','mcp','--id',id,'--binding-id']);
+  assert.deepEqual(configArgs.slice(0,3),['--id',id,'--binding-id']);
+  assert.deepEqual(configArgs.slice(4),['--cli',cli]);
   client = spawn(entry.command,entry.args,{cwd:root,env:{...env,...entry.env},windowsHide:true,stdio:'pipe'});
   const lines = createInterface({input:client.stdout})[Symbol.asyncIterator]();
   let seq = 0;

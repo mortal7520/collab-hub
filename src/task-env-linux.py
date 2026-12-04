@@ -304,7 +304,7 @@ def create(store, key, revision, role, populate, source_task_id=None):
         base = make_tree(repo, staging / "workspace")
         git(repo, ["update-ref", "refs/task/source", base])
         metadata = dict(id=key, role=role, revision=revision, snapshot_tree=base,
-                        created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                        instance_id=uuid.uuid4().hex, created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         if source_task_id is not None:
             metadata["source_task_id"] = source_task_id
         (staging / "task.json").write_text(json.dumps(metadata), encoding="utf-8")
@@ -331,8 +331,10 @@ def handoff(store, source, destination):
 
 
 def task_binding(handle, info):
-    entry = os.fstat(handle.fileno())
-    identity = [entry.st_dev, entry.st_ino, info["id"], info["role"], info["created_at"], info["snapshot_tree"]]
+    generation = info.get("instance_id")
+    if not generation:
+        generation = [os.fstat(handle.fileno()).st_ino, info.get("created_at")]
+    identity = [info["id"], info["role"], info.get("snapshot_tree"), generation]
     return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
 

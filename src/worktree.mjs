@@ -1214,7 +1214,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
         applied_upgrades: [],
         cleaned: true,
         cleanup_warning: null,
-    };
+      };
     }
 
     if (row.state === 'cleaned') {

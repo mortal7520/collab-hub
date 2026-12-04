@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isTaskId, runBoundCommand } from '../src/task-env-mcp.mjs';
+import { taskEnvironmentAttachment } from '../src/task-env.mjs';
 
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'collabhub-task-mcp-'));
 after(()=>fs.rmSync(directory,{recursive:true,force:true}));
@@ -20,10 +21,11 @@ else if (cmd==='large') { process.stdout.write('x'.repeat(256*1024)); process.st
 else if (cmd==='credentials') console.log(process.env.ANTHROPIC_API_KEY?'present':'absent');
 else process.stdout.write(JSON.stringify(args));
 `);
-const server=fileURLToPath(new URL('../src/task-env-mcp.mjs',import.meta.url));
 const id=randomUUID();
+const binding = {task:{id},binding_id:'b'.repeat(64),store:'/fake-private-guest',distro:'Fixture'};
 function exchange(requests,overrides={}) {
-  const proc=spawnSync(process.execPath,[server,'--id',id,'--cli',file],{encoding:'utf8',
+  const {command,args}=taskEnvironmentAttachment(binding,file).mcpServers.task_env;
+  const proc=spawnSync(command,args,{encoding:'utf8',
     input:requests.map(r=>typeof r==='string'?r:JSON.stringify({jsonrpc:'2.0',...r})).join('\n')+'\n',
     ...overrides});
   return {proc,replies:proc.stdout.trim().split('\n').filter(Boolean).map(row=>JSON.parse(row))};

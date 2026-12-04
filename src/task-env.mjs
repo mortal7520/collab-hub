@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const helper = fileURLToPath(new URL('./task-env-linux.py', import.meta.url));
+const mcpServer = fileURLToPath(new URL('./task-env-mcp.mjs', import.meta.url));
 export const defaultCliPath = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 export const isTaskId = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
 export const isBindingId = value => typeof value === 'string' && /^[a-f\d]{64}$/.test(value);
@@ -75,7 +76,7 @@ export function taskBindingEnvironment(binding) {
 export function taskEnvironmentAttachment(binding, cliPath = defaultCliPath) {
   return { mcpServers: { task_env: {
     command: process.execPath,
-    args: [cliPath, 'env', 'mcp', '--id', binding.task.id, '--binding-id', binding.binding_id],
+    args: [mcpServer, '--id', binding.task.id, '--binding-id', binding.binding_id, '--cli', cliPath],
     env: taskBindingEnvironment(binding),
   } } };
 }
