@@ -132,7 +132,7 @@ export async function taskEnvCli(args) {
     const sha = gitRevision(values.dir, values.revision ?? 'HEAD', env);
     const trailer = randomBytes(32).toString('hex');
     const receiver = start(['create','--id',id,'--revision',sha,'--role',role,'--archive-trailer',trailer], ['pipe','inherit','inherit']);
-    const archive = spawn('git', ['-C',values.dir,'archive','--format=tar',sha], {stdio:['ignore','pipe','inherit'],windowsHide:true,env});
+    const archive = spawn('git', ['-C',values.dir,'archive','--format=tar','--prefix=./',sha], {stdio:['ignore','pipe','inherit'],windowsHide:true,env});
     receiver.stdin.on('error', err => { if (err.code !== 'EPIPE') archive.kill(); });
     archive.stdout.pipe(receiver.stdin, {end:false});
     receiver.once('close', code => { if (code !== 0 && archive.exitCode === null) archive.kill(); });

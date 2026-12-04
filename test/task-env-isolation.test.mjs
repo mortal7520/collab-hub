@@ -51,6 +51,25 @@ test('task backend ignores an inherited Python installation override', {skip: !e
   assert.equal(JSON.parse(rejected.stderr).code, 'INVALID_STORE');
 });
 
+test('an empty committed tree produces an empty task snapshot', {skip: !enabled}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-empty-tree-'));
+  const id = randomUUID();
+  const env = {...process.env};
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'store');
+  const git = (...args) => execute('git', args, {cwd:root});
+  const hub = (action, ...args) => execute(process.execPath, [cli, 'env', action, '--id', id, ...args], {cwd:root,env});
+  t.after(async () => {
+    try { await hub('remove'); }
+    finally { await fs.rm(root, {recursive:true,force:true}); }
+  });
+  await git('init', '-q');
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '--allow-empty', '-qm', 'fixture');
+  const expected = (await git('rev-parse', 'HEAD^{tree}')).stdout.toString().trim();
+  const {task} = JSON.parse((await hub('create', '--dir', root)).stdout);
+  assert.equal(task.snapshot_tree,expected);
+  assert.equal((await hub('export')).stdout.length,0);
+});
+
 test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, timeout: 60000}, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-tree-'));
   const env = {...process.env};

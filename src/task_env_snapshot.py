@@ -47,12 +47,17 @@ def unpack(workspace, revision, expected_trailer):
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = Path(member.name)
-            if name.is_absolute() or ".." in name.parts or not name.parts or any(p.lower() == ".git" for p in name.parts):
+            # An explicit root directory lets Git archive represent an empty
+            # commit after its global PAX header. The workspace already exists.
+            archive_root = member.isdir() and member.name in (".", "./")
+            if name.is_absolute() or ".." in name.parts or (not name.parts and not archive_root) or any(p.lower() == ".git" for p in name.parts):
                 raise Failure("INVALID_ARCHIVE", "Invalid Git archive member path")
             target = workspace / name
             if name in seen or any(p.is_symlink() for p in target.parents):
                 raise Failure("INVALID_ARCHIVE", "Duplicate path or symlink ancestor")
             seen.add(name)
+            if archive_root:
+                continue
             filtered = tarfile.data_filter(member, workspace)
             target.parent.mkdir(parents=True, exist_ok=True)
             if filtered.isdir():
