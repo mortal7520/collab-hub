@@ -37,8 +37,7 @@ function resolveModelRates(model) {
   return MODEL_RATES_PER_M.find((r) => r.re.test(m)) || { input: 2, output: 8, cached: 0.5 };
 }
 
-function computeRawCostUsd(model, { inputTokens = 0, outputTokens = 0, cachedTokens = 0, cacheCreationTokens = 0 } = {}) {
-  const rate = resolveModelRates(model);
+function computeRatedCostUsd(rate, inputTokens, outputTokens, cachedTokens, cacheCreationTokens) {
   const billableIn = Math.max(0, Number(inputTokens) || 0);
   const out = Math.max(0, Number(outputTokens) || 0);
   const cached = Math.max(0, Number(cachedTokens) || 0);
@@ -46,11 +45,16 @@ function computeRawCostUsd(model, { inputTokens = 0, outputTokens = 0, cachedTok
   return ((billableIn * rate.input) + (out * rate.output) + (cached * rate.cached) + (created * rate.input * 1.25)) / 1_000_000;
 }
 
+function computeRawCostUsd(model, { inputTokens = 0, outputTokens = 0, cachedTokens = 0, cacheCreationTokens = 0 } = {}) {
+  return computeRatedCostUsd(resolveModelRates(model), inputTokens, outputTokens, cachedTokens, cacheCreationTokens);
+}
+
+function computeRatedCacheSavingsUsd(rate, cachedTokens) {
+  return (Math.max(0, Number(cachedTokens) || 0) * Math.max(0, rate.input - rate.cached)) / 1_000_000;
+}
+
 function computeRawCacheSavingsUsd(model, cachedTokens = 0) {
-  const rate = resolveModelRates(model);
-  const cached = Math.max(0, Number(cachedTokens) || 0);
-  const savedPerM = Math.max(0, rate.input - rate.cached);
-  return (cached * savedPerM) / 1_000_000;
+  return computeRatedCacheSavingsUsd(resolveModelRates(model), cachedTokens);
 }
 
 export function estimateCostUsd(model, opts = {}) {
@@ -251,10 +255,90 @@ function readBoundedTail(filePath, size, maxBytes, canonicalRoot = null) {
   }
 }
 
-function parseClaudeUsageFiles(files, { nowMs, todayStartMs, maxBytesPerFile, hourly }) {
+function readClaudeUsage(obj) {
+  const usage = obj?.message?.usage || obj?.usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const billableInput = Math.max(0, Number(usage.input_tokens || 0));
+  const output = Math.max(0, Number(usage.output_tokens || 0));
+  const cached = Math.max(0, Number(usage.cache_read_input_tokens || 0));
+  const creation = Math.max(0, Number(usage.cache_creation_input_tokens || 0));
+  const input = billableInput + cached + creation;
+  return { model: sanitizeModelName(obj?.message?.model || obj?.model, 'claude-sonnet-4'),
+    input, output, cached, creation, total: input + output, billableInput };
+}
+
+function makeCodexUsageReader() {
+  let fileModel = 'gpt-5-codex';
+  let hasTotalSnap = false;
+  const seenTotalSnap = { total: 0, input: 0, output: 0, cached: 0 };
+  let prevLastSig = null;
+  return (obj) => {
+    const rawModel = obj?.payload?.model || obj?.model;
+    if (rawModel != null && rawModel !== fileModel) fileModel = sanitizeModelName(rawModel, fileModel);
+
+    const info = obj?.payload?.info || obj?.info || null;
+    const lastU = info?.last_token_usage || obj?.payload?.usage || obj?.usage || null;
+    const totalU = info?.total_token_usage || null;
+    const curTot = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.total_tokens || 0)) : 0;
+    const curTotIn = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.input_tokens || totalU.prompt_tokens || 0)) : 0;
+    const curTotOut = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.output_tokens || totalU.completion_tokens || 0)) : 0;
+    const curTotCached = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.cached_input_tokens || totalU.prompt_tokens_details?.cached_tokens || 0)) : 0;
+
+    if (totalU && curTot > 0 && hasTotalSnap && curTot <= seenTotalSnap.total) {
+      return null;
+    }
+
+    let inTok = 0;
+    let outTok = 0;
+    let cacheTok = 0;
+    let tot = 0;
+    if (lastU && typeof lastU === 'object') {
+      inTok = Math.max(0, Number(lastU.input_tokens || lastU.prompt_tokens || 0));
+      outTok = Math.max(0, Number(lastU.output_tokens || lastU.completion_tokens || 0));
+      const rawCacheTok = Math.max(0, Number(lastU.cached_input_tokens || lastU.prompt_tokens_details?.cached_tokens || 0));
+      cacheTok = Math.min(inTok, rawCacheTok);
+      tot = Number(lastU.total_tokens || (inTok + outTok));
+      if (!totalU || curTot <= 0) {
+        const sig = obj.timestamp ? `${obj.timestamp}|${inTok}|${outTok}|${cacheTok}|${tot}` : null;
+        if (sig && sig === prevLastSig) return null;
+        if (sig) prevLastSig = sig;
+      }
+    } else if (totalU && typeof totalU === 'object' && curTot > seenTotalSnap.total) {
+      if (curTotIn > 0 || curTotOut > 0) {
+        inTok = Math.max(0, curTotIn - seenTotalSnap.input);
+        outTok = Math.max(0, curTotOut - seenTotalSnap.output);
+        cacheTok = Math.min(inTok, Math.max(0, curTotCached - seenTotalSnap.cached));
+        tot = curTot - seenTotalSnap.total;
+      } else {
+        tot = curTot - seenTotalSnap.total;
+        inTok = Math.round(tot * 0.7);
+        outTok = tot - inTok;
+      }
+    }
+    if (!Number.isFinite(tot) || tot <= 0) return null;
+    if (totalU && curTot > 0) {
+      hasTotalSnap = true;
+      seenTotalSnap.total = curTot;
+      if (curTotIn > 0) seenTotalSnap.input = curTotIn;
+      if (curTotOut > 0) seenTotalSnap.output = curTotOut;
+      if (curTotCached > 0) seenTotalSnap.cached = curTotCached;
+    }
+    return { model: fileModel, input: inTok, output: outTok, cached: cacheTok, creation: 0,
+      total: tot, billableInput: Math.max(0, inTok - cacheTok) };
+  };
+}
+
+function mayContainCodexUsage(line) {
+  // Escaped JSON keys can decode to a metadata key even without its literal spelling.
+  return line.includes('model"') || line.includes('usage"') || line.includes('\\u');
+}
+
+function parseUsageFiles(files, agentId, name, createReader, mayContainUsage, {
+  nowMs, todayStartMs, maxBytesPerFile, hourly,
+}) {
   const bucket = {
-    agent_id: 'claude-code',
-    name: 'Claude Code',
+    agent_id: agentId,
+    name,
     source: 'local-jsonl',
     sessions_7d: files.length,
     today_tokens: 0,
@@ -271,151 +355,43 @@ function parseClaudeUsageFiles(files, { nowMs, todayStartMs, maxBytesPerFile, ho
     recent_5m_tokens: 0,
   };
   const fiveMinAgo = nowMs - 5 * 60 * 1000;
-  for (const f of files) {
-    let text = '';
-    try { text = readBoundedTail(f.path, f.size, maxBytesPerFile, f.root); } catch { continue; }
+  let ratedModel, rate;
+  for (const file of files) {
+    let text;
+    try { text = readBoundedTail(file.path, file.size, maxBytesPerFile, file.root); } catch { continue; }
+    const read = createReader();
     for (const line of text.split(/\r?\n/)) {
-      if (!line || !line.includes('"usage"')) continue;
-      let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
-      const usage = obj?.message?.usage || obj?.usage;
-      if (!usage || typeof usage !== 'object') continue;
-      const inTok = Math.max(0, Number(usage.input_tokens || 0));
-      const outTok = Math.max(0, Number(usage.output_tokens || 0));
-      const cacheReadTok = Math.max(0, Number(usage.cache_read_input_tokens || 0));
-      const cacheCreateTok = Math.max(0, Number(usage.cache_creation_input_tokens || 0));
-      const totalIn = inTok + cacheReadTok + cacheCreateTok;
-      const tot = totalIn + outTok;
-      if (!Number.isFinite(tot) || tot <= 0) continue;
-      const model = sanitizeModelName(obj?.message?.model || obj?.model, 'claude-sonnet-4');
-      const tsMs = Date.parse(obj.timestamp) || f.mtimeMs;
-      const cost = computeRawCostUsd(model, {
-        inputTokens: inTok,
-        outputTokens: outTok,
-        cachedTokens: cacheReadTok,
-        cacheCreationTokens: cacheCreateTok,
-      });
-      bucket.input_tokens += totalIn;
-      bucket.output_tokens += outTok;
-      bucket.cached_tokens += cacheReadTok;
-      bucket.cache_creation_tokens += cacheCreateTok;
-      bucket.total_7d_tokens += tot;
+      if (!line || !mayContainUsage(line)) continue;
+      let usage, tsMs;
+      try {
+        const obj = JSON.parse(line);
+        usage = read(obj);
+        if (!usage || !Number.isFinite(usage.total) || usage.total <= 0) continue;
+        tsMs = Date.parse(obj.timestamp) || file.mtimeMs;
+      } catch { continue; }
+      const { model, input, output, cached, creation, total, billableInput } = usage;
+      if (ratedModel !== model) {
+        ratedModel = model;
+        rate = resolveModelRates(model);
+      }
+      const cost = computeRatedCostUsd(rate, billableInput, output, cached, creation);
+      bucket.input_tokens += input;
+      bucket.output_tokens += output;
+      bucket.cached_tokens += cached;
+      bucket.cache_creation_tokens += creation;
+      bucket.total_7d_tokens += total;
       bucket.est_cost_usd_7d += cost;
-      bucket.est_cache_savings_usd_7d += computeRawCacheSavingsUsd(model, cacheReadTok);
+      bucket.est_cache_savings_usd_7d += computeRatedCacheSavingsUsd(rate, cached);
       if (tsMs >= todayStartMs) {
-        bucket.today_tokens += tot;
+        bucket.today_tokens += total;
         bucket.est_cost_usd_today += cost;
       }
-      if (tsMs >= fiveMinAgo) bucket.recent_5m_tokens += tot;
+      if (tsMs >= fiveMinAgo) bucket.recent_5m_tokens += total;
       bucket.last_model = model;
       const iso = new Date(tsMs).toISOString();
       if (!bucket.last_seen_at || iso > bucket.last_seen_at) bucket.last_seen_at = iso;
       const hr = Math.floor((nowMs - tsMs) / 3600000);
-      if (hr >= 0 && hr < 24) hourly[23 - hr] += tot;
-    }
-  }
-  return bucket;
-}
-
-function parseCodexUsageFiles(files, { nowMs, todayStartMs, maxBytesPerFile, hourly }) {
-  const bucket = {
-    agent_id: 'codex',
-    name: 'Codex',
-    source: 'local-jsonl',
-    sessions_7d: files.length,
-    today_tokens: 0,
-    total_7d_tokens: 0,
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_tokens: 0,
-    cache_creation_tokens: 0,
-    est_cost_usd_7d: 0,
-    est_cost_usd_today: 0,
-    est_cache_savings_usd_7d: 0,
-    last_model: null,
-    last_seen_at: null,
-    recent_5m_tokens: 0,
-  };
-  const fiveMinAgo = nowMs - 5 * 60 * 1000;
-  for (const f of files) {
-    let text = '';
-    try { text = readBoundedTail(f.path, f.size, maxBytesPerFile, f.root); } catch { continue; }
-    let fileModel = 'gpt-5-codex';
-    let hasTotalSnap = false;
-    const seenTotalSnap = { total: 0, input: 0, output: 0, cached: 0 };
-    let prevLastSig = null;
-    for (const line of text.split(/\r?\n/)) {
-      if (!line) continue;
-      let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
-      const maybeModel = sanitizeModelName(obj?.payload?.model || obj?.model, null);
-      if (maybeModel) fileModel = maybeModel;
-
-      const info = obj?.payload?.info || obj?.info || null;
-      const lastU = info?.last_token_usage || obj?.payload?.usage || obj?.usage || null;
-      const totalU = info?.total_token_usage || null;
-      const curTot = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.total_tokens || 0)) : 0;
-      const curTotIn = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.input_tokens || totalU.prompt_tokens || 0)) : 0;
-      const curTotOut = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.output_tokens || totalU.completion_tokens || 0)) : 0;
-      const curTotCached = totalU && typeof totalU === 'object' ? Math.max(0, Number(totalU.cached_input_tokens || totalU.prompt_tokens_details?.cached_tokens || 0)) : 0;
-
-      if (totalU && curTot > 0 && hasTotalSnap && curTot <= seenTotalSnap.total) {
-        continue;
-      }
-
-      let inTok = 0;
-      let outTok = 0;
-      let cacheTok = 0;
-      let tot = 0;
-      if (lastU && typeof lastU === 'object') {
-        inTok = Math.max(0, Number(lastU.input_tokens || lastU.prompt_tokens || 0));
-        outTok = Math.max(0, Number(lastU.output_tokens || lastU.completion_tokens || 0));
-        const rawCacheTok = Math.max(0, Number(lastU.cached_input_tokens || lastU.prompt_tokens_details?.cached_tokens || 0));
-        cacheTok = Math.min(inTok, rawCacheTok);
-        tot = Number(lastU.total_tokens || (inTok + outTok));
-        if (!totalU || curTot <= 0) {
-          const sig = obj.timestamp ? `${obj.timestamp}|${inTok}|${outTok}|${cacheTok}|${tot}` : null;
-          if (sig && sig === prevLastSig) continue;
-          if (sig) prevLastSig = sig;
-        }
-      } else if (totalU && typeof totalU === 'object' && curTot > seenTotalSnap.total) {
-        if (curTotIn > 0 || curTotOut > 0) {
-          inTok = Math.max(0, curTotIn - seenTotalSnap.input);
-          outTok = Math.max(0, curTotOut - seenTotalSnap.output);
-          cacheTok = Math.min(inTok, Math.max(0, curTotCached - seenTotalSnap.cached));
-          tot = curTot - seenTotalSnap.total;
-        } else {
-          tot = curTot - seenTotalSnap.total;
-          inTok = Math.round(tot * 0.7);
-          outTok = tot - inTok;
-        }
-      }
-      if (!Number.isFinite(tot) || tot <= 0) continue;
-      if (totalU && curTot > 0) {
-        hasTotalSnap = true;
-        seenTotalSnap.total = curTot;
-        if (curTotIn > 0) seenTotalSnap.input = curTotIn;
-        if (curTotOut > 0) seenTotalSnap.output = curTotOut;
-        if (curTotCached > 0) seenTotalSnap.cached = curTotCached;
-      }
-      const tsMs = Date.parse(obj.timestamp) || f.mtimeMs;
-      const cost = computeRawCostUsd(fileModel, { inputTokens: Math.max(0, inTok - cacheTok), outputTokens: outTok, cachedTokens: cacheTok });
-      bucket.input_tokens += inTok;
-      bucket.output_tokens += outTok;
-      bucket.cached_tokens += cacheTok;
-      bucket.total_7d_tokens += tot;
-      bucket.est_cost_usd_7d += cost;
-      bucket.est_cache_savings_usd_7d += computeRawCacheSavingsUsd(fileModel, cacheTok);
-      if (tsMs >= todayStartMs) {
-        bucket.today_tokens += tot;
-        bucket.est_cost_usd_today += cost;
-      }
-      if (tsMs >= fiveMinAgo) bucket.recent_5m_tokens += tot;
-      bucket.last_model = fileModel;
-      const iso = new Date(tsMs).toISOString();
-      if (!bucket.last_seen_at || iso > bucket.last_seen_at) bucket.last_seen_at = iso;
-      const hr = Math.floor((nowMs - tsMs) / 3600000);
-      if (hr >= 0 && hr < 24) hourly[23 - hr] += tot;
+      if (hr >= 0 && hr < 24) hourly[23 - hr] += total;
     }
   }
   return bucket;
@@ -449,11 +425,13 @@ export function scanLocalAgentUsage({
   const geminiFiles = collectRecentFiles(path.join(homedir, '.gemini', 'tmp'), { ext: '.json', cutoffMs, maxFiles: maxFilesPerAgent });
 
   const localBuckets = [];
+  const timing = { nowMs, todayStartMs, maxBytesPerFile, hourly };
   if (claudeFiles.length > 0) {
-    localBuckets.push(parseClaudeUsageFiles(claudeFiles, { nowMs, todayStartMs, maxBytesPerFile, hourly }));
+    localBuckets.push(parseUsageFiles(claudeFiles, 'claude-code', 'Claude Code', () => readClaudeUsage,
+      line => line.includes('"usage"'), timing));
   }
   if (codexFiles.length > 0) {
-    localBuckets.push(parseCodexUsageFiles(codexFiles, { nowMs, todayStartMs, maxBytesPerFile, hourly }));
+    localBuckets.push(parseUsageFiles(codexFiles, 'codex', 'Codex', makeCodexUsageReader, mayContainCodexUsage, timing));
   }
   if (geminiFiles.length > 0) {
     let newestMs = 0;
