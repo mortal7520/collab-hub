@@ -3310,7 +3310,7 @@ export function findRoomForProjectDir(db, projectDir) {
     if (!raw) return null;
     const norm = (p) => {
       try {
-        const s = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+        const s = fs.existsSync(p) ? fs.realpathSync.native(p) : path.resolve(p);
         return process.platform === 'win32' ? s.toLowerCase().replaceAll('\\', '/') : s;
       } catch {
         return String(p).toLowerCase().replaceAll('\\', '/');
