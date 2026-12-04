@@ -82,4 +82,9 @@ test('env ask selects the named native provider and checks its profile before la
     assert.match(child.stderr,message);
     assert.equal(child.stdout,'');
   }
+  fs.writeFileSync(integrations, 'invalid fixture');
+  const defaultProvider=spawnSync(process.execPath,[cli,'env','ask','--id',id,'--prompt',' '],
+    {encoding:'utf8',env,timeout:5000});
+  assert.equal(defaultProvider.status,1);
+  assert.match(defaultProvider.stderr,/Expected a task UUID, prompt and positive timeout/);
 });

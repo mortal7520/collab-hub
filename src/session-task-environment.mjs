@@ -65,8 +65,8 @@ function parseEvent(event,receipt,calls) {
 
 // The caller binds the ID and CLI once. Claude receives its normal account
 // environment. Its MCP server receives arguments, never account materials.
-export async function runClaudeTaskEnvironment({id,prompt,provider='claude',executable,cliPath=defaultCliPath,timeoutMs}) {
-  const config=cliRegistry().get(provider);
+export async function runClaudeTaskEnvironment({id,prompt,provider,executable,cliPath=defaultCliPath,timeoutMs}) {
+  const config=provider===undefined ? {protocol:'claude',command:'claude'} : cliRegistry().get(provider);
   if (!config) throw failure('TASK_PROVIDER_UNKNOWN','Unknown task environment provider. Check session providers.');
   if (config.protocol!=='claude') {
     throw failure('TASK_PROVIDER_UNSUPPORTED','This provider has no verified env ask driver. Attach env mcp through the client with its native approval settings.');
@@ -77,7 +77,7 @@ export async function runClaudeTaskEnvironment({id,prompt,provider='claude',exec
   const profile=profileEnvironment(config,'native');
   const exe=nativeExecutable({...config,native_path:executable ?? config.native_path});
   const scratch=privateTurnDirectory(os.tmpdir(),{hostManaged:true,writableRoot:path.dirname(path.dirname(cliPath)),recoverable:true});
-  const receipt={task_id:id,provider,runtime:'native',session_id:null,tools:null,text:null}, calls=new Map();
+  const receipt={task_id:id,provider:provider ?? 'claude',runtime:'native',session_id:null,tools:null,text:null}, calls=new Map();
   let child, abnormal=false;
   try {
     const cwd=path.join(scratch.directory,'cwd');
