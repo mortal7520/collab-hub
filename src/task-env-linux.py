@@ -122,54 +122,138 @@ def unpack(workspace, revision):
             raise Failure("REVISION_MISMATCH", "Git archive commit differs from the requested revision")
 
 
-def git(repo, args, *, incoming=None, infile=None, output=None, overlay=None):
+def git_environment(repo, overlay):
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     if overlay:
         env.update(GIT_OBJECT_DIRECTORY=str(overlay), GIT_ALTERNATE_OBJECT_DIRECTORIES=str(repo / "objects"))
-    result = subprocess.run(["/usr/bin/git", "--git-dir=" + str(repo), *args], cwd="/", env=env,
-                            input=incoming, stdin=infile, stdout=output or subprocess.PIPE, stderr=subprocess.PIPE)
+    return env
+
+
+def git(repo, args, *, output=None, overlay=None):
+    result = subprocess.run(["/usr/bin/git", "--git-dir=" + str(repo), *args], cwd="/", env=git_environment(repo, overlay),
+                            stdin=subprocess.DEVNULL, stdout=output or subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise Failure("SNAPSHOT_ERROR", result.stderr.decode("utf-8", "replace").strip()[:400] or "Git plumbing failed")
     return (result.stdout or b"").strip()
 
 
-def make_tree(repo, directory, overlay=None):
-    # All Git configuration and objects live outside the guest. Git never uses
-    # a guest worktree, index, attributes filter, textconv driver or hooks.
-    def tree(fd):
-        rows = []
-        for name in sorted(os.listdir(fd)):
-            if name.lower() == ".git":
-                continue
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                try:
-                    oid, mode = tree(child), b"040000 tree"
-                finally:
-                    os.close(child)
-            elif stat.S_ISLNK(info.st_mode):
-                contents = os.fsencode(os.readlink(name, dir_fd=fd))
-                oid = git(repo, ["hash-object", "-w", "--stdin", "--no-filters"], incoming=contents, overlay=overlay)
-                mode = b"120000 blob"
-            elif stat.S_ISREG(info.st_mode):
-                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                with os.fdopen(file, "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(file).st_mode):
-                        raise Failure("UNSUPPORTED_FILE", "Workspace entry changed during snapshot")
-                    oid = git(repo, ["hash-object", "-w", "--stdin", "--no-filters"], infile=stream, overlay=overlay)
-                mode = b"100755 blob" if info.st_mode & 0o111 else b"100644 blob"
-            else:
-                raise Failure("UNSUPPORTED_FILE", "Special files cannot be exported as a Git patch")
-            rows.append(mode + b" " + oid + b"\t" + os.fsencode(name) + b"\0")
-        return git(repo, ["mktree", "-z"], incoming=b"".join(rows), overlay=overlay)
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        return tree(fd).decode("ascii")
-    finally:
-        os.close(fd)
+@contextlib.contextmanager
+def git_batch(repo, args, overlay):
+    with tempfile.TemporaryFile() as errors:
+        cmd = ["/usr/bin/git", "--git-dir=" + str(repo), *args]
+        with subprocess.Popen(cmd, cwd="/", env=git_environment(repo, overlay),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors) as child:
+            try:
+                yield child.stdin, child.stdout
+                child.stdin.close()
+                if child.wait():
+                    raise Failure("SNAPSHOT_ERROR", "Git rejected the snapshot stream")
+            except BaseException as err:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                with contextlib.suppress(BrokenPipeError):
+                    child.stdin.close()
+                if isinstance(err, (BrokenPipeError, Failure)) and child.returncode > 0:
+                    errors.seek(0)
+                    detail = errors.read(400).decode("utf-8", "replace").strip()
+                    if detail:
+                        raise Failure("SNAPSHOT_ERROR", detail) from err
+                raise
 
+
+def make_tree(repo, directory, overlay=None):
+    # Each backend sees only its private object store. Git keeps ownership of
+    # object hashing, packing and tree ordering for SHA-1 and SHA-256.
+    pack_dir = repo / "objects" / "pack"
+    if overlay is not None and not any(pack_dir.glob("pack-*.idx")):
+        # Older tasks stored loose objects. Index an immutable pack once so
+        # fast-import can reuse their blobs. Git leaves the original objects and
+        # refs in place. The caller holds the task lease during this conversion.
+        git(repo, ["-c", "pack.compression=1", "pack-objects", "--all", "--window=0", str(pack_dir / "pack")])
+    mark = 0
+
+    def oid_from(reply):
+        oid = reply.readline().strip()
+        if not re.fullmatch(rb"[a-f0-9]{40}|[a-f0-9]{64}", oid):
+            raise Failure("SNAPSHOT_ERROR", "Git did not return a snapshot object ID")
+        return oid
+
+    with git_batch(repo, ["-c", "pack.compression=1", "-c", "fastimport.unpackLimit=0", "fast-import", "--quiet", "--depth=0"], overlay) as (blobs, blob_ids):
+        blobs.write(b"feature done\n")
+
+        def blob(size, chunks):
+            nonlocal mark
+            mark += 1
+            blobs.write(f"blob\nmark :{mark}\ndata {size}\n".encode("ascii"))
+            for chunk in chunks:
+                blobs.write(chunk)
+            blobs.write(f"\nget-mark :{mark}\n".encode("ascii"))
+            blobs.flush()
+            return oid_from(blob_ids)
+
+        def file_chunks(stream, size):
+            # Bound every write by the declared length. Guest bytes never
+            # cross a fast-import protocol boundary, even if a file grows.
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, 256 * 1024))
+                if not chunk:
+                    raise Failure("WORKSPACE_CHANGED", "A workspace file shrank while taking its snapshot")
+                remaining -= len(chunk)
+                yield chunk
+
+        def collect(fd):
+            rows = []
+            for name in os.listdir(fd):
+                if name.lower() == ".git":
+                    continue
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        value, mode = collect(sub), b"040000 tree"
+                    finally:
+                        os.close(sub)
+                elif stat.S_ISLNK(info.st_mode):
+                    contents = os.fsencode(os.readlink(name, dir_fd=fd))
+                    value, mode = blob(len(contents), [contents]), b"120000 blob"
+                elif stat.S_ISREG(info.st_mode):
+                    file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                    with os.fdopen(file, "rb") as stream:
+                        before = os.fstat(file)
+                        if not stat.S_ISREG(before.st_mode) or not os.path.samestat(info, before):
+                            raise Failure("WORKSPACE_CHANGED", "A workspace file was replaced during its snapshot")
+                        value = blob(before.st_size, file_chunks(stream, before.st_size))
+                        if stream.read(1) or before.st_ctime_ns != os.fstat(file).st_ctime_ns:
+                            raise Failure("WORKSPACE_CHANGED", "A workspace file changed while taking its snapshot")
+                    mode = b"100755 blob" if before.st_mode & 0o111 else b"100644 blob"
+                else:
+                    raise Failure("UNSUPPORTED_FILE", "Special files cannot be exported as a Git patch")
+                rows.append((mode, os.fsencode(name), value))
+            return rows
+
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            source = collect(fd)
+        finally:
+            os.close(fd)
+        blobs.write(b"done\n")
+
+    # The importer has published its pack. A second batch builds directories
+    # bottom-up and retains empty trees, path ordering and exact Git modes.
+    with git_batch(repo, ["mktree", "-z", "--batch"], overlay) as (trees, tree_ids):
+        def write(rows):
+            entries = []
+            for mode, name, value in rows:
+                oid = write(value) if mode == b"040000 tree" else value
+                entries.append(mode + b" " + oid + b"\t" + name + b"\0")
+            trees.write(b"".join(entries) + b"\0")
+            trees.flush()
+            return oid_from(tree_ids)
+
+        return write(source).decode("ascii")
 
 def create(store, key, revision, role, populate, source_task_id=None):
     if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", revision):
@@ -183,7 +267,8 @@ def create(store, key, revision, role, populate, source_task_id=None):
             (staging / name).mkdir(mode=0o700)
         populate(staging / "workspace")
         repo = staging / "baseline.git"
-        git(repo, ["init", "--quiet", "--bare", "--template=", "--object-format=" + ("sha256" if len(revision) == 64 else "sha1"), str(repo)])
+        object_format = "sha256" if len(revision) == 64 else "sha1"
+        git(repo, ["init", "--quiet", "--bare", "--template=", "--object-format=" + object_format, str(repo)])
         base = make_tree(repo, staging / "workspace")
         git(repo, ["update-ref", "refs/task/source", base])
         metadata = dict(id=key, role=role, revision=revision, snapshot_tree=base,

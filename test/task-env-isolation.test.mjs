@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const cli = process.env.COLLAB_HUB_TEST_CLI || fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 const enabled = process.env.COLLAB_HUB_TEST_TASK_ENVS === '1';
 
-async function execute(command, args, { cwd, env = process.env, input = '', expected = 0 } = {}) {
+async function execute(command, args, { cwd, env = process.env, input = '', expected = 0, timeoutMs = 90000 } = {}) {
   const child = spawn(command, args, { cwd, env, windowsHide: true, stdio: 'pipe' });
   const stdout = [], stderr = [];
   child.stdout.on('data', data => stdout.push(data));
@@ -20,8 +20,8 @@ async function execute(command, args, { cwd, env = process.env, input = '', expe
     child.once('close', (code, signal) => resolve({ code, signal }));
   });
   child.stdin.on('error', err => { if (err.code !== 'EPIPE') child.destroy(err); });
-  child.stdin.end(input);
-  const timer = setTimeout(() => child.kill(), 90000);
+  if (input !== null) child.stdin.end(input);
+  const timer = setTimeout(() => child.kill(), timeoutMs);
   try {
     const { code, signal } = await finished;
     const result = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8') };
@@ -42,6 +42,69 @@ test('CLI and MCP both honor an explicit Linux store without WSLENV', {skip: !en
   const result = JSON.parse(rpc.stdout).result;
   assert.equal(result.isError, true);
   assert.equal(JSON.parse(JSON.parse(result.content[0].text).stderr).code, 'INVALID_STORE');
+});
+
+test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, timeout: 60000}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-tree-'));
+  const env = {...process.env};
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'store');
+  const hub = (...args) => execute(process.execPath, [cli, 'env', ...args], {cwd: root, env});
+  const created = new Set();
+  t.after(async () => {
+    try {
+      await Promise.all([...created].map(id => hub('remove', '--id', id)));
+    } finally {
+      await fs.rm(root, {recursive:true, force:true});
+    }
+  });
+  for (const format of ['sha1', 'sha256']) {
+    const repo = path.join(root, format);
+    await fs.mkdir(path.join(repo, 'a'), {recursive:true});
+    const git = (...args) => execute('git', args, {cwd: repo});
+    await git('init', '-q', '--object-format=' + format);
+    await git('config', 'core.autocrlf', 'false');
+    await fs.writeFile(path.join(repo, 'a', 'é.bin'), Buffer.alloc(300000, 255));
+    await fs.writeFile(path.join(repo, 'a.txt'), 'first\n');
+    await fs.writeFile(path.join(repo, 'run.sh'), '#!/bin/sh\nexit 0\n');
+    await fs.writeFile(path.join(repo, 'zero'), '');
+    await git('add', '.');
+    await git('update-index', '--chmod=+x', 'run.sh');
+    const link = (await execute('git', ['hash-object', '-w', '--stdin'], {cwd:repo, input:'a.txt'})).stdout.toString().trim();
+    await git('update-index', '--add', '--cacheinfo', `120000,${link},link`);
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'fixture');
+    const expected = (await git('rev-parse', 'HEAD^{tree}')).stdout.toString().trim();
+    const receipt = JSON.parse((await hub('create', '--dir', repo)).stdout).task;
+    created.add(receipt.id);
+    assert.equal(receipt.snapshot_tree, expected);
+    assert.equal((await hub('run', '--id', receipt.id, '--', 'readlink', 'link')).stdout.toString().trim(), 'a.txt');
+    await hub('run', '--id', receipt.id, '--', 'test', '-x', 'run.sh');
+    assert.equal((await hub('export', '--id', receipt.id)).stdout.length, 0);
+    if (format === 'sha1') {
+      const unpack = `
+import subprocess, sys
+from pathlib import Path
+store, task_id = sys.argv[1:]
+store = Path(store) if store else Path.home() / '.local/state/collab-hub/task-envs'
+repo = store / task_id / 'baseline.git'
+packs = repo / 'objects' / 'pack'
+fixture = repo / 'old-packs'
+packs.rename(fixture)
+packs.mkdir()
+inputs = list(fixture.glob('*.pack'))
+assert inputs
+for source in inputs:
+    with source.open('rb') as stream:
+        subprocess.run(['/usr/bin/git', '--git-dir=' + str(repo), 'unpack-objects', '-q'], stdin=stream, check=True)
+`;
+      const python = ['python3', '-c', unpack, env.COLLAB_HUB_ENV_STORE || '', receipt.id];
+      const distro = env.COLLAB_HUB_ENV_DISTRO ? ['--distribution', env.COLLAB_HUB_ENV_DISTRO] : [];
+      if (process.platform === 'win32') await execute('wsl.exe', [...distro, '--exec', ...python]);
+      else await execute(python[0], python.slice(1));
+      const legacyExport = await execute(process.execPath, [cli, 'env', 'export', '--id', receipt.id],
+        {cwd:root, env, input:null, timeoutMs:10000});
+      assert.equal(legacyExport.stdout.length, 0);
+    }
+  }
 });
 
 const probe = `import errno, json, os, socket, sys, time
