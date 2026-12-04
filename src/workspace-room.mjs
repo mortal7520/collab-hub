@@ -1223,6 +1223,7 @@ function readSavedRoomLogCheckpoint(rawPrepare, roomId, verifiedScan) {
   const key = verifiedScan ? 'room_log_verified_scan:' : 'room_log_anchor:';
   const raw = rawPrepare('SELECT value FROM hub_meta WHERE key = ?').get(key + roomId)?.value;
   if (typeof raw !== 'string' || !raw) return null;
+  // A malformed watermark is ignored, while a malformed anchor invalidates the log.
   const malformed = verifiedScan ? null : { malformed: true };
   try {
     const parsed = JSON.parse(raw);
