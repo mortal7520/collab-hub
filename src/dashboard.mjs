@@ -766,10 +766,7 @@ async function readBoundedJson(req, limitBytes = MAX_BODY_BYTES) {
 const STREAM_RELAY_STATE = new Map();
 
 function streamFrame(payload, cursor = null) {
-  return (cursor ? `id: ${cursor}
-` : '') + `data: ${JSON.stringify(payload)}
-
-`;
+  return (cursor ? `id: ${cursor}\n` : '') + `data: ${JSON.stringify(payload)}\n\n`;
 }
 
 function eventStreamPayload(event, remote = false) {
@@ -1771,11 +1768,15 @@ export function createDashboardServer(db, {
               let curEv = sinceEv ?? tipEventId;
               let curLog = sinceLog ?? tipLogId;
               let frames = '';
+              let resetReason = null;
+              const flushFrames = () => {
+                const pending = frames;
+                frames = '';
+                if (pending) res.write(pending);
+              };
               const enqueueFrame = (payload) => {
                 frames += streamFrame(payload, `e${curEv}-l${curLog}`);
-                if (frames.length < 16384) return;
-                res.write(frames);
-                frames = '';
+                if (frames.length >= 16384) flushFrames();
               };
               try {
                 const prepare = rdb.prepare.bind(rdb);
@@ -1788,11 +1789,17 @@ export function createDashboardServer(db, {
                   curLog = lg.id;
                   enqueueFrame(logStreamPayload(lg));
                 }
-                if (frames) res.write(frames);
-                if (curEv < tipEventId || curLog < tipLogId) {
-                  res.write(`id: e${tipEventId}-l${tipLogId}\ndata: ${JSON.stringify({ type: 'sync.reset', reason: 'replay_cap_exceeded', at: new Date().toISOString() })}\n\n`);
+                if (curEv < tipEventId || curLog < tipLogId) resetReason = 'replay_cap_exceeded';
+              } catch {
+                resetReason = 'replay_read_error';
+              }
+              try {
+                flushFrames();
+                if (resetReason) {
+                  res.write(streamFrame({ type: 'sync.reset', reason: resetReason, at: new Date().toISOString() },
+                    `e${tipEventId}-l${tipLogId}`));
                 }
-              } catch { /* best-effort replay */ }
+              } catch { /* client disconnected during replay */ }
             }
             // Align tail cursor to exact committed tip snapshot when first subscriber becomes ready after idle
             const hasReadyClients = [...sseClients.values()].some((m) => m.ready);
