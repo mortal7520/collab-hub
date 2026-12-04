@@ -1486,12 +1486,6 @@ function matchesLegacyGeneration(expected, current) {
   return current.rawContent === expected.rawContent && Number(current.st?.mtimeMs || 0) === Number(expected.st?.mtimeMs || 0);
 }
 
-/** Drain check for legacy R22 O_EXCL lock files held by still-live processes; never calls unlinkSync. */
-function isLegacyLockHeldByLiveProcess(legacyLockPath) {
-  const obs = inspectLegacyLockFile(legacyLockPath);
-  return Boolean(obs.exists && (obs.busy || !obs.stale));
-}
-
 function releaseBarrierTokenFile(targetPath, ownerToken, { maxAttempts = 6, retryDelayMs = 5, scheduleRetryOnFail = true } = {}) {
   const isTransientFsErr = (err) => err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES';
   let sawTransientFailure = false;
@@ -3345,15 +3339,6 @@ function buildClaudePointerMarkdown() {
 
 function buildRoomLogHeaderMarkdown({ name }) {
   return `# Room Activity Log (Append-Only) — ${name}\n\n`;
-}
-
-function buildInitialRoomLogMarkdown({ name, goal, createdAt }) {
-  return [
-    `# Room Activity Log (Append-Only) — ${name}`,
-    '',
-    `- \`${createdAt}\` [collab-hub] (init) **Room Initialized**: ${goal || 'Multi-agent collaborative engineering workspace'}`,
-    '',
-  ].join('\n');
 }
 
 function launchDetachedApp(executable, args, cwd) {

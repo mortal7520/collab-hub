@@ -302,15 +302,6 @@ function splitSqlStatements(sql, { requireTxKeyword = true } = {}) {
   return chunks.length > 0 ? chunks : [s];
 }
 
-function parseSafePositiveInt(val) {
-  if (typeof val === 'number') return Number.isSafeInteger(val) && val > 0 ? val : null;
-  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
-    const n = Number(val.trim());
-    return Number.isSafeInteger(n) && n > 0 ? n : null;
-  }
-  return null;
-}
-
 function isMemoryDbPath(dbPath) {
   return !dbPath || isSqliteMemoryTarget(dbPath);
 }

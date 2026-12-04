@@ -32,7 +32,7 @@ import { buildHandoffPack } from './handoff-pack.mjs';
 import { buildGlanceState, runHudCli } from './hud.mjs';
 import { buildA2AAgentCard, exportOtlpGenAiTraces } from './interop.mjs';
 import { auditTokenEfficiency, getLiveAgentUsageAsync } from './live-usage.mjs';
-import { installNativePlugins, planPluginInstall } from './plugin-installer.mjs';
+import { installNativePlugins } from './plugin-installer.mjs';
 import { planDispatch, probeAllMembers } from './prober.mjs';
 import { buildMcpHubSnapshot, findMcpTools, importDiscoveredMcpServers, probeMcpServer, syncMcpToClient } from './mcp-hub.mjs';
 import { MCP_PROFILE_NAMES } from './mcp-server.mjs';

@@ -13,7 +13,6 @@ import {
   listRegisteredCapabilities,
   registerCapability,
   registerStickyKernelBridge,
-  rehydrateStickyBridges,
   setDisabledModulesSet,
   unregisterModuleCapabilities,
 } from './capability-bus.mjs';

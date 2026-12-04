@@ -10,7 +10,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import { APP_ROOT, assertValidGitRef, assertValidTaskId } from './config.mjs';
+import { assertValidGitRef, assertValidTaskId } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
 import { tryLogProjectRoom } from './workspace-room.mjs';
