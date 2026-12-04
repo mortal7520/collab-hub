@@ -1266,17 +1266,13 @@ export function resolveEffectiveMcpScope({
     }
     effReq = parsedReq;
   }
+  if (effReq === effServer && !Array.isArray(serverAllowlist) && !Array.isArray(reqAllowlist)) {
+    return { profile: effServer, allowlist: null, server_max_profile: effServer };
+  }
   const serverAllowedSet = new Set(getToolsForProfile(effServer, serverAllowlist).map((t) => t.name));
-  const reqTools = getToolsForProfile(effReq, reqAllowlist).map((t) => t.name);
-  const intersected = reqTools.filter((name) => serverAllowedSet.has(name));
-  const exactUnfilteredServer = (
-    effReq === effServer
-    && !Array.isArray(serverAllowlist)
-    && !Array.isArray(reqAllowlist)
-  );
   return {
-    profile: exactUnfilteredServer ? effServer : effReq,
-    allowlist: exactUnfilteredServer ? null : intersected,
+    profile: effReq,
+    allowlist: getToolsForProfile(effReq, reqAllowlist).map((t) => t.name).filter((name) => serverAllowedSet.has(name)),
     server_max_profile: effServer,
   };
 }
@@ -2426,9 +2422,8 @@ export async function handleMcpJsonRpcMessage(db, msg, {
           try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
         }
         const effectiveSignal = signal?.aborted ? signal : ac.signal;
-        const allowedToolNames = new Set(getToolsForProfile(profile, allowlist).map((t) => t.name));
         const requestedTool = String(params?.name || '');
-        if (!allowedToolNames.has(requestedTool)) {
+        if (!getToolsForProfile(profile, allowlist).some((tool) => tool.name === requestedTool)) {
           throw Object.assign(
             new Error(`TOOL_NOT_ALLOWED_IN_PROFILE: Tool "${requestedTool}" is disabled for profile="${profile}"`),
             { code: 'TOOL_NOT_ALLOWED_IN_PROFILE' },
