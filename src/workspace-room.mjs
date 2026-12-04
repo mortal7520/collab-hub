@@ -1689,7 +1689,7 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         return { ok: false, code: err?.code || null, error: err };
       }
     };
-    const takeOverStaleGuardViaFd = (guardPath, guardToken, guardPayload, expectedObs) => {
+    const takeOverStaleLockViaFd = (guardPath, guardToken, guardPayload, expectedObs) => {
       let preSt;
       try {
         preSt = fs.lstatSync(guardPath);
@@ -1715,8 +1715,11 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') return false;
         throw err;
       }
+      let installed = false;
+      let verified = false;
       try {
         const fst = fs.fstatSync(fd);
+        if (!fst.isFile() || fst.dev !== preSt.dev || fst.ino !== preSt.ino) return false;
         const readCap = Math.min(Math.max(Number(fst.size || 0), 1), 65536);
         const readBuf = Buffer.allocUnsafe(readCap);
         let totalRead = 0;
@@ -1736,9 +1739,13 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         while (written < writeBuf.length) {
           written += fs.writeSync(fd, writeBuf, written, writeBuf.length - written, written);
         }
+        installed = true;
         fs.closeSync(fd);
         fd = null;
         if (fdObs.lockToken) clearUnreleasedBarrierToken(fdObs.lockToken);
+        const current = inspectLegacyLockFile(guardPath);
+        verified = current.exists && !current.busy && current.lockToken === guardToken;
+        return verified;
       } catch (err) {
         if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') return false;
         throw err;
@@ -1746,9 +1753,24 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         if (fd !== null) {
           try { fs.closeSync(fd); } catch {}
         }
+        if (installed && !verified) releaseBarrierTokenFile(guardPath, guardToken);
       }
-      const verify = inspectLegacyLockFile(guardPath);
-      return Boolean(verify.exists && !verify.busy && verify.lockToken === guardToken);
+    };
+
+    const reapStaleLock = (lockPath, expected, token, body) => {
+      const current = inspectLegacyLockFile(lockPath);
+      if (!current.exists) return 'vacant';
+      if (current.busy || !current.stale || !matchesLegacyGeneration(expected, current)) return 'blocked';
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (err) {
+        if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') {
+          return takeOverStaleLockViaFd(lockPath, token, body, current) ? 'acquired' : 'blocked';
+        }
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      if (current.lockToken) clearUnreleasedBarrierToken(current.lockToken);
+      return 'vacant';
     };
 
     const observedPre = inspectLegacyLockFile(legacyLockPath);
@@ -1791,91 +1813,31 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
           } else if (guardObs.busy || !guardObs.stale) {
             return false;
           } else {
-            guardOwned = takeOverStaleGuardViaFd(reapGuardPath, guardToken, guardPayload, guardObs);
+            guardOwned = takeOverStaleLockViaFd(reapGuardPath, guardToken, guardPayload, guardObs);
           }
         }
         if (!guardOwned) return false;
 
-        let reapCleaned = false;
-        let reapAcquiredDirect = false;
+        let outcome;
         try {
-          const reapCur = inspectLegacyLockFile(reapPath);
-          if (!reapCur.exists) {
-            reapCleaned = true;
-          } else if (!reapCur.busy && reapCur.stale && matchesLegacyGeneration(reapObs, reapCur)) {
-            try {
-              fs.unlinkSync(reapPath);
-              if (reapCur.lockToken) clearUnreleasedBarrierToken(reapCur.lockToken);
-              reapCleaned = true;
-            } catch (unlinkReapErr) {
-              if (unlinkReapErr?.code === 'ENOENT') {
-                if (reapCur.lockToken) clearUnreleasedBarrierToken(reapCur.lockToken);
-                reapCleaned = true;
-              } else if (unlinkReapErr?.code === 'EPERM' || unlinkReapErr?.code === 'EACCES' || unlinkReapErr?.code === 'EBUSY') {
-                const reapCur2 = inspectLegacyLockFile(reapPath);
-                if (!reapCur2.busy && reapCur2.stale && matchesLegacyGeneration(reapObs, reapCur2)) {
-                  if (fs.lstatSync(reapPath).isSymbolicLink()) {
-                    throw new Error(`Security rule: ${path.basename(reapPath)} must not be a symlink`);
-                  }
-                  fs.writeFileSync(reapPath, reapPayload, 'utf8');
-                  if (reapCur2.lockToken) clearUnreleasedBarrierToken(reapCur2.lockToken);
-                  reapCleaned = true;
-                  reapAcquiredDirect = true;
-                }
-              } else {
-                throw unlinkReapErr;
-              }
-            }
-          }
+          outcome = reapStaleLock(reapPath, reapObs, reapToken, reapPayload);
         } finally {
           releaseBarrierTokenFile(reapGuardPath, guardToken, { maxAttempts: 4, retryDelayMs: 5, scheduleRetryOnFail: true });
         }
 
-        if (!reapCleaned) return false;
-        if (!reapAcquiredDirect) {
-          reapAcq = tryExclCreate(reapPath, reapPayload);
-          if (!reapAcq.ok) return false;
-        }
+        if (outcome === 'blocked' || (outcome === 'vacant' && !tryExclCreate(reapPath, reapPayload).ok)) return false;
       }
     }
 
-    let reapOutcome = { reapDone: false, acquiredDirect: false };
+    let outcome;
     try {
-      const current = inspectLegacyLockFile(legacyLockPath);
-      if (!current.exists) {
-        reapOutcome = { reapDone: true, acquiredDirect: false };
-      } else if (current.busy || !current.stale || !matchesLegacyGeneration(observed, current)) {
-        reapOutcome = { reapDone: false, acquiredDirect: false };
-      } else {
-        try {
-          fs.unlinkSync(legacyLockPath);
-          if (current.lockToken) clearUnreleasedBarrierToken(current.lockToken);
-          reapOutcome = { reapDone: true, acquiredDirect: false };
-        } catch (unlinkErr) {
-          if (unlinkErr?.code === 'ENOENT') {
-            if (current.lockToken) clearUnreleasedBarrierToken(current.lockToken);
-            reapOutcome = { reapDone: true, acquiredDirect: false };
-          } else if (unlinkErr?.code === 'EPERM' || unlinkErr?.code === 'EACCES' || unlinkErr?.code === 'EBUSY') {
-            const cur2 = inspectLegacyLockFile(legacyLockPath);
-            if (!cur2.busy && cur2.stale && matchesLegacyGeneration(observed, cur2)) {
-              if (fs.lstatSync(legacyLockPath).isSymbolicLink()) {
-                throw new Error(`Security rule: ${path.basename(legacyLockPath)} must not be a symlink`);
-              }
-              fs.writeFileSync(legacyLockPath, payload, 'utf8');
-              if (cur2.lockToken) clearUnreleasedBarrierToken(cur2.lockToken);
-              reapOutcome = { reapDone: true, acquiredDirect: true };
-            }
-          } else {
-            throw unlinkErr;
-          }
-        }
-      }
+      outcome = reapStaleLock(legacyLockPath, observed, legacyToken, payload);
     } finally {
       releaseBarrierTokenFile(reapPath, reapToken, { maxAttempts: 4, retryDelayMs: 5, scheduleRetryOnFail: true });
     }
 
-    if (!reapOutcome.reapDone) return false;
-    if (reapOutcome.acquiredDirect) return true;
+    if (outcome === 'blocked') return false;
+    if (outcome === 'acquired') return true;
     const retry = tryExclCreate(legacyLockPath, payload);
     if (retry.ok) return true;
     if (retry.code === 'EEXIST' || retry.code === 'EPERM' || retry.code === 'EACCES' || retry.code === 'EBUSY') {
