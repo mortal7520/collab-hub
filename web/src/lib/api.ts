@@ -19,6 +19,20 @@ export function isStaticDemoMode(): boolean {
   return false;
 }
 
+async function readJsonResponse<T>(res: Response): Promise<T> {
+  if (res.status === 204 || res.status === 205) return {} as T;
+  let data;
+  try {
+    data = await res.json();
+  } catch (err) {
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (err instanceof SyntaxError) throw new Error(`Invalid JSON response (HTTP ${res.status})`);
+    throw err;
+  }
+  if (!res.ok || data?.error) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data as T;
+}
+
 export async function apiGet<T = unknown>(url: string): Promise<T> {
   if (isStaticDemoMode()) {
     return resolveDemoGet(url) as T;
@@ -28,11 +42,7 @@ export async function apiGet<T = unknown>(url: string): Promise<T> {
     useWorkbenchStore.getState().recordOverviewHttpFetch();
   }
   const res = await fetch(url, { headers: { Accept: 'application/json' } });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.error) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data as T;
+  return readJsonResponse<T>(res);
 }
 
 export async function apiPost<T = unknown>(url: string, body: Record<string, unknown> = {}): Promise<T> {
@@ -47,11 +57,7 @@ export async function apiPost<T = unknown>(url: string, body: Record<string, unk
     },
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.error) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data as T;
+  return readJsonResponse<T>(res);
 }
 
 export async function apiPut<T = unknown>(url: string, body: Record<string, unknown> = {}): Promise<T> {
@@ -66,9 +72,5 @@ export async function apiPut<T = unknown>(url: string, body: Record<string, unkn
     },
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data?.error) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
-  }
-  return data as T;
+  return readJsonResponse<T>(res);
 }

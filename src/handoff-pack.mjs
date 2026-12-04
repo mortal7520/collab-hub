@@ -89,7 +89,7 @@ export function buildHandoffPack(db, {
 
   const projectName = dir ? path.basename(dir) : null;
   const openComments = db.prepare("SELECT task_id, file_path, line_no, author, body FROM worktree_comments WHERE status = 'open' ORDER BY id DESC LIMIT 10").all();
-  const memories = listMemoryNotes(db, { project: projectName, limit: 5 });
+  const memories = listMemoryNotes(db, { project: projectName, limit: 5, flushPending: Boolean(saveArtifact) });
   const lessons = listIncidentLessons(db, { member: targetMember || null, activeOnly: true }).slice(0, 8);
   let graphCov = null;
   let graphDigest = '';
@@ -101,7 +101,7 @@ export function buildHandoffPack(db, {
     }
     const normTarget = normalizeMatchDir(dir);
     const normName = normalizeMatchDir(projectName);
-    const allPending = listApprovalRequests(db, { status: 'pending', limit: 40 }).approvals || [];
+    const allPending = listApprovalRequests(db, { status: 'pending', limit: 40, skipExpire: !saveArtifact }).approvals || [];
     const scopedPending = allPending.filter((a) => {
       if (!a.project_dir) return true;
       const ap = normalizeMatchDir(a.project_dir);
@@ -115,7 +115,7 @@ export function buildHandoffPack(db, {
   let room = null;
   const effectiveRoomId = roomId || findRoomForProjectDir(db, dir)?.room_id || null;
   if (effectiveRoomId) {
-    try { room = getRoomStatus(db, effectiveRoomId); } catch { room = null; }
+    try { room = getRoomStatus(db, effectiveRoomId, { readOnly: !saveArtifact }); } catch { room = null; }
   }
 
   // Build STABLE cacheable prefix first so LLM KV prefix caching hits across repeated handoffs,

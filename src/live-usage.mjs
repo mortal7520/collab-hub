@@ -102,7 +102,7 @@ function normalizeClientId(clientName, fallback = 'mcp-client') {
     .replace(/claude[-_\s]?code.*/, 'claude-code')
     .replace(/claude[-_\s]?desktop.*/, 'claude-desktop')
     .replace(/codex.*/, 'codex')
-    .replace(/antigravity|agy.*/, 'antigravity')
+    .replace(/^(?:antigravity|agy).*/, 'antigravity')
     .replace(/cursor.*/, 'cursor')
     .replace(/windsurf.*/, 'windsurf')
     .replace(/vscode|visual studio code|copilot.*/, 'vscode')
@@ -147,6 +147,7 @@ export function recordMcpClientActivity(db, {
   if (!db) return null;
   const now = new Date().toISOString();
   const safeId = normalizeClientId(clientId || clientName);
+  if (safeId.length <= 1 || safeId === 'v') return null;
   const safeName = sanitizeLabel(clientName, 80, safeId);
   const safeVersion = sanitizeLabel(clientVersion, 40, '');
   const safeTransport = transport === 'http' ? 'http' : 'stdio';

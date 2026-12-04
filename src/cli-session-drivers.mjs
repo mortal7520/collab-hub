@@ -1,0 +1,211 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { privateTurnDirectory } from './turn-directory.mjs';
+import { StringDecoder } from 'node:string_decoder';
+import { INTEGRATIONS, INTEGRATIONS_PATH, toWslPath } from './config.mjs';
+import { killProcessTree } from './executor-drivers.mjs';
+
+const builtins = {
+  codex: { protocol: 'codex', command: 'codex' },
+  claude: { protocol: 'claude', command: 'claude' },
+  agy: { protocol: 'acp', command: 'agy' },
+};
+const sessionsId = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,191}$/;
+const ephemeralFlags = {codex:'--ephemeral',claude:'--no-session-persistence'};
+export const isSessionId = id => typeof id === 'string' && sessionsId.test(id);
+const failure = (code, message) => Object.assign(new Error(message), {code});
+
+export function cliRegistry(file = INTEGRATIONS_PATH) {
+  let overlay = {};
+  try { overlay = JSON.parse(fs.readFileSync(file, 'utf8')).cliSessionProviders ?? {}; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const entries = new Map(Object.entries(builtins));
+  for (const [id, config] of Object.entries(overlay)) {
+    if (!/^[a-z][a-z0-9_-]{0,47}$/.test(id) || !config || typeof config !== 'object') throw failure('INVALID_CLI_REGISTRY','Invalid CLI provider');
+    const provider = { ...entries.get(id), ...config };
+    if (!['codex','claude','acp'].includes(provider.protocol) || !/^[a-zA-Z0-9_.-]+$/.test(provider.command)) throw failure('INVALID_CLI_REGISTRY','Invalid CLI protocol or command');
+    entries.set(id,provider);
+  }
+  return entries;
+}
+
+function nativeExecutable(config) {
+  if (config.native_path) {
+    if (!path.isAbsolute(config.native_path) || (process.platform === 'win32' && !/\.exe$/i.test(config.native_path))) throw failure('INVALID_CLI_REGISTRY','Expected an absolute native executable');
+    return config.native_path;
+  }
+  const windows = process.platform === 'win32';
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).map(s => s.replace(/^"(.*)"$/, '$1')).filter(s => path.isAbsolute(s));
+  const candidates = [];
+  if (windows && config.command === 'agy' && process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA,'agy/bin/agy.exe'));
+  if (windows && config.command === 'codex' && process.env.APPDATA) {
+    const target = {x64:'x86_64',arm64:'aarch64'}[process.arch];
+    if (target) candidates.push(path.join(process.env.APPDATA,`npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-${process.arch}/vendor/${target}-pc-windows-msvc/bin/codex.exe`));
+  }
+  for (const dir of dirs) candidates.push(path.join(dir, config.command + (windows ? '.exe' : '')));
+  if (windows && config.command === 'claude') {
+    for (const dir of dirs) candidates.push(path.join(dir, 'node_modules/@anthropic-ai/claude-code/bin/claude.exe'));
+  }
+  const found = candidates.find(f => {try {fs.accessSync(f,fs.constants.X_OK);return fs.statSync(f).isFile();} catch {return false;}});
+  if (!found) throw failure('CLI_NOT_FOUND',`Native executable unavailable: ${config.command}`);
+  return found;
+}
+
+function launchSpec(config,runtime,dir) {
+  if (runtime === 'native') return { exe:nativeExecutable(config), prefix:[], cwd:dir?.path };
+  if (runtime !== 'wsl' || process.platform !== 'win32') throw failure('RUNTIME_UNAVAILABLE','WSL requires a Windows host');
+  const distro=INTEGRATIONS.wslDistro, user=INTEGRATIONS.wslUser;
+  if (!distro || !user || user === 'root') throw failure('RUNTIME_UNAVAILABLE','Configure the WSL distribution and ordinary user');
+  const command=config.wsl_path || `/home/${user}/.local/bin/${config.command}`;
+  if (!path.posix.isAbsolute(command)) throw failure('INVALID_CLI_REGISTRY','Expected absolute wsl_path');
+  return {exe:path.join(process.env.SystemRoot,'System32','wsl.exe'),cwd:dir?.path,prefix:['-d',distro,'-u',user,...(dir?['--cd',dir.wsl]:[]),'--exec','/usr/bin/env',`PATH=/home/${user}/.local/bin:/usr/local/bin:/usr/bin:/bin`],wslCommand:command};
+}
+
+// Framed stdout stays separate from diagnostics. Never store provider logs,
+// MCP environment, tool transcripts or unrelated local session history.
+function interact(spec, args, { timeout, begin, event, result, raw = false, cap = 8*1024*1024 }) {
+  return new Promise((resolve,reject) => {
+    const containment=spec.wslCommand?['/usr/bin/timeout','--kill-after=2s',String(Math.ceil(timeout/1000))+'s',spec.wslCommand]:[];
+    const scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent);
+    const localTmp = scratch && { TEMP: scratch.directory, TMP: scratch.directory, TMPDIR: scratch.directory };
+    const guestTmp = scratch && spec.wslCommand
+      ? Object.keys(localTmp).map(key => key + '=' + toWslPath(scratch.directory)) : [];
+    let child;
+    try {
+      child = spawn(spec.exe, [...spec.prefix, ...guestTmp, ...containment, ...args], {
+        cwd: spec.cwd, env: localTmp ? { ...process.env, ...localTmp } : process.env,
+        stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      scratch?.removeTemp();
+      throw error;
+    }
+    if (scratch) child.once('close', scratch.removeTemp);
+    const decoder=new StringDecoder('utf8');
+    let buffer='',bytes=0,error=null,settled=false;
+    function finish(err,value) {
+      if(settled) return;
+      settled=true;clearTimeout(timer);
+      if(err) reject(err); else resolve(value);
+    }
+    function stop(err) {
+      if(error) return;
+      error=err;killProcessTree(child);child.stdin.destroy();
+      child.stdout.destroy(); child.stderr.destroy();
+      finish(err);
+    }
+    function line(text) {
+      if(!text.trim()) return;
+      let json;
+      try {json=JSON.parse(text);} catch {throw failure('INVALID_CLI_OUTPUT','CLI emitted invalid JSON');}
+      event(json,child.stdin);
+    }
+    const timer=setTimeout(()=>stop(failure('CLI_TIMEOUT','CLI deadline exceeded; query the original request before retrying')),timeout);
+    child.stdin.on('error',err=>{if(err.code!=='EPIPE') stop(err);});
+    child.stderr.on('data',part=>{bytes+=part.length;if(bytes>cap) stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));else if(raw) buffer+=part.toString('utf8');});
+    child.stdout.on('data',part=>{
+      bytes+=part.length;if(bytes>cap) {stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));return;}
+      buffer+=decoder.write(part);
+      if(raw) return;
+      try {let pos;while((pos=buffer.indexOf('\n'))>=0){line(buffer.slice(0,pos));buffer=buffer.slice(pos+1);}}
+      catch(err){stop(err);}
+    });
+    child.on('error',err=>finish(failure(err.code==='ENOENT'?'CLI_NOT_FOUND':'CLI_SPAWN_FAILED','Unable to start provider CLI')));
+    child.on('close',code=>{
+      if(settled) return;
+      try {
+        buffer+=decoder.end();
+        if(!raw) line(buffer);
+        if(code!==0) throw failure('CLI_EXIT_FAILED',`Provider exited with code ${code ?? 'unknown'}`);
+        finish(null,raw?buffer:result());
+      } catch(err) {finish(err);}
+    });
+    child.on('spawn',()=>{try{begin(child.stdin);}catch(err){stop(err);}});
+  });
+}
+
+export async function probeCliProvider(provider,config,runtime) {
+  try {
+    const spec=launchSpec(config,runtime);
+    const probe=args=>interact(spec,args,{timeout:6000,begin:s=>s.end(),raw:true,cap:256*1024});
+    const [version,help]=await Promise.all([probe(['--version']),probe(config.protocol==='codex'?['exec','--help']:['--help'])]);
+    const supported=config.protocol==='acp'?/\bacp\b/.test(help):/--json|--output-format/.test(help);
+    return {provider,runtime,protocol:config.protocol,available:supported,version:version.trim().slice(0,180),
+      ephemeral_review:supported && Boolean(ephemeralFlags[config.protocol] && help.includes(ephemeralFlags[config.protocol])),
+      intents:supported?(config.protocol==='acp'?['review']:['review','implement']):[],authentication:'not_checked'};
+  } catch(err){return {provider,runtime,protocol:config.protocol,available:false,intents:[],ephemeral_review:false,authentication:'not_checked',error_code:err.code||'PROBE_FAILED'};}
+}
+
+export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,intent='review',ephemeral=false,timeout=120000},resolveLaunch=launchSpec) {
+  if(ephemeral && (intent!=='review' || sessionId!=null)) throw failure('INVALID_EPHEMERAL_SESSION','One-shot review requires a fresh session');
+  if(ephemeral && !ephemeralFlags[config.protocol]) throw failure('EPHEMERAL_UNSUPPORTED','Provider has no supported no-history mode');
+  const persistenceArgs=ephemeral?[ephemeralFlags[config.protocol]]:[];
+  const spec = { ...resolveLaunch(config, runtime, dir), scratchParent: intent === 'implement' ? dir.path : os.tmpdir() };
+  let id=null,text='',completed=false;
+  function remember(value) {
+    if (!isSessionId(value) || (sessionId && sessionId!==value) || (id && value!==id)) throw failure('SESSION_ID_MISMATCH','Provider returned an unexpected session identity');
+    if(!id) {id=value;onId(id);}
+  }
+  function result() {
+    if(!id || !completed) throw failure('INCOMPLETE_CLI_TURN','Missing provider session or turn-completion receipt');
+    return {session_id:id,text};
+  }
+  if(config.protocol==='acp') {
+    const cwd=runtime==='wsl'?dir.wsl:dir.path;
+    const request=(stream,id,method,params)=>stream.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+    const args=config.command==='agy'?['--sandbox','--mode','plan','acp']:['acp'];
+    let expected=1;
+    return interact(spec,args,{timeout,result,begin:s=>request(s,1,'initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'CollabHub',version:'1'}}),
+      event(v,s){
+        if(v.method) {
+          if(v.method==='session/update' && v.params?.sessionId===id && v.params?.update?.sessionUpdate==='agent_message_chunk' && v.params.update.content?.type==='text') text+=v.params.update.content.text;
+          if(v.id!=null) {
+            const reply=v.method==='session/request_permission'?{result:{outcome:{outcome:'cancelled'}}}:{error:{code:-32601,message:'Client operation unavailable'}};
+            s.write(JSON.stringify({jsonrpc:'2.0',id:v.id,...reply})+'\n');
+          }
+          return;
+        }
+        if(v.id!==expected) return;
+        if(v.error || !v.result) throw failure('ACP_REQUEST_FAILED','Provider rejected ACP request '+expected);
+        expected++;
+        if(v.id===1) {
+          if(v.result.protocolVersion!==1 || (sessionId&&!v.result.agentCapabilities?.loadSession)) throw failure('ACP_UNSUPPORTED','Required ACP capability unavailable');
+          request(s,2,sessionId?'session/load':'session/new',{cwd,mcpServers:[],...(sessionId?{sessionId}:{})});
+        } else if(v.id===2) {
+          remember(v.result.sessionId ?? sessionId);
+          request(s,3,'session/prompt',{sessionId:id,prompt:[{type:'text',text:prompt}]});
+        } else if(v.id===3) {
+          if(v.result.stopReason!=='end_turn') throw failure('ACP_TURN_STOPPED','Provider stopped before end_turn');
+          completed=true;s.end();
+        }
+      }});
+  }
+  const codex=config.protocol==='codex';
+  const implementing=intent==='implement';
+  const args=codex?['-a','never','-s',implementing?'workspace-write':'read-only',
+    ...(implementing?['-c','sandbox_workspace_write.writable_roots=[]','-c','sandbox_workspace_write.network_access=false',
+      '-c','sandbox_workspace_write.exclude_slash_tmp=true','-c','sandbox_workspace_write.exclude_tmpdir_env_var=true']:[]),
+    'exec','--json',...persistenceArgs,...(sessionId?['resume',sessionId]:[]),'-']:
+    ['--print','--verbose','--output-format','stream-json',...persistenceArgs,'--permission-mode',implementing?'dontAsk':'plan',
+      '--strict-mcp-config','--setting-sources','','--settings','{"disableAllHooks":true}',
+      '--tools',implementing?'Read,Glob,Grep,Edit,Write':'Read,Glob,Grep',
+      ...(implementing?['--allowedTools','Read','Glob','Grep','Edit(./**)','Write(./**)']:[]),
+      ...(sessionId?['--resume',sessionId]:[])];
+  return interact(spec,args,{timeout,result,begin:s=>s.end(prompt),event(v){
+    if(codex) {
+      if(v.type==='thread.started') remember(v.thread_id);
+      if(v.type==='item.completed' && v.item?.type==='agent_message') text=v.item.text ?? '';
+      if(v.type==='turn.completed') completed=true;
+      if(v.type==='turn.failed') throw failure('PROVIDER_TURN_FAILED','Codex turn failed');
+    } else {
+      if(v.type==='system' && v.subtype==='init') remember(v.session_id);
+      if(v.type==='result') {
+        remember(v.session_id);
+        if(v.is_error || v.subtype!=='success') throw failure('PROVIDER_TURN_FAILED','Claude turn failed');
+        text=v.result ?? '';completed=true;
+      }
+    }
+  }});
+}

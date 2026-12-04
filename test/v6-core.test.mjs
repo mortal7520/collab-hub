@@ -68,7 +68,7 @@ function httpRequest(port, pathname, { method = 'GET', headers = {}, body = null
 
 test('CollabHub v6.0: Zero-feature-loss invariants, bundle diet, and lazy CLI', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '6.0.0');
+  assert.equal(pkg.version, '7.0.0');
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0, 'Root package.json must keep 0 runtime npm deps');
 
   const db = openHubDb(':memory:');
@@ -103,7 +103,7 @@ test('CollabHub v6.0: Zero-feature-loss invariants, bundle diet, and lazy CLI', 
 
   // Lazy CLI --version fast path
   const verOut = execFileSync(process.execPath, [path.join(REPO_ROOT, 'bin', 'collab-hub.mjs'), '--version'], { encoding: 'utf8' }).trim();
-  assert.equal(verOut, '6.0.0');
+  assert.equal(verOut, '7.0.0');
 });
 
 test('CollabHub v6.0: Backend 100x HTTP cache, Zstd/Brotli negotiation, ETag 304, writeEpoch invalidation, and git cat-file batch', async () => {

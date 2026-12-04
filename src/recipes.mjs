@@ -1,4 +1,4 @@
-import { logEvent } from './db.mjs';
+import { emitAuditEvent } from './event-bus.mjs';
 
 const BUILTIN_RECIPES = [
   {
@@ -192,7 +192,7 @@ export function saveRecipe(db, { recipeId, title, role = 'researcher', tags = ''
       prompt = excluded.prompt,
       updated_at = excluded.updated_at
   `).run(safeId, String(title).trim(), role, tagStr, String(prompt).trim(), existing?.builtin ?? 0, now);
-  logEvent(db, { eventType: 'recipe.saved', actor: 'coordinator', payload: { recipe_id: safeId, title } });
+  emitAuditEvent(db, { eventType: 'recipe.saved', actor: 'coordinator', payload: { recipe_id: safeId, title } });
   const saved = db.prepare('SELECT * FROM recipes WHERE recipe_id = ?').get(safeId);
   return { ...saved, builtin: Boolean(saved.builtin) };
 }
@@ -203,6 +203,6 @@ export function deleteRecipe(db, recipeId) {
   if (!row) throw new Error(`Recipe not found: ${recipeId}`);
   if (row.builtin) throw new Error(`Cannot delete built-in recipe "${recipeId}" (you may update its prompt instead).`);
   db.prepare('DELETE FROM recipes WHERE recipe_id = ?').run(recipeId);
-  logEvent(db, { eventType: 'recipe.deleted', actor: 'coordinator', payload: { recipe_id: recipeId } });
+  emitAuditEvent(db, { eventType: 'recipe.deleted', actor: 'coordinator', payload: { recipe_id: recipeId } });
   return { recipe_id: recipeId, deleted: true };
 }

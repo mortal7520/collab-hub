@@ -1,0 +1,2 @@
+vendor/acorn/* -text
+vendor/babel-parser/* -text

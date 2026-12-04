@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DB_PATH, DESKTOP_FRESHNESS_TTL_MS, MEMBERS, assertValidAgentId } from './config.mjs';
-import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
+import { DB_STREAM_KEY_SYM, hubBus, setAuditEventLogger } from './event-bus.mjs';
 import { ensureRecipesTable } from './recipes.mjs';
 import { ensureAgentsTable, listAgents } from './registry.mjs';
+import { canonicalCasePath, isSqliteMemoryTarget, listRestoreJournalEntries, parseSqliteTarget, validateRestoreJournalMetadata } from './kernel/contracts.mjs';
 
 const PENDING_TX_EVENTS = new WeakMap();
 const PENDING_TX_LOGS = new WeakMap();
@@ -309,24 +310,14 @@ function parseSafePositiveInt(val) {
 }
 
 function isMemoryDbPath(dbPath) {
-  return !dbPath || dbPath === ':memory:' || String(dbPath).startsWith('file::memory:');
+  return !dbPath || isSqliteMemoryTarget(dbPath);
 }
 
 export function canonicalFilePath(filePath) {
-  if (!filePath || isMemoryDbPath(filePath)) return ':memory:';
-  const abs = path.resolve(String(filePath));
-  const rp = fs.realpathSync.native || fs.realpathSync;
-  let canonical = abs;
-  try {
-    canonical = rp(abs);
-  } catch {
-    try {
-      canonical = path.join(rp(path.dirname(abs)), path.basename(abs));
-    } catch {
-      canonical = abs;
-    }
-  }
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  if (!filePath) return ':memory:';
+  const parsed = parseSqliteTarget(filePath);
+  if (parsed.isMemory || !parsed.backingPath) return ':memory:';
+  return canonicalCasePath(parsed.backingPath);
 }
 
 function readMemoryTotalChanges(db) {
@@ -352,13 +343,6 @@ function captureMemoryCommittedSnapshot(db) {
   try {
     const prep = db.__origPrepare || db.prepare.bind(db);
     const totalChanges = readMemoryTotalChanges(db);
-    if (
-      db.__memCommittedSnapshot
-      && totalChanges >= 0
-      && db.__memCommittedSnapshot.totalChanges === totalChanges
-    ) {
-      return db.__memCommittedSnapshot;
-    }
     const eventTip = Number(prep('SELECT COALESCE(MAX(id), 0) AS m FROM events').get()?.m || 0);
     const logTip = Number(prep('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
     const recentEvents = prep('SELECT * FROM events ORDER BY id DESC LIMIT 200').all().map((r) => ({ ...r }));
@@ -442,9 +426,6 @@ export function getCommittedMemorySnapshot(db) {
   }
   if (db.isTransaction && db.__memTxDirty) {
     return db.__memCommittedSnapshot || null;
-  }
-  if (db.__memCommittedSnapshot && readMemoryTotalChanges(db) === db.__memCommittedSnapshot.totalChanges) {
-    return db.__memCommittedSnapshot;
   }
   try {
     if (!db.isTransaction || !db.__memTxDirty) {
@@ -872,10 +853,85 @@ export function publishRemoteBusEvents(db, items = []) {
   drainStreamBusQueue(streamKey, state);
 }
 
+function assertNoActiveRestoreLock(dbPath) {
+  if (!dbPath) return;
+  const parsed = parseSqliteTarget(dbPath);
+  if (parsed.isMemory || !parsed.backingPath) return;
+  const targetPaths = [...new Set([parsed.backingPath, canonicalCasePath(parsed.backingPath)])];
+  for (const tp of targetPaths) {
+    const lockPath = `${tp}.restore.lock`;
+    let lockStat = null;
+    try { lockStat = fs.lstatSync(lockPath); } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw Object.assign(
+          new Error(`DB_RESTORE_INSPECTION_FAILED: cannot inspect restore lock "${lockPath}" (${err.message})`),
+          { code: 'DB_RESTORE_INSPECTION_FAILED' },
+        );
+      }
+    }
+    if (lockStat) {
+      let rawLock = '';
+      try { rawLock = fs.readFileSync(lockPath, 'utf8'); } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          throw Object.assign(
+            new Error(`DB_RESTORE_INSPECTION_FAILED: cannot read restore lock "${lockPath}" (${err.message})`),
+            { code: 'DB_RESTORE_INSPECTION_FAILED' },
+          );
+        }
+      }
+      let meta = null;
+      try { meta = JSON.parse(rawLock); } catch { meta = null; }
+      const ownerPid = Number(meta?.pid);
+      const hasValidPid = Number.isInteger(ownerPid) && ownerPid > 0;
+      let isActive = false;
+      if (meta?.released === true) {
+        isActive = false;
+      } else if (hasValidPid) {
+        isActive = isProcessAlive(ownerPid);
+      } else {
+        isActive = (Date.now() - lockStat.mtimeMs) <= 30_000;
+      }
+      if (isActive) {
+        throw Object.assign(
+          new Error(`DB_RESTORE_IN_PROGRESS: database "${dbPath}" is locked for atomic restore cutover (owner pid=${meta?.pid || 'unknown'})`),
+          { code: 'DB_RESTORE_IN_PROGRESS' },
+        );
+      }
+    }
+    const dir = path.dirname(tp);
+    let journalEntries = [];
+    try {
+      journalEntries = listRestoreJournalEntries(tp);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw Object.assign(
+          new Error(`DB_RESTORE_INSPECTION_FAILED: cannot enumerate restore journals in "${dir}" (${err.message})`),
+          { code: 'DB_RESTORE_INSPECTION_FAILED' },
+        );
+      }
+    }
+    for (const entry of journalEntries) {
+      let rec = null;
+      if (entry.validName) {
+        try { rec = JSON.parse(fs.readFileSync(entry.fullPath, 'utf8')); } catch { rec = null; }
+      }
+      const validVerified = Boolean(entry.validName && validateRestoreJournalMetadata(rec, entry.nonce) && rec.phase === 'verified' && fs.existsSync(tp));
+      if (!validVerified) {
+        throw Object.assign(
+          new Error(`DB_RESTORE_RECOVERY_REQUIRED: interrupted or invalid restore journal (${rec?.phase || 'corrupt'}) present for "${dbPath}"; recover before opening`),
+          { code: 'DB_RESTORE_RECOVERY_REQUIRED' },
+        );
+      }
+    }
+  }
+}
+
 export function openHubDb(dbPath = DB_PATH) {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  const isMemoryDb = isMemoryDbPath(dbPath);
+  assertNoActiveRestoreLock(dbPath);
+  const parsed = parseSqliteTarget(dbPath);
+  const isMemoryDb = parsed.isMemory;
+  if (!isMemoryDb && parsed.backingPath) fs.mkdirSync(path.dirname(parsed.backingPath), { recursive: true });
+  const db = new DatabaseSync(parsed.openSpec);
   db.__collabHubPath = dbPath;
   db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
   db.__committedEventTip = 0;
@@ -1288,19 +1344,28 @@ const READONLY_FALLBACK_CODES = new Set([5, 8, 10, 14]); // SQLITE_BUSY, SQLITE_
  *   the immutable fallback handle with `__collabHubSnapshot = true` so UIs display a snapshot badge.
  */
 export function openHubDbReadOnly(dbPath = DB_PATH) {
-  if (!fs.existsSync(dbPath)) return null;
+  assertNoActiveRestoreLock(dbPath);
+  const parsed = parseSqliteTarget(dbPath);
+  const isMem = parsed.isMemory;
+  if (!isMem && (!parsed.backingPath || !fs.existsSync(parsed.backingPath))) return null;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const db = new DatabaseSync(parsed.openSpec, { readOnly: true });
+    db.__collabHubPath = dbPath;
+    db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
+    db.exec('PRAGMA query_only = ON;');
     db.exec('PRAGMA busy_timeout = 2000;');
     db.prepare('SELECT 1').get();
     db.__collabHubSnapshot = false;
     return db;
   } catch (err) {
     const primaryCode = Number(err?.errcode || 0) & 0xff;
-    if (err?.code === 'ERR_SQLITE_ERROR' && READONLY_FALLBACK_CODES.has(primaryCode)) {
-      const normalized = dbPath.replaceAll('\\', '/');
+    if (!isMem && parsed.backingPath && err?.code === 'ERR_SQLITE_ERROR' && READONLY_FALLBACK_CODES.has(primaryCode)) {
+      const normalized = parsed.backingPath.replaceAll('\\', '/');
       const uri = `file:${encodeURI(normalized).replaceAll('#', '%23').replaceAll('?', '%3F')}?immutable=1`;
       const db = new DatabaseSync(uri, { readOnly: true });
+      db.__collabHubPath = dbPath;
+      db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
+      db.exec('PRAGMA query_only = ON;');
       db.prepare('SELECT 1').get();
       db.__collabHubSnapshot = true;
       return db;
@@ -1721,6 +1786,7 @@ function initSchema(db) {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_asset_nodes_project ON asset_nodes(project, kind);
+    CREATE INDEX IF NOT EXISTS idx_asset_nodes_project_folded ON asset_nodes(LOWER(project), updated_at DESC, asset_id ASC);
     CREATE INDEX IF NOT EXISTS idx_asset_nodes_parent ON asset_nodes(parent_asset_id);
 
     CREATE TABLE IF NOT EXISTS asset_edges (
@@ -2490,6 +2556,8 @@ export function logEvent(db, { taskId = null, eventType, actor = 'collab-hub', p
   }
 }
 
+setAuditEventLogger(logEvent);
+
 export function getMemberStatuses(db, { desktopTtlMs = DESKTOP_FRESHNESS_TTL_MS } = {}) {
   const agents = listAgents(db);
   const statusRows = new Map(db.prepare('SELECT * FROM member_status').all().map((r) => [r.member, r]));
@@ -2623,7 +2691,7 @@ const PASSIVE_HEARTBEAT_LAST = new Map();
  * Throttled to once every 60s per member and never overwrites active cooldowns.
  */
 export function touchPassiveDesktopHeartbeat(db, memberId, clientName = '') {
-  if (!db || !['agy', 'codex', 'claude'].includes(memberId)) return false;
+  if (!db || db.__collabHubSnapshot || !['agy', 'codex', 'claude'].includes(memberId)) return false;
   const nowMs = Date.now();
   const prevMs = PASSIVE_HEARTBEAT_LAST.get(memberId) || 0;
   if (nowMs - prevMs < 60000) return false;
@@ -2632,7 +2700,6 @@ export function touchPassiveDesktopHeartbeat(db, memberId, clientName = '') {
   if (existing?.cooldown_until && Date.parse(existing.cooldown_until) > nowMs && existing.state === 'cooldown') {
     return false;
   }
-  PASSIVE_HEARTBEAT_LAST.set(memberId, nowMs);
   upsertMemberStatus(db, {
     member: memberId,
     channel: 'desktop-native',
@@ -2641,6 +2708,7 @@ export function touchPassiveDesktopHeartbeat(db, memberId, clientName = '') {
       ? `Active Desktop MCP session (${String(clientName).slice(0, 60)})`
       : 'Active Desktop MCP session (passive heartbeat)',
   });
+  PASSIVE_HEARTBEAT_LAST.set(memberId, nowMs);
   return true;
 }
 

@@ -110,6 +110,7 @@
   const $ = (sel) => shadow.querySelector(sel);
   let latestOverview = null;
   let latestRoute = null;
+  let routeRequest = 0;
 
   function findChatComposer() {
     const candidates = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], div[contenteditable="true"].ProseMirror, div[contenteditable="true"]'));
@@ -157,6 +158,11 @@
     if (!ov) {
       dot.className = 'dot';
       pill.textContent = 'CollabHub offline';
+      $('#kTok').textContent = $('#kCost').textContent = $('#kHealth').textContent = '—';
+      $('#agentsBox').textContent = 'Telemetry unavailable.';
+      latestRoute = null;
+      routeRequest++;
+      $('#routeOut').hidden = true;
       return;
     }
     const tot = ov.live_usage?.totals || {};
@@ -185,11 +191,18 @@
   function runRoute(promptText) {
     const prompt = String(promptText || '').trim();
     const strategy = $('#stratSel').value || 'balanced';
+    const id = ++routeRequest;
+    latestRoute = null;
+    const box = $('#routeOut');
+    box.hidden = true;
     chrome.runtime.sendMessage({ type: 'ROUTE_PROMPT', prompt, strategy }, (resp) => {
-      const box = $('#routeOut');
-      if (chrome.runtime.lastError || !resp?.ok || !resp.data?.recommended) {
+      const runtimeError = chrome.runtime.lastError;
+      if (id !== routeRequest) return;
+      if (runtimeError || !resp?.ok || !resp.data?.recommended) {
         box.hidden = false;
-        box.innerHTML = `<span class="muted">${esc(resp?.error || 'Daemon offline (`collab-hub start`)')}</span>`;
+        box.textContent = runtimeError?.message || resp?.error || (resp?.ok
+          ? 'No eligible agent matched this request.'
+          : 'CollabHub routing is unavailable.');
         return;
       }
       latestRoute = resp.data;
@@ -210,6 +223,10 @@
   });
   $('#btnInsert').addEventListener('click', () => {
     const rec = latestRoute?.recommended;
+    if (!rec && !latestOverview) {
+      $('#note').textContent = 'Live CollabHub telemetry is unavailable.';
+      return;
+    }
     const tot = latestOverview?.live_usage?.totals || {};
     const snippet = rec
       ? `[CollabHub Route] Best=${rec.name} (${rec.model_tier}, score=${rec.score}) :: ${(rec.routing_reasons || []).join('; ')}`

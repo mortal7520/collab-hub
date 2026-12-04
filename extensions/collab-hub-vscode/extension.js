@@ -49,12 +49,18 @@ function requestLocalJson(method, pathName, bodyObj = null) {
           }
           chunks.push(c);
         });
+        res.on('error', (err) => finish(err));
         res.on('end', () => {
+          const status = res.statusCode;
           try {
             const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            finish(null, { status: res.statusCode, data });
+            if (status < 200 || status >= 300) {
+              finish(new Error(`HTTP ${status}${typeof data?.error === 'string' ? ': ' + data.error : ''}`));
+            } else {
+              finish(null, data);
+            }
           } catch (err) {
-            finish(err);
+            finish(status < 200 || status >= 300 ? new Error(`HTTP ${status}`) : err);
           }
         });
       },
@@ -232,6 +238,8 @@ function activate(context) {
   let panelView = null;
   let cockpitPanel = null;
   let latestSnapshot = { online: false, overview: null, route: null };
+  let routeRequest = 0;
+  let telemetryRequest = 0;
 
   const pushSnapshot = () => {
     const payload = { type: 'snapshot', snapshot: latestSnapshot };
@@ -255,26 +263,34 @@ function activate(context) {
     else if (msg.type === 'openCockpit') vscode.commands.executeCommand('collabHub.pinBesideChat');
     else if (msg.type === 'openWorkbench') vscode.commands.executeCommand('collabHub.openWorkbench');
     else if (msg.type === 'copyContext') {
+      if (!latestSnapshot.online) return vscode.window.showWarningMessage('Live CollabHub telemetry is unavailable.');
       await vscode.env.clipboard.writeText(formatContextSnippet());
       vscode.window.showInformationMessage('Copied CollabHub context pill to clipboard.');
     } else if (msg.type === 'routeCheck') {
+      const seq = ++routeRequest;
+      latestSnapshot.route = null;
+      pushSnapshot();
       try {
-        const res = await requestLocalJson('POST', '/api/route/recommend', {
+        const route = await requestLocalJson('POST', '/api/route/recommend', {
           prompt: String(msg.prompt || ''),
           role: 'researcher',
           strategy: 'balanced',
         });
-        latestSnapshot.route = res.data;
+        if (seq !== routeRequest) return;
+        latestSnapshot.route = route;
         pushSnapshot();
-      } catch { /* ignore */ }
+      } catch (err) {
+        if (seq === routeRequest) vscode.window.showWarningMessage(`CollabHub routing failed: ${err.message}`);
+      }
     }
   };
 
   const refreshTelemetry = async () => {
+    const seq = ++telemetryRequest;
     try {
-      const res = await requestLocalJson('GET', '/api/overview');
-      const ov = res.data;
-      latestSnapshot.online = res.status === 200;
+      const ov = await requestLocalJson('GET', '/api/overview');
+      if (seq !== telemetryRequest) return;
+      latestSnapshot.online = true;
       latestSnapshot.overview = ov;
       const tot = ov.live_usage?.totals || {};
       const health = ov.self_improve?.health_score ?? 100;
@@ -286,10 +302,12 @@ function activate(context) {
       );
       statusBar.tooltip = md;
       pushSnapshot();
-    } catch {
-      latestSnapshot.online = false;
-      statusBar.text = '$(circle-slash) CollabHub offline (click for setup)';
-      statusBar.tooltip = 'Start local CollabHub: collab-hub start';
+    } catch (err) {
+      if (seq !== telemetryRequest) return;
+      routeRequest++;
+      latestSnapshot = { online: false, overview: null, route: null };
+      statusBar.text = '$(circle-slash) CollabHub telemetry unavailable';
+      statusBar.tooltip = err.message;
       pushSnapshot();
     }
   };
@@ -341,22 +359,22 @@ function activate(context) {
         if (cmd === 'route' || (request.prompt && cmd !== 'usage' && cmd !== 'roster')) {
           const q = new URLSearchParams({ prompt: String(request.prompt || ''), role: 'researcher', strategy: 'balanced' });
           const res = await requestLocalJson('GET', `/api/route/recommend?${q.toString()}`);
-          const rec = res.data?.recommended;
+          const rec = res?.recommended;
           stream.markdown(rec
-            ? `**Recommended Agent:** \`${rec.name}\` (${rec.model_tier}, score **${rec.score}**)\n\nCategory: \`${res.data.task_classification?.category}\` | Reasons: ${(rec.routing_reasons || []).join(', ')}`
+            ? `**Recommended Agent:** \`${rec.name}\` (${rec.model_tier}, score **${rec.score}**)\n\nCategory: \`${res.task_classification?.category}\` | Reasons: ${(rec.routing_reasons || []).join(', ')}`
             : 'No online agent matched the request.');
         } else if (cmd === 'roster') {
           const res = await requestLocalJson('GET', '/api/overview');
-          const rows = (res.data?.members || []).map((m) => `- **${m.name || m.member}**: \`${m.state}\` (${m.channel || 'native'})`).join('\n');
+          const rows = (res?.members || []).map((m) => `- **${m.name || m.member}**: \`${m.state}\` (${m.channel || 'native'})`).join('\n');
           stream.markdown(`### CollabHub Fleet Roster\n${rows || 'No agents registered.'}`);
         } else {
           const res = await requestLocalJson('GET', '/api/usage/live');
-          const t = res.data?.totals || {};
-          const top = (res.data?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today | $${Number(a.est_cost_usd_7d || 0).toFixed(2)} (7d)`).join('\n');
+          const t = res?.totals || {};
+          const top = (res?.agents || []).slice(0, 6).map((a) => `- **${a.name}** (\`${a.status}\`): ${fmtTok(a.today_tokens)} today | $${Number(a.est_cost_usd_7d || 0).toFixed(2)} (7d)`).join('\n');
           stream.markdown(`### CollabHub Live Usage\n- Today: **${fmtTok(t.today_tokens)}** | Cost: **$${Number(t.est_cost_usd_today || 0).toFixed(2)}** | Burn: **${fmtTok(t.tokens_per_min)}/m**\n\n${top}`);
         }
       } catch (err) {
-        stream.markdown(`CollabHub daemon offline (\`127.0.0.1:${getLoopbackPort()}\`). Run \`collab-hub start\`. (${err.message})`);
+        stream.markdown(`CollabHub request failed (\`127.0.0.1:${getLoopbackPort()}\`). (${err.message})`);
       }
       return { metadata: { command: cmd } };
     });

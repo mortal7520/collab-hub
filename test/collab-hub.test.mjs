@@ -69,7 +69,7 @@ function makeTempEnv() {
   fs.mkdirSync(wts, { recursive: true });
   fs.mkdirSync(payloads, { recursive: true });
   const db = openHubDb(path.join(dir, 'hub.db'));
-  return { dir, ws, proj, mem, wts, payloads, db, cleanup: () => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { dir, ws, proj, mem, wts, payloads, db, cleanup: () => { db.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); } };
 }
 
 function rawHttpRequest({ port, method = 'GET', pathName = '/', headers = {}, body = '' }) {

@@ -1,7 +1,7 @@
 {
   "name": "collab-hub-web",
   "private": true,
-  "version": "6.0.0",
+  "version": "8.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

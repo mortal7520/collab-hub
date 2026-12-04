@@ -5,6 +5,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { privateTurnDirectory } from './turn-directory.mjs';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { APP_VERSION, INTEGRATIONS, toWslPath } from './config.mjs';
@@ -307,17 +308,26 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
 
   const childEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
   for (const key of (cfg.env_allow || [])) {
-    if (process.env[key] !== undefined) childEnv[key] = process.env[key];
+    if (!['tmp', 'temp', 'tmpdir'].includes(key.toLowerCase()) && process.env[key] !== undefined) childEnv[key] = process.env[key];
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(command, argv, {
-      cwd,
-      env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-    });
+    const { directory, removeTemp } = privateTurnDirectory(cwd ?? '.');
+    let child;
+    try {
+      child = spawn(command, argv, {
+        cwd,
+        env: { ...childEnv, TEMP: directory, TMP: directory, TMPDIR: directory },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+      });
+    } catch (error) {
+      removeTemp();
+      throw error;
+    }
+    // The timeout settles the result before the OS necessarily closes the child.
+    child.once('close', removeTemp);
     let stdout = '';
     let stderr = '';
     let settled = false;

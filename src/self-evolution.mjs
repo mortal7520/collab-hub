@@ -10,6 +10,8 @@
  * 4. Isolated worktree self-upgrade dispatch (`dispatch_upgrade`) -> verified test + merge-queue
  *    preflight (`verify_upgrade`) -> automatic `applied` transition on confirmed merge.
  */
+import { VALID_CATEGORIES, VALID_STATUSES, listImprovementItems, parseImprovementRow, parseJsonSafe } from './evolution-read-model.mjs';
+export { listImprovementItems, getSkillCalibrationMap, getEvolutionSummary } from './evolution-read-model.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -20,6 +22,7 @@ import {
 import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
+import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs';
 import { writeMemoryNote } from './memory.mjs';
 import { enqueueMergeQueue, validateMergeQueue } from './merge-queue.mjs';
 import { planDispatch } from './prober.mjs';
@@ -30,13 +33,8 @@ import { tryLogProjectRoom } from './workspace-room.mjs';
 import { createWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
 
 const VALID_SEVERITIES = new Set(['critical', 'high', 'medium', 'low']);
-const VALID_STATUSES = new Set(['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed']);
-const VALID_CATEGORIES = new Set([
-  'reliability', 'routing', 'security', 'tool_ux', 'workflow_gap',
-  'performance', 'merge_conflict', 'documentation', 'architecture', 'testing',
-]);
 
-function itemFingerprint({ source, category, component, title }) {
+function legacyItemFingerprint({ source, category, component, title }) {
   const key = [
     String(source || 'manual').trim().toLowerCase(),
     String(category || 'reliability').trim().toLowerCase(),
@@ -46,35 +44,35 @@ function itemFingerprint({ source, category, component, title }) {
   return createHash('sha256').update(key).digest('hex').slice(0, 24);
 }
 
-function parseJsonSafe(raw, fallback = null) {
-  if (!raw) return fallback;
-  try { return JSON.parse(raw); } catch { return fallback; }
+function normalizeTitleFallback(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/\b\d+\s*\/\s*\d+\b/g, '#/#')
+    .replace(/\(\s*\d+x\s*\)/g, '(#x)')
+    .replace(/\bhit\s+\d+\s+tool\s+error/g, 'hit # tool error')
+    .replace(/\b(?:ch|imp|wt|aud)_[a-z0-9_]+/g, '<id>')
+    .replace(/\b\d+\b/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-function parseImprovementRow(r) {
-  if (!r) return null;
-  return {
-    item_id: r.item_id,
-    fingerprint: r.fingerprint,
-    source: r.source,
-    category: r.category,
-    severity: r.severity,
-    project: r.project || '*',
-    component: r.component || '*',
-    title: r.title,
-    evidence_summary: r.evidence_summary || '',
-    root_cause: r.root_cause || '',
-    proposed_fix: r.proposed_fix || '',
-    occurrences: Number(r.occurrences || 1),
-    status: r.status,
-    linked_lesson_id: r.linked_lesson_id ?? null,
-    linked_worktree_id: r.linked_worktree_id || null,
-    linked_task_id: r.linked_task_id || null,
-    before_metric: parseJsonSafe(r.before_metric_json, null),
-    after_metric: parseJsonSafe(r.after_metric_json, null),
-    created_at: r.created_at,
-    updated_at: r.updated_at,
-  };
+function itemFingerprint({ source, category, component, title }) {
+  ensureKernelPacksBooted();
+  const catKey = `${String(source || 'manual').trim().toLowerCase()}:${String(category || 'reliability').trim().toLowerCase()}`;
+  const compKey = String(component || '*').trim().toLowerCase().slice(0, 64);
+  const norm = callCapabilitySync(
+    'temporal-memory:normalize-fingerprint',
+    { category: catKey, project: '*', component: compKey, title: String(title || '') },
+    {
+      fallback: () => ({
+        fingerprint: createHash('sha256')
+          .update(`${catKey}|*|${compKey}|${normalizeTitleFallback(title).slice(0, 140)}`, 'utf8')
+          .digest('hex')
+          .slice(0, 24),
+      }),
+    },
+  );
+  return norm.fingerprint;
 }
 
 /**
@@ -106,74 +104,95 @@ export function recordImprovementItem(db, {
   const cleanRoot = sanitizeLessonText(rootCause || '', 320);
   const cleanFix = sanitizeLessonText(proposedFix || '', 400);
   const fp = itemFingerprint({ source: cleanSource, category: cleanCat, component: cleanComp, title: cleanTitle });
+  const legacyFp = legacyItemFingerprint({ source: cleanSource, category: cleanCat, component: cleanComp, title: cleanTitle });
   const now = new Date().toISOString();
 
-  const existing = db.prepare('SELECT * FROM improvement_items WHERE fingerprint = ?').get(fp);
-  if (existing && existing.status !== 'applied') {
-    const nextStatus = existing.status === 'dismissed' && cleanSource === 'manual' ? 'open' : existing.status;
-    db.prepare(`
-      UPDATE improvement_items
-      SET occurrences = occurrences + 1,
-          severity = CASE WHEN ? IN ('critical','high') AND severity IN ('medium','low') THEN ? ELSE severity END,
-          evidence_summary = CASE WHEN ? != '' THEN ? ELSE evidence_summary END,
-          root_cause = CASE WHEN ? != '' THEN ? ELSE root_cause END,
-          proposed_fix = CASE WHEN ? != '' THEN ? ELSE proposed_fix END,
-          status = ?,
-          updated_at = ?
-      WHERE item_id = ?
-    `).run(cleanSev, cleanSev, cleanEv, cleanEv, cleanRoot, cleanRoot, cleanFix, cleanFix, nextStatus, now, existing.item_id);
-    return parseImprovementRow(db.prepare('SELECT * FROM improvement_items WHERE item_id = ?').get(existing.item_id));
-  }
+  const inOuterTx = Boolean(db.isTransaction);
+  const spName = `sp_evo_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  if (inOuterTx) db.exec(`SAVEPOINT ${spName};`);
+  else db.exec('BEGIN IMMEDIATE;');
 
-  const effectiveFp = existing?.status === 'applied'
-    ? `${fp}_${Date.now().toString(36)}`
-    : fp;
-  const itemId = `imp_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
-  db.prepare(`
-    INSERT INTO improvement_items (
-      item_id, fingerprint, source, category, severity, project, component,
-      title, evidence_summary, root_cause, proposed_fix, occurrences, status,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?)
-  `).run(
-    itemId, effectiveFp, cleanSource, cleanCat, cleanSev, cleanProj, cleanComp,
-    existing?.status === 'applied' ? `[Regression] ${cleanTitle}`.slice(0, 180) : cleanTitle,
-    cleanEv, cleanRoot, cleanFix, now, now,
-  );
-  logEvent(db, {
-    eventType: 'evolve.recorded',
-    actor: 'collab-hub',
-    payload: { item_id: itemId, source: cleanSource, category: cleanCat, severity: cleanSev, component: cleanComp },
-  });
-  return parseImprovementRow(db.prepare('SELECT * FROM improvement_items WHERE item_id = ?').get(itemId));
-}
-
-export function listImprovementItems(db, { status = null, category = null, limit = 50 } = {}) {
+  let finalRow = null;
+  let insertedItemId = null;
   try {
-    const clauses = [];
-    const params = [];
-    if (status && VALID_STATUSES.has(String(status))) {
-      clauses.push('status = ?');
-      params.push(String(status));
+    const canonExisting = db.prepare('SELECT * FROM improvement_items WHERE fingerprint = ?').get(fp);
+    const legExisting = !canonExisting && legacyFp !== fp
+      ? db.prepare('SELECT * FROM improvement_items WHERE fingerprint = ?').get(legacyFp)
+      : null;
+    let existing = canonExisting || legExisting;
+    if (!existing || existing.status === 'applied') {
+      const normTargetComp = cleanComp.trim().toLowerCase();
+      const candidates = db.prepare(
+        "SELECT * FROM improvement_items WHERE LOWER(source) = LOWER(?) AND LOWER(category) = LOWER(?) AND status NOT IN ('applied', 'dismissed') ORDER BY created_at ASC",
+      ).all(cleanSource, cleanCat).filter((r) => String(r.component || '*').trim().toLowerCase() === normTargetComp);
+      const adopted = candidates.find((row) => {
+        const rawT = String(row.title || '').replace(/^\[Regression\]\s*/i, '');
+        return itemFingerprint({ source: cleanSource, category: cleanCat, component: cleanComp, title: rawT }) === fp;
+      });
+      if (adopted) {
+        if (existing?.status === 'applied' && existing.fingerprint === fp) {
+          const archivedFp = `${existing.fingerprint}_hist_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
+          db.prepare('UPDATE improvement_items SET fingerprint = ?, updated_at = ? WHERE item_id = ?').run(archivedFp, now, existing.item_id);
+        }
+        existing = adopted;
+      }
     }
-    if (category && VALID_CATEGORIES.has(String(category))) {
-      clauses.push('category = ?');
-      params.push(String(category));
+
+    if (existing && existing.status !== 'applied') {
+      const nextStatus = existing.status === 'dismissed' && cleanSource === 'manual' ? 'open' : existing.status;
+      const nextFp = existing.fingerprint !== fp ? fp : existing.fingerprint;
+      db.prepare(`
+        UPDATE improvement_items
+        SET fingerprint = ?,
+            occurrences = occurrences + 1,
+            severity = CASE WHEN ? IN ('critical','high') AND severity IN ('medium','low') THEN ? ELSE severity END,
+            evidence_summary = CASE WHEN ? != '' THEN ? ELSE evidence_summary END,
+            root_cause = CASE WHEN ? != '' THEN ? ELSE root_cause END,
+            proposed_fix = CASE WHEN ? != '' THEN ? ELSE proposed_fix END,
+            status = ?,
+            updated_at = ?
+        WHERE item_id = ?
+      `).run(nextFp, cleanSev, cleanSev, cleanEv, cleanEv, cleanRoot, cleanRoot, cleanFix, cleanFix, nextStatus, now, existing.item_id);
+      finalRow = parseImprovementRow(db.prepare('SELECT * FROM improvement_items WHERE item_id = ?').get(existing.item_id));
+    } else {
+      if (existing?.status === 'applied') {
+        const archivedFp = `${existing.fingerprint}_hist_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
+        db.prepare('UPDATE improvement_items SET fingerprint = ?, updated_at = ? WHERE item_id = ?').run(archivedFp, now, existing.item_id);
+      }
+      const itemId = `imp_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+      db.prepare(`
+        INSERT INTO improvement_items (
+          item_id, fingerprint, source, category, severity, project, component,
+          title, evidence_summary, root_cause, proposed_fix, occurrences, status,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?)
+      `).run(
+        itemId, fp, cleanSource, cleanCat, cleanSev, cleanProj, cleanComp,
+        existing?.status === 'applied' ? `[Regression] ${cleanTitle}`.slice(0, 180) : cleanTitle,
+        cleanEv, cleanRoot, cleanFix, now, now,
+      );
+      insertedItemId = itemId;
+      finalRow = parseImprovementRow(db.prepare('SELECT * FROM improvement_items WHERE item_id = ?').get(itemId));
     }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-    const rows = db.prepare(`
-      SELECT * FROM improvement_items ${where}
-      ORDER BY
-        CASE status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'ready_to_merge' THEN 2 WHEN 'tuned' THEN 3 WHEN 'applied' THEN 4 ELSE 5 END,
-        CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
-        occurrences DESC, updated_at DESC
-      LIMIT ?
-    `).all(...params, cap);
-    return rows.map(parseImprovementRow);
-  } catch {
-    return [];
+
+    if (inOuterTx) db.exec(`RELEASE SAVEPOINT ${spName};`);
+    else db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      if (inOuterTx) db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
+      else db.exec('ROLLBACK;');
+    } catch (rbErr) { void rbErr; }
+    throw err;
   }
+
+  if (insertedItemId) {
+    logEvent(db, {
+      eventType: 'evolve.recorded',
+      actor: 'collab-hub',
+      payload: { item_id: insertedItemId, source: cleanSource, category: cleanCat, severity: cleanSev, component: cleanComp },
+    });
+  }
+  return finalRow;
 }
 
 export function resolveImprovementItem(db, { itemId, status = 'applied', note = '' } = {}) {
@@ -249,22 +268,6 @@ export function computeAndSaveSkillCalibration(db, { days = 30 } = {}) {
   }
   saved.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta) || b.attempts - a.attempts);
   return saved;
-}
-
-export function getSkillCalibrationMap(db) {
-  const map = new Map();
-  try {
-    const rows = db.prepare('SELECT member, category, attempts, completed, failed, delta FROM agent_skill_calibration').all();
-    for (const r of rows) {
-      map.set(`${r.member}::${r.category}`, {
-        attempts: Number(r.attempts || 0),
-        completed: Number(r.completed || 0),
-        failed: Number(r.failed || 0),
-        delta: Math.max(-12, Math.min(12, Number(r.delta || 0))),
-      });
-    }
-  } catch { /* table optional in old mocks */ }
-  return map;
 }
 
 /**
@@ -886,24 +889,21 @@ export function markUpgradesAppliedForWorktree(db, worktreeTaskId, { repoDir = n
   return updated;
 }
 
-export function getEvolutionSummary(db) {
-  try {
-    const counts = { open: 0, tuned: 0, in_progress: 0, ready_to_merge: 0, applied: 0, dismissed: 0 };
-    for (const r of db.prepare('SELECT status, COUNT(*) AS c FROM improvement_items GROUP BY status').all()) {
-      counts[r.status] = Number(r.c || 0);
-    }
-    const calibratedPairs = Number(db.prepare('SELECT COUNT(*) AS c FROM agent_skill_calibration WHERE attempts >= 2').get()?.c || 0);
-    const topItems = listImprovementItems(db, { limit: 8 });
-    const calibrations = db.prepare('SELECT * FROM agent_skill_calibration WHERE attempts >= 2 ORDER BY ABS(delta) DESC, attempts DESC LIMIT 12').all();
-    return {
-      counts,
-      open_total: counts.open + counts.in_progress + counts.ready_to_merge,
-      applied_total: counts.applied + counts.tuned,
-      calibrated_pairs: calibratedPairs,
-      calibrations,
-      top_items: topItems,
-    };
-  } catch {
-    return { counts: {}, open_total: 0, applied_total: 0, calibrated_pairs: 0, calibrations: [], top_items: [] };
-  }
+const SELF_EVOLUTION_BRIDGE_REGISTRAR = (register) => {
+  register('self-evolution:record-item', ({ db, ...opts } = {}) => (
+    db ? recordImprovementItem(db, opts) : null
+  ), { privileged: true });
+  register('self-evolution:mark-worktree-applied', ({ db, taskId } = {}) => (
+    db && taskId ? markUpgradesAppliedForWorktreeTx(db, taskId) : []
+  ), { privileged: true });
+  register('self-evolution:export-side-effects', ({ db, upgrades = [], taskId, opts = {} } = {}) => {
+    if (db && taskId) exportAppliedUpgradeSideEffects(db, upgrades, taskId, opts);
+    return true;
+  }, { privileged: true });
+};
+// Manifest-owned. Importing this service never activates its privileged handlers.
+export function registerKernelBridge(register) {
+  if (register) return register('self-evolution', SELF_EVOLUTION_BRIDGE_REGISTRAR);
+  // Older callers can request registration directly. The effective manifest still decides activation.
+  ensureKernelPacksBooted();
 }

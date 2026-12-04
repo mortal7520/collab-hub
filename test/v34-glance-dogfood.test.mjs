@@ -98,7 +98,7 @@ test('v3.4 Glance State surfaces approvals, needs_input, cooldown_ready, herd & 
       detail: 'Expired cooldown test',
     });
 
-    createApprovalRequest(db, {
+    const approval = createApprovalRequest(db, {
       actionType: 'worktree_merge',
       riskLevel: 'high',
       member: 'codex',
@@ -121,7 +121,9 @@ test('v3.4 Glance State surfaces approvals, needs_input, cooldown_ready, herd & 
     assert.equal(expiredReady.length, 1);
     assert.equal(expiredReady[0].member, 'claude');
 
-    const glance = buildGlanceState(db, { nowMs: now.getTime() });
+    const beforeApproval = buildGlanceState(db, { nowMs: Date.parse(approval.created_at) - 1 });
+    assert.ok(!beforeApproval.attention_queue.some((q) => q.id === approval.approval_id));
+    const glance = buildGlanceState(db, { nowMs: Date.now() });
     assert.equal(glance.compact_text.includes('\u00b7'), false);
     const kinds = new Set(glance.attention_queue.map((q) => q.kind));
     assert.equal(kinds.has('approval'), true);

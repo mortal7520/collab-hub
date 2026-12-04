@@ -41,3 +41,16 @@ class HubEventBus extends EventEmitter {
 }
 
 export const hubBus = new HubEventBus();
+
+let AUDIT_EVENT_LOGGER = null;
+
+export function setAuditEventLogger(fn) {
+  AUDIT_EVENT_LOGGER = typeof fn === 'function' ? fn : null;
+}
+
+export function emitAuditEvent(db, opts = {}) {
+  if (AUDIT_EVENT_LOGGER && db) {
+    return AUDIT_EVENT_LOGGER(db, opts);
+  }
+  return 0;
+}

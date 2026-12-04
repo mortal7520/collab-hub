@@ -226,3 +226,48 @@ export function evaluateBudget(db, { member = null, projectDir = null } = {}) {
     matched_policies: matched,
   };
 }
+
+export function evaluateBatchBudget(db, batchId) {
+  const cleanBatch = String(batchId || '').trim();
+  const row = db.prepare('SELECT * FROM batch_budgets WHERE batch_id = ?').get(cleanBatch);
+  if (!row) return null;
+  const tasks = db.prepare('SELECT task_id, evidence_json FROM tasks WHERE batch_id = ?').all(cleanBatch);
+  let spentTokens = 0;
+  let spentCostUsd = 0;
+  for (const t of tasks) {
+    let ev = null;
+    if (t.evidence_json && typeof t.evidence_json === 'string') {
+      try { ev = JSON.parse(t.evidence_json); } catch { ev = null; }
+    }
+    const u = ev?.usage;
+    if (!u || typeof u !== 'object') continue;
+    const tt = Number(u.total_tokens || ((u.prompt_tokens || u.input_tokens || 0) + (u.completion_tokens || u.output_tokens || 0)));
+    if (Number.isFinite(tt) && tt > 0) spentTokens += tt;
+    const usd = Number(u.cost_usd || u.est_cost_usd || 0);
+    if (Number.isFinite(usd) && usd > 0) spentCostUsd += usd;
+  }
+
+  let status = 'active';
+  let pausedReason = null;
+  if (row.max_tokens && spentTokens >= row.max_tokens) {
+    status = 'paused_budget';
+    pausedReason = `Batch token cap exceeded (${spentTokens} / ${row.max_tokens})`;
+  } else if (row.max_cost_usd && spentCostUsd >= row.max_cost_usd) {
+    status = 'paused_budget';
+    pausedReason = `Batch cost cap exceeded ($${spentCostUsd.toFixed(2)} / $${row.max_cost_usd})`;
+  } else if (tasks.length >= row.max_loop_steps) {
+    status = 'paused_budget';
+    pausedReason = `Batch loop step cap reached (${tasks.length} / ${row.max_loop_steps})`;
+  } else if ((row.max_tokens && spentTokens >= row.max_tokens * 0.8) || (row.max_cost_usd && spentCostUsd >= row.max_cost_usd * 0.8)) {
+    status = 'warning_80';
+  }
+
+  const nowIso = new Date().toISOString();
+  db.prepare(`
+    UPDATE batch_budgets
+    SET spent_tokens = ?, spent_cost_usd = ?, status = ?, paused_reason = ?, updated_at = ?
+    WHERE batch_id = ?
+  `).run(spentTokens, Math.round(spentCostUsd * 10000) / 10000, status, pausedReason, nowIso, cleanBatch);
+
+  return db.prepare('SELECT * FROM batch_budgets WHERE batch_id = ?').get(cleanBatch);
+}

@@ -18,6 +18,7 @@ import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { awaitActiveRuns, cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, reconcileTask, sweepOrphanTasks } from './executors.mjs';
 import { buildA2AAgentCard } from './interop.mjs';
 import { buildGlanceState } from './hud.mjs';
+import { ensureKernelPacksInitialized } from './kernel/index.mjs';
 import { getLiveAgentUsage } from './live-usage.mjs';
 import { releaseMailPaths } from './mail-sync.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
@@ -40,10 +41,11 @@ import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
 import { handleV5Routes } from './routes-v5.mjs';
 import { handleV6Routes } from './routes-v6.mjs';
+import { handleV7Routes } from './routes-v7.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
-import { getEvolutionSummary } from './self-evolution.mjs';
+import { getEvolutionSummary } from './evolution-api.mjs';
 import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { computeAgentTelemetry } from './telemetry.mjs';
@@ -1696,6 +1698,11 @@ export function createDashboardServer(db, {
         return;
       }
 
+      // v7 routes initialize their prospective configuration, so a broken pack can still be disabled.
+      if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/v7/') && url.pathname !== '/api/health') {
+        ensureKernelPacksInitialized({ db });
+      }
+
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
         const v4Entry = path.join(PUBLIC_DIST_DIR, 'index.html');
         if (url.searchParams.get('legacy') !== '1' && fsSync.existsSync(v4Entry)) {
@@ -1977,7 +1984,8 @@ export function createDashboardServer(db, {
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        const mail = await getCachedMail(true);
+        const forceProbe = url.searchParams.get('probe') === '1';
+        const mail = await getCachedMail(forceProbe, { swr: !forceProbe });
         sendJson(res, 200, { ok: true, version: APP_VERSION, pid: process.pid, uptime_s: Math.round(process.uptime()), db_path: DB_PATH, mail_hub: mail, toolkit: getToolkitStatus() });
         return;
       }
@@ -2853,6 +2861,7 @@ export function createDashboardServer(db, {
         MAX_SSE_CLIENTS,
         MAX_SSE_BACKPRESSURE_BYTES,
       })) return;
+      if (await handleV7Routes(req, res, url, db, { readBoundedJson, sendJson })) return;
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { error: String(err.message || err) });

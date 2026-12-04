@@ -1,18 +1,23 @@
 {
   "name": "collab-hub",
-  "version": "6.0.0",
+  "version": "8.0.0",
   "files": [
     "bin/",
     "extensions/",
     "public/",
     "src/",
+    "vendor/acorn/",
+    "vendor/babel-parser/",
+    "modules.json",
+    "SPEC.md",
+    "ARCHITECTURE.md",
     "server.json",
     "docs/UPSTREAM-REUSE.md",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
   ],
-  "description": "Zero-dependency, local-first AI Management & Diff-First engineering workbench (100x hot-path engine, -68.2% pure-MIT bundle, 57 MCP tools across 16/36/57 profiles, 3-to-3,000 agent progressive governance, ACP v1 / AG-UI 1.0 / MCP / A2A convergence, MIT Dagre Web Worker topology, speculative git merge-tree pre-flight, and Dual-Graph Blast Radius across 14 clients).",
+  "description": "Local-first workbench for coordinating coding agents in Git worktrees through the CLI, HTTP API and MCP (6/16/36/57 profiles).",
   "type": "module",
   "exports": {
     ".": "./src/index.mjs",
@@ -43,7 +48,7 @@
     "collab-hub": "bin/collab-hub.mjs"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=24.10.0"
   },
   "scripts": {
     "start": "node src/dashboard.mjs",

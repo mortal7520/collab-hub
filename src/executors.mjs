@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { evaluateBudget } from './budget.mjs';
-import { evaluateBatchBudget } from './collab-v4.mjs';
+import { evaluateBudget, evaluateBatchBudget } from './budget.mjs';
 import {
   claimApprovalForExecutionTx, createApprovalRequest, evaluateExecutionGates,
   finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
 } from './approval-gates.mjs';
 import {
   MAX_PROMPT_BYTES, NATIVE_MEMBERS, PAYLOAD_DIR,
-  VALID_ROLES, WORKTREE_DIR, assertValidAgentId, assertValidTaskId, loadPolicy, resolveProjectDir,
+  VALID_ROLES, WORKTREE_DIR, assertValidAgentId, assertValidTaskId, loadPolicy, normalizeRole, resolveProjectDir,
 } from './config.mjs';
 import { getBusStreamKey, getCommittedMemorySnapshot, isProcessAlive, logEvent, onDbTransactionSettled, openCommittedReadDb, parseTaskRow, queueCommittedTaskLog, recordChannelProjectAuthDenied, setMemberCooldown } from './db.mjs';
 import { distillGraphContext, recordEvidenceReceipt } from './dual-graph.mjs';
@@ -22,7 +21,7 @@ import {
 import { findMailReservationsByToken, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
 import { planDispatch } from './prober.mjs';
 import { getAgent } from './registry.mjs';
-import { recordImprovementItem } from './self-evolution.mjs';
+import { callCapabilitySync, resolveEffectiveSlotProvider } from './kernel/index.mjs';
 import { classifyLogLineToStep, recordTaskStep } from './step-parser.mjs';
 import { findRoomForProjectDir, claimRoomPath, releaseRoomClaim, tryLogProjectRoom } from './workspace-room.mjs';
 
@@ -1422,6 +1421,41 @@ function updateTask(db, taskId, fields, opts = {}) {
  * Strictly validates task_id, enforces policy roots (including WORKTREE_DIR), persists dispatching intent first,
  * and never resends an existing task.
  */
+export function assertFleetNotPaused(db) {
+  let pauseRow = null;
+  try {
+    pauseRow = db.prepare("SELECT value_json FROM v6_governance_state WHERE key = 'global_pause'").get();
+  } catch (err) {
+    if (/no such table:\s*v6_governance_state/i.test(String(err?.message || ''))) return;
+    throw Object.assign(
+      new Error(`FLEET_PAUSE_STATE_UNREADABLE: ${err.message}`),
+      { code: 'FLEET_PAUSE_STATE_UNREADABLE' },
+    );
+  }
+  if (!pauseRow) return;
+  let parsedPause;
+  try {
+    parsedPause = JSON.parse(String(pauseRow.value_json ?? ''));
+  } catch (parseErr) {
+    throw Object.assign(
+      new Error(`FLEET_PAUSE_STATE_CORRUPT: Invalid JSON in v6_governance_state.global_pause (${parseErr.message})`),
+      { code: 'FLEET_PAUSE_STATE_CORRUPT' },
+    );
+  }
+  if (!parsedPause || typeof parsedPause !== 'object' || Array.isArray(parsedPause) || typeof parsedPause.paused !== 'boolean') {
+    throw Object.assign(
+      new Error('FLEET_PAUSE_STATE_CORRUPT: global_pause must decode to an object with a boolean paused field'),
+      { code: 'FLEET_PAUSE_STATE_CORRUPT' },
+    );
+  }
+  if (parsedPause.paused === true) {
+    throw Object.assign(
+      new Error(`FLEET_PAUSED: ${parsedPause.reason || 'Global Fleet Pause is active'}`),
+      { code: 'FLEET_PAUSED' },
+    );
+  }
+}
+
 export async function dispatchBackgroundTask(db, {
   taskId = null,
   batchId = null,
@@ -1449,8 +1483,11 @@ export async function dispatchBackgroundTask(db, {
   mailMessageId = null,
   waitSec = 0,
 }, deps = {}) {
+  role = normalizeRole(role);
   if (!VALID_ROLES.has(role)) throw new Error(`Invalid role: ${role}`);
   if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
+
+  assertFleetNotPaused(db);
 
   // Reconcile any prior never-sent pre-send rows/approvals whose rollback deferred on SQLite lock
   const preSkipScope = (Array.isArray(reservePaths) && reservePaths.length > 0 && (worktreePath || projectDir))
@@ -1609,15 +1646,13 @@ export async function dispatchBackgroundTask(db, {
     } catch { /* graph tables may be empty */ }
   }
 
-  // Cache-friendly prompt ordering: Static Guardrails -> Semi-Static Dual-Graph -> Compacted Upstream -> Volatile Current Task
-  const middleParts = [];
-  if (graphBlock) middleParts.push(graphBlock);
-  if (upstreamBlock) middleParts.push(upstreamBlock);
-  middleParts.push(upstreamBlock ? `[Current Task]\n${prompt}` : prompt);
-  let effectivePrompt = middleParts.join('\n\n---\n');
-  if (guardrailsBlock) {
-    effectivePrompt = `${guardrailsBlock}\n\n${effectivePrompt}`;
-  }
+  // Cache-friendly prompt ordering (static-to-volatile): Deterministic Guardrails -> Distilled Dual-Graph -> Compacted Upstream -> Current Task
+  const promptParts = [];
+  if (guardrailsBlock) promptParts.push(guardrailsBlock);
+  if (graphBlock) promptParts.push(graphBlock);
+  if (upstreamBlock) promptParts.push(upstreamBlock);
+  promptParts.push(upstreamBlock ? `[Current Task]\n${prompt}` : prompt);
+  const effectivePrompt = promptParts.join('\n\n---\n');
 
   if (Buffer.byteLength(effectivePrompt, 'utf8') > MAX_PROMPT_BYTES) {
     throw new Error(`prompt exceeds ${MAX_PROMPT_BYTES} byte limit`);
@@ -1685,16 +1720,16 @@ export async function dispatchBackgroundTask(db, {
       { code: preGate.code || 'EXECUTION_BRAKE_DENIED', gate: preGate },
     );
   }
-  if (preGate.decision === 'require_approval') {
+  function dispatchApprovalError(gate) {
     const approval = createApprovalRequest(db, {
       actionType: 'task_dispatch',
-      riskLevel: preGate.matched_brake?.risk_level || 'high',
+      riskLevel: gate.matched_brake?.risk_level || 'high',
       actor: 'collab-hub',
       member,
       projectDir: resolvedDir.windows,
       batchId,
       summary: `Dispatch ${member} (${role}): ${String(effectiveTitle || prompt).slice(0, 140)}`,
-      payloadSha256: preGate.payload_sha256,
+      payloadSha256: gate.payload_sha256,
       payloadPreview: {
         member,
         role,
@@ -1729,13 +1764,14 @@ export async function dispatchBackgroundTask(db, {
         mailMessageId,
         waitSec,
       },
-      matchedBrakeId: preGate.matched_brake?.brake_id || null,
+      matchedBrakeId: gate.matched_brake?.brake_id || null,
     });
-    throw Object.assign(
-      new Error(`APPROVAL_REQUIRED: ${preGate.reason} (approval_id=${approval.approval_id})`),
-      { code: 'APPROVAL_REQUIRED', approval, gate: preGate },
+    return Object.assign(
+      new Error(`APPROVAL_REQUIRED: ${gate.reason} (approval_id=${approval.approval_id})`),
+      { code: 'APPROVAL_REQUIRED', approval, gate: gate },
     );
   }
+  if (preGate.decision === 'require_approval') throw dispatchApprovalError(preGate);
 
   const payloadHash = sha256Hex(JSON.stringify({ member, role, cwd: resolvedDir.windows, prompt: effectivePrompt }));
   const dispatchToken = randomUUID();
@@ -1744,7 +1780,7 @@ export async function dispatchBackgroundTask(db, {
     metaObj.routed_from = routedFrom;
     if (routedFrom !== 'auto') {
       try {
-        recordImprovementItem(db, {
+        callCapabilitySync('self-evolution:record-item', { db,
           source: 'routing_friction',
           category: 'routing',
           severity: 'low',
@@ -2159,55 +2195,7 @@ export async function dispatchBackgroundTask(db, {
         try { db.exec('ROLLBACK;'); } catch {}
       }
       if (err?.code === 'APPROVAL_REQUIRED_TX' && pendingGateInsideTx) {
-        const approval = createApprovalRequest(db, {
-          actionType: 'task_dispatch',
-          riskLevel: pendingGateInsideTx.matched_brake?.risk_level || 'high',
-          actor: 'collab-hub',
-          member,
-          projectDir: resolvedDir.windows,
-          batchId,
-          summary: `Dispatch ${member} (${role}): ${String(effectiveTitle || prompt).slice(0, 140)}`,
-          payloadSha256: pendingGateInsideTx.payload_sha256,
-          payloadPreview: {
-            member,
-            role,
-            project_dir: resolvedDir.windows,
-            title: effectiveTitle,
-            prompt_excerpt: String(prompt || '').slice(0, 300),
-            reserve_paths: reservePaths,
-          },
-          resumePayload: {
-            taskId: taskId ? safeTaskId : null,
-            batchId,
-            parentTaskId,
-            dependsOn: depList,
-            autoInjectContext,
-            autoFallback,
-            asyncRun,
-            injectGuardrails,
-            injectGraphContext,
-            intentId,
-            missionId,
-            upgradeItemId,
-            upgradeWorktreeId,
-            reservePaths,
-            allowLeaseConflict,
-            member,
-            role,
-            projectDir: resolvedDir.windows,
-            title: effectiveTitle,
-            prompt,
-            worktreePath,
-            branchName,
-            mailMessageId,
-            waitSec,
-          },
-          matchedBrakeId: pendingGateInsideTx.matched_brake?.brake_id || null,
-        });
-        throw Object.assign(
-          new Error(`APPROVAL_REQUIRED: ${pendingGateInsideTx.reason} (approval_id=${approval.approval_id})`),
-          { code: 'APPROVAL_REQUIRED', approval, gate: pendingGateInsideTx },
-        );
+        throw dispatchApprovalError(pendingGateInsideTx);
       }
       if (err?.code === 'ERR_SQLITE_ERROR') {
         const existing = db.prepare('SELECT state FROM tasks WHERE task_id = ?').get(safeTaskId);
@@ -2241,21 +2229,42 @@ export async function dispatchBackgroundTask(db, {
     // Optional advisory file reservation via mcp-agent-mail + Living Shared Room lease AFTER atomic claim
     if (Array.isArray(reservePaths) && reservePaths.length > 0) {
       try {
-        // Wait for any already in-flight overlapping path-only stale releases BEFORE reserving new lease
-        await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
+        const mailSlot = resolveEffectiveSlotProvider('mail_broker');
+        if (mailSlot.provider !== 'mcp-agent-mail' && mailSlot.provider !== 'noop' && mailSlot.provider !== 'room-sqlite-only') {
+          throw Object.assign(
+            new Error(`MAIL_BROKER_UNSUPPORTED: mail_broker provider "${mailSlot.provider}" is not supported`),
+            { code: 'MAIL_BROKER_UNSUPPORTED', slot: mailSlot },
+          );
+        }
+        let proceedWithLeases = false;
+        if (mailSlot.provider === 'mcp-agent-mail') {
+          // Wait for any already in-flight overlapping path-only stale releases BEFORE reserving new lease
+          await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
 
-        const markAttempt = db.prepare("UPDATE tasks SET mail_reserve_attempted = 1 WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'")
-          .run(safeTaskId, dispatchToken);
-        if (Number(markAttempt?.changes || 0) === 1) {
-          mailReserveAttemptedInCall = true;
-          const reserveFn = deps.reserveMailPaths || reserveMailPaths;
-          leaseInfo = await reserveFn({
-            projectDir: resolvedDir.windows,
-            member,
-            paths: reservePaths,
-            reason: `CollabHub task ${safeTaskId} #${dispatchToken}`,
-          });
-          mailReservationIds = extractReservationIds(leaseInfo);
+          const markAttempt = db.prepare("UPDATE tasks SET mail_reserve_attempted = 1 WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'")
+            .run(safeTaskId, dispatchToken);
+          if (Number(markAttempt?.changes || 0) === 1) {
+            proceedWithLeases = true;
+            mailReserveAttemptedInCall = true;
+            const reserveFn = deps.reserveMailPaths || reserveMailPaths;
+            leaseInfo = await reserveFn({
+              projectDir: resolvedDir.windows,
+              member,
+              paths: reservePaths,
+              reason: `CollabHub task ${safeTaskId} #${dispatchToken}`,
+            });
+            mailReservationIds = extractReservationIds(leaseInfo);
+          }
+        } else {
+          proceedWithLeases = Boolean(
+            db.prepare("SELECT 1 FROM tasks WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'").get(safeTaskId, dispatchToken),
+          );
+          if (proceedWithLeases) {
+            leaseInfo = { skipped: true, provider: mailSlot.provider, has_conflicts: false };
+            mailReservationIds = [];
+          }
+        }
+        if (proceedWithLeases) {
           if (leaseInfo?.has_conflicts && !allowLeaseConflict) {
             const conflicts = leaseInfo.conflicts;
             throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(conflicts)}`);
@@ -2377,6 +2386,7 @@ export async function dispatchBackgroundTask(db, {
             WHERE item_id = ?
           `).run(upgradeWorktreeId || null, safeTaskId, finNow, String(upgradeItemId));
         }
+        assertFleetNotPaused(db);
         ACTIVE_SEND_TOKENS.add(dispatchToken);
         db.exec('COMMIT;');
         phase2TxStarted = false;
@@ -2630,7 +2640,7 @@ export async function dispatchBackgroundTask(db, {
           if (changed) {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
             try {
-              recordImprovementItem(db, {
+              callCapabilitySync('self-evolution:record-item', { db,
                 source: 'task_failure',
                 category: 'reliability',
                 severity: 'medium',
@@ -2718,7 +2728,7 @@ export async function dispatchBackgroundTask(db, {
           if (changed) {
             logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
             try {
-              recordImprovementItem(db, {
+              callCapabilitySync('self-evolution:record-item', { db,
                 source: 'task_failure',
                 category: 'reliability',
                 severity: 'medium',
@@ -2783,7 +2793,7 @@ export async function dispatchBackgroundTask(db, {
       await releaseAndPersistTerminalLeases();
     }
     try {
-      recordImprovementItem(db, {
+      callCapabilitySync('self-evolution:record-item', { db,
         source: 'task_failure',
         category: 'reliability',
         severity: isUncertain ? 'high' : 'medium',
@@ -3030,7 +3040,7 @@ export async function pollBackgroundTask(db, taskId, { waitSec = 15 } = {}, deps
   let row = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   if (!row) throw new Error(`Task not found: ${safeTaskId}`);
   if (TERMINAL_STATES.has(row.state)) return row;
-  if (row.channel === 'desktop-native') return row;
+  if (row.channel === 'desktop-native' || row.channel?.startsWith('cli-session/')) return row;
   if (row.state === 'dispatching' && !row.external_id) {
     if (row.meta?.pre_send_pending === true) {
       const prePid = Number(row.meta?.pre_send_pid || 0);

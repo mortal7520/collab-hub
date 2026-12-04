@@ -18,12 +18,12 @@ import { buildMcpHubSnapshot, registerMcpServer, syncMcpToClient } from './mcp-h
 import { registerAgent } from './registry.mjs';
 
 const CLI_BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'collab-hub.mjs');
-const VALID_PROFILES = new Set(['core', 'cockpit', 'full']);
+const VALID_PROFILES = new Set(['micro', 'core', 'cockpit', 'full']);
 
 function sanitizeProfile(profile) {
   const p = String(profile || 'cockpit').trim().toLowerCase();
   if (!VALID_PROFILES.has(p)) {
-    throw new Error(`Invalid MCP profile "${profile}". Use: core | cockpit | full`);
+    throw new Error(`Invalid MCP profile "${profile}". Use: micro | core | cockpit | full`);
   }
   return p;
 }

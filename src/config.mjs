@@ -275,8 +275,54 @@ export function ensureRuntimeDirs() {
   }
 }
 
+function splitEnvRootList(raw) {
+  const s = String(raw || '');
+  if (!s) return [];
+  if (process.platform === 'win32') return s.split(';').map((p) => p.trim()).filter(Boolean);
+  const parts = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === ';') {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === ':') {
+      const trimmed = cur.trim();
+      const nxt = s[i + 1] || '';
+      if (/^[A-Za-z]$/.test(trimmed) && (nxt === '\\' || nxt === '/')) {
+        cur += ch;
+        continue;
+      }
+      if (trimmed) parts.push(trimmed);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
 export function loadPolicy(policyPath = POLICY_PATH) {
   const defaults = defaultPolicy();
+  const localCfgPath = path.join(APP_ROOT, 'local', 'config.json');
+  let localExtraRoots = [];
+  try {
+    if (fs.existsSync(localCfgPath)) {
+      const localCfg = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
+      if (Array.isArray(localCfg?.extraAllowedRoots)) {
+        localExtraRoots = localCfg.extraAllowedRoots
+          .filter((item) => typeof item === 'string' && item.trim())
+          .map(normalizeCrossOsPath)
+          .filter(Boolean);
+      }
+    }
+  } catch { /* ignore invalid optional local overlay */ }
+  const envExtraRoots = splitEnvRootList(process.env.COLLAB_HUB_EXTRA_ROOTS || '')
+    .map((s) => normalizeCrossOsPath(s))
+    .filter(Boolean);
   try {
     if (fs.existsSync(policyPath)) {
       const parsed = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
@@ -287,6 +333,11 @@ export function loadPolicy(policyPath = POLICY_PATH) {
         if (Array.isArray(merged.claudeCliAllowedRoots)) {
           merged.claudeCliAllowedRoots = merged.claudeCliAllowedRoots.map(normalizeCrossOsPath);
         }
+        merged.extraAllowedRoots = [
+          ...(Array.isArray(merged.extraAllowedRoots) ? merged.extraAllowedRoots.map(normalizeCrossOsPath) : []),
+          ...localExtraRoots,
+          ...envExtraRoots,
+        ];
         return merged;
       }
       console.error(`[collab-hub] invalid policy object in ${policyPath}; using defaults`);
@@ -294,7 +345,7 @@ export function loadPolicy(policyPath = POLICY_PATH) {
   } catch (err) {
     console.error(`[collab-hub] failed to parse ${policyPath}: ${err.message}; using defaults`);
   }
-  return defaults;
+  return { ...defaults, extraAllowedRoots: [...localExtraRoots, ...envExtraRoots] };
 }
 
 function isInsideRoot(rootNorm, targetNorm) {
@@ -326,7 +377,10 @@ export function resolveProjectDir(input, {
   const primaryRoot = trimSep(workspaceRoot || policy.allowedWorkspaceRoot || WORKSPACE_ROOT);
   const rawRoots = [
     primaryRoot,
-    ...((extraRoots ?? [policy.allowedWorktreeRoot || WORKTREE_DIR]).filter(Boolean).map(trimSep)),
+    ...((extraRoots ?? [
+      policy.allowedWorktreeRoot || WORKTREE_DIR,
+      ...(Array.isArray(policy.extraAllowedRoots) ? policy.extraAllowedRoots : []),
+    ]).filter(Boolean).map(trimSep)),
   ];
   const roots = [...new Set([...rawRoots, ...rawRoots.map(nativeReal)])];
 

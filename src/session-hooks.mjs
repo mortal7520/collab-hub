@@ -13,7 +13,7 @@ import { getMemberStatuses, logEvent, touchPassiveDesktopHeartbeat } from './db.
 import { computeAssetCoverage, rankAssetsPageRank } from './dual-graph.mjs';
 import { getLiveAgentUsage } from './live-usage.mjs';
 import { listMemoryNotes } from './memory.mjs';
-import { listImprovementItems, recordImprovementItem } from './self-evolution.mjs';
+import { listImprovementItems, recordImprovementItem } from './evolution-api.mjs';
 import { listIncidentLessons } from './self-improve.mjs';
 import { detectProjectContracts } from './quality-gate.mjs';
 import { DEFAULT_GUIDES_PATH, loadLocalSkillGuides } from './skills-hub.mjs';

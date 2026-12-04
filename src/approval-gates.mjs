@@ -478,16 +478,41 @@ export function createApprovalRequest(db, {
 }
 
 export function listApprovalRequests(db, { status = null, limit = 50, skipExpire = false } = {}) {
-  if (!skipExpire) expireStaleApprovals(db);
+  const nowIso = new Date().toISOString();
+  if (!skipExpire) expireStaleApprovals(db, nowIso);
   const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-  const approvals = status
-    ? db.prepare('SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(String(status), cap).map(parseApprovalRow)
-    : db.prepare('SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT ?').all(cap).map(parseApprovalRow);
+  const normalizeEffectiveRow = (row) => {
+    const parsed = parseApprovalRow(row);
+    if (parsed && parsed.status === 'pending' && parsed.expires_at && parsed.expires_at <= nowIso) {
+      return { ...parsed, status: 'expired' };
+    }
+    return parsed;
+  };
+  let approvals;
+  if (status === 'pending') {
+    approvals = db.prepare(
+      "SELECT * FROM approval_requests WHERE status = 'pending' AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT ?",
+    ).all(nowIso, cap).map(normalizeEffectiveRow);
+  } else if (status === 'expired') {
+    approvals = db.prepare(
+      "SELECT * FROM approval_requests WHERE status = 'expired' OR (status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?) ORDER BY created_at DESC LIMIT ?",
+    ).all(nowIso, cap).map(normalizeEffectiveRow);
+  } else if (status) {
+    approvals = db.prepare('SELECT * FROM approval_requests WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(String(status), cap).map(normalizeEffectiveRow);
+  } else {
+    approvals = db.prepare('SELECT * FROM approval_requests ORDER BY created_at DESC LIMIT ?').all(cap).map(normalizeEffectiveRow);
+  }
 
-  const rawCounts = db.prepare('SELECT status, COUNT(*) AS c FROM approval_requests GROUP BY status').all();
+  const rawCounts = db.prepare(`
+    SELECT
+      CASE WHEN status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ? THEN 'expired' ELSE status END AS eff_status,
+      COUNT(*) AS c
+    FROM approval_requests
+    GROUP BY eff_status
+  `).all(nowIso);
   const counts = { pending: 0, approved: 0, executing: 0, rejected: 0, expired: 0, consumed: 0 };
   for (const r of rawCounts) {
-    if (Object.prototype.hasOwnProperty.call(counts, r.status)) counts[r.status] = Number(r.c || 0);
+    if (Object.prototype.hasOwnProperty.call(counts, r.eff_status)) counts[r.eff_status] = Number(r.c || 0);
   }
   return { approvals, counts };
 }

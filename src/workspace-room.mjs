@@ -5078,14 +5078,17 @@ export async function createCollabRoom(db, {
   };
 }
 
-export function listCollabRooms(db) {
+export function listCollabRooms(db, { skipExpire = false } = {}) {
   try {
-    expireStaleClaimsTx(db);
+    const nowIso = new Date().toISOString();
+    if (!skipExpire) expireStaleClaimsTx(db, null, nowIso);
     const rooms = db.prepare('SELECT * FROM collab_rooms ORDER BY updated_at DESC').all();
     return rooms.map((r) => {
       let agents = [];
       try { agents = JSON.parse(r.agents_json || '[]'); } catch { agents = []; }
-      const activeClaims = Number(db.prepare("SELECT COUNT(*) AS c FROM room_claims WHERE room_id = ? AND status = 'active'").get(r.room_id)?.c || 0);
+      const activeClaims = Number(db.prepare(
+        "SELECT COUNT(*) AS c FROM room_claims WHERE room_id = ? AND status = 'active' AND (lease_expires_at IS NULL OR lease_expires_at > ?)",
+      ).get(r.room_id, nowIso)?.c || 0);
       const logCount = Number(db.prepare('SELECT COUNT(*) AS c FROM room_log WHERE room_id = ?').get(r.room_id)?.c || 0);
       return {
         room_id: r.room_id,
@@ -5105,10 +5108,10 @@ export function listCollabRooms(db) {
   }
 }
 
-export function getRoomStatus(db, roomIdOrName) {
+export function getRoomStatus(db, roomIdOrName, { readOnly = false } = {}) {
   const room = resolveRoomRow(db, roomIdOrName);
   let scaffoldError = '';
-  if (!db.isTransaction) {
+  if (!readOnly && !db.isTransaction) {
     const scaffoldRes = flushPendingRoomScaffolds(db, room.room_id, { bestEffort: true });
     if (scaffoldRes?.errors?.length > 0) {
       scaffoldError = scaffoldRes.errors[0].error || 'ROOM_SCAFFOLD_ERROR';
@@ -5116,22 +5119,37 @@ export function getRoomStatus(db, roomIdOrName) {
   }
   const rawPrepare = db.__origPrepare || db.prepare.bind(db);
   const realDir = safeRoomRealDir(room.room_dir);
-  if (realDir && !db.isTransaction) {
+  if (!readOnly && realDir && !db.isTransaction) {
     recordRoomCanonicalDir(rawPrepare, room.room_id, room.room_dir, realDir);
   }
   const sameDirRoomIds = realDir
     ? findSameDirRoomIdsNoUnrelatedStat(rawPrepare, room.room_id, realDir, { includeSelf: true })
     : [room.room_id];
-  const expiredCount = expireStaleClaimsTx(db, sameDirRoomIds);
-  if (!db.isTransaction) {
-    syncDirtyClaimsMarkdownFiles(db, room.room_id, { bestEffort: true, checkMissingFiles: true });
-    syncCommittedRoomLogsToFile(db, room.room_id, { bestEffort: true, checkMissingFiles: true });
-    flushPendingOrphanDirCleanups(db, room.room_id, { bestEffort: true });
-  } else if (expiredCount > 0) {
-    syncClaimsMarkdownFile(db, room);
+  const expiredCount = readOnly ? 0 : expireStaleClaimsTx(db, sameDirRoomIds);
+  if (!readOnly) {
+    if (!db.isTransaction) {
+      syncDirtyClaimsMarkdownFiles(db, room.room_id, { bestEffort: true, checkMissingFiles: true });
+      syncCommittedRoomLogsToFile(db, room.room_id, { bestEffort: true, checkMissingFiles: true });
+      flushPendingOrphanDirCleanups(db, room.room_id, { bestEffort: true });
+    } else if (expiredCount > 0) {
+      syncClaimsMarkdownFile(db, room);
+    }
   }
-  const activeClaims = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active' ORDER BY updated_at DESC, claim_id ASC").all(room.room_id);
-  const inactiveClaims = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status != 'active' ORDER BY updated_at DESC, claim_id ASC LIMIT 60").all(room.room_id);
+  const nowIso = new Date().toISOString();
+  const rawActiveClaims = db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status = 'active' ORDER BY updated_at DESC, claim_id ASC").all(room.room_id);
+  const activeClaims = [];
+  const effectiveExpired = [];
+  for (const c of rawActiveClaims) {
+    if (readOnly && c.lease_expires_at && c.lease_expires_at <= nowIso) {
+      effectiveExpired.push({ ...c, status: 'expired' });
+    } else {
+      activeClaims.push(c);
+    }
+  }
+  const inactiveClaims = [
+    ...effectiveExpired,
+    ...db.prepare("SELECT * FROM room_claims WHERE room_id = ? AND status != 'active' ORDER BY updated_at DESC, claim_id ASC LIMIT 60").all(room.room_id),
+  ].slice(0, 60);
   const claims = [...activeClaims, ...inactiveClaims];
   const logs = db.prepare('SELECT * FROM room_log WHERE room_id = ? ORDER BY id DESC LIMIT 30').all(room.room_id);
   const inboxFiles = [];

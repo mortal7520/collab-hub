@@ -4,7 +4,8 @@ _site
 node_modules
 test
 docs/assets
-extensions
+web/node_modules
+inbox
 *.db
 *.log
 .collab-hub.local.json

@@ -16,6 +16,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WORKSPACE_ROOT, assertValidAgentId, assertValidTaskId } from './config.mjs';
+import { evaluateBatchBudget } from './budget.mjs';
 import { scanDiffForTestTampering } from './diff-guards.mjs';
 import { getMemberStatuses, logEvent, parseTaskRow } from './db.mjs';
 import { buildGlanceState } from './hud.mjs';
@@ -433,9 +434,10 @@ function buildAssetAdjacency(db, projectName = null) {
   return { pathToAssetId, assetIdToPath, neighbors };
 }
 
-export function detectWorktreeCollisions(db, { projectDir = null } = {}) {
+export function detectWorktreeCollisions(db, { projectDir = null, repoDir = null } = {}) {
   const allWorktrees = listWorktrees(db, { state: 'active' });
-  const scopeNorm = projectDir ? canonicalDir(projectDir) : null;
+  const effectiveProjectDir = projectDir || repoDir || null;
+  const scopeNorm = effectiveProjectDir ? canonicalDir(effectiveProjectDir) : null;
   const worktrees = scopeNorm
     ? allWorktrees.filter((w) => matchesProjectScope(w.repo_dir, scopeNorm) || matchesProjectScope(w.worktree_path, scopeNorm))
     : allWorktrees;
@@ -444,9 +446,19 @@ export function detectWorktreeCollisions(db, { projectDir = null } = {}) {
     try {
       const nowIso = new Date().toISOString();
       const rows = db.prepare(`
-        SELECT c.claim_id, c.room_id, c.path_glob, c.owner_agent, c.task_scope, c.lease_expires_at, r.project_dir AS room_project_dir
+        SELECT
+          c.claim_id,
+          c.room_id,
+          c.path_glob,
+          c.path_glob AS zone_glob,
+          c.owner_agent,
+          c.owner_agent AS member,
+          c.task_scope,
+          c.lease_expires_at,
+          c.lease_expires_at AS expires_at,
+          r.room_dir AS room_project_dir
         FROM room_claims c
-        LEFT JOIN rooms r ON r.room_id = c.room_id
+        LEFT JOIN collab_rooms r ON r.room_id = c.room_id
         WHERE c.status = 'active' AND (c.lease_expires_at IS NULL OR c.lease_expires_at > ?)
       `).all(nowIso);
       return scopeNorm
@@ -1022,47 +1034,7 @@ export function setBatchBudget(db, {
   return evaluateBatchBudget(db, cleanBatch);
 }
 
-export function evaluateBatchBudget(db, batchId) {
-  const cleanBatch = String(batchId || '').trim();
-  const row = db.prepare('SELECT * FROM batch_budgets WHERE batch_id = ?').get(cleanBatch);
-  if (!row) return null;
-  const tasks = db.prepare('SELECT task_id, evidence_json FROM tasks WHERE batch_id = ?').all(cleanBatch);
-  let spentTokens = 0;
-  let spentCostUsd = 0;
-  for (const t of tasks) {
-    const ev = safeJsonParse(t.evidence_json, null);
-    const u = ev?.usage;
-    if (!u || typeof u !== 'object') continue;
-    const tt = Number(u.total_tokens || ((u.prompt_tokens || u.input_tokens || 0) + (u.completion_tokens || u.output_tokens || 0)));
-    if (Number.isFinite(tt) && tt > 0) spentTokens += tt;
-    const usd = Number(u.cost_usd || u.est_cost_usd || 0);
-    if (Number.isFinite(usd) && usd > 0) spentCostUsd += usd;
-  }
-
-  let status = 'active';
-  let pausedReason = null;
-  if (row.max_tokens && spentTokens >= row.max_tokens) {
-    status = 'paused_budget';
-    pausedReason = `Batch token cap exceeded (${spentTokens} / ${row.max_tokens})`;
-  } else if (row.max_cost_usd && spentCostUsd >= row.max_cost_usd) {
-    status = 'paused_budget';
-    pausedReason = `Batch cost cap exceeded ($${spentCostUsd.toFixed(2)} / $${row.max_cost_usd})`;
-  } else if (tasks.length >= row.max_loop_steps) {
-    status = 'paused_budget';
-    pausedReason = `Batch loop step cap reached (${tasks.length} / ${row.max_loop_steps})`;
-  } else if ((row.max_tokens && spentTokens >= row.max_tokens * 0.8) || (row.max_cost_usd && spentCostUsd >= row.max_cost_usd * 0.8)) {
-    status = 'warning_80';
-  }
-
-  const nowIso = new Date().toISOString();
-  db.prepare(`
-    UPDATE batch_budgets
-    SET spent_tokens = ?, spent_cost_usd = ?, status = ?, paused_reason = ?, updated_at = ?
-    WHERE batch_id = ?
-  `).run(spentTokens, Math.round(spentCostUsd * 10000) / 10000, status, pausedReason, nowIso, cleanBatch);
-
-  return db.prepare('SELECT * FROM batch_budgets WHERE batch_id = ?').get(cleanBatch);
-}
+export { evaluateBatchBudget };
 
 export function listBatchBudgets(db) {
   try {

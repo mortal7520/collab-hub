@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { APP_VERSION, ensureRuntimeDirs, MAIL_BASE_URL, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, normalizeRole } from './config.mjs';
+import { APP_ROOT, APP_VERSION, ensureRuntimeDirs, MAIL_BASE_URL, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, normalizeRole } from './config.mjs';
 import {
   clearMemberCooldown, getMemberStatuses, openHubDb, parseTaskRow, setMemberCooldown, touchPassiveDesktopHeartbeat,
 } from './db.mjs';
@@ -52,7 +52,7 @@ import { decomposeFirstPrinciplesSquad, selectAdversarialReviewer, buildFirstPri
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
   getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
-} from './self-evolution.mjs';
+} from './evolution-api.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson,
 } from './self-improve.mjs';
@@ -76,6 +76,86 @@ import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './w
 import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reconcileWorktreeMerge, reviewWorktree, verifyWorktree } from './worktree.mjs';
 import * as v6Core from './collab-v6.mjs';
 import { getProtocolConvergenceInfo } from './acp-bridge.mjs';
+import { callCapability, callCapabilitySync, ensureKernelPacksBooted, ensureKernelPacksInitialized } from './kernel/index.mjs';
+
+const FROZEN_MICRO_TOOLS = Object.freeze([
+  'collab_cockpit',
+  'collab_plan',
+  'collab_dispatch',
+  'collab_poll_batch',
+  'collab_mcp_find_tools',
+  'collab_mcp_call_tool',
+]);
+
+const SAFE_MCP_READONLY_PACK_CAPABILITIES = new Set([
+  'review-lens:slice-diff',
+  'semantic-merge:three-way',
+  'semantic-merge:duplicate-sig-check',
+  'ifc-sandbox:evaluate-rule-of-two',
+  'mutation-gate:audit-oracle',
+  'mutation-gate:generate-mutants',
+  'doctor-dst:run-sim',
+  'audit-ledger:verify',
+]);
+
+// Strict default-DENY read-only allowlist for MCP self-proxy operator gating:
+// Any tool/action NOT explicitly enumerated here is classified as mutating and requires operator authority.
+const PURE_READONLY_SELF_PROXY_TOOLS = new Set([
+  'collab_cockpit',
+  'collab_cockpit_state',
+  'collab_plan',
+  'collab_agent_list',
+  'collab_tasks',
+  'collab_memory_search',
+  'collab_session_search',
+  'collab_ast_search',
+  'collab_doc_to_md',
+  'collab_agent_discover',
+  'collab_batch_report',
+  'collab_metrics',
+  'collab_self_check',
+  'collab_mcp_find_tools',
+]);
+
+const MIXED_TOOL_READONLY_ACTIONS = Object.freeze({
+  collab_recipes: new Set(['list', 'get']),
+  collab_cooldown: new Set(['status']),
+  collab_beads: new Set(['list', 'show']),
+  collab_mcp_hub: new Set(['snapshot', 'snippet']),
+  collab_skills_hub: new Set(['snapshot', 'guide']),
+  collab_worktree_comments: new Set(['list']),
+  collab_merge_queue: new Set(['list']),
+  collab_room: new Set(['list']),
+  collab_evolve: new Set(['list', 'list_institutions', 'audit_rule_rot']),
+  collab_approvals: new Set(['list', 'list_brakes']),
+  collab_budget: new Set(['list', 'evaluate']),
+  collab_triggers: new Set(['list', 'routine_list', 'war_room_list', 'microapp_list']),
+  collab_webhooks: new Set(['list']),
+  collab_artifacts: new Set(['get', 'list']),
+  collab_consensus: new Set(['list', 'get']),
+  collab_lessons: new Set(['list', 'search']),
+  collab_usage: new Set(['live', 'audit', 'traces', 'compress_context']),
+  collab_graph: new Set(['list_assets', 'blast_radius', 'coverage', 'mission_graph', 'distill_context']),
+  collab_evidence: new Set(['list', 'summary', 'goldfish_review_brief']),
+});
+
+export function isMutatingToolCall(toolName, toolArgs = {}) {
+  const name = String(toolName || '').trim();
+  if (PURE_READONLY_SELF_PROXY_TOOLS.has(name)) return false;
+  if (name === 'collab_handoff_pack') return Boolean(toolArgs?.save_artifact);
+  if (name === 'collab_doctor') return Boolean(toolArgs?.backup);
+  if (name === 'collab_graph') {
+    const act = String(toolArgs?.action || '').trim().toLowerCase();
+    if (act === 'arch_health') return toolArgs?.persist_scan !== false;
+    return !MIXED_TOOL_READONLY_ACTIONS.collab_graph.has(act);
+  }
+  if (Object.prototype.hasOwnProperty.call(MIXED_TOOL_READONLY_ACTIONS, name)) {
+    const act = String(toolArgs?.action || '').trim().toLowerCase();
+    return !MIXED_TOOL_READONLY_ACTIONS[name].has(act);
+  }
+  return true;
+}
+
 
 const COCKPIT_TOOL_META = Object.freeze({
   ui: { resourceUri: COCKPIT_RESOURCE_URI },
@@ -115,85 +195,72 @@ export const MCP_APP_RESOURCES = Object.freeze([
   },
 ]);
 
+function objectInput(properties, required) {
+  return required ? { type: 'object', required, properties } : { type: 'object', properties };
+}
+
 export const TOOLS = Object.freeze([
   {
     name: 'collab_cockpit',
     title: 'CollabHub Cockpit',
     description: 'Open the interactive animated CollabHub Neural Mission Control Cockpit natively inside Antigravity (inline / side pane / global sidebar), Claude Desktop, or Codex Desktop — with graceful Cyber-HUD text card fallback for terminal hosts.',
     _meta: COCKPIT_TOOL_META,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tab: { type: 'string', enum: ['radar', 'tasks', 'mcp', 'skills', 'queue'], description: 'Optional initial cockpit tab (default radar).' },
-        project_dir: { type: 'string', description: 'Optional workspace/project directory for Skills & Rules scan.' },
-      },
-    },
+    inputSchema: objectInput({
+      tab: { type: 'string', enum: ['radar', 'tasks', 'mcp', 'skills', 'queue'], description: 'Optional initial cockpit tab (default radar).' },
+      project_dir: { type: 'string', description: 'Optional workspace/project directory for Skills & Rules scan.' },
+    }),
   },
   {
     name: 'collab_cockpit_state',
     title: 'CollabHub Cockpit Live State',
     description: 'App-only fast state refresh for the embedded CollabHub MCP App Cockpit (hidden from LLM tool list).',
     _meta: { ui: { visibility: ['app'] } },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_dir: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      project_dir: { type: 'string' },
+    }),
   },
   {
     name: 'collab_roster',
     _meta: INLINE_COCKPIT_META,
     description: 'Live-probe registered agents, Mail Hub, and toolkit status.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        detail: { type: 'string', enum: ['compact', 'full'], description: 'compact (default) summarizes toolkit & built-in metadata; full returns raw objects.' },
-        desktop_observations: { type: 'object', description: 'Optional live Desktop snapshots by agent id.' },
-      },
-    },
+    inputSchema: objectInput({
+      detail: { type: 'string', enum: ['compact', 'full'], description: 'compact (default) summarizes toolkit & built-in metadata; full returns raw objects.' },
+      desktop_observations: { type: 'object', description: 'Optional live Desktop snapshots by agent id.' },
+    }),
   },
   {
     name: 'collab_plan',
     _meta: INLINE_CHAT_STRIP_META,
     description: 'Recommend best online agent for a role using capability profiles; supports squad decomposition & selective work_order.',
-    inputSchema: {
-      type: 'object',
-      required: ['role'],
-      properties: {
-        role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
-        prefer: { type: 'array', items: { type: 'string' } },
-        exclude: { type: 'array', items: { type: 'string' } },
-        prompt: { type: 'string' },
-        task_category: { type: 'string', enum: ['coding', 'security_audit', 'architecture', 'frontend_ui', 'copywriting', 'long_context', 'linux_ops', 'debugging', 'research', 'fast_cheap'] },
-        complexity: { type: 'string', enum: ['low', 'medium', 'high'] },
-        strategy: { type: 'string', enum: ['balanced', 'quality', 'cost', 'speed'] },
-        project_dir: { type: 'string' },
-        require_local_files: { type: 'boolean' },
-        require_linux: { type: 'boolean' },
-        require_background_auto: { type: 'boolean' },
-        decompose_squad: { type: 'boolean' },
-        work_order: { type: 'boolean', description: 'Include selective sub-lane work_order blueprint with shared cache key.' },
-        adversarial_against: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
+      prefer: { type: 'array', items: { type: 'string' } },
+      exclude: { type: 'array', items: { type: 'string' } },
+      prompt: { type: 'string' },
+      task_category: { type: 'string', enum: ['coding', 'security_audit', 'architecture', 'frontend_ui', 'copywriting', 'long_context', 'linux_ops', 'debugging', 'research', 'fast_cheap'] },
+      complexity: { type: 'string', enum: ['low', 'medium', 'high'] },
+      strategy: { type: 'string', enum: ['balanced', 'quality', 'cost', 'speed'] },
+      project_dir: { type: 'string' },
+      require_local_files: { type: 'boolean' },
+      require_linux: { type: 'boolean' },
+      require_background_auto: { type: 'boolean' },
+      decompose_squad: { type: 'boolean' },
+      work_order: { type: 'boolean', description: 'Include selective sub-lane work_order blueprint with shared cache key.' },
+      adversarial_against: { type: 'string' },
+    }, ['role']),
   },
   {
     name: 'collab_agent_register',
     description: 'Register or update custom agents (generic-cli, openai-http with api_key_env, or desktop-native); no plaintext keys.',
-    inputSchema: {
-      type: 'object',
-      required: ['agent_id', 'name', 'driver'],
-      properties: {
-        agent_id: { type: 'string', description: 'Lowercase id, e.g. "gemini-cli", "ollama-qwen".' },
-        name: { type: 'string' },
-        driver: { type: 'string', enum: ['generic-cli', 'openai-http', 'desktop-native'] },
-        roles: { type: 'array', items: { type: 'string' } },
-        capabilities: { type: 'array', items: { type: 'string' } },
-        config: { type: 'object', description: 'generic-cli {command, args, prompt_mode, timeout_s}; openai-http {base_url, model, api_key_env, ...}.' },
-        enabled: { type: 'boolean' },
-      },
-    },
+    inputSchema: objectInput({
+      agent_id: { type: 'string', description: 'Lowercase id, e.g. "gemini-cli", "ollama-qwen".' },
+      name: { type: 'string' },
+      driver: { type: 'string', enum: ['generic-cli', 'openai-http', 'desktop-native'] },
+      roles: { type: 'array', items: { type: 'string' } },
+      capabilities: { type: 'array', items: { type: 'string' } },
+      config: { type: 'object', description: 'generic-cli {command, args, prompt_mode, timeout_s}; openai-http {base_url, model, api_key_env, ...}.' },
+      enabled: { type: 'boolean' },
+    }, ['agent_id', 'name', 'driver']),
   },
   {
     name: 'collab_agent_list',
@@ -202,27 +269,41 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         include_disabled: { type: 'boolean' },
+        session_action: { type: 'string', enum: ['providers', 'list', 'get'], description: 'Query CLI sessions or discover native Desktop host actions.' },
+        provider: { type: 'string' }, project_dir: { type: 'string' }, session_id: { type: 'string' }, request_id: { type: 'string' },
+        runtime: { type: 'string', enum: ['native', 'wsl'] }, surface: { type: 'string', enum: ['cli', 'desktop'] },
       },
     },
   },
   {
     name: 'collab_agent_remove',
     description: 'Remove a custom registered agent (or disable a built-in agent without deleting history).',
-    inputSchema: {
-      type: 'object',
-      required: ['agent_id'],
-      properties: {
-        agent_id: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      agent_id: { type: 'string' },
+    }, ['agent_id']),
   },
   {
     name: 'collab_dispatch',
     description: 'Idempotently dispatch a bounded background task (supports depends_on, context/graph injection, file leases, worktrees).',
     inputSchema: {
       type: 'object',
-      required: ['member', 'project_dir', 'prompt'],
+      anyOf: [
+        { not: { required: ['session_action'] }, required: ['member', 'project_dir', 'prompt'] },
+        { required: ['session_action', 'member', 'project_dir', 'review_packet'], properties: { session_action: { const: 'review' } } },
+        { required: ['session_action', 'member', 'project_dir', 'prompt'], properties: { session_action: { const: 'create' } } },
+        { required: ['session_action', 'member', 'project_dir', 'prompt', 'session_id'], properties: { session_action: { const: 'resume' } } },
+        { required: ['session_action'], properties: { session_action: { const: 'providers' } } },
+        { required: ['session_action', 'project_dir'], properties: { session_action: { const: 'list' } } },
+        { required: ['session_action', 'project_dir', 'member'], properties: { session_action: { const: 'get' } }, anyOf: [{ required: ['session_id'] }, { required: ['request_id'] }] },
+      ],
       properties: {
+        session_action: { type: 'string', enum: ['providers', 'list', 'get', 'create', 'resume', 'review'], description: 'Discover or inspect CLI sessions, start a session, or send a turn to its exact ID. Submitted turns use the session approval contract.' },
+        review_packet: { type: 'object', required: ['spec', 'diff', 'evidence'], properties: {
+          spec: { type: 'string' }, diff: { type: 'string' }, evidence: { type: 'string' },
+        } },
+        session_id: { type: 'string' }, request_id: { type: 'string', description: 'Stable identifier for this turn and its retries.' },
+        intent: { type: 'string', enum: ['review', 'implement'], description: 'Session turn intent. Writing requires a supported provider, a linked project worktree, and a matching explicit approval.' },
+        runtime: { type: 'string', enum: ['native', 'wsl'] }, surface: { type: 'string', enum: ['cli', 'desktop'] },
         task_id: { type: 'string' },
         batch_id: { type: 'string' },
         parent_task_id: { type: 'string' },
@@ -250,1041 +331,863 @@ export const TOOLS = Object.freeze([
   {
     name: 'collab_poll',
     description: 'Inspect or wait on an existing background task receipt without resending.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        wait_sec: { type: 'integer', minimum: 0, maximum: 60 },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      wait_sec: { type: 'integer', minimum: 0, maximum: 60 },
+    }, ['task_id']),
   },
   {
     name: 'collab_poll_batch',
     description: 'Concurrently poll all active background tasks in a batch_id, explicitly separating all_terminal vs all_succeeded.',
-    inputSchema: {
-      type: 'object',
-      required: ['batch_id'],
-      properties: {
-        batch_id: { type: 'string' },
-        wait_sec: { type: 'integer', minimum: 0, maximum: 60 },
-      },
-    },
+    inputSchema: objectInput({
+      batch_id: { type: 'string' },
+      wait_sec: { type: 'integer', minimum: 0, maximum: 60 },
+    }, ['batch_id']),
   },
   {
     name: 'collab_task_reconcile',
     description: 'Attach a recovered external_id/session_id to a crash-interrupted task or close a stuck stalled/needs_input/uncertain task without ever resending.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        external_id: { type: 'string' },
-        session_id: { type: 'string' },
-        state: { type: 'string', enum: ['running', 'stalled', 'uncertain', 'failed', 'rerouted', 'completed'] },
-        result_text: { type: 'string' },
-        note: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      external_id: { type: 'string' },
+      session_id: { type: 'string' },
+      state: { type: 'string', enum: ['running', 'stalled', 'uncertain', 'failed', 'rerouted', 'completed'] },
+      result_text: { type: 'string' },
+      note: { type: 'string' },
+    }, ['task_id']),
   },
   {
     name: 'collab_record_handoff',
     description: 'Single-call ledger recording strictly for genuine native Desktop bridge handoffs (codex/agy/claude or custom desktop-native agents).',
-    inputSchema: {
-      type: 'object',
-      required: ['member', 'state'],
-      properties: {
-        task_id: { type: 'string' },
-        batch_id: { type: 'string' },
-        parent_task_id: { type: 'string' },
-        member: { type: 'string' },
-        role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
-        project_dir: { type: 'string' },
-        title: { type: 'string' },
-        prompt: { type: 'string' },
-        request_id: { type: 'string' },
-        session_id: { type: 'string' },
-        mail_message_id: { type: 'string' },
-        state: { type: 'string', enum: ['created', 'dispatched', 'running', 'needs_input', 'uncertain', 'completed', 'failed', 'rerouted'] },
-        worktree_path: { type: 'string' },
-        branch_name: { type: 'string' },
-        result_text: { type: 'string' },
-        evidence: { description: 'Verified evidence object or array' },
-        error_code: { type: 'string' },
-        error_message: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      batch_id: { type: 'string' },
+      parent_task_id: { type: 'string' },
+      member: { type: 'string' },
+      role: { type: 'string', enum: ['planner', 'researcher', 'implementer', 'tester', 'reviewer', 'synthesizer'] },
+      project_dir: { type: 'string' },
+      title: { type: 'string' },
+      prompt: { type: 'string' },
+      request_id: { type: 'string' },
+      session_id: { type: 'string' },
+      mail_message_id: { type: 'string' },
+      state: { type: 'string', enum: ['created', 'dispatched', 'running', 'needs_input', 'uncertain', 'completed', 'failed', 'rerouted'] },
+      worktree_path: { type: 'string' },
+      branch_name: { type: 'string' },
+      result_text: { type: 'string' },
+      evidence: { description: 'Verified evidence object or array' },
+      error_code: { type: 'string' },
+      error_message: { type: 'string' },
+    }, ['member', 'state']),
   },
   {
     name: 'collab_tasks',
     description: 'Query tasks in the unified collaboration ledger by batch_id, member, state, or task_id.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string' },
-        batch_id: { type: 'string' },
-        member: { type: 'string' },
-        state: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      batch_id: { type: 'string' },
+      member: { type: 'string' },
+      state: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
   },
   {
     name: 'collab_cooldown',
     description: 'View, set (channel-scoped), or clear cooldown status for any registered agent.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['status', 'set', 'clear'] },
-        member: { type: 'string' },
-        channel: { type: 'string' },
-        seconds: { type: 'integer', minimum: 10, maximum: 86400 },
-        reason: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['status', 'set', 'clear'] },
+      member: { type: 'string' },
+      channel: { type: 'string' },
+      seconds: { type: 'integer', minimum: 10, maximum: 86400 },
+      reason: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_worktree_create',
     description: 'Create an isolated Git worktree and branch (auto-syncing `.worktreeinclude` files) and auto-reserve advisory lease in mcp-agent-mail.',
-    inputSchema: {
-      type: 'object',
-      required: ['repo_dir', 'task_id', 'member'],
-      properties: {
-        repo_dir: { type: 'string' },
-        task_id: { type: 'string' },
-        member: { type: 'string' },
-        base_ref: { type: 'string' },
-        reserve_paths: { type: 'array', items: { type: 'string' } },
-      },
-    },
+    inputSchema: objectInput({
+      repo_dir: { type: 'string' },
+      task_id: { type: 'string' },
+      member: { type: 'string' },
+      base_ref: { type: 'string' },
+      reserve_paths: { type: 'array', items: { type: 'string' } },
+    }, ['repo_dir', 'task_id', 'member']),
   },
   {
     name: 'collab_worktree_review',
     description: 'Summarize commits, stats, and diff preview for an isolated worktree and bind its reviewed HEAD SHA.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        max_diff_chars: { type: 'integer', minimum: 500, maximum: 50000 },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      max_diff_chars: { type: 'integer', minimum: 500, maximum: 50000 },
+    }, ['task_id']),
   },
   {
     name: 'collab_worktree_verify',
     description: 'Closed-loop test verification gate inside an isolated worktree using safe allowlisted presets (auto, node-test, npm-test, pytest, cargo-test, go-test; shell: false). Records verified_head_sha and pass/fail status.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        preset: { type: 'string', enum: ['auto', 'node-test', 'npm-test', 'pytest', 'cargo-test', 'go-test'] },
-        timeout_sec: { type: 'integer', minimum: 5, maximum: 300 },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      preset: { type: 'string', enum: ['auto', 'node-test', 'npm-test', 'pytest', 'cargo-test', 'go-test'] },
+      timeout_sec: { type: 'integer', minimum: 5, maximum: 300 },
+    }, ['task_id']),
   },
   {
     name: 'collab_worktree_merge',
     description: 'Merge a clean, reviewed worktree branch into its exact base_ref (verifying reviewed HEAD SHA) and release Mail leases. Requires confirmed=true.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id', 'confirmed'],
-      properties: {
-        task_id: { type: 'string' },
-        confirmed: { type: 'boolean' },
-        cleanup: { type: 'boolean' },
-        approval_id: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      confirmed: { type: 'boolean' },
+      cleanup: { type: 'boolean' },
+      approval_id: { type: 'string' },
+    }, ['task_id', 'confirmed']),
   },
   {
     name: 'collab_worktree_cleanup',
     description: 'Remove an isolated worktree directory and release Mail leases.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        force: { type: 'boolean' },
-        delete_branch: { type: 'boolean' },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      force: { type: 'boolean' },
+      delete_branch: { type: 'boolean' },
+    }, ['task_id']),
   },
   {
     name: 'collab_memory_write',
     description: 'Atomically write or update a governed project memory note (trust_tier + supersedes_slug lineage + FTS5 + Markdown) and broadcast summary to mcp-agent-mail.',
-    inputSchema: {
-      type: 'object',
-      required: ['project', 'title', 'content'],
-      properties: {
-        project: { type: 'string' },
-        slug: { type: 'string' },
-        title: { type: 'string' },
-        content: { type: 'string' },
-        tags: { type: 'array', items: { type: 'string' } },
-        author: { type: 'string' },
-        trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
-        supersedes_slug: { type: 'string', description: 'Optional prior note slug cleanly superseded by this decision.' },
-      },
-    },
+    inputSchema: objectInput({
+      project: { type: 'string' },
+      slug: { type: 'string' },
+      title: { type: 'string' },
+      content: { type: 'string' },
+      tags: { type: 'array', items: { type: 'string' } },
+      author: { type: 'string' },
+      trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
+      supersedes_slug: { type: 'string', description: 'Optional prior note slug cleanly superseded by this decision.' },
+    }, ['project', 'title', 'content']),
   },
   {
     name: 'collab_memory_search',
     description: 'Search governed shared project memory notes in Chinese or English (excludes superseded notes by default).',
-    inputSchema: {
-      type: 'object',
-      required: ['query'],
-      properties: {
-        query: { type: 'string' },
-        project: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 50 },
-        include_superseded: { type: 'boolean' },
-        min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
-      },
-    },
+    inputSchema: objectInput({
+      query: { type: 'string' },
+      project: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 50 },
+      include_superseded: { type: 'boolean' },
+      min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
+    }, ['query']),
   },
   {
     name: 'collab_memory_list',
     description: 'List active governed project memory notes (excludes superseded notes by default).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-        include_superseded: { type: 'boolean' },
-        min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
-      },
-    },
+    inputSchema: objectInput({
+      project: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+      include_superseded: { type: 'boolean' },
+      min_trust_tier: { type: 'string', enum: ['speculative', 'observed', 'verified'] },
+    }),
   },
   {
     name: 'collab_session_search',
     description: 'Read-only cross-client coding session history search via cass.exe (Codex / Claude Code / Gemini / etc.). Never modifies client accounts or sessions.',
-    inputSchema: {
-      type: 'object',
-      required: ['query'],
-      properties: {
-        query: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 30 },
-        agent: { type: 'string', description: 'Optional agent filter (e.g. codex, claude_code).' },
-      },
-    },
+    inputSchema: objectInput({
+      query: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 30 },
+      agent: { type: 'string', description: 'Optional agent filter (e.g. codex, claude_code).' },
+    }, ['query']),
   },
   {
     name: 'collab_repo_pack',
     description: 'Safely pack a project directory into a compressed Markdown/XML context bundle via repomix (ideal for feeding remote Cloud Muse or HTTP reviewers).',
-    inputSchema: {
-      type: 'object',
-      required: ['project_dir'],
-      properties: {
-        project_dir: { type: 'string' },
-        include: { type: 'string', description: 'Optional glob pattern, e.g. "src/**/*.mjs".' },
-        ignore: { type: 'string' },
-        style: { type: 'string', enum: ['markdown', 'xml', 'plain'] },
-        compress: { type: 'boolean' },
-        max_chars: { type: 'integer', minimum: 2000, maximum: 120000 },
-      },
-    },
+    inputSchema: objectInput({
+      project_dir: { type: 'string' },
+      include: { type: 'string', description: 'Optional glob pattern, e.g. "src/**/*.mjs".' },
+      ignore: { type: 'string' },
+      style: { type: 'string', enum: ['markdown', 'xml', 'plain'] },
+      compress: { type: 'boolean' },
+      max_chars: { type: 'integer', minimum: 2000, maximum: 120000 },
+    }, ['project_dir']),
   },
   {
     name: 'collab_ast_search',
     description: 'Run fast read-only AST structural code search via ast-grep (sg/ast-grep.exe) jailed to an allowed project directory.',
-    inputSchema: {
-      type: 'object',
-      required: ['project_dir', 'pattern'],
-      properties: {
-        project_dir: { type: 'string' },
-        pattern: { type: 'string', description: 'AST pattern, e.g. "export async function $NAME($$$) { $$$ }".' },
-        lang: { type: 'string', description: 'Optional language hint (js, ts, py, rs, go).' },
-        max_matches: { type: 'integer', minimum: 1, maximum: 200 },
-      },
-    },
+    inputSchema: objectInput({
+      project_dir: { type: 'string' },
+      pattern: { type: 'string', description: 'AST pattern, e.g. "export async function $NAME($$$) { $$$ }".' },
+      lang: { type: 'string', description: 'Optional language hint (js, ts, py, rs, go).' },
+      max_matches: { type: 'integer', minimum: 1, maximum: 200 },
+    }, ['project_dir', 'pattern']),
   },
   {
     name: 'collab_beads',
     description: 'Manage Git-native long-horizon issues & dependency graphs via steveyegge/beads (bd.exe) inside a project directory.',
-    inputSchema: {
-      type: 'object',
-      required: ['project_dir', 'action'],
-      properties: {
-        project_dir: { type: 'string' },
-        action: { type: 'string', enum: ['init', 'list', 'ready', 'show', 'create', 'close'] },
-        title: { type: 'string' },
-        description: { type: 'string' },
-        issue_id: { type: 'string' },
-        status: { type: 'string' },
-        priority: { type: 'integer', minimum: 0, maximum: 4 },
-      },
-    },
+    inputSchema: objectInput({
+      project_dir: { type: 'string' },
+      action: { type: 'string', enum: ['init', 'list', 'ready', 'show', 'create', 'close'] },
+      title: { type: 'string' },
+      description: { type: 'string' },
+      issue_id: { type: 'string' },
+      status: { type: 'string' },
+      priority: { type: 'integer', minimum: 0, maximum: 4 },
+    }, ['project_dir', 'action']),
   },
   {
     name: 'collab_doc_to_md',
     description: 'Convert a local PDF, DOCX, XLSX, PPTX, or HTML file inside an allowed project directory to bounded Markdown via microsoft/markitdown.',
-    inputSchema: {
-      type: 'object',
-      required: ['file_path'],
-      properties: {
-        file_path: { type: 'string' },
-        max_chars: { type: 'integer', minimum: 1000, maximum: 120000 },
-      },
-    },
+    inputSchema: objectInput({
+      file_path: { type: 'string' },
+      max_chars: { type: 'integer', minimum: 1000, maximum: 120000 },
+    }, ['file_path']),
   },
   {
     name: 'collab_playbook_run',
     description: 'Run a multi-agent workflow playbook (team-sprint, code-review-squad, research-and-pack, adversarial-debate, multi-agent-build, dual-graph-mission).',
-    inputSchema: {
-      type: 'object',
-      required: ['playbook', 'project_dir'],
-      properties: {
-        playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build', 'dual-graph-mission'] },
-        batch_id: { type: 'string', description: 'Isolated batch_id / consensus round_id.' },
-        project_dir: { type: 'string' },
-        goal: { type: 'string' },
-        members: { type: 'array', items: { type: 'string' } },
-        include: { type: 'string' },
-        ast_pattern: { type: 'string' },
-        ast_lang: { type: 'string' },
-        doc_path: { type: 'string' },
-        session_query: { type: 'string' },
-        init_room: { type: 'boolean' },
-        open_consensus: { type: 'boolean' },
-      },
-    },
+    inputSchema: objectInput({
+      playbook: { type: 'string', enum: ['team-sprint', 'code-review-squad', 'research-and-pack', 'adversarial-debate', 'multi-agent-build', 'dual-graph-mission'] },
+      batch_id: { type: 'string', description: 'Isolated batch_id / consensus round_id.' },
+      project_dir: { type: 'string' },
+      goal: { type: 'string' },
+      members: { type: 'array', items: { type: 'string' } },
+      include: { type: 'string' },
+      ast_pattern: { type: 'string' },
+      ast_lang: { type: 'string' },
+      doc_path: { type: 'string' },
+      session_query: { type: 'string' },
+      init_room: { type: 'boolean' },
+      open_consensus: { type: 'boolean' },
+    }, ['playbook', 'project_dir']),
   },
   {
     name: 'collab_agent_discover',
     description: 'Auto-discover local OpenAI-compatible servers, installed CLIs, and boolean env key readiness (zero secrets).',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: objectInput({}),
   },
   {
     name: 'collab_workflow_run',
     description: 'Run a custom DAG workflow across background agents with wave execution and upstream context injection.',
-    inputSchema: {
-      type: 'object',
-      required: ['project_dir', 'steps'],
-      properties: {
-        name: { type: 'string' },
-        batch_id: { type: 'string' },
-        project_dir: { type: 'string' },
-        wait_sec: { type: 'integer', minimum: 0, maximum: 45 },
-        save_report_to_memory: { type: 'boolean' },
-        steps: {
-          type: 'array',
-          items: {
-            type: 'object',
-            required: ['id', 'member', 'prompt'],
-            properties: {
-              id: { type: 'string' },
-              member: { type: 'string' },
-              role: { type: 'string' },
-              title: { type: 'string' },
-              prompt: { type: 'string' },
-              depends_on: { type: 'array', items: { type: 'string' } },
-              auto_inject_context: { type: 'boolean' },
-              reserve_paths: { type: 'array', items: { type: 'string' } },
-            },
+    inputSchema: objectInput({
+      name: { type: 'string' },
+      batch_id: { type: 'string' },
+      project_dir: { type: 'string' },
+      wait_sec: { type: 'integer', minimum: 0, maximum: 45 },
+      save_report_to_memory: { type: 'boolean' },
+      steps: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['id', 'member', 'prompt'],
+          properties: {
+            id: { type: 'string' },
+            member: { type: 'string' },
+            role: { type: 'string' },
+            title: { type: 'string' },
+            prompt: { type: 'string' },
+            depends_on: { type: 'array', items: { type: 'string' } },
+            auto_inject_context: { type: 'boolean' },
+            reserve_paths: { type: 'array', items: { type: 'string' } },
           },
         },
       },
-    },
+    }, ['project_dir', 'steps']),
   },
   {
     name: 'collab_batch_report',
     description: 'Generate a clean, shareable Markdown synthesis report for any batch_id combining all agent outputs, receipts, and states.',
-    inputSchema: {
-      type: 'object',
-      required: ['batch_id'],
-      properties: {
-        batch_id: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      batch_id: { type: 'string' },
+    }, ['batch_id']),
   },
   {
     name: 'collab_metrics',
     description: 'Compute real per-agent reliability telemetry (success rate, average latency, 429 cooldowns, active/stalled counts) from the SQLite task ledger.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        days: { type: 'integer', minimum: 1, maximum: 365 },
-      },
-    },
+    inputSchema: objectInput({
+      days: { type: 'integer', minimum: 1, maximum: 365 },
+    }),
   },
   {
     name: 'collab_recipes',
     description: 'Manage reusable prompt recipes/templates (built-in security redteam, PR review, perf audit, test coverage, architecture refactor, Chinese docs + custom user recipes).',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'save', 'delete'] },
-        recipe_id: { type: 'string' },
-        title: { type: 'string' },
-        role: { type: 'string' },
-        tags: { type: 'string' },
-        prompt: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['list', 'save', 'delete'] },
+      recipe_id: { type: 'string' },
+      title: { type: 'string' },
+      role: { type: 'string' },
+      tags: { type: 'string' },
+      prompt: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_doctor',
     description: 'Run an 8-point CollabHub system health & integrity check (SQLite integrity, Mail Hub, 5 GitHub binaries, cass archive, roster, stuck tasks, worktrees, provenance) and optionally take a safe hot SQLite backup snapshot.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        backup: { type: 'boolean', description: 'When true, also creates a safe VACUUM INTO hot backup in <APP_ROOT>/backups.' },
-      },
-    },
+    inputSchema: objectInput({
+      backup: { type: 'boolean', description: 'When true, also creates a safe VACUUM INTO hot backup in <APP_ROOT>/backups.' },
+    }),
   },
   {
     name: 'collab_cancel',
     description: 'Cancel an active background task: terminates running local CLI process trees, aborts in-flight HTTP requests, sends upstream DSH cancel, and records cancelled state + audit log.',
-    inputSchema: {
-      type: 'object',
-      required: ['task_id'],
-      properties: {
-        task_id: { type: 'string' },
-        reason: { type: 'string', description: 'Optional cancellation reason recorded in the receipt ledger.' },
-        force: { type: 'boolean', description: 'Only set true after verifying an out-of-process/remote task has already stopped.' },
-      },
-    },
+    inputSchema: objectInput({
+      task_id: { type: 'string' },
+      reason: { type: 'string', description: 'Optional cancellation reason recorded in the receipt ledger.' },
+      force: { type: 'boolean', description: 'Only set true after verifying an out-of-process/remote task has already stopped.' },
+    }, ['task_id']),
   },
   {
     name: 'collab_workflow_resume',
     description: 'Resume a partially failed, cancelled, or stalled DAG workflow batch from checkpoint — preserves completed steps and retries only failed/downstream steps with append-only retry task IDs.',
-    inputSchema: {
-      type: 'object',
-      required: ['batch_id'],
-      properties: {
-        batch_id: { type: 'string' },
-        wait_sec: { type: 'number', description: 'Optional wait window per wave (0-45s, default 15).' },
-        save_report_to_memory: { type: 'boolean', description: 'Save Markdown synthesis report to shared memory when all steps complete (default true).' },
-      },
-    },
+    inputSchema: objectInput({
+      batch_id: { type: 'string' },
+      wait_sec: { type: 'number', description: 'Optional wait window per wave (0-45s, default 15).' },
+      save_report_to_memory: { type: 'boolean', description: 'Save Markdown synthesis report to shared memory when all steps complete (default true).' },
+    }, ['batch_id']),
   },
   {
     name: 'collab_self_check',
     description: 'Run CollabHub runtime self-diagnosis (0-100 health score, dead-owner orphans, stuck tasks, expired cooldowns, missing worktrees, repeating error clusters, circuit-breaker alerts, WAL size, learned guardrails, and recent self-heal runs).',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: objectInput({}),
   },
   {
     name: 'collab_self_heal',
     description: 'Dry-run or apply operational self-healing (orphan sweep, cooldown cleanup, worktree reconcile, WAL checkpoint, stale tasks).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['heal', 'reconcile_stale'] },
-        apply: { type: 'boolean' },
-        confirmed: { type: 'boolean' },
-        task_ids: { type: 'array', items: { type: 'string' } },
-        resolution: { type: 'string', enum: ['cancelled', 'completed'] },
-        note: { type: 'string' },
-        record_lessons: { type: 'boolean' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['heal', 'reconcile_stale'] },
+      apply: { type: 'boolean' },
+      confirmed: { type: 'boolean' },
+      task_ids: { type: 'array', items: { type: 'string' } },
+      resolution: { type: 'string', enum: ['cancelled', 'completed'] },
+      note: { type: 'string' },
+      record_lessons: { type: 'boolean' },
+    }),
   },
   {
     name: 'collab_lessons',
     description: 'List, save, or toggle bounded runtime incident guardrails.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'save', 'toggle'] },
-        id: { type: 'integer' },
-        active: { type: 'boolean' },
-        project: { type: 'string' },
-        member: { type: 'string' },
-        role: { type: 'string' },
-        error_code: { type: 'string' },
-        pattern: { type: 'string' },
-        guardrail: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['list', 'save', 'toggle'] },
+      id: { type: 'integer' },
+      active: { type: 'boolean' },
+      project: { type: 'string' },
+      member: { type: 'string' },
+      role: { type: 'string' },
+      error_code: { type: 'string' },
+      pattern: { type: 'string' },
+      guardrail: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_mcp_hub',
     description: 'Scan, register, import, probe, snippet-export, or safely dry-run/sync client MCP configs (zero-secret).',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['snapshot', 'register', 'remove', 'import', 'probe', 'snippet', 'sync'] },
-        id: { type: 'string' },
-        name: { type: 'string' },
-        transport: { type: 'string', enum: ['stdio', 'http', 'sse'] },
-        command: { type: 'string' },
-        args: { type: 'array', items: { type: 'string' } },
-        url: { type: 'string' },
-        env_keys: { type: 'array', items: { type: 'string' } },
-        header_keys: { type: 'array', items: { type: 'string' } },
-        tags: { type: 'array', items: { type: 'string' } },
-        group_name: { type: 'string' },
-        client_id: { type: 'string' },
-        server_ids: { type: 'array', items: { type: 'string' } },
-        confirmed: { type: 'boolean', description: 'true writes synced client config; default false previews diff.' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['snapshot', 'register', 'remove', 'import', 'probe', 'snippet', 'sync'] },
+      id: { type: 'string' },
+      name: { type: 'string' },
+      transport: { type: 'string', enum: ['stdio', 'http', 'sse'] },
+      command: { type: 'string' },
+      args: { type: 'array', items: { type: 'string' } },
+      url: { type: 'string' },
+      env_keys: { type: 'array', items: { type: 'string' } },
+      header_keys: { type: 'array', items: { type: 'string' } },
+      tags: { type: 'array', items: { type: 'string' } },
+      group_name: { type: 'string' },
+      client_id: { type: 'string' },
+      server_ids: { type: 'array', items: { type: 'string' } },
+      confirmed: { type: 'boolean', description: 'true writes synced client config; default false previews diff.' },
+    }, ['action']),
   },
   {
     name: 'collab_mcp_find_tools',
     description: 'Search cached tool catalogs across probed MCP servers by keyword.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Keyword or substring to match against tool names, descriptions, or server IDs.' },
-        server_id: { type: 'string' },
-        search_in: { type: 'string', enum: ['both', 'name', 'description'] },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: objectInput({
+      query: { type: 'string', description: 'Keyword or substring to match against tool names, descriptions, or server IDs.' },
+      server_id: { type: 'string' },
+      search_in: { type: 'string', enum: ['both', 'name', 'description'] },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
   },
   {
     name: 'collab_mcp_call_tool',
     description: 'Meta-MCP on-demand tool proxy (adapted from warpdev/mcp-hub-mcp): invoke a specific tool on any registered/probed MCP server lazily with scrubbed env and SSRF protection.',
-    inputSchema: {
-      type: 'object',
-      required: ['server_id', 'tool_name'],
-      properties: {
-        server_id: { type: 'string' },
-        tool_name: { type: 'string' },
-        arguments: { type: 'object' },
-        timeout_ms: { type: 'integer', minimum: 2000, maximum: 30000 },
-      },
-    },
+    inputSchema: objectInput({
+      server_id: { type: 'string' },
+      tool_name: { type: 'string' },
+      arguments: { type: 'object' },
+      timeout_ms: { type: 'integer', minimum: 2000, maximum: 30000 },
+    }, ['server_id', 'tool_name']),
   },
   {
     name: 'collab_skills_hub',
     description: 'Cross-Agent Skills & Rules Sync Hub (adapted from lbb00/ai-rules-sync & fALECX/shareskills): inspect SKILL.md and AGENTS.md/CLAUDE.md/GEMINI.md/.cursor/rules drift across clients, preview Dry-Run diffs, and apply `.bak`-backed sync when confirmed=true.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['snapshot', 'sync_skill', 'sync_rule', 'guide'] },
-        project_dir: { type: 'string' },
-        skill_name: { type: 'string' },
-        query: { type: 'string', description: 'Optional keyword query for action="guide".' },
-        topic: { type: 'string', description: 'Optional topic filter for action="guide".' },
-        limit: { type: 'integer', minimum: 1, maximum: 40 },
-        source_client: { type: 'string' },
-        target_clients: { type: 'array', items: { type: 'string' } },
-        source_rule_id: { type: 'string' },
-        target_rule_ids: { type: 'array', items: { type: 'string' } },
-        confirmed: { type: 'boolean', description: 'Must be true to write synced files (default false = dry-run preview).' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['snapshot', 'sync_skill', 'sync_rule', 'guide'] },
+      project_dir: { type: 'string' },
+      skill_name: { type: 'string' },
+      query: { type: 'string', description: 'Optional keyword query for action="guide".' },
+      topic: { type: 'string', description: 'Optional topic filter for action="guide".' },
+      limit: { type: 'integer', minimum: 1, maximum: 40 },
+      source_client: { type: 'string' },
+      target_clients: { type: 'array', items: { type: 'string' } },
+      source_rule_id: { type: 'string' },
+      target_rule_ids: { type: 'array', items: { type: 'string' } },
+      confirmed: { type: 'boolean', description: 'Must be true to write synced files (default false = dry-run preview).' },
+    }, ['action']),
   },
   {
     name: 'collab_worktree_comments',
     description: 'Worktree inline diff review comments & targeted rework dispatch (inspired by BloopAI/vibe-kanban): list, add, resolve line comments, or dispatch open comments directly back to the owning agent for rework.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'add', 'resolve', 'dispatch_rework'] },
-        task_id: { type: 'string' },
-        file_path: { type: 'string' },
-        line_no: { type: 'integer' },
-        side: { type: 'string', enum: ['new', 'old', 'file'] },
-        author: { type: 'string' },
-        body: { type: 'string' },
-        comment_id: { type: 'integer' },
-        status: { type: 'string', enum: ['open', 'sent', 'resolved'] },
-        member: { type: 'string' },
-        extra_note: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['list', 'add', 'resolve', 'dispatch_rework'] },
+      task_id: { type: 'string' },
+      file_path: { type: 'string' },
+      line_no: { type: 'integer' },
+      side: { type: 'string', enum: ['new', 'old', 'file'] },
+      author: { type: 'string' },
+      body: { type: 'string' },
+      comment_id: { type: 'integer' },
+      status: { type: 'string', enum: ['open', 'sent', 'resolved'] },
+      member: { type: 'string' },
+      extra_note: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_merge_queue',
     description: 'Serialized Agent Merge Queue: enqueue isolated worktrees, run side-effect-free speculative `git merge-tree` conflict detection across queued branches, and serially merge ready worktrees into base_ref when confirmed=true.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'enqueue', 'remove', 'validate', 'process'] },
-        task_id: { type: 'string' },
-        priority: { type: 'integer', minimum: 1, maximum: 999 },
-        verify_preset: { type: 'string' },
-        confirmed: { type: 'boolean' },
-        require_verified: { type: 'boolean' },
-        cleanup: { type: 'boolean' },
-        stop_on_failure: { type: 'boolean' },
-        approval_ids: { type: 'object', description: 'Optional map of task_id -> approved approval_id for gated worktree merges.' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['list', 'enqueue', 'remove', 'validate', 'process'] },
+      task_id: { type: 'string' },
+      priority: { type: 'integer', minimum: 1, maximum: 999 },
+      verify_preset: { type: 'string' },
+      confirmed: { type: 'boolean' },
+      require_verified: { type: 'boolean' },
+      cleanup: { type: 'boolean' },
+      stop_on_failure: { type: 'boolean' },
+      approval_ids: { type: 'object', description: 'Optional map of task_id -> approved approval_id for gated worktree merges.' },
+    }, ['action']),
   },
   {
     name: 'collab_room',
     description: 'Shared Collaboration Room engine: create/attach rooms, acquire/renew/release scoped path leases, log, and stage/promote drafts.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['create', 'list', 'status', 'log', 'claim', 'renew', 'release', 'reconcile_stale', 'stage', 'promote'] },
-        room_id: { type: 'string' },
-        name: { type: 'string' },
-        project_dir: { type: 'string' },
-        write_agent_pointers: { type: 'boolean' },
-        goal: { type: 'string' },
-        agents: { type: 'array', items: { type: 'string' } },
-        create_git_repo: { type: 'boolean' },
-        auto_register_clis: { type: 'array', items: { type: 'string' } },
-        launch_apps: { type: 'array', items: { type: 'string' } },
-        confirmed: { type: 'boolean' },
-        path_glob: { type: 'string' },
-        owner_agent: { type: 'string' },
-        task_scope: { type: 'string', description: 'Task/session scope key to isolate concurrent leases per task.' },
-        ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
-        claim_id: { type: 'string' },
-        notes: { type: 'string' },
-        actor: { type: 'string' },
-        kind: { type: 'string' },
-        message: { type: 'string' },
-        agent: { type: 'string' },
-        rel_path: { type: 'string' },
-        dest_rel_path: { type: 'string' },
-        content: { type: 'string' },
-        overwrite: { type: 'boolean' },
-        approval_id: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['create', 'list', 'status', 'log', 'claim', 'renew', 'release', 'reconcile_stale', 'stage', 'promote'] },
+      room_id: { type: 'string' },
+      name: { type: 'string' },
+      project_dir: { type: 'string' },
+      write_agent_pointers: { type: 'boolean' },
+      goal: { type: 'string' },
+      agents: { type: 'array', items: { type: 'string' } },
+      create_git_repo: { type: 'boolean' },
+      auto_register_clis: { type: 'array', items: { type: 'string' } },
+      launch_apps: { type: 'array', items: { type: 'string' } },
+      confirmed: { type: 'boolean' },
+      path_glob: { type: 'string' },
+      owner_agent: { type: 'string' },
+      task_scope: { type: 'string', description: 'Task/session scope key to isolate concurrent leases per task.' },
+      ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
+      claim_id: { type: 'string' },
+      notes: { type: 'string' },
+      actor: { type: 'string' },
+      kind: { type: 'string' },
+      message: { type: 'string' },
+      agent: { type: 'string' },
+      rel_path: { type: 'string' },
+      dest_rel_path: { type: 'string' },
+      content: { type: 'string' },
+      overwrite: { type: 'boolean' },
+      approval_id: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_handoff_pack',
     description: 'Build sanitized Markdown or TOON context handoff pack (with optional Headroom compression and Artifact Vault save).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_dir: { type: 'string' },
-        room_id: { type: 'string' },
-        target_member: { type: 'string' },
-        save_artifact: { type: 'boolean' },
-        format: { type: 'string', enum: ['markdown', 'toon'] },
-        compress: { type: 'boolean' },
-        max_bytes: { type: 'integer', minimum: 2048, maximum: 128000 },
-      },
-    },
+    inputSchema: objectInput({
+      project_dir: { type: 'string' },
+      room_id: { type: 'string' },
+      target_member: { type: 'string' },
+      save_artifact: { type: 'boolean' },
+      format: { type: 'string', enum: ['markdown', 'toon'] },
+      compress: { type: 'boolean' },
+      max_bytes: { type: 'integer', minimum: 2048, maximum: 128000 },
+    }),
   },
   {
     name: 'collab_consensus',
     description: 'Multi-Agent Consensus & v6 Blind-Room Arena engine: voting rounds, blind candidate isolation, 4-tier Truth Ladder verification, review breaker, and falsification.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: {
-          type: 'string',
-          enum: [
-            'create', 'vote', 'sync', 'synthesize', 'list',
-            'arena_create', 'arena_candidate', 'arena_verify', 'arena_review_round', 'arena_falsify', 'arena_list',
-          ],
-        },
-        round_id: { type: 'string' },
-        room_id: { type: 'string' },
-        topic: { type: 'string' },
-        members: { type: 'array', items: { type: 'string' } },
-        project_dir: { type: 'string' },
-        auto_dispatch: { type: 'boolean' },
-        wait_sec: { type: 'number', minimum: 0, maximum: 45 },
-        auto_synthesize: { type: 'boolean' },
-        member: { type: 'string' },
-        stance: { type: 'string', enum: ['approve', 'reject', 'modify', 'abstain'] },
-        confidence: { type: 'number', minimum: 0.1, maximum: 1 },
-        rationale: { type: 'string' },
-        blockers: { type: 'array', items: { type: 'string' } },
-        arena_id: { type: 'string' },
-        title: { type: 'string' },
-        spec_summary: { type: 'string' },
-        context_policy: { type: 'string' },
-        risk_level: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
-        max_review_rounds: { type: 'integer', minimum: 1, maximum: 5 },
-        budget_cap_usd: { type: 'number', minimum: 0 },
-        candidate_id: { type: 'string' },
-        agent_id: { type: 'string' },
-        model: { type: 'string' },
-        summary: { type: 'string' },
-        patch_ref: { type: 'string' },
-        premises: { type: 'array', items: { type: 'string' } },
-        premise_hashes: { type: 'array', items: { type: 'string' } },
-        cost_usd: { type: 'number', minimum: 0 },
-        verifications: { type: 'array', items: { type: 'object' } },
-        reviewer_actor: { type: 'string' },
-        reviewer_family: { type: 'string' },
-        critical_high_found: { type: 'integer', minimum: 0 },
-        medium_low_found: { type: 'integer', minimum: 0 },
-        notes: { type: 'string' },
-        reason: { type: 'string' },
-        counter_evidence_ref: { type: 'string' },
-        actor: { type: 'string' },
-        status: { type: 'string' },
-        reveal_blind: { type: 'boolean' },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
+    inputSchema: objectInput({
+      action: {
+        type: 'string',
+        enum: [
+          'create', 'vote', 'sync', 'synthesize', 'list',
+          'arena_create', 'arena_candidate', 'arena_verify', 'arena_review_round', 'arena_falsify', 'arena_list',
+        ],
       },
-    },
+      round_id: { type: 'string' },
+      room_id: { type: 'string' },
+      topic: { type: 'string' },
+      members: { type: 'array', items: { type: 'string' } },
+      project_dir: { type: 'string' },
+      auto_dispatch: { type: 'boolean' },
+      wait_sec: { type: 'number', minimum: 0, maximum: 45 },
+      auto_synthesize: { type: 'boolean' },
+      member: { type: 'string' },
+      stance: { type: 'string', enum: ['approve', 'reject', 'modify', 'abstain'] },
+      confidence: { type: 'number', minimum: 0.1, maximum: 1 },
+      rationale: { type: 'string' },
+      blockers: { type: 'array', items: { type: 'string' } },
+      arena_id: { type: 'string' },
+      title: { type: 'string' },
+      spec_summary: { type: 'string' },
+      context_policy: { type: 'string' },
+      risk_level: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+      max_review_rounds: { type: 'integer', minimum: 1, maximum: 5 },
+      budget_cap_usd: { type: 'number', minimum: 0 },
+      candidate_id: { type: 'string' },
+      agent_id: { type: 'string' },
+      model: { type: 'string' },
+      summary: { type: 'string' },
+      patch_ref: { type: 'string' },
+      premises: { type: 'array', items: { type: 'string' } },
+      premise_hashes: { type: 'array', items: { type: 'string' } },
+      cost_usd: { type: 'number', minimum: 0 },
+      verifications: { type: 'array', items: { type: 'object' } },
+      reviewer_actor: { type: 'string' },
+      reviewer_family: { type: 'string' },
+      critical_high_found: { type: 'integer', minimum: 0 },
+      medium_low_found: { type: 'integer', minimum: 0 },
+      notes: { type: 'string' },
+      reason: { type: 'string' },
+      counter_evidence_ref: { type: 'string' },
+      actor: { type: 'string' },
+      status: { type: 'string' },
+      reveal_blind: { type: 'boolean' },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+    }, ['action']),
   },
   {
     name: 'collab_artifacts',
     description: 'Shared Artifact Vault (256 KB cap, automatic secret redaction, SHA-256 verification, TTL expiration): put, get, list, delete, or prune cross-agent deliverable artifacts.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['put', 'get', 'list', 'delete', 'prune'] },
-        artifact_id: { type: 'string' },
-        room_id: { type: 'string' },
-        project: { type: 'string' },
-        name: { type: 'string' },
-        content: { type: 'string' },
-        mime_type: { type: 'string' },
-        author: { type: 'string' },
-        tags: { type: 'array', items: { type: 'string' } },
-        ttl_hours: { type: 'number', minimum: 0, maximum: 2160 },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['put', 'get', 'list', 'delete', 'prune'] },
+      artifact_id: { type: 'string' },
+      room_id: { type: 'string' },
+      project: { type: 'string' },
+      name: { type: 'string' },
+      content: { type: 'string' },
+      mime_type: { type: 'string' },
+      author: { type: 'string' },
+      tags: { type: 'array', items: { type: 'string' } },
+      ttl_hours: { type: 'number', minimum: 0, maximum: 2160 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }, ['action']),
   },
   {
     name: 'collab_budget',
     description: 'Token & Call Budget Guardrail engine: configure daily_call_limit / daily_token_limit policies per global/agent/project scope (warn | downgrade | block), inspect policies, delete policies, or evaluate current 24h utilization.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['set', 'list', 'delete', 'evaluate'] },
-        policy_id: { type: 'string' },
-        scope_type: { type: 'string', enum: ['global', 'agent', 'project'] },
-        scope_id: { type: 'string' },
-        daily_token_limit: { type: 'integer', minimum: 100 },
-        daily_call_limit: { type: 'integer', minimum: 1 },
-        soft_warn_pct: { type: 'integer', minimum: 10, maximum: 99 },
-        on_exceed: { type: 'string', enum: ['warn', 'downgrade', 'block'] },
-        enabled: { type: 'boolean' },
-        member: { type: 'string' },
-        project_dir: { type: 'string' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['set', 'list', 'delete', 'evaluate'] },
+      policy_id: { type: 'string' },
+      scope_type: { type: 'string', enum: ['global', 'agent', 'project'] },
+      scope_id: { type: 'string' },
+      daily_token_limit: { type: 'integer', minimum: 100 },
+      daily_call_limit: { type: 'integer', minimum: 1 },
+      soft_warn_pct: { type: 'integer', minimum: 10, maximum: 99 },
+      on_exceed: { type: 'string', enum: ['warn', 'downgrade', 'block'] },
+      enabled: { type: 'boolean' },
+      member: { type: 'string' },
+      project_dir: { type: 'string' },
+    }, ['action']),
   },
   {
     name: 'collab_triggers',
     description: 'Safe local automation triggers plus v6 event-first routines, file-handoff War Rooms, and declarative Outcome Microapps.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: {
-          type: 'string',
-          enum: [
-            'save', 'list', 'delete', 'run',
-            'routine_save', 'routine_trigger', 'routine_list',
-            'war_room_create', 'war_room_artifact', 'war_room_list',
-            'microapp_save', 'microapp_list',
-          ],
-        },
-        trigger_id: { type: 'string' },
-        name: { type: 'string' },
-        kind: { type: 'string', enum: ['interval', 'event', 'manual'] },
-        event_match: { type: 'string', description: 'Event pattern, e.g. "task.completed".' },
-        trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze', 'expire_stale_approvals', 'stuck_loop_scan'] },
-        interval_sec: { type: 'integer', minimum: 60, maximum: 86400 },
-        enabled: { type: 'boolean' },
-        routine_id: { type: 'string' },
-        title: { type: 'string' },
-        trigger_mode: { type: 'string', enum: ['event', 'cron'] },
-        event_filter: { type: 'string' },
-        cron_expr: { type: 'string' },
-        coalesce_window_ms: { type: 'integer', minimum: 0 },
-        budget_cap_usd: { type: 'number', minimum: 0 },
-        action_payload: { type: 'object' },
-        paused: { type: 'boolean' },
-        event_name: { type: 'string' },
-        estimated_cost_usd: { type: 'number', minimum: 0 },
-        force: { type: 'boolean' },
-        war_room_id: { type: 'string' },
-        chief_id: { type: 'string' },
-        governance_tier: { type: 'string' },
-        context_mode: { type: 'string' },
-        participants: { type: 'array', items: { type: 'string' } },
-        slot: { type: 'string', enum: ['spec', 'patch', 'test_report', 'audit', 'decision'] },
-        author: { type: 'string' },
-        file_path: { type: 'string' },
-        summary: { type: 'string' },
-        slug: { type: 'string' },
-        description: { type: 'string' },
-        source_sop: { type: 'string' },
-        schema: { type: 'object' },
-        data: { type: 'array', items: { type: 'object' } },
-        status: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
+    inputSchema: objectInput({
+      action: {
+        type: 'string',
+        enum: [
+          'save', 'list', 'delete', 'run',
+          'routine_save', 'routine_trigger', 'routine_list',
+          'war_room_create', 'war_room_artifact', 'war_room_list',
+          'microapp_save', 'microapp_list',
+        ],
       },
-    },
+      trigger_id: { type: 'string' },
+      name: { type: 'string' },
+      kind: { type: 'string', enum: ['interval', 'event', 'manual'] },
+      event_match: { type: 'string', description: 'Event pattern, e.g. "task.completed".' },
+      trigger_action: { type: 'string', enum: ['self_check', 'self_heal_preview', 'hot_backup', 'skills_drift_check', 'prune_artifacts', 'reconcile_stale_claims', 'validate_merge_queue', 'sync_open_consensus', 'evolve_analyze', 'expire_stale_approvals', 'stuck_loop_scan'] },
+      interval_sec: { type: 'integer', minimum: 60, maximum: 86400 },
+      enabled: { type: 'boolean' },
+      routine_id: { type: 'string' },
+      title: { type: 'string' },
+      trigger_mode: { type: 'string', enum: ['event', 'cron'] },
+      event_filter: { type: 'string' },
+      cron_expr: { type: 'string' },
+      coalesce_window_ms: { type: 'integer', minimum: 0 },
+      budget_cap_usd: { type: 'number', minimum: 0 },
+      action_payload: { type: 'object' },
+      paused: { type: 'boolean' },
+      event_name: { type: 'string' },
+      estimated_cost_usd: { type: 'number', minimum: 0 },
+      force: { type: 'boolean' },
+      war_room_id: { type: 'string' },
+      chief_id: { type: 'string' },
+      governance_tier: { type: 'string' },
+      context_mode: { type: 'string' },
+      participants: { type: 'array', items: { type: 'string' } },
+      slot: { type: 'string', enum: ['spec', 'patch', 'test_report', 'audit', 'decision'] },
+      author: { type: 'string' },
+      file_path: { type: 'string' },
+      summary: { type: 'string' },
+      slug: { type: 'string' },
+      description: { type: 'string' },
+      source_sop: { type: 'string' },
+      schema: { type: 'object' },
+      data: { type: 'array', items: { type: 'object' } },
+      status: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+    }, ['action']),
   },
   {
     name: 'collab_webhooks',
     description: `SSRF-guarded HMAC-SHA256 webhooks (${[...VALID_WEBHOOK_FORMATS].join(' | ')}): list, save, delete, test.`,
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'save', 'delete', 'test'] },
-        webhook_id: { type: 'string' },
-        name: { type: 'string' },
-        format: { type: 'string', enum: ['generic', 'slack', 'discord', 'feishu', 'dingtalk', 'telegram'] },
-        url: { type: 'string' },
-        secret_env: { type: 'string', description: 'Env variable name (*_SECRET | *_TOKEN | *_KEY) for HMAC signature.' },
-        events: { type: 'array', items: { type: 'string' } },
-        enabled: { type: 'boolean' },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['list', 'save', 'delete', 'test'] },
+      webhook_id: { type: 'string' },
+      name: { type: 'string' },
+      format: { type: 'string', enum: ['generic', 'slack', 'discord', 'feishu', 'dingtalk', 'telegram'] },
+      url: { type: 'string' },
+      secret_env: { type: 'string', description: 'Env variable name (*_SECRET | *_TOKEN | *_KEY) for HMAC signature.' },
+      events: { type: 'array', items: { type: 'string' } },
+      enabled: { type: 'boolean' },
+    }, ['action']),
   },
   {
     name: 'collab_usage',
     _meta: INLINE_CHAT_STRIP_META,
     description: 'Real-time cross-agent token, cost, cache, MCP audit, OTLP GenAI traces, Headroom compression, plus v6 cache flamegraph, fleet overview, and protocol convergence.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: [
-            'live', 'summary', 'audit', 'traces', 'compress_context',
-            'cache_flamegraph', 'fleet_overview', 'protocols',
-          ],
-        },
-        include_local_scan: { type: 'boolean' },
-        batch_id: { type: 'string' },
-        task_id: { type: 'string' },
-        text: { type: 'string' },
-        payload: { description: 'Optional JSON object or array to compress when action="compress_context".' },
-        mode: { type: 'string', enum: ['auto', 'json', 'logs', 'diff', 'text'] },
-        max_chars: { type: 'integer', minimum: 256, maximum: 200000 },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-        _format: { type: 'string', enum: ['json', 'toon'] },
+    inputSchema: objectInput({
+      action: {
+        type: 'string',
+        enum: [
+          'live', 'summary', 'audit', 'traces', 'compress_context',
+          'cache_flamegraph', 'fleet_overview', 'protocols',
+        ],
       },
-    },
+      include_local_scan: { type: 'boolean' },
+      batch_id: { type: 'string' },
+      task_id: { type: 'string' },
+      text: { type: 'string' },
+      payload: { description: 'Optional JSON object or array to compress when action="compress_context".' },
+      mode: { type: 'string', enum: ['auto', 'json', 'logs', 'diff', 'text'] },
+      max_chars: { type: 'integer', minimum: 256, maximum: 200000 },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+      _format: { type: 'string', enum: ['json', 'toon'] },
+    }),
   },
   {
     name: 'collab_evolve',
     description: 'Self-Evolution & v6 Institution Compiler engine: record issues, tune router, dispatch upgrades, dogfood, compile/list/falsify institutions, and audit rule rot.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: {
-          type: 'string',
-          enum: [
-            'record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve', 'dogfood',
-            'compile_institution', 'list_institutions', 'falsify_institution', 'audit_rule_rot',
-          ],
-        },
-        base_url: { type: 'string', description: 'Optional running dashboard base URL for action="dogfood".' },
-        ephemeral: { type: 'boolean', description: 'Boot ephemeral local server on port 0 during action="dogfood".' },
-        record_items: { type: 'boolean', description: 'Record dogfood issues into improvement_items (default true).' },
-        include_arch_health: { type: 'boolean' },
-        item_id: { type: 'string' },
-        source: { type: 'string' },
-        category: { type: 'string' },
-        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
-        project: { type: 'string' },
-        component: { type: 'string' },
-        title: { type: 'string' },
-        evidence_summary: { type: 'string' },
-        root_cause: { type: 'string' },
-        proposed_fix: { type: 'string' },
-        status: { type: 'string', enum: ['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed', 'active', 'falsified', 'all'] },
-        note: { type: 'string' },
-        project_dir: { type: 'string' },
-        member: { type: 'string' },
-        preset: { type: 'string' },
-        enqueue: { type: 'boolean' },
-        sync_beads: { type: 'boolean' },
-        days: { type: 'integer', minimum: 1, maximum: 365 },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-        approval_id: { type: 'string' },
-        institution_id: { type: 'string' },
-        tier: { type: 'string', enum: ['L1_hard_constraint', 'L2_automated_check', 'L3_prose_rule'] },
-        trigger_pattern: { type: 'string' },
-        executable_check: { type: 'string' },
-        rationale: { type: 'string' },
-        source_decision_id: { type: 'string' },
-        reason: { type: 'string' },
-        actor: { type: 'string' },
-        max_fp_rate: { type: 'number', minimum: 0, maximum: 1 },
-        stale_days: { type: 'integer', minimum: 1, maximum: 365 },
+    inputSchema: objectInput({
+      action: {
+        type: 'string',
+        enum: [
+          'record', 'list', 'analyze', 'apply_tuning', 'dispatch_upgrade', 'verify_upgrade', 'resolve', 'dogfood',
+          'compile_institution', 'list_institutions', 'falsify_institution', 'audit_rule_rot',
+        ],
       },
-    },
+      base_url: { type: 'string', description: 'Optional running dashboard base URL for action="dogfood".' },
+      ephemeral: { type: 'boolean', description: 'Boot ephemeral local server on port 0 during action="dogfood".' },
+      record_items: { type: 'boolean', description: 'Record dogfood issues into improvement_items (default true).' },
+      include_arch_health: { type: 'boolean' },
+      item_id: { type: 'string' },
+      source: { type: 'string' },
+      category: { type: 'string' },
+      severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+      project: { type: 'string' },
+      component: { type: 'string' },
+      title: { type: 'string' },
+      evidence_summary: { type: 'string' },
+      root_cause: { type: 'string' },
+      proposed_fix: { type: 'string' },
+      status: { type: 'string', enum: ['open', 'tuned', 'in_progress', 'ready_to_merge', 'applied', 'dismissed', 'active', 'falsified', 'all'] },
+      note: { type: 'string' },
+      project_dir: { type: 'string' },
+      member: { type: 'string' },
+      preset: { type: 'string' },
+      enqueue: { type: 'boolean' },
+      sync_beads: { type: 'boolean' },
+      days: { type: 'integer', minimum: 1, maximum: 365 },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+      approval_id: { type: 'string' },
+      institution_id: { type: 'string' },
+      tier: { type: 'string', enum: ['L1_hard_constraint', 'L2_automated_check', 'L3_prose_rule'] },
+      trigger_pattern: { type: 'string' },
+      executable_check: { type: 'string' },
+      rationale: { type: 'string' },
+      source_decision_id: { type: 'string' },
+      reason: { type: 'string' },
+      actor: { type: 'string' },
+      max_fp_rate: { type: 'number', minimum: 0, maximum: 1 },
+      stale_days: { type: 'integer', minimum: 1, maximum: 365 },
+    }, ['action']),
   },
   {
     name: 'collab_graph',
     description: 'Dual-Graph engine: scan/rank repo assets, compute blast radius, run arch_health checks, manage exploration nodes/intents, detect stuck loops, distill bounded context.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['scan_assets', 'upsert_asset', 'link_assets', 'list_assets', 'rank_assets', 'blast_radius', 'arch_health', 'stuck_check', 'upsert_node', 'link_nodes', 'anchor', 'claim_intent', 'complete_intent', 'graph', 'coverage', 'distill'] },
-        project_dir: { type: 'string' },
-        project: { type: 'string' },
-        max_files: { type: 'integer', minimum: 1, maximum: 1000 },
-        asset_id: { type: 'string' },
-        from_asset_id: { type: 'string' },
-        to_asset_id: { type: 'string' },
-        focus_assets: { type: 'array', items: { type: 'string' } },
-        focus_files: { type: 'array', items: { type: 'string' } },
-        target_assets: { type: 'array', items: { type: 'string' } },
-        max_depth: { type: 'integer', minimum: 1, maximum: 8 },
-        window_minutes: { type: 'integer', minimum: 5, maximum: 1440 },
-        batch_id: { type: 'string' },
-        kind: { type: 'string', description: `Asset (${ASSET_KINDS.join('|')}) or Node (${EXPLORATION_NODE_KINDS.join('|')}).` },
-        name: { type: 'string' },
-        ref_path: { type: 'string' },
-        parent_asset_id: { type: 'string' },
-        scope_status: { type: 'string', enum: ['in_scope', 'out_of_scope', 'sensitive'] },
-        mission_id: { type: 'string' },
-        node_id: { type: 'string' },
-        from_node_id: { type: 'string' },
-        to_node_id: { type: 'string' },
-        relation: { type: 'string', description: `Asset (${ASSET_EDGE_RELATIONS.join('|')}) or Exploration (${EXPLORATION_EDGE_RELATIONS.join('|')}).` },
-        anchor_role: { type: 'string', enum: [...ANCHOR_ROLES] },
-        title: { type: 'string' },
-        detail: { type: 'string' },
-        status: { type: 'string' },
-        priority: { type: 'integer', minimum: 0, maximum: 100 },
-        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
-        owner_agent: { type: 'string' },
-        linked_task_id: { type: 'string' },
-        verified_receipt_id: { type: 'string' },
-        dedupe_key: { type: 'string' },
-        ttl_minutes: { type: 'integer', minimum: 1, maximum: 240 },
-        outcome_summary: { type: 'string' },
-        yielded_nodes: { type: 'array', items: { type: 'object' } },
-        receipt: { type: 'object' },
-        force: { type: 'boolean' },
-        max_chars: { type: 'integer', minimum: 256, maximum: 8000 },
-        limit: { type: 'integer', minimum: 1, maximum: 500 },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['scan_assets', 'upsert_asset', 'link_assets', 'list_assets', 'rank_assets', 'blast_radius', 'arch_health', 'stuck_check', 'upsert_node', 'link_nodes', 'anchor', 'claim_intent', 'complete_intent', 'graph', 'coverage', 'distill'] },
+      project_dir: { type: 'string' },
+      project: { type: 'string' },
+      max_files: { type: 'integer', minimum: 1, maximum: 1000 },
+      persist_scan: { type: 'boolean' },
+      asset_id: { type: 'string' },
+      from_asset_id: { type: 'string' },
+      to_asset_id: { type: 'string' },
+      focus_assets: { type: 'array', items: { type: 'string' } },
+      focus_files: { type: 'array', items: { type: 'string' } },
+      target_assets: { type: 'array', items: { type: 'string' } },
+      max_depth: { type: 'integer', minimum: 1, maximum: 8 },
+      window_minutes: { type: 'integer', minimum: 5, maximum: 1440 },
+      batch_id: { type: 'string' },
+      kind: { type: 'string', description: `Asset (${ASSET_KINDS.join('|')}) or Node (${EXPLORATION_NODE_KINDS.join('|')}).` },
+      name: { type: 'string' },
+      ref_path: { type: 'string' },
+      parent_asset_id: { type: 'string' },
+      scope_status: { type: 'string', enum: ['in_scope', 'out_of_scope', 'sensitive'] },
+      mission_id: { type: 'string' },
+      node_id: { type: 'string' },
+      from_node_id: { type: 'string' },
+      to_node_id: { type: 'string' },
+      relation: { type: 'string', description: `Asset (${ASSET_EDGE_RELATIONS.join('|')}) or Exploration (${EXPLORATION_EDGE_RELATIONS.join('|')}).` },
+      anchor_role: { type: 'string', enum: [...ANCHOR_ROLES] },
+      title: { type: 'string' },
+      detail: { type: 'string' },
+      status: { type: 'string' },
+      priority: { type: 'integer', minimum: 0, maximum: 100 },
+      severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+      owner_agent: { type: 'string' },
+      linked_task_id: { type: 'string' },
+      verified_receipt_id: { type: 'string' },
+      dedupe_key: { type: 'string' },
+      ttl_minutes: { type: 'integer', minimum: 1, maximum: 240 },
+      outcome_summary: { type: 'string' },
+      yielded_nodes: { type: 'array', items: { type: 'object' } },
+      receipt: { type: 'object' },
+      force: { type: 'boolean' },
+      max_chars: { type: 'integer', minimum: 256, maximum: 8000 },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+    }, ['action']),
   },
   {
     name: 'collab_evidence',
     description: 'Record SHA-256 receipts, proof-gate findings, run deliverable anti-slop quality_audit, or scaffold DESIGN.md / SPEC.md.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['record', 'list', 'get', 'verify_finding', 'quality_audit', 'adversarial_brief', 'scaffold_design_md', 'scaffold_vibe_spec'] },
-        author_family: { type: 'string' },
-        reviewer_family: { type: 'string' },
-        strict_scope: { type: 'string' },
-        receipt_id: { type: 'string' },
-        finding_node_id: { type: 'string' },
-        mission_id: { type: 'string' },
-        project: { type: 'string' },
-        task_id: { type: 'string' },
-        node_id: { type: 'string' },
-        asset_id: { type: 'string' },
-        kind: { type: 'string', enum: [...RECEIPT_KINDS] },
-        actor: { type: 'string' },
-        summary: { type: 'string' },
-        command_or_ref: { type: 'string' },
-        exit_code: { type: 'integer' },
-        payload_text: { type: 'string' },
-        note: { type: 'string' },
-        project_dir: { type: 'string' },
-        files: { type: 'array', items: { type: 'string' } },
-        record_receipt: { type: 'boolean' },
-        include_arch_health: { type: 'boolean' },
-        strict: { type: 'boolean' },
-        preset: { type: 'string', enum: [...Object.keys(DESIGN_PRESETS)] },
-        goal: { type: 'string' },
-        write: { type: 'boolean' },
-        overwrite: { type: 'boolean' },
-        output_path: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-      },
-    },
+    inputSchema: objectInput({
+      action: { type: 'string', enum: ['record', 'list', 'get', 'verify_finding', 'quality_audit', 'adversarial_brief', 'scaffold_design_md', 'scaffold_vibe_spec'] },
+      author_family: { type: 'string' },
+      reviewer_family: { type: 'string' },
+      strict_scope: { type: 'string' },
+      receipt_id: { type: 'string' },
+      finding_node_id: { type: 'string' },
+      mission_id: { type: 'string' },
+      project: { type: 'string' },
+      task_id: { type: 'string' },
+      node_id: { type: 'string' },
+      asset_id: { type: 'string' },
+      kind: { type: 'string', enum: [...RECEIPT_KINDS] },
+      actor: { type: 'string' },
+      summary: { type: 'string' },
+      command_or_ref: { type: 'string' },
+      exit_code: { type: 'integer' },
+      payload_text: { type: 'string' },
+      note: { type: 'string' },
+      project_dir: { type: 'string' },
+      files: { type: 'array', items: { type: 'string' } },
+      record_receipt: { type: 'boolean' },
+      include_arch_health: { type: 'boolean' },
+      strict: { type: 'boolean' },
+      preset: { type: 'string', enum: [...Object.keys(DESIGN_PRESETS)] },
+      goal: { type: 'string' },
+      write: { type: 'boolean' },
+      overwrite: { type: 'boolean' },
+      output_path: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+    }, ['action']),
   },
   {
     name: 'collab_approvals',
     description: 'Execution Brakes, Approval Gates & v6 Governance Core: brakes, HITL approvals, constitutional charter, worthiness, CaMeL taint, escalation compression, fleet pause, and revision-bound approval tokens.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: {
-          type: 'string',
-          enum: [
-            'save_brake', 'list_brakes', 'delete_brake', 'evaluate', 'request', 'list', 'approve', 'reject', 'approve_and_resume', 'expire', 'reconcile_merge',
-            'governance_overview', 'worthiness_check', 'taint_check', 'escalation_clusters', 'ingest_escalation',
-            'decide_escalation_cluster', 'toggle_fleet_pause', 'set_governance_tier', 'save_charter_rule', 'approval_bind',
-          ],
-        },
-        task_id: { type: 'string' },
-        cleanup: { type: 'boolean' },
-        allow_already_approved: { type: 'boolean' },
-        brake_id: { type: 'string' },
-        name: { type: 'string' },
-        kind: { type: 'string', description: `Brake kind (${BRAKE_KINDS.join('|')}) or charter rule kind (never_do|guard).` },
-        scope_project: { type: 'string' },
-        target_pattern: { type: 'string' },
-        action_types: { type: 'array', items: { type: 'string' } },
-        risk_level: { type: 'string', enum: [...RISK_LEVELS] },
-        threshold: { type: 'integer', minimum: 1, maximum: 500 },
-        effect: { type: 'string', enum: [...BRAKE_EFFECTS] },
-        reason: { type: 'string' },
-        enabled: { type: 'boolean' },
-        approval_id: { type: 'string' },
-        action_type: { type: 'string', description: `Action type (${APPROVAL_ACTION_TYPES.join('|')} or custom revision-bound action).` },
-        actor: { type: 'string' },
-        member: { type: 'string' },
-        role: { type: 'string' },
-        project_dir: { type: 'string' },
-        title: { type: 'string' },
-        prompt: { type: 'string' },
-        batch_id: { type: 'string' },
-        reserve_paths: { type: 'array', items: { type: 'string' } },
-        summary: { type: 'string' },
-        payload_sha256: { type: 'string' },
-        payload_preview: { type: 'object' },
-        matched_brake_id: { type: 'string' },
-        ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
-        decided_by: { type: 'string' },
-        note: { type: 'string' },
-        status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired', 'consumed', 'open', 'decided', 'all'] },
-        enabled_only: { type: 'boolean' },
-        limit: { type: 'integer', minimum: 1, maximum: 200 },
-        root_cause: { type: 'string' },
-        counterfactual_value: { type: 'string' },
-        reversibility: { type: 'string', enum: ['reversible', 'partially_reversible', 'irreversible'] },
-        estimated_agents: { type: 'integer', minimum: 1 },
-        content: { type: 'string' },
-        source_kind: { type: 'string', enum: ['trusted', 'workspace_untrusted', 'external_untrusted'] },
-        severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
-        cluster_key: { type: 'string' },
-        category: { type: 'string' },
-        worker_id: { type: 'string' },
-        chief_id: { type: 'string' },
-        detail: { type: 'string' },
-        items: { type: 'array', items: { type: 'object' } },
-        escalation_ids: { type: 'array', items: { type: 'string' } },
-        decision: { type: 'string', enum: ['approve', 'reject', 'defer', 'escalate', 'dismiss'] },
-        compile_to_institution: { type: 'boolean' },
-        paused: { type: 'boolean' },
-        cascade_workers: { type: 'boolean' },
-        tier: { type: 'string' },
-        rule_id: { type: 'string' },
-        scope: { type: 'string' },
-        enforcement: { type: 'string', enum: ['closed', 'warn', 'audit'] },
-        pattern: { type: 'string' },
-        rationale: { type: 'string' },
-        plan_revision_sha: { type: 'string' },
-        payload: { type: 'object' },
-        requester_actor: { type: 'string' },
-        ttl_ms: { type: 'integer', minimum: 1000 },
+    inputSchema: objectInput({
+      action: {
+        type: 'string',
+        enum: [
+          'save_brake', 'list_brakes', 'delete_brake', 'evaluate', 'request', 'list', 'approve', 'reject', 'approve_and_resume', 'expire', 'reconcile_merge',
+          'governance_overview', 'worthiness_check', 'taint_check', 'escalation_clusters', 'ingest_escalation',
+          'decide_escalation_cluster', 'toggle_fleet_pause', 'set_governance_tier', 'save_charter_rule', 'approval_bind',
+        ],
       },
-    },
+      task_id: { type: 'string' },
+      cleanup: { type: 'boolean' },
+      allow_already_approved: { type: 'boolean' },
+      brake_id: { type: 'string' },
+      name: { type: 'string' },
+      kind: { type: 'string', description: `Brake kind (${BRAKE_KINDS.join('|')}) or charter rule kind (never_do|guard).` },
+      scope_project: { type: 'string' },
+      target_pattern: { type: 'string' },
+      action_types: { type: 'array', items: { type: 'string' } },
+      risk_level: { type: 'string', enum: [...RISK_LEVELS] },
+      threshold: { type: 'integer', minimum: 1, maximum: 500 },
+      effect: { type: 'string', enum: [...BRAKE_EFFECTS] },
+      reason: { type: 'string' },
+      enabled: { type: 'boolean' },
+      approval_id: { type: 'string' },
+      action_type: { type: 'string', description: `Action type (${APPROVAL_ACTION_TYPES.join('|')} or custom revision-bound action).` },
+      actor: { type: 'string' },
+      member: { type: 'string' },
+      role: { type: 'string' },
+      project_dir: { type: 'string' },
+      title: { type: 'string' },
+      prompt: { type: 'string' },
+      batch_id: { type: 'string' },
+      reserve_paths: { type: 'array', items: { type: 'string' } },
+      summary: { type: 'string' },
+      payload_sha256: { type: 'string' },
+      payload_preview: { type: 'object' },
+      matched_brake_id: { type: 'string' },
+      ttl_minutes: { type: 'integer', minimum: 1, maximum: 1440 },
+      decided_by: { type: 'string' },
+      note: { type: 'string' },
+      status: { type: 'string', enum: ['pending', 'approved', 'rejected', 'expired', 'consumed', 'open', 'decided', 'all'] },
+      enabled_only: { type: 'boolean' },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+      root_cause: { type: 'string' },
+      counterfactual_value: { type: 'string' },
+      reversibility: { type: 'string', enum: ['reversible', 'partially_reversible', 'irreversible'] },
+      estimated_agents: { type: 'integer', minimum: 1 },
+      content: { type: 'string' },
+      source_kind: { type: 'string', enum: ['trusted', 'workspace_untrusted', 'external_untrusted'] },
+      severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] },
+      cluster_key: { type: 'string' },
+      category: { type: 'string' },
+      worker_id: { type: 'string' },
+      chief_id: { type: 'string' },
+      detail: { type: 'string' },
+      items: { type: 'array', items: { type: 'object' } },
+      escalation_ids: { type: 'array', items: { type: 'string' } },
+      decision: { type: 'string', enum: ['approve', 'reject', 'defer', 'escalate', 'dismiss'] },
+      compile_to_institution: { type: 'boolean' },
+      paused: { type: 'boolean' },
+      cascade_workers: { type: 'boolean' },
+      tier: { type: 'string' },
+      rule_id: { type: 'string' },
+      scope: { type: 'string' },
+      enforcement: { type: 'string', enum: ['closed', 'warn', 'audit'] },
+      pattern: { type: 'string' },
+      rationale: { type: 'string' },
+      plan_revision_sha: { type: 'string' },
+      payload: { type: 'object' },
+      requester_actor: { type: 'string' },
+      ttl_ms: { type: 'integer', minimum: 1000 },
+    }, ['action']),
   },
 ]);
 
 export const MCP_PROFILES = Object.freeze({
+  micro: [...FROZEN_MICRO_TOOLS],
   core: [
     'collab_cockpit', 'collab_roster', 'collab_plan', 'collab_dispatch',
     'collab_poll', 'collab_poll_batch', 'collab_record_handoff', 'collab_cancel',
@@ -1305,12 +1208,14 @@ export const MCP_PROFILES = Object.freeze({
   full: null,
 });
 
+export const MCP_PROFILE_NAMES = Object.freeze(Object.keys(MCP_PROFILES));
+
 export function getToolsForProfile(profile = 'full', allowlist = null) {
   let list = TOOLS;
   const pName = String(profile || 'full').trim().toLowerCase();
   if (pName !== 'full') {
     const names = MCP_PROFILES[pName];
-    if (!names) throw new Error(`Unknown MCP profile "${profile}". Use: core | cockpit | full`);
+    if (!names) throw new Error(`Unknown MCP profile "${profile}". Use: micro | core | cockpit | full`);
     const set = new Set(names);
     list = TOOLS.filter((t) => set.has(t.name));
   }
@@ -1319,6 +1224,58 @@ export function getToolsForProfile(profile = 'full', allowlist = null) {
     list = list.filter((t) => allow.has(t.name));
   }
   return list;
+}
+
+/**
+ * Shared transport-agnostic MCP profile & allowlist cap resolver.
+ * Strictly intersects requested profile/allowlist against serverMaxProfile/serverAllowlist
+ * so a client can NEVER widen beyond server policy (including non-nested micro vs core).
+ */
+export function resolveEffectiveMcpScope({
+  serverMaxProfile = undefined,
+  reqProfile = null,
+  serverAllowlist = null,
+  reqAllowlist = null,
+} = {}) {
+  const norm = (p) => {
+    const k = String(p || '').trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(MCP_PROFILES, k) ? k : null;
+  };
+  let effServer = 'full';
+  if (serverMaxProfile !== undefined && serverMaxProfile !== null && String(serverMaxProfile).trim() !== '') {
+    const parsedServer = norm(serverMaxProfile);
+    if (!parsedServer) {
+      throw Object.assign(
+        new Error(`INVALID_MCP_SERVER_PROFILE: Unknown COLLAB_HUB_MCP_PROFILE "${serverMaxProfile}". Use: ${MCP_PROFILE_NAMES.join(' | ')}`),
+        { code: 'INVALID_MCP_SERVER_PROFILE' },
+      );
+    }
+    effServer = parsedServer;
+  }
+  let effReq = effServer;
+  if (reqProfile !== undefined && reqProfile !== null) {
+    const parsedReq = norm(reqProfile);
+    if (!parsedReq) {
+      throw Object.assign(
+        new Error(`INVALID_MCP_PROFILE: Unknown MCP profile "${reqProfile}". Use: ${MCP_PROFILE_NAMES.join(' | ')}`),
+        { code: 'INVALID_MCP_PROFILE' },
+      );
+    }
+    effReq = parsedReq;
+  }
+  const serverAllowedSet = new Set(getToolsForProfile(effServer, serverAllowlist).map((t) => t.name));
+  const reqTools = getToolsForProfile(effReq, reqAllowlist).map((t) => t.name);
+  const intersected = reqTools.filter((name) => serverAllowedSet.has(name));
+  const exactUnfilteredServer = (
+    effReq === effServer
+    && !Array.isArray(serverAllowlist)
+    && !Array.isArray(reqAllowlist)
+  );
+  return {
+    profile: exactUnfilteredServer ? effServer : effReq,
+    allowlist: exactUnfilteredServer ? null : intersected,
+    server_max_profile: effServer,
+  };
 }
 
 function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT } = {}) {
@@ -1330,7 +1287,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
   const skills_hub = buildSkillsRulesSnapshot({ projectDir: projectDir || WORKSPACE_ROOT });
   const self_improve = getSelfImproveSummary(db);
   const workspaces = listWorkspaceProjects(WORKSPACE_ROOT).slice(0, 30);
-  const rooms = listCollabRooms(db);
+  const rooms = listCollabRooms(db, { skipExpire: true });
   const artifacts = listArtifacts(db, { limit: 20 });
   const budget_summary = evaluateBudget(db, { projectDir: projectDir || WORKSPACE_ROOT });
   const triggers = listTriggers(db);
@@ -1339,7 +1296,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
   const live_usage = getLiveAgentUsage(db, { includeLocalScan: true });
   const evolution = getEvolutionSummary(db);
   const dual_graph = computeAssetCoverage(db);
-  const pending_approvals = listApprovalRequests(db, { status: 'pending', limit: 10 }).counts;
+  const pending_approvals = listApprovalRequests(db, { status: 'pending', limit: 10, skipExpire: true }).counts;
   const stuck_loops = detectStuckPatterns(db);
   const glance = buildGlanceState(db);
   return {
@@ -1374,6 +1331,7 @@ function buildCockpitSnapshot(db, { tab = 'radar', projectDir = WORKSPACE_ROOT }
 export async function handleToolCall(db, name, args = {}, opts = {}) {
   const signal = opts?.signal || null;
   signal?.throwIfAborted?.();
+  ensureKernelPacksInitialized({ db });
   switch (name) {
     case 'collab_cockpit':
     case 'collab_cockpit_state':
@@ -1460,10 +1418,21 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         enabled: args.enabled ?? true,
       });
     case 'collab_agent_list':
+      if (args.session_action !== undefined) {
+        const { runSessionClient } = await import('./session-client.mjs');
+        return runSessionClient(db, { action: args.session_action, provider: args.provider, project_dir: args.project_dir,
+          session_id: args.session_id, request_id: args.request_id, runtime: args.runtime, surface: args.surface }, 'query');
+      }
       return { agents: listAgents(db, { includeDisabled: Boolean(args.include_disabled) }) };
     case 'collab_agent_remove':
       return removeAgent(db, args.agent_id);
     case 'collab_dispatch':
+      if (args.session_action !== undefined) {
+        const { runSessionClient } = await import('./session-client.mjs');
+        return runSessionClient(db, { action: args.session_action, provider: args.member, project_dir: args.project_dir,
+          session_id: args.session_id, prompt: args.prompt, review_packet: args.review_packet, runtime: args.runtime, surface: args.surface,
+          request_id: args.request_id, approval_id: args.approval_id, intent: args.intent || 'review' }, 'dispatch');
+      }
       return dispatchBackgroundTask(db, {
         taskId: args.task_id,
         batchId: args.batch_id,
@@ -1540,9 +1509,15 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_cooldown': {
       if (args.action === 'status') return { members: getMemberStatuses(db) };
-      if (!args.member) throw new Error('member is required for set/clear');
-      if (args.action === 'set') return setMemberCooldown(db, args.member, args.seconds || 1800, args.reason || 'Manual cooldown', args.channel || null);
-      return clearMemberCooldown(db, args.member);
+      if (args.action === 'set') {
+        if (!args.member) throw new Error('member is required for set');
+        return setMemberCooldown(db, args.member, args.seconds || 1800, args.reason || 'Manual cooldown', args.channel || null);
+      }
+      if (args.action === 'clear') {
+        if (!args.member) throw new Error('member is required for clear');
+        return clearMemberCooldown(db, args.member);
+      }
+      throw new Error(`Unsupported collab_cooldown action: ${args.action}`);
     }
     case 'collab_worktree_create': {
       const wt = createWorktree(db, { repoDir: args.repo_dir, taskId: args.task_id, member: args.member, baseRef: args.base_ref });
@@ -1723,8 +1698,47 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_mcp_find_tools':
       return findMcpTools(db, { query: args.query || '', serverId: args.server_id || null, searchIn: args.search_in || 'both', limit: args.limit || 30 });
-    case 'collab_mcp_call_tool':
+    case 'collab_mcp_call_tool': {
+      ensureKernelPacksBooted({ appRoot: APP_ROOT });
+      if (args.server_id === 'collab-hub') {
+        const metaDepth = Number(opts?._metaDepth || 0);
+        const targetTool = String(args.tool_name || '').trim();
+        if (targetTool === 'collab_mcp_call_tool' || metaDepth >= 2) {
+          throw new Error('MCP_META_RECURSION_BLOCKED: Recursive collab_mcp_call_tool calls are forbidden');
+        }
+        if (opts?.profile || Array.isArray(opts?.allowlist)) {
+          const allowedInProfile = new Set(getToolsForProfile(opts.profile || 'full', opts.allowlist || null).map((t) => t.name));
+          if (!allowedInProfile.has(targetTool)) {
+            throw Object.assign(
+              new Error(`TOOL_NOT_ALLOWED_IN_PROFILE: Tool "${targetTool}" is disabled for profile="${opts.profile || 'custom'}"`),
+              { code: 'TOOL_NOT_ALLOWED_IN_PROFILE' },
+            );
+          }
+        }
+        const targetArgs = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
+        if (opts?.fromMcpProtocol && opts?.allowOperatorMutations !== true && isMutatingToolCall(targetTool, targetArgs)) {
+          throw Object.assign(
+            new Error(`OPERATOR_AUTHORITY_REQUIRED: Mutating tool call "${targetTool}${targetArgs.action ? `.${targetArgs.action}` : ''}" cannot be self-proxied via collab_mcp_call_tool without operator authority`),
+            { code: 'OPERATOR_AUTHORITY_REQUIRED' },
+          );
+        }
+        return handleToolCall(db, targetTool, targetArgs, { ...opts, _metaDepth: metaDepth + 1 });
+      }
+      if (args.server_id === 'pack') {
+        const capName = String(args.tool_name || '').trim();
+        if (!SAFE_MCP_READONLY_PACK_CAPABILITIES.has(capName)) {
+          throw new Error(`MCP_PACK_CAPABILITY_FORBIDDEN: Capability "${capName}" is privileged or unlisted and cannot be invoked over MCP`);
+        }
+        const safeArgs = { ...(args.arguments && typeof args.arguments === 'object' ? args.arguments : {}) };
+        delete safeArgs.db;
+        delete safeArgs.source_db;
+        const payload = capName === 'audit-ledger:verify'
+          ? { db }
+          : (capName === 'ifc-sandbox:evaluate-rule-of-two' ? { ...safeArgs, db } : safeArgs);
+        return callCapability(capName, payload, { callerOrigin: 'mcp' });
+      }
       return callMcpServerTool(db, { serverId: args.server_id, toolName: args.tool_name, toolArgs: args.arguments || {}, timeoutMs: args.timeout_ms || 15000 });
+    }
     case 'collab_skills_hub': {
       if (args.action === 'snapshot') return buildSkillsRulesSnapshot({ projectDir: args.project_dir || WORKSPACE_ROOT });
       if (args.action === 'guide') {
@@ -1765,8 +1779,8 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     }
     case 'collab_room': {
       const act = args.action;
-      if (act === 'list') return { rooms: listCollabRooms(db) };
-      if (act === 'status') return { room: getRoomStatus(db, args.room_id || args.name) };
+      if (act === 'list') return { rooms: listCollabRooms(db, { skipExpire: true }) };
+      if (act === 'status') return { room: getRoomStatus(db, args.room_id || args.name || args.project_dir) };
       if (act === 'reconcile_stale') return reconcileStaleClaimsInAllRooms(db);
       if (act === 'create') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
@@ -1792,21 +1806,22 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
         });
       }
       if (act === 'log') {
-        return { entry: appendRoomLog(db, { roomId: args.room_id || args.name, actor: args.actor || 'collab-hub', kind: args.kind || 'note', message: args.message }) };
+        return { entry: appendRoomLog(db, { roomId: args.room_id || args.name || args.project_dir, actor: args.actor || 'collab-hub', kind: args.kind || 'note', message: args.message }) };
       }
       if (act === 'claim') {
-        return { claim: claimRoomPath(db, { roomId: args.room_id || args.name, pathGlob: args.path_glob, ownerAgent: args.owner_agent || args.agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' }) };
+        const claim = claimRoomPath(db, { roomId: args.room_id || args.name || args.project_dir, pathGlob: args.path_glob, ownerAgent: args.owner_agent || args.agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' });
+        return { ...claim, claim };
       }
       if (act === 'renew') {
         return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null, ttlMinutes: args.ttl_minutes ?? 30 }) };
       }
       if (act === 'release') {
-        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null }) };
+        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || args.project_dir || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null }) };
       }
       if (act === 'promote') {
         if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
         return promoteInboxFile(db, {
-          roomId: args.room_id || args.name,
+          roomId: args.room_id || args.name || args.project_dir,
           agent: args.agent || args.owner_agent,
           relPath: args.rel_path,
           destRelPath: args.dest_rel_path || null,
@@ -2031,19 +2046,23 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       if (act === 'audit_rule_rot') return v6Core.auditRuleRot(db, { maxFpRate: args.max_fp_rate ?? 0.25, staleDays: args.stale_days ?? 30 });
       if (act === 'list') return { items: listImprovementItems(db, { status: args.status || null, category: args.category || null, limit: args.limit ?? 50 }), summary: getEvolutionSummary(db) };
       if (act === 'record') {
-        return {
-          item: recordImprovementItem(db, {
-            source: args.source || 'manual',
-            category: args.category || 'reliability',
-            severity: args.severity || 'medium',
-            project: args.project || '*',
-            component: args.component || '*',
-            title: args.title,
-            evidenceSummary: args.evidence_summary || '',
-            rootCause: args.root_cause || '',
-            proposedFix: args.proposed_fix || '',
-          }),
-        };
+        ensureKernelPacksBooted();
+        const rec = callCapabilitySync('self-evolution:record-item', {
+          db,
+          source: args.source || 'manual',
+          category: args.category || 'reliability',
+          severity: args.severity || 'medium',
+          project: args.project || '*',
+          component: args.component || '*',
+          title: args.title,
+          evidenceSummary: args.evidence_summary || '',
+          rootCause: args.root_cause || '',
+          proposedFix: args.proposed_fix || '',
+        });
+        if (rec?.detached) {
+          return { ok: false, detached: true, module: 'self-evolution', item: null };
+        }
+        return { item: rec };
       }
       if (act === 'analyze') return analyzeEvolutionOpportunities(db, { syncBeads: Boolean(args.sync_beads), projectDir: args.project_dir || WORKSPACE_ROOT });
       if (act === 'apply_tuning') return applyEvolutionTuning(db, { days: args.days ?? 30 });
@@ -2107,6 +2126,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           projectDir: args.project_dir || null,
           project: args.project || null,
           maxFiles: args.max_files ?? 200,
+          persistScan: args.persist_scan !== false,
         });
       }
       if (act === 'stuck_check') {
@@ -2352,7 +2372,7 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       }
       if (act === 'list') {
         return {
-          ...listApprovalRequests(db, { status: args.status || null, limit: args.limit ?? 50 }),
+          ...listApprovalRequests(db, { status: args.status || null, limit: args.limit ?? 50, skipExpire: true }),
           brakes: listExecutionBrakes(db, { enabledOnly: false }),
         };
       }
@@ -2446,16 +2466,18 @@ export async function handleMcpJsonRpcMessage(db, msg, {
       sessionState.detectedClientName = String(params?.clientInfo?.name || '');
       sessionState.detectedClientVersion = String(params?.clientInfo?.version || '');
       sessionState.detectedHostMember = inferDesktopMemberFromClientName(sessionState.detectedClientName);
-      if (sessionState.detectedHostMember) {
-        try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
+      if (!db?.__collabHubSnapshot) {
+        if (sessionState.detectedHostMember) {
+          try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
+        }
+        recordMcpClientActivity(db, {
+          clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
+          clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
+          clientVersion: sessionState.detectedClientVersion,
+          transport,
+          profile,
+        });
       }
-      recordMcpClientActivity(db, {
-        clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
-        clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
-        clientVersion: sessionState.detectedClientVersion,
-        transport,
-        profile,
-      });
       return {
         jsonrpc: '2.0',
         id,
@@ -2507,10 +2529,20 @@ export async function handleMcpJsonRpcMessage(db, msg, {
         try { ac.abort('outer_signal_aborted'); } catch {}
       };
       signal?.addEventListener?.('abort', onOuterAbort, { once: true });
-      const bytesIn = Buffer.byteLength(JSON.stringify(params?.arguments || {}), 'utf8');
+      const rawCallArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      const proxiedLocalArgs = (
+        params?.name === 'collab_mcp_call_tool'
+        && rawCallArgs.server_id === 'collab-hub'
+        && rawCallArgs.arguments
+        && typeof rawCallArgs.arguments === 'object'
+      ) ? rawCallArgs.arguments : null;
+      const bytesIn = Buffer.byteLength(JSON.stringify(rawCallArgs), 'utf8');
+      const suppressWriteTelemetry = rawCallArgs.persist_scan === false
+        || proxiedLocalArgs?.persist_scan === false
+        || Boolean(db?.__collabHubSnapshot);
       try {
         if (cancelledIds.delete(reqKey)) return null;
-        if (sessionState.detectedHostMember) {
+        if (!suppressWriteTelemetry && sessionState.detectedHostMember) {
           try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
         }
         const effectiveSignal = signal?.aborted ? signal : ac.signal;
@@ -2532,6 +2564,8 @@ export async function handleMcpJsonRpcMessage(db, msg, {
         const result = await handleToolCall(db, params?.name, params?.arguments || {}, {
           signal: effectiveSignal,
           fromMcpProtocol: true,
+          profile,
+          allowlist,
           allowOperatorMutations: operatorAuthorized,
           trustedSessionActor: trustedActor,
         });
@@ -2541,17 +2575,40 @@ export async function handleMcpJsonRpcMessage(db, msg, {
         const textContent = params?.name === 'collab_cockpit'
           ? `${formatCyberHudCard(result)}\n\nTip: Interactive 60fps MCP App Cockpit attached (${COCKPIT_RESOURCE_URI}).`
           : (wantToon ? encodeToon(result) : (compactJson ? JSON.stringify(result) : JSON.stringify(result, null, 2)));
-        recordMcpClientActivity(db, {
-          clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
-          clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
-          clientVersion: sessionState.detectedClientVersion || '',
-          transport,
-          profile,
-          toolName: params?.name,
-          bytesIn,
-          bytesOut: Buffer.byteLength(textContent, 'utf8'),
-          isError: false,
-        });
+        const bytesOut = Buffer.byteLength(textContent, 'utf8');
+        if (!suppressWriteTelemetry) {
+          recordMcpClientActivity(db, {
+            clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
+            clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
+            clientVersion: sessionState.detectedClientVersion || '',
+            transport,
+            profile,
+            toolName: params?.name,
+            bytesIn,
+            bytesOut,
+            isError: false,
+          });
+          try {
+            const isVerifiedMerge = (
+              (params?.name === 'collab_worktree_merge' && result?.merged === true)
+              || (params?.name === 'collab_merge_queue' && params?.arguments?.action === 'process' && Array.isArray(result?.merged) && result.merged.length > 0)
+            );
+            ensureKernelPacksBooted();
+            callCapabilitySync('perf-optimizer:token-roi', {
+              db,
+              action: 'record_turn',
+              lane: sessionState.detectedHostMember || transport || 'mcp',
+              pack_id: 'mcp-gateway',
+              tool_name: params?.name || 'unknown',
+              tool_failed: false,
+              input_tokens: Math.ceil(bytesIn / 4),
+              cached_tokens: 0,
+              output_tokens: Math.ceil(bytesOut / 4),
+              cost_usd: Number((((bytesIn + bytesOut) / 4) * 0.000003).toFixed(6)),
+              verified_merged: isVerifiedMerge,
+            }, { fallback: null });
+          } catch (roiErr) { void roiErr; }
+        }
         return {
           jsonrpc: '2.0',
           id,
@@ -2566,9 +2623,11 @@ export async function handleMcpJsonRpcMessage(db, msg, {
         const isGateInterrupt = toolErr?.code === 'APPROVAL_REQUIRED'
           || Boolean(toolErr?.gate)
           || GATE_ERROR_CODES.has(toolErr?.code);
-        if (params?.name && params.name !== 'collab_evolve' && !GATE_ERROR_CODES.has(toolErr?.code)) {
+        if (!suppressWriteTelemetry && params?.name && params.name !== 'collab_evolve' && !GATE_ERROR_CODES.has(toolErr?.code)) {
           try {
-            recordImprovementItem(db, {
+            ensureKernelPacksBooted();
+            callCapabilitySync('self-evolution:record-item', {
+              db,
               source: 'mcp_tool_error',
               category: 'tool_ux',
               severity: 'medium',
@@ -2576,30 +2635,51 @@ export async function handleMcpJsonRpcMessage(db, msg, {
               title: `MCP tool ${params.name} failed`,
               evidenceSummary: errMsg.slice(0, 220),
               proposedFix: `Check prerequisites and schema arguments before calling ${params.name}.`,
-            });
-          } catch {}
+            }, { fallback: null });
+          } catch (recErr) { void recErr; }
         }
-        const structuredErr = isGateInterrupt
+        const sessionError = rawCallArgs.session_action !== undefined && ['collab_dispatch', 'collab_agent_list'].includes(params?.name);
+        const structuredErr = isGateInterrupt || sessionError
           ? {
             ok: false,
-            code: toolErr.code || 'EXECUTION_BRAKE_DENIED',
+            code: toolErr.code || (sessionError ? 'SESSION_INPUT_ERROR' : 'EXECUTION_BRAKE_DENIED'),
             error: errMsg,
             approval: toolErr.approval || null,
+            ...(sessionError && toolErr.request_id && { request_id: toolErr.request_id }),
             gate: toolErr.gate || null,
           }
           : null;
         const errText = structuredErr ? JSON.stringify(structuredErr, null, 2) : errMsg;
-        recordMcpClientActivity(db, {
-          clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
-          clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
-          clientVersion: sessionState.detectedClientVersion || '',
-          transport,
-          profile,
-          toolName: params?.name || 'unknown',
-          bytesIn,
-          bytesOut: Buffer.byteLength(errText, 'utf8'),
-          isError: true,
-        });
+        const errBytesOut = Buffer.byteLength(errText, 'utf8');
+        if (!suppressWriteTelemetry) {
+          recordMcpClientActivity(db, {
+            clientId: sessionState.detectedClientName || (transport === 'http' ? 'http-mcp-client' : 'stdio-mcp-client'),
+            clientName: sessionState.detectedClientName || (transport === 'http' ? 'HTTP MCP Client' : 'Stdio MCP Client'),
+            clientVersion: sessionState.detectedClientVersion || '',
+            transport,
+            profile,
+            toolName: params?.name || 'unknown',
+            bytesIn,
+            bytesOut: errBytesOut,
+            isError: true,
+          });
+          try {
+            ensureKernelPacksBooted();
+            callCapabilitySync('perf-optimizer:token-roi', {
+              db,
+              action: 'record_turn',
+              lane: sessionState.detectedHostMember || transport || 'mcp',
+              pack_id: 'mcp-gateway',
+              tool_name: params?.name || 'unknown',
+              tool_failed: true,
+              input_tokens: Math.ceil(bytesIn / 4),
+              cached_tokens: 0,
+              output_tokens: Math.ceil(errBytesOut / 4),
+              cost_usd: Number((((bytesIn + errBytesOut) / 4) * 0.000003).toFixed(6)),
+              verified_merged: false,
+            }, { fallback: null });
+          } catch (roiErr) { void roiErr; }
+        }
         return {
           jsonrpc: '2.0',
           id,
@@ -2621,7 +2701,6 @@ export async function handleMcpJsonRpcMessage(db, msg, {
 }
 
 export function startMcpStdioServer({ profile = null, allowlist = null, allowOperatorMutations = false, operatorPrincipal = null } = {}) {
-  ensureRuntimeDirs();
   const argv = process.argv.slice(2);
   let resolvedProfile = profile;
   let resolvedAllow = allowlist;
@@ -2629,10 +2708,10 @@ export function startMcpStdioServer({ profile = null, allowlist = null, allowOpe
   let resolvedPrincipal = operatorPrincipal;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--profile' && i + 1 < argv.length) {
-      resolvedProfile = argv[++i] || null;
+    if (arg === '--profile') {
+      resolvedProfile = i + 1 < argv.length ? argv[++i] : '';
     } else if (arg.startsWith('--profile=')) {
-      resolvedProfile = arg.slice('--profile='.length) || null;
+      resolvedProfile = arg.slice('--profile='.length);
     } else if (arg === '--tools' && i + 1 < argv.length) {
       resolvedAllow = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith('--tools=')) {
@@ -2645,19 +2724,19 @@ export function startMcpStdioServer({ profile = null, allowlist = null, allowOpe
       resolvedPrincipal = arg.slice('--operator-principal='.length);
     }
   }
-  resolvedProfile = resolvedProfile || process.env.COLLAB_HUB_MCP_PROFILE || 'full';
   const envTools = process.env.COLLAB_HUB_MCP_TOOLS !== undefined
     ? process.env.COLLAB_HUB_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
     : null;
-  if (Array.isArray(envTools)) {
-    if (!Array.isArray(resolvedAllow)) {
-      resolvedAllow = [...envTools];
-    } else {
-      const envSet = new Set(envTools);
-      resolvedAllow = resolvedAllow.filter((t) => envSet.has(t));
-    }
-  }
+  const effectiveScope = resolveEffectiveMcpScope({
+    serverMaxProfile: process.env.COLLAB_HUB_MCP_PROFILE,
+    reqProfile: resolvedProfile,
+    serverAllowlist: envTools,
+    reqAllowlist: resolvedAllow,
+  });
+  resolvedProfile = effectiveScope.profile;
+  resolvedAllow = effectiveScope.allowlist;
 
+  ensureRuntimeDirs();
   const db = openHubDb();
   const sessionState = { detectedHostMember: null, detectedClientName: '', cancelledIds: new Set() };
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');

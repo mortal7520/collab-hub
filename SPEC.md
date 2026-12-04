@@ -1,0 +1,45 @@
+# CollabHub v8.0 Engineering Specification (`SPEC.md`)
+
+## 1. Goal & Scope
+Upgrade CollabHub from an accreted monolith into a **Zero-Dependency Micro-Kernel + 16 Detachable Capability Packs** workbench governed by a single declarative manifest (`modules.json`), strict **Spec vs Status separation**, **manifest-governed upstream licensing** (including CC-BY-4.0 for the Agent Trace specification), and five built-in engineering pillars: **Auditable (`audit-ledger`)**, **Reviewable (`review-lens`)**, **Inspectable (`doctor-dst`)**, **Upgradable (`canary-upgrader`)**, and **Optimizable (`perf-optimizer`)**.
+
+## 2. Hard Invariants
+1. **Single Declarative Manifest (`modules.json`)**: Every capability pack and external provider slot is declared once in `modules.json` with explicit input/output contracts, table ownership, `verify_cmd`, `rollback_cmd`, upstream version/license metadata, and measurable `kill_switch` thresholds.
+2. **Zero-Break Detach & Hot-Swap**: Any pack or provider slot can be disabled or swapped via CLI (`collab-hub module enable|disable|swap`), out-of-repo local overrides (`<APP_ROOT>/local/module-overrides.json`), or non-mutating env vars (`COLLAB_HUB_DISABLE_MODULES`, `COLLAB_HUB_PROVIDER_OVERRIDES`) with deterministic fallback and zero false-positive red alerts in `doctor`, `self-check`, `quality`, or `npm test`.
+3. **Spec vs Status Separation**: Health probes, timestamps, `observed_generation`, and K8s-style conditions (`Ready`, `Detached`, `Degraded`, `Swapped`) are written exclusively to `<DATA_DIR>/status/module-status.json` and append-only `<DATA_DIR>/status/audit-changelog.jsonl` — never mutating tracked `modules.json`.
+4. **Cognitive & Boundary Guardrails**:
+   - Zero cycles in the static imports reported by the source graph (`circular_count === 0`). Lazy imports have a separate runtime graph. The ephemeral dogfood check loads the dashboard, whose routes can call the MCP dogfood handler.
+   - Every file under `src/kernel/` and `src/packs/` is strictly `<= 400` lines with zero direct cross-pack internal imports (`src/packs/<a>` never imports `src/packs/<b>`).
+   - Zero `U+00B7` or `U+30FB` middle-dot separators; zero `GPL`/`AGPL` dependencies; zero runtime npm dependencies in root `package.json`.
+   - Full backward compatibility with existing MCP profiles (`micro=6`, `core=16`, `cockpit=36`, `full=57`), HTTP routes, and SQLite base `PRAGMA user_version = 320` (with per-pack `_pack_migrations`).
+
+## 3. Acceptance & Verification Gates
+- `npm test`: 100% pass across all legacy v1–v6 suites plus `test/v7-modular-detachable-governance.test.mjs` on Windows and WSL Ubuntu-24.04.
+- `node bin/collab-hub.mjs module verify`: 16/16 modules & 11/11 slots pass contract, SQL `setAuthorizer` boundary, `<= 400 LOC`, and zero-GPL checks.
+- `node bin/collab-hub.mjs quality --strict --dir .`: Grade A (`0` critical/high/medium, `0` silent `catch {}`, `0` middle dots).
+- `collab_graph(action="arch_health")`: `circular_count === 0`.
+
+## 4. Interrupted SQLite restore
+
+The manifest lists the local recovery CLI in the canary pack's optional `required_files` inventory. Archive verification checks the manifest digest and generation, declared files, and statically named local imports. Pack files come from the archive and kernel dependencies come from the installed kernel. Computed runtime filenames require a declaration when the file is mandatory.
+
+When rollback would remove a published database that another process may have opened, automatic recovery preserves its live name, WAL and recovery journal. The caller receives an incomplete recovery result with local maintenance instructions. Running recovery requires the database path.
+
+Stop all writers and keep them stopped throughout maintenance. From the package root, use `node src/packs/canary-upgrader/recover.mjs --db PATH --after-writers-stopped rollback` for an unchanged publication without live sidecars. On an originally empty target, `--after-writers-stopped keep_publication` accepts a healthy database whose identity matches the publication record. The operator confirms that writers have stopped. If the live files have uncertain ownership, `--export-original` can create a separate copy from identifiable originals while preserving the live files.
+
+If the original database has a quarantined WAL, run `node src/packs/canary-upgrader/recover.mjs --db PATH --export-original`. Verify the exported database before switching to it while writers are stopped. In-place rollback requires an original that can be restored on its own. Both explicit maintenance decisions require a pending recovery journal.
+
+## 5. JavaScript semantic merge
+
+For TypeScript, TSX and JSX, the merger parses each branch in the file's dialect. It can combine independent literal declarations, unused type imports and unrelated component edits. It copies source slices to keep template text, JSX, comments and line endings intact. Cross-branch binding dependencies that require a type or runtime decision return a conflict. Project type checking remains the caller's responsibility.
+
+For overlapping branch histories, the semantic merger checks eager reads during module initialization. It follows local constant aliases and nested data fields. A read of a known own data property can merge automatically when earlier operations that could change that object are independent of the other branch's edit. Function bodies remain lazy until an eager call or accessor can reach them.
+
+A missing own property can be inherited. A factory return value, computed key conversion or getter can involve objects shared across bindings. For these cases the merger considers the earlier operations that could run user code, including changes reached through local helpers. It requests manual review when it cannot establish independence between the edits, or when their combination can read a lexical binding before initialization. Cases flagged for review return `clean: false`, a conflict reason and `merged_text: null`. The check inspects source without importing the candidate module.
+
+
+## Provider sessions and independent review
+
+The CLI and MCP share one turn dispatcher. A request ID identifies one attempted turn. A provider session ID identifies an ongoing conversation. Repeating a request with identical inputs returns its existing receipt. Resuming requires the original project, provider, runtime and intent. A producer writes in its assigned linked Git worktree. Each live CLI turn uses its own temporary directory. The provider continues to use the operator's existing login.
+
+An independent review starts a fresh, read-only provider session with a stable review rubric followed by a JSON packet containing the specification, diff and verification evidence. The reviewer's output identifies a defect with its location or records its approval and checks. Capabilities come from the installed provider. A worktree and a temporary directory separate job files. OS-enforced filesystem and network restrictions depend on the provider and host.

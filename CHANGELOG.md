@@ -1,5 +1,33 @@
 # Changelog
 
+## v8.0.0 (2026-12-04)
+
+- Start and resume provider-native CLI sessions from the command line or an existing Desktop MCP connection. Dispatch receipts track retries and the original provider session.
+- Run independent reviews with a specification, diff and test evidence. Implementation turns are scoped to linked worktrees. Each live CLI receives private scratch storage.
+- Preserve original source ranges when merging TypeScript and JSX. Improve database recovery, pack verification, bridge initialization and indexed temporal search.
+
+## v7.0.0 (2026-12-02)
+
+**Modular, Detachable & 5-Pillar Auditable Micro-Kernel (`modules.json`), 16 Hot-Swappable Capability Packs, 11 External Provider Slots, Zero Circular Dependencies (`circular_count = 0`), Deterministic `.chpack.json` Archive, Spec-vs-Status Out-of-Tree Receipts, 6-Tool `micro` MCP Profile & Forensic Core Hardening (`SCHEMA_VERSION = 320` + `_pack_migrations`, `57` MCP Tools, `0` Root Runtime npm Deps, `0` GPL/AGPL).**
+
+### Wave 1 — Single Declarative Registry, Capability Bus & Spec-vs-Status Separation
+- **Declarative Manifest & Contracts (`modules.json`, `SPEC.md`, `ARCHITECTURE.md`, `WORKFLOW.md`, `AGENTS.md`, `src/kernel/*`)**: Registered 16 detachable modules (`11` engine packs + `5` governance packs) and 11 external capability slots (`llm_backend`, `ui_craft`, `copy_docs`, `ops_test`, `research_critique`, `vcs_backend`, `merge_driver`, `ast_engine`, `session_archive`, `mail_broker`, `sandbox_runner`) with automatic reverse `UsedBy` derivation, license policy blocking GPL/AGPL/LGPL/SSPL/BUSL/EPL, `verify_cmd`, `upgrade_policy`, `kill_switch`, and `tombstones`.
+- **Zero-Break Detach, Hot-Swap & Out-of-Tree Status (`src/kernel/registry-loader.mjs`, `src/kernel/capability-bus.mjs`, `src/cli-module.mjs`, `src/routes-v7.mjs`)**: Added `node bin/collab-hub.mjs module status|verify|enable|disable|swap|allow-root|pack-bundle|review-lens|audit-verify|canary-upgrade|roi|sync-clients` and `/api/v7/*` HTTP routes. Disabling or swapping any module/slot via `<APP_ROOT>/local/module-overrides.json` or `COLLAB_HUB_DISABLE_MODULES` / `COLLAB_SLOT_*` env vars never mutates tracked `modules.json` and degrades cleanly (`DETACHED` / `SKIPPED`); live K8s-style status receipts (`observed_generation`, SHA-256 fingerprints, conditions) and append-only changelogs persist strictly in `<APP_ROOT>/data/status/`.
+
+### Wave 2 — 5-Pillar Governance Readiness (Audit, Review, Inspect, Upgrade, Optimize)
+- **Pillar 1 — Audit (`src/packs/audit-ledger/index.mjs`)**: RFC-8785 JCS canonicalization + Ed25519 signature + SHA-256 tamper-evident hash chain, SQLite `BEFORE UPDATE / DELETE` `RAISE(ABORT)` immutability triggers, and `Agent Trace v0.1.0` attribution builder.
+- **Pillar 2 — Review (`src/packs/review-lens/index.mjs`)**: 5-chapter topological diff slicer (`1. Contracts/Schemas -> 2. Core Domain -> 3. Adapters/Routes -> 4. UI -> 5. Tests/Docs`) and boundary fitness auditor enforcing `<= 400` LOC per file, zero cross-pack internal imports, zero silent `catch {}`, and zero `U+00B7`/`U+30FB` middle dots across `src/kernel/` and `src/packs/`.
+- **Pillar 3 — Inspect (`src/packs/doctor-dst/index.mjs`, `src/kernel/sql-authorizer.mjs`)**: Compile-time & runtime SQLite table-ownership guard via `node:sqlite` `db.setAuthorizer` + `EXPLAIN QUERY PLAN` / `EXPLAIN` lineage extraction, plus deterministic seeded Mulberry32 simulation testing (DST) producing identical SHA-256 state across Windows and WSL Linux.
+- **Pillar 4 — Upgrade (`src/packs/canary-upgrader/index.mjs`)**: Expand/Contract destructive DDL linter, per-pack `_pack_migrations` tracking, `VACUUM INTO` shadow canary verification, and safe snapshot restore that quarantines stale `-wal` and `-shm` files before atomic restore.
+- **Pillar 5 — Optimize (`src/packs/perf-optimizer/index.mjs`)**: Native `perf_hooks` route latency & SLO burn-rate tracker, domain-partitioned dirty epochs, and `CPVP` (Cost per Verified Patch), `PCMA` (Parallelism Collision-Adjusted Multiplier), and `TEFI` (Token Efficiency Frontier Index) FinOps calculators.
+
+### Wave 3 — 11 Engine Capability Packs & Forensic Core Fixes
+- **Zero Circular Dependencies (`circular_count = 0`)**: Broke all 4 circular import cycles across `db.mjs <-> recipes.mjs / registry.mjs` (`emitAuditEvent` on `event-bus.mjs`), `executors.mjs / worktree.mjs / merge-queue.mjs <-> self-evolution.mjs` (`capability-bus.mjs`), `collab-v4.mjs <-> executors.mjs` (`evaluateBatchBudget` in `budget.mjs`), and `dashboard.mjs <-> dogfood.mjs` (lazy dynamic import).
+- **11 Clean-Room MIT Engine Packs (`src/packs/*`)**: `git-plumbing`, `duplex-mux` (NDJSON JSON-RPC multiplexer), `workspace-vcs` (Git worktree + Jujutsu `jj` backend probes), `semantic-merge` (entity/import/JSON 3-way merge), `code-graph` (hybrid RRF `k=60` localization), `cache-context` (prefix-stable context & observation masker), `ifc-sandbox` (CaMeL/Progent deterministic IFC policy & Windows Job/AppContainer spec), `mutation-gate` (AST oracle auditor + diff micro-mutants), `temporal-memory` (bi-temporal `valid_at`/`invalid_at` + sleep-time episodic consolidation), `bandit-finops` (discounted UCB1 router), and `repo-contracts` (`WORKFLOW.md` frontmatter parser).
+- **Forensic Bug Remediations**: Fixed `detectWorktreeCollisions` (`LEFT JOIN collab_rooms`, `room_dir`, `owner_agent AS member`, `path_glob AS zone_glob`), `buildV5Topology` (`FROM task_steering`), `dispatchBackgroundTask` global fleet pause enforcement (`v6_governance_state`), read-only `searchMemoryNotes` zero disk side-effects, normalized `self-evolution` volatile error counters, `512 KiB` single-transaction polyglot `dual-graph` scanning (`./foo.js -> foo.ts`), per-file `diff-guards` assertion balance & `{ skip: true }` detection, multi-label `classifyTaskIntent` scoring, non-blocking SWR `/api/health`, `MCP_PROFILES.micro` (6 tools), `collab_room` `project_dir`/`agent` support, and `<APP_ROOT>/local/config.json` `extraAllowedRoots`.
+
+---
+
 ## v6.0.0 (2026-12-02)
 
 **100x Hot-Path Speedup, `-68.2%` Frontend Bundle Reduction (`8.68 MiB -> 2.76 MiB` raw / `0.53 MiB` Brotli), Zero-Feature-Loss Invariants (`57` MCP Tools, `20` Recipes, `SCHEMA_VERSION = 320`, `0` Root Runtime npm Deps), AI Management Science 3-to-3,000 Governance Core, Zero-Trust Defense, Grok Bot / Paperclip / Hermes Primitives & 4-Protocol Convergence.**
