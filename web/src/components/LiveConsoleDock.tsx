@@ -15,7 +15,8 @@ import { toast } from 'sonner';
 import { useShallow } from 'zustand/react/shallow';
 import { apiGet, apiPost } from '../lib/api';
 import { formatRelativeTime, Lang, tr } from '../lib/i18n';
-import type { ForkCheckpointResponse, LiveLogEntry, TaskStepRow, TaskStepStats } from '../lib/types';
+import type { ForkCheckpointResponse, TaskStepRow, TaskStepStats } from '../lib/types';
+import { useTaskLogs } from '../lib/useTaskLogs';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
 
 interface TraceStep {
@@ -61,8 +62,6 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
     setLogStreamFilter,
     logSearch,
     setLogSearch,
-    logsByTask,
-    seedTaskLogs,
     recentEvents,
   } = useWorkbenchStore(
     useShallow((s) => ({
@@ -72,35 +71,11 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
       setLogStreamFilter: s.setLogStreamFilter,
       logSearch: s.logSearch,
       setLogSearch: s.setLogSearch,
-      logsByTask: s.logsByTask,
-      seedTaskLogs: s.seedTaskLogs,
       recentEvents: s.recentEvents,
     })),
   );
 
-  const seedLogsQuery = useQuery({
-    queryKey: ['v5-task-logs-seed', taskId],
-    queryFn: () =>
-      apiGet<{ logs?: Array<{ id?: number; ts?: string; created_at?: string; stream?: string; text?: string }> }>(
-        `/api/tasks/logs?task_id=${encodeURIComponent(taskId!)}&limit=200`,
-      ),
-    enabled: Boolean(taskId),
-    staleTime: Infinity,
-    retry: false,
-  });
-
-  useEffect(() => {
-    if (!taskId || !seedLogsQuery.data?.logs) return;
-    const mapped: LiveLogEntry[] = seedLogsQuery.data.logs.map((row, idx) => ({
-      id: row.id != null ? `log:${row.id}` : `seed:${taskId}:${idx}:${String(row.text || '').slice(0, 32)}`,
-      log_id: row.id,
-      task_id: taskId,
-      stream: String(row.stream || 'stdout'),
-      text: String(row.text || ''),
-      at: String(row.ts || row.created_at || ''),
-    }));
-    seedTaskLogs(taskId, mapped);
-  }, [taskId, seedLogsQuery.data, seedTaskLogs]);
+  const { logs: rawLogs, isLoading: logsLoading } = useTaskLogs(taskId);
 
   const stepsQuery = useQuery({
     queryKey: ['v5-task-steps', taskId],
@@ -123,8 +98,6 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
     staleTime: 15000,
     retry: false,
   });
-
-  const rawLogs = useMemo(() => (taskId ? logsByTask[taskId] || [] : []), [logsByTask, taskId]);
 
   const filteredLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
@@ -372,7 +345,7 @@ export function LiveConsoleDock({ lang, taskId, onSelectTask, onForked, onCollap
             </div>
           ) : filteredLogs.length === 0 ? (
             <div className="p-4 text-[11px] text-[var(--text-muted)]">
-              {seedLogsQuery.isLoading
+              {logsLoading
                 ? tr(lang, 'Loading initial output...', '正在加载已有日志...')
                 : tr(lang, 'Waiting for live stdout/stderr frames...', '等待助手输出流帧（已开启零延迟推送）...')}
             </div>

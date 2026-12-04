@@ -87,6 +87,8 @@ const CANCEL_CONFIRM_MS = 4000;
 const ARM_MIN_AGE_MS = 400;
 /** Hard cap on the drawer overlay height (rows). */
 const DRAWER_MAX_LINES = 16;
+const PREVIEW_LOG_LINES = 8;
+const TASKS_TAB = 1;
 /** Task states `cancelTask` refuses to touch (mirrors executors.mjs TERMINAL_STATES). */
 const TERMINAL_TASK_STATES = new Set(['completed', 'failed', 'rerouted', 'cancelled']);
 
@@ -170,6 +172,16 @@ function safeAll(db, sql, ...params) {
   } catch {
     return [];
   }
+}
+
+function readTaskLogTail(db, taskId, limit) {
+  return safeAll(db, `
+    SELECT stream, text, created_at
+    FROM task_logs
+    WHERE task_id = ?
+    ORDER BY id DESC
+    LIMIT ?
+  `, taskId, limit).reverse();
 }
 
 /**
@@ -579,7 +591,7 @@ function renderKanbanTab(ctx) {
   }
 
   const selectedTask = tasks[sel];
-  const logH = Math.max(3, Math.min(8, contentH - lines.length - 3));
+  const logH = Math.max(3, Math.min(PREVIEW_LOG_LINES, contentH - lines.length - 3));
   lines.push(sectionBar(ctx, `LOG TAIL · ${selectedTask.task_id} · ${String(selectedTask.state || '').toUpperCase()}`));
 
   const logs = Object.hasOwn(d.logs ?? {}, selectedTask.task_id) ? d.logs[selectedTask.task_id] : [];
@@ -1115,7 +1127,7 @@ function getSkillsSnapshot(projectDir) {
 /**
  * Collect everything the cockpit needs. Called on refresh boundaries only.
  */
-export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, height = 32, projectDir = process.cwd(), drawerTaskId } = {}) {
+export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, height = 32, projectDir = process.cwd(), drawerTaskId, includeRecentLogs = true } = {}) {
   const generatedAt = new Date().toISOString();
   if (demo || !db || typeof db.prepare !== 'function') {
     if (demo) return buildDemoData({ colorLevel, width, height });
@@ -1157,12 +1169,12 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
     ORDER BY id DESC
     LIMIT 16
   `);
-  const logRows = safeAll(db, `
+  const logRows = includeRecentLogs ? safeAll(db, `
     SELECT id, task_id, stream, text, created_at
     FROM task_logs
     ORDER BY id DESC
     LIMIT 240
-  `);
+  `) : [];
   const worktrees = safeAll(db, `
     SELECT task_id, repo_dir, worktree_path, branch_name, member, state, updated_at
     FROM worktrees
@@ -1183,17 +1195,10 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
   for (const { task_id, stream, text, created_at } of logRows) {
     const bucket = logBuckets.get(task_id) ?? [];
     if (bucket.length === 0) logBuckets.set(task_id, bucket);
-    if (bucket.length < 8) bucket.unshift({ stream, text, created_at });
+    if (bucket.length < PREVIEW_LOG_LINES) bucket.unshift({ stream, text, created_at });
   }
   if (drawerTaskId && tasks.some((task) => task.task_id === drawerTaskId)) {
-    const tail = safeAll(db, `
-      SELECT stream, text, created_at
-      FROM task_logs
-      WHERE task_id = ?
-      ORDER BY id DESC
-      LIMIT ?
-    `, drawerTaskId, DRAWER_MAX_LINES).reverse();
-    logBuckets.set(drawerTaskId, tail);
+    logBuckets.set(drawerTaskId, readTaskLogTail(db, drawerTaskId, DRAWER_MAX_LINES));
   }
 
   // v2.2 — optional Shared Room claims + budget policies. Both probes are wrapped in
@@ -1504,7 +1509,7 @@ export async function startInteractiveTui(db, {
     cancelArm: null, forceArm: null,
   };
   const collect = () => collectTuiData(currentDb, {
-    demo, colorLevel, width: cols, height: rows, projectDir, drawerTaskId: state.drawer?.task_id,
+    demo, colorLevel, width: cols, height: rows, projectDir, includeRecentLogs: false,
   });
 
   const closeHandle = (handle) => {
@@ -1531,6 +1536,7 @@ export async function startInteractiveTui(db, {
   let timer = null;
   let lastFrame = '';
   let lastRefresh = Date.now();
+  let loadedTail;
 
   await new Promise((resolve) => {
     let statusTimer = null;
@@ -1538,6 +1544,14 @@ export async function startInteractiveTui(db, {
 
     const draw = (force = false) => {
       if (closed) return;
+      if (!demo && (state.drawer || state.tab === TASKS_TAB)) {
+        const id = state.drawer?.task_id ?? selectedTask()?.task_id;
+        const limit = state.drawer ? DRAWER_MAX_LINES : PREVIEW_LOG_LINES;
+        if (id && (loadedTail?.data !== data || loadedTail.id !== id || loadedTail.limit !== limit)) {
+          data.logs = { [id]: readTaskLogTail(currentDb, id, limit) };
+          loadedTail = { data, id, limit };
+        }
+      }
       const rendered = renderTuiFrame(data, { ...state, width: cols, height: rows, colorLevel, fps: rate });
       if (force || rendered !== lastFrame) {
         out.write(`\x1b[H${rendered}\x1b[J`);
@@ -1608,18 +1622,22 @@ export async function startInteractiveTui(db, {
 
     const refresh = (force = false) => {
       if (closed) return;
+      const previousTaskId = state.drawer?.task_id ?? selectedTask()?.task_id;
       reopen();
       try {
         data = collect();
       } catch { /* keep the last good frame */ }
-      // A drawer bound to a task that just disappeared falls back to "closed".
-      if (state.drawer && state.drawer.task_id) {
-        const alive = (Array.isArray(data.tasks) ? data.tasks : [])
-          .some((task) => String(task.task_id) === String(state.drawer.task_id));
-        if (!alive) state.drawer = null;
+      const tasks = taskList();
+      const selected = tasks.findIndex((task) => task.task_id === previousTaskId);
+      if (selected >= 0) state.selected = selected;
+      else {
+        if (state.drawer) {
+          state.drawer = null;
+          setStatus('Task left the current list: ' + previousTaskId, 'info', 4000);
+        }
+        clearArm();
+        state.selected = Math.min(state.selected, Math.max(0, tasks.length - 1));
       }
-      const max = Math.max(0, (Array.isArray(data.tasks) ? data.tasks.length : 0) - 1);
-      if (state.selected > max) state.selected = max;
       lastRefresh = Date.now();
       if (force) draw(true);
     };
@@ -1650,10 +1668,13 @@ export async function startInteractiveTui(db, {
       resolve({ mode: 'interactive', frames: state.frame });
     };
 
-    const move = (delta) => {
-      const total = Array.isArray(data.tasks) ? data.tasks.length : 0;
-      if (total <= 0) { state.selected = 0; return; }
-      state.selected = Math.min(total - 1, Math.max(0, state.selected + delta));
+    const selectIndex = (index) => {
+      const tasks = taskList();
+      const next = Math.min(Math.max(0, tasks.length - 1), Math.max(0, index));
+      if (state.selected === next) return;
+      state.selected = next;
+      if (state.drawer && tasks[next]) state.drawer = { task_id: tasks[next].task_id };
+      clearArm();
     };
 
     const setTab = (next) => {
@@ -1740,7 +1761,7 @@ export async function startInteractiveTui(db, {
 
     /** x — two-step cancel. 1st press arms for 4 s, 2nd press executes. */
     const handleCancel = () => {
-      const task = selectedTask();
+      const task = state.drawer ? resolveDrawerTask(data, state.drawer, state.selected) : selectedTask();
       if (!hasDb()) {
         setStatus('Demo mode — nothing to cancel', 'warn', 4000);
         draw(true);
@@ -1752,6 +1773,12 @@ export async function startInteractiveTui(db, {
         return;
       }
       const id = String(task.task_id);
+      if (TERMINAL_TASK_STATES.has(String(task.state || '').toLowerCase())) {
+        clearArm();
+        setStatus(`${id} is already terminal (${String(task.state || '').toUpperCase()})`, 'info', 5000);
+        draw(true);
+        return;
+      }
       const now = Date.now();
       const forcedMatch = Boolean(state.forceArm)
         && state.forceArm.task_id === id
@@ -1791,11 +1818,6 @@ export async function startInteractiveTui(db, {
       clearArm();
       if (isReadOnlyDb(currentDb)) {
         setStatus(readOnlyMessage(), 'error', 6000);
-        draw(true);
-        return;
-      }
-      if (TERMINAL_TASK_STATES.has(String(task.state || '').toLowerCase())) {
-        setStatus(`${id} is already terminal (${String(task.state || '').toUpperCase()})`, 'info', 5000);
         draw(true);
         return;
       }
@@ -1953,10 +1975,10 @@ export async function startInteractiveTui(db, {
       if (key === '\r' || key === '\n' || key === 'enter') { toggleDrawer(); return; }
       if (key >= '1' && key <= '5') { setTab(Number(key) - 1); return; }
       if (key === '\t') { setTab(state.tab + 1); return; }
-      if (key === 'up' || key === 'k') { move(-1); return; }
-      if (key === 'down' || key === 'j') { move(1); return; }
-      if (key === 'home' || key === 'g') { state.selected = 0; return; }
-      if (key === 'end' || key === 'G') { state.selected = Math.max(0, (data.tasks?.length || 0) - 1); return; }
+      if (key === 'up' || key === 'k') { selectIndex(state.selected - 1); return; }
+      if (key === 'down' || key === 'j') { selectIndex(state.selected + 1); return; }
+      if (key === 'home' || key === 'g') { selectIndex(0); return; }
+      if (key === 'end' || key === 'G') { selectIndex((data.tasks?.length ?? 0) - 1); return; }
       if (key === 'x') { handleCancel(); return; }
       if (key === 'h') { handleHealth(false); return; }
       if (key === 'H') { handleHealth(true); return; }
