@@ -2579,40 +2579,46 @@ export async function dispatchBackgroundTask(db, {
       return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
     }
 
-    if (agent.driver === 'generic-cli') {
-      const cliRunner = deps.runGenericCli || runGenericCliDriver;
+    if (agent.driver === 'generic-cli' || agent.driver === 'openai-http') {
+      const isHttp = agent.driver === 'openai-http';
+      const runner = isHttp ? deps.runOpenAiHttp || runOpenAiHttpDriver : deps.runGenericCli || runGenericCliDriver;
+      const externalId = `${isHttp ? 'http' : 'cli'}-${dispatchToken.slice(0, 12)}`;
       const ownerToken = randomUUID();
       updateTask(db, safeTaskId, {
         state: 'running',
-        external_id: `cli-${dispatchToken.slice(0, 12)}`,
+        external_id: externalId,
         meta_json: buildMetaWithoutSendInFlight(metaObj),
         owner_pid: process.pid,
         owner_token: ownerToken,
       });
-      const executeCli = async () => {
+      const execute = async () => {
         try {
-          const out = await cliRunner(agent, {
-  cwd: resolvedDir.windows,
-  prompt: effectivePrompt,
-  taskId: safeTaskId,
-  runKey: activeRunKey(db, safeTaskId),
-  streamKey: getBusStreamKey(db),
-  db,
-  activeRuns: ACTIVE_RUNS,
-  appendTaskLog,
-  ensureCancelWatcher,
-});
+          const out = await runner(agent, {
+            ...(!isHttp && { cwd: resolvedDir.windows }),
+            prompt: effectivePrompt,
+            taskId: safeTaskId,
+            runKey: activeRunKey(db, safeTaskId),
+            streamKey: getBusStreamKey(db),
+            db,
+            activeRuns: ACTIVE_RUNS,
+            appendTaskLog,
+            ensureCancelWatcher,
+          });
+          const evidence = isHttp
+            ? { model: out.model, usage: out.usage }
+            : { command: agent.config.command, exitCode: out.exitCode };
           const { task: updated, changed } = updateTaskCas(db, safeTaskId, {
             state: 'completed',
-            external_id: `cli-${dispatchToken.slice(0, 12)}`,
-            result_text: out.stdout || '(completed with empty stdout)',
-            evidence_json: JSON.stringify({ command: agent.config.command, exitCode: out.exitCode }),
+            external_id: isHttp ? out.id || externalId : externalId,
+            result_text: isHttp ? out.content : out.stdout || '(completed with empty stdout)',
+            evidence_json: JSON.stringify(evidence),
             error_code: null,
             error_message: null,
             completed_at: new Date().toISOString(),
           }, { leaseCleanupContext: terminalLeaseContext() });
           if (changed && updated?.state === 'completed') {
-            logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'generic-cli' } });
+            const payload = isHttp ? { driver: 'openai-http', model: out.model } : { driver: 'generic-cli' };
+            logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload });
             tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
           }
           return updated;
@@ -2631,6 +2637,12 @@ export async function dispatchBackgroundTask(db, {
               logEvent(db, { taskId: safeTaskId, eventType: 'task.cancelled', actor: member, payload: { reason: msg, aborted_live_process: true } });
             }
             return cTask;
+          }
+          if (isHttp) {
+            const q429 = detectClaude429(null, err);
+            if (q429.is429) {
+              setMemberCooldown(db, member, policy.claudeCooldownSeconds, `Upstream 429/quota on ${safeTaskId}: ${q429.detail}`, channel);
+            }
           }
           const { task: fTask, changed } = updateTaskCas(db, safeTaskId, {
             state: 'failed',
@@ -2658,98 +2670,10 @@ export async function dispatchBackgroundTask(db, {
         }
       };
       if (asyncRun) {
-        trackBackgroundPromise(executeCli());
+        trackBackgroundPromise(execute());
         return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
       }
-      return await executeCli();
-    }
-
-    if (agent.driver === 'openai-http') {
-      const httpRunner = deps.runOpenAiHttp || runOpenAiHttpDriver;
-      const ownerToken = randomUUID();
-      updateTask(db, safeTaskId, {
-        state: 'running',
-        external_id: `http-${dispatchToken.slice(0, 12)}`,
-        meta_json: buildMetaWithoutSendInFlight(metaObj),
-        owner_pid: process.pid,
-        owner_token: ownerToken,
-      });
-      const executeHttp = async () => {
-        try {
-          const out = await httpRunner(agent, {
-  prompt: effectivePrompt,
-  taskId: safeTaskId,
-  runKey: activeRunKey(db, safeTaskId),
-  streamKey: getBusStreamKey(db),
-  db,
-  activeRuns: ACTIVE_RUNS,
-  appendTaskLog,
-  ensureCancelWatcher,
-});
-          const { task: updated, changed } = updateTaskCas(db, safeTaskId, {
-            state: 'completed',
-            external_id: out.id || `http-${dispatchToken.slice(0, 12)}`,
-            result_text: out.content,
-            evidence_json: JSON.stringify({ model: out.model, usage: out.usage }),
-            error_code: null,
-            error_message: null,
-            completed_at: new Date().toISOString(),
-          }, { leaseCleanupContext: terminalLeaseContext() });
-          if (changed && updated?.state === 'completed') {
-            logEvent(db, { taskId: safeTaskId, eventType: 'task.completed', actor: member, payload: { driver: 'openai-http', model: out.model } });
-            tryLogProjectRoom(db, resolvedDir.windows, { actor: member, kind: 'done', message: `Completed \`${safeTaskId}\`` });
-          }
-          return updated;
-        } catch (err) {
-          const msg = String(err.message || err);
-          const code = err.code || 'DISPATCH_ERROR';
-          if (code === 'TASK_CANCELLED') {
-            const { task: cTask, changed } = updateTaskCas(db, safeTaskId, {
-              state: 'cancelled',
-              error_code: 'TASK_CANCELLED',
-              error_message: msg,
-              completed_at: new Date().toISOString(),
-            }, { leaseCleanupContext: terminalLeaseContext() });
-            if (changed) {
-              appendTaskLog(safeTaskId, 'system', `[cancelled] ${msg}`, db);
-              logEvent(db, { taskId: safeTaskId, eventType: 'task.cancelled', actor: member, payload: { reason: msg, aborted_live_process: true } });
-            }
-            return cTask;
-          }
-          const q429 = detectClaude429(null, err);
-          if (q429.is429) {
-            setMemberCooldown(db, member, policy.claudeCooldownSeconds, `Upstream 429/quota on ${safeTaskId}: ${q429.detail}`, channel);
-          }
-          const { task: fTask, changed } = updateTaskCas(db, safeTaskId, {
-            state: 'failed',
-            error_code: code,
-            error_message: msg,
-            completed_at: new Date().toISOString(),
-          }, { leaseCleanupContext: terminalLeaseContext() });
-          if (changed) {
-            logEvent(db, { taskId: safeTaskId, eventType: 'task.error', actor: member, payload: { code, message: msg } });
-            try {
-              callCapabilitySync('self-evolution:record-item', { db,
-                source: 'task_failure',
-                category: 'reliability',
-                severity: 'medium',
-                project: path.basename(String(resolvedDir.windows || '')) || '*',
-                component: `${member}/${channel}`,
-                title: `Task failed (${code}) on ${member}`,
-                evidenceSummary: `${safeTaskId}: ${msg.slice(0, 220)}`,
-              });
-            } catch {}
-          }
-          return fTask;
-        } finally {
-          await releaseAndPersistTerminalLeases();
-        }
-      };
-      if (asyncRun) {
-        trackBackgroundPromise(executeHttp());
-        return parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
-      }
-      return await executeHttp();
+      return await execute();
     }
   } catch (err) {
     const msg = String(err.message || err);

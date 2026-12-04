@@ -1,6 +1,7 @@
 /**
  * CollabHub v4.0 — HTTP Routes for Multi-Agent Collaboration Core & Rich Offline Demo Bundle
  */
+import { sendJsonResult } from './http-json-result.mjs';
 import {
   acknowledgeSteeringNote,
   addSteeringNote,
@@ -187,16 +188,12 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/v4/handoffs') {
-    try {
-      sendJson(res, 200, {
+    sendJsonResult(res, sendJson, () => ({
         handoffs: listHandoffContracts(db, {
           batchId: url.searchParams.get('batch_id') || null,
           taskId: url.searchParams.get('task_id') || null,
         }),
-      });
-    } catch (err) {
-      sendJson(res, 400, { error: String(err.message || err) });
-    }
+      }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/v4/handoffs/validate') {
@@ -234,14 +231,10 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/v4/trace-replay') {
-    try {
-      sendJson(res, 200, buildTraceReplay(db, {
+    sendJsonResult(res, sendJson, () => buildTraceReplay(db, {
         batchId: url.searchParams.get('batch_id') || null,
         taskId: url.searchParams.get('task_id') || null,
       }));
-    } catch (err) {
-      sendJson(res, 400, { error: String(err.message || err) });
-    }
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/v4/memory/freshness') {
@@ -261,8 +254,7 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
   }
   if (req.method === 'POST' && url.pathname === '/api/v4/deferred-resumes') {
     const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
+    sendJsonResult(res, sendJson, () => ({
         ok: true,
         resume: enqueueDeferredResume(db, {
           taskId: parsed.task_id,
@@ -271,10 +263,7 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
           fallbackMember: parsed.fallback_member || null,
           triggerAfter: parsed.trigger_after || null,
         }),
-      });
-    } catch (err) {
-      sendJson(res, 400, { error: String(err.message || err) });
-    }
+      }));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/v4/tasks/reroute-options') {
@@ -297,8 +286,7 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
   }
   if (req.method === 'POST' && url.pathname === '/api/v4/batch-budgets') {
     const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, {
+    sendJsonResult(res, sendJson, () => ({
         ok: true,
         budget: setBatchBudget(db, {
           batchId: parsed.batch_id,
@@ -307,10 +295,7 @@ export async function handleV4Routes(req, res, url, db, dispatchDeps, { readBoun
           maxCostUsd: parsed.max_cost_usd ?? null,
           maxLoopSteps: parsed.max_loop_steps ?? 24,
         }),
-      });
-    } catch (err) {
-      sendJson(res, 400, { error: String(err.message || err) });
-    }
+      }));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/v4/mcp/token-budget') {
