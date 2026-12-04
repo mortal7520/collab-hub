@@ -44,6 +44,44 @@ test('CLI and MCP both honor an explicit Linux store without WSLENV', {skip: !en
   assert.equal(JSON.parse(JSON.parse(result.content[0].text).stderr).code, 'INVALID_STORE');
 });
 
+test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, timeout: 60000}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-tree-'));
+  const env = {...process.env};
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'store');
+  const hub = (...args) => execute(process.execPath, [cli, 'env', ...args], {cwd: root, env});
+  const created = new Set();
+  t.after(async () => {
+    try {
+      await Promise.all([...created].map(id => hub('remove', '--id', id)));
+    } finally {
+      await fs.rm(root, {recursive:true, force:true});
+    }
+  });
+  for (const format of ['sha1', 'sha256']) {
+    const repo = path.join(root, format);
+    await fs.mkdir(path.join(repo, 'a'), {recursive:true});
+    const git = (...args) => execute('git', args, {cwd: repo});
+    await git('init', '-q', '--object-format=' + format);
+    await git('config', 'core.autocrlf', 'false');
+    await fs.writeFile(path.join(repo, 'a', 'é.bin'), Buffer.alloc(300000, 255));
+    await fs.writeFile(path.join(repo, 'a.txt'), 'first\n');
+    await fs.writeFile(path.join(repo, 'run.sh'), '#!/bin/sh\nexit 0\n');
+    await fs.writeFile(path.join(repo, 'zero'), '');
+    await git('add', '.');
+    await git('update-index', '--chmod=+x', 'run.sh');
+    const link = (await execute('git', ['hash-object', '-w', '--stdin'], {cwd:repo, input:'a.txt'})).stdout.toString().trim();
+    await git('update-index', '--add', '--cacheinfo', `120000,${link},link`);
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'fixture');
+    const expected = (await git('rev-parse', 'HEAD^{tree}')).stdout.toString().trim();
+    const receipt = JSON.parse((await hub('create', '--dir', repo)).stdout).task;
+    created.add(receipt.id);
+    assert.equal(receipt.snapshot_tree, expected);
+    assert.equal((await hub('run', '--id', receipt.id, '--', 'readlink', 'link')).stdout.toString().trim(), 'a.txt');
+    await hub('run', '--id', receipt.id, '--', 'test', '-x', 'run.sh');
+    assert.equal((await hub('export', '--id', receipt.id)).stdout.length, 0);
+  }
+});
+
 const probe = `import errno, json, os, socket, sys, time
 from pathlib import Path
 
