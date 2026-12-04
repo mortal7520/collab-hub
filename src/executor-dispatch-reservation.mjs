@@ -1,32 +1,14 @@
 import { readExecutorTask } from './executor-task-store.mjs';
 import { evaluateBudget, evaluateBatchBudget } from './budget.mjs';
-import {
-  claimApprovalForExecutionTx,
-  evaluateExecutionGates,
-  finalizeApprovalExecutionTx,
-  releaseClaimedApprovalTx,
-} from './approval-gates.mjs';
-import { findMailReservationsByToken, releaseMailPaths, reserveMailPaths } from './mail-sync.mjs';
-import { resolveEffectiveSlotProvider } from './kernel/index.mjs';
-import { findRoomForProjectDir, claimRoomPath } from './workspace-room.mjs';
+import { claimApprovalForExecutionTx, evaluateExecutionGates, finalizeApprovalExecutionTx, releaseClaimedApprovalTx } from './approval-gates.mjs';
 import { createDispatchLeases } from './executor-dispatch-leases.mjs';
-import {
-  waitInProcessOverlappingMailCleanups,
-  findLiveInFlightPathOnlyMailCleanupTx,
-  compensatePreSendTaskTx,
-  insertPreSendLeaseCleanupsTx,
-} from './executor-lease-store.mjs';
+import { waitInProcessOverlappingMailCleanups, findLiveInFlightPathOnlyMailCleanupTx, compensatePreSendTaskTx, insertPreSendLeaseCleanupsTx } from './executor-lease-store.mjs';
 import { ACTIVE_PRE_SEND_TOKENS, ACTIVE_SEND_TOKENS } from './executor-live-state.mjs';
-import {
-  PENDING_PRE_SEND_ROLLBACKS,
-  getPendingPreSendMap,
-  extractReservationIds,
-  parseMetaJsonSafe,
-  classifyMailLeaseOutcome,
-  MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS,
-} from './executor-lease-identity.mjs';
+import { PENDING_PRE_SEND_ROLLBACKS, getPendingPreSendMap, parseMetaJsonSafe } from './executor-lease-identity.mjs';
 import { assertFleetNotPaused } from './executor-fleet-state.mjs';
 import { deliverDispatch } from './executor-dispatch-delivery.mjs';
+
+import { acquireDispatchResources, describeCancelledMailLease } from './executor-dispatch-resources.mjs';
 
 export async function reserveAndDispatch(db, plan, deps) {
   const {
@@ -37,7 +19,7 @@ export async function reserveAndDispatch(db, plan, deps) {
     dispatchToken, metaObj,
   } = plan;
   const leases = createDispatchLeases(db, plan, deps);
-  const { state, expClaimNote, releasePreSendLeases, releaseAndPersistTerminalLeases } = leases;
+  const { state, releasePreSendLeases, releaseAndPersistTerminalLeases } = leases;
 
   if (Array.isArray(reservePaths) && reservePaths.length > 0) {
     await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
@@ -155,70 +137,7 @@ export async function reserveAndDispatch(db, plan, deps) {
     // Optional advisory file reservation via mcp-agent-mail + Living Shared Room lease AFTER atomic claim
     if (Array.isArray(reservePaths) && reservePaths.length > 0) {
       try {
-        const mailSlot = resolveEffectiveSlotProvider('mail_broker');
-        if (mailSlot.provider !== 'mcp-agent-mail' && mailSlot.provider !== 'noop' && mailSlot.provider !== 'room-sqlite-only') {
-          throw Object.assign(
-            new Error(`MAIL_BROKER_UNSUPPORTED: mail_broker provider "${mailSlot.provider}" is not supported`),
-            { code: 'MAIL_BROKER_UNSUPPORTED', slot: mailSlot },
-          );
-        }
-        let proceedWithLeases = false;
-        if (mailSlot.provider === 'mcp-agent-mail') {
-          // Wait for any already in-flight overlapping path-only stale releases BEFORE reserving new lease
-          await waitInProcessOverlappingMailCleanups(resolvedDir.windows, member, reservePaths);
-
-          const markAttempt = db.prepare("UPDATE tasks SET mail_reserve_attempted = 1 WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'")
-            .run(safeTaskId, dispatchToken);
-          if (Number(markAttempt?.changes || 0) === 1) {
-            proceedWithLeases = true;
-            state.mailReserveAttemptedInCall = true;
-            const reserveFn = deps.reserveMailPaths || reserveMailPaths;
-            state.leaseInfo = await reserveFn({
-              projectDir: resolvedDir.windows,
-              member,
-              paths: reservePaths,
-              reason: `CollabHub task ${safeTaskId} #${dispatchToken}`,
-            });
-            state.mailReservationIds = extractReservationIds(state.leaseInfo);
-          }
-        } else {
-          proceedWithLeases = Boolean(
-            db.prepare("SELECT 1 FROM tasks WHERE task_id = ? AND dispatch_token = ? AND state = 'dispatching'").get(safeTaskId, dispatchToken),
-          );
-          if (proceedWithLeases) {
-            state.leaseInfo = { skipped: true, provider: mailSlot.provider, has_conflicts: false };
-            state.mailReservationIds = [];
-          }
-        }
-        if (proceedWithLeases) {
-          if (state.leaseInfo?.has_conflicts && !allowLeaseConflict) {
-            const conflicts = state.leaseInfo.conflicts;
-            throw new Error(`File reservation conflict in mcp-agent-mail for ${safeTaskId}: ${JSON.stringify(conflicts)}`);
-          }
-          const room = findRoomForProjectDir(db, resolvedDir.windows);
-          const claimScope = batchId || safeTaskId;
-          if (room) {
-            for (const p of reservePaths) {
-              const clean = String(p || '').trim();
-              if (!clean || clean.startsWith('worktree:')) continue;
-              try {
-                const clm = claimRoomPath(db, {
-                  roomId: room.room_id,
-                  pathGlob: clean,
-                  ownerAgent: member,
-                  taskScope: claimScope,
-                  ttlMinutes: 45,
-                  notes: expClaimNote,
-                });
-                state.acquiredRoomClaims.push({ room_id: room.room_id, claim_id: clm.claim_id, owner_agent: member, task_scope: clm.task_scope });
-              } catch (roomErr) {
-                if (!allowLeaseConflict) throw roomErr;
-              }
-            }
-          }
-          metaObj.mail_lease = state.leaseInfo;
-          if (state.acquiredRoomClaims.length > 0) metaObj.room_claims = state.acquiredRoomClaims;
-        }
+        await acquireDispatchResources(db, plan, deps, leases);
       } catch (leaseErr) {
         const leaseOutcome = await releasePreSendLeases();
         rollbackPreSendClaim(leaseOutcome);
@@ -254,21 +173,7 @@ export async function reserveAndDispatch(db, plan, deps) {
             .run(JSON.stringify(curMeta), new Date().toISOString(), safeTaskId);
         }
         cancelSnapshotRoomClaims = state.acquiredRoomClaims.slice();
-        const cancelLeaseClass = (Array.isArray(reservePaths) && reservePaths.length > 0)
-          ? classifyMailLeaseOutcome(state.leaseInfo, { reserveAttempted: state.mailReserveAttemptedInCall })
-          : { kind: 'not_synced', resIds: [] };
-        cancelSnapshotMailLease = (cancelLeaseClass.kind !== 'not_synced' && cancelLeaseClass.kind !== 'confirmed_zero')
-          ? {
-              projectDir: resolvedDir.windows,
-              member,
-              paths: [...reservePaths],
-              reservationIds: cancelLeaseClass.resIds,
-              requireTokenVerify: cancelLeaseClass.kind === 'unknown_require_verify',
-              verifyUntil: cancelLeaseClass.uncertainAck ? new Date(Date.now() + MAIL_UNCERTAIN_ACK_VERIFY_WINDOW_MS).toISOString() : null,
-              releaseFn: deps.releaseMailPaths || releaseMailPaths,
-              findFn: deps.findMailReservationsByToken || findMailReservationsByToken,
-            }
-          : null;
+        cancelSnapshotMailLease = describeCancelledMailLease(plan, deps, state);
         if (cancelSnapshotRoomClaims.length > 0 || cancelSnapshotMailLease) {
           insertPreSendLeaseCleanupsTx(db, {
             taskId: safeTaskId,
