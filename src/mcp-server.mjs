@@ -2379,8 +2379,10 @@ export async function handleMcpJsonRpcMessage(db, msg, {
     if (method === 'resources/read') {
       const uri = params?.uri;
       let html = null;
-      if (uri === COCKPIT_RESOURCE_URI) html = buildCockpitAppHtml();
-      else if (uri === CHAT_STRIP_RESOURCE_URI) html = buildChatStripAppHtml();
+      if (uri === COCKPIT_RESOURCE_URI) {
+        const showTaskLogs = getToolsForProfile(profile, allowlist).some((tool) => tool.name === 'collab_tasks');
+        html = buildCockpitAppHtml({ showTaskLogs });
+      } else if (uri === CHAT_STRIP_RESOURCE_URI) html = buildChatStripAppHtml();
       if (!html) {
         return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource URI: ${uri}` } };
       }

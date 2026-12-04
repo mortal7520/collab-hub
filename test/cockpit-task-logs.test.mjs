@@ -3,8 +3,8 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createDashboardServer } from '../src/dashboard.mjs';
 import { openHubDb } from '../src/db.mjs';
-import { buildCockpitAppHtml } from '../src/mcp-app-ui.mjs';
-import { getToolsForProfile, handleToolCall } from '../src/mcp-server.mjs';
+import { buildCockpitAppHtml, COCKPIT_RESOURCE_URI } from '../src/mcp-app-ui.mjs';
+import { handleMcpJsonRpcMessage } from '../src/mcp-server.mjs';
 
 function cockpitLogButton(mode, transport) {
   const html = buildCockpitAppHtml();
@@ -60,15 +60,16 @@ test('Cockpit renders task log text from the actual HTTP and MCP contracts', asy
     },
   });
   const embedded = cockpitLogButton('mcp-app', {
-    callServer: (name, args) => {
+    callServer: async (name, args) => {
       assert.equal(name, 'collab_tasks');
       assert.equal(args.task_id, taskId);
-      return handleToolCall(db, name, args);
+      const { result } = await handleMcpJsonRpcMessage(db, {
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+      }, { profile: 'cockpit' });
+      assert.equal(Boolean(result.isError), false);
+      return result.structuredContent;
     },
   });
-  for (const profile of ['core', 'cockpit', 'full']) {
-    assert.ok(getToolsForProfile(profile).some((tool) => tool.name === 'collab_tasks'));
-  }
   await Promise.all([standalone.click(), embedded.click()]);
   const expected = '[' + ts + '] first <b>literal</b>\n[' + ts + '] second line';
   assert.equal(standalone.dom['#tdBody'].textContent, expected);
@@ -77,6 +78,21 @@ test('Cockpit renders task log text from the actual HTTP and MCP contracts', asy
   await Promise.all([standalone.click(), embedded.click()]);
   assert.equal(standalone.dom['#tdBody'].textContent, 'task result');
   assert.equal(embedded.dom['#tdBody'].textContent, 'task result');
+});
+
+test('Cockpit only offers task logs when its MCP connection has the read tool', async () => {
+  const readCockpit = { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: COCKPIT_RESOURCE_URI } };
+  for (const [profile, allowlist, enabled] of [
+    ['micro', null, false],
+    ['core', null, true],
+    ['cockpit', null, true],
+    ['full', null, true],
+    ['full', ['collab_cockpit'], false],
+    ['full', ['collab_cockpit', 'collab_tasks'], true],
+  ]) {
+    const { result } = await handleMcpJsonRpcMessage(null, readCockpit, { profile, allowlist });
+    assert.equal(result.contents[0].text.includes('id="btnTdLogs"'), enabled, profile + ' ' + allowlist);
+  }
 });
 
 test('Cockpit renders the newest request and keeps details intact when a task reopens', async () => {

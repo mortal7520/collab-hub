@@ -73,7 +73,7 @@ export function formatCyberHudCard(snap = {}) {
  * All dynamic data is delivered securely over the JSON-RPC 2.0 `postMessage` bridge (`ui/notifications/tool-result`
  * and `tools/call` -> `collab_cockpit_state`), or fetched from `/api/overview` when previewed standalone at `/cockpit`.
  */
-export function buildCockpitAppHtml() {
+export function buildCockpitAppHtml({ showTaskLogs = true } = {}) {
   return `<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -518,7 +518,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         </div>
         <div style="display:flex;gap:6px">
           <button type="button" class="btn cyan" id="btnTdPoll">Poll</button>
-          <button type="button" class="btn" id="btnTdLogs">Live Logs</button>
+          ${showTaskLogs ? '<button type="button" class="btn" id="btnTdLogs">Live Logs</button>' : ''}
           <button type="button" class="btn warn" id="btnTdCancel">Cancel</button>
           <button type="button" class="btn" id="btnTdClose" aria-label="Close task details">×</button>
         </div>
