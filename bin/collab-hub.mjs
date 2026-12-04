@@ -135,7 +135,8 @@ function printFastHelp() {
     '  doctor [--backup] | backup         System health diagnostic & hot SQLite VACUUM INTO backup',
     '  usage [--audit|--traces]           Real-time cross-agent token, cost, cache & OTLP traces',
     '  plan | dispatch | poll | tasks | cancel | logs | resume | workflow',
-    '  session providers|list|get|create|resume|review|reconcile --provider ID --dir PATH [--session-id ID] [--prompt TEXT]',
+    '  session providers [--provider ID] [--runtime native|wsl] [--check-login]',
+    '  session list|get|create|resume|review|reconcile --provider ID --dir PATH [--session-id ID] [--prompt TEXT]',
     '  graph | quality | arch-health | compress | approvals | room | consensus | evolve | merge-queue',
     '  --version | --help                 Print version or this help screen (zero SQLite / zero disk writes)',
   ].join('\n'));

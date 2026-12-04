@@ -146,7 +146,7 @@ export async function runCliSession(db,input={},deps={}) {
   if((provider!==undefined || !['list','providers'].includes(action)) && !registry.has(provider)) throw fail('UNKNOWN_CLI_PROVIDER','Unregistered CLI provider');
   if(action==='providers') {
     const entries=provider?[[provider,registry.get(provider)]]:[...registry];
-    return {ok:true,action,providers:await Promise.all(entries.map(([id,cfg])=>(deps.probe ?? probeCliProvider)(id,cfg,runtime)))};
+    return {ok:true,action,providers:await Promise.all(entries.map(([id,cfg])=>(deps.probe ?? probeCliProvider)(id,cfg,runtime,{checkLogin:input.check_login===true})))};
   }
   const config=registry.get(provider);
   const dir=projectForProvider(input.project_dir,config?.protocol,deps.projectRoots);

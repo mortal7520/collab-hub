@@ -204,6 +204,10 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     async session() {
       const { runSessionClient } = await import('./session-client.mjs');
       const dir = flag('dir');
+      const checkLogin=flags['check-login']===true;
+      if(checkLogin && (!['providers','capabilities'].includes(positionals[0] || 'providers') || flag('surface','cli')!=='cli')) {
+        throw new Error('--check-login requires session providers on the CLI surface');
+      }
       let packet;
       const withContext = flags['context-stdin'] === true;
       if (withContext && !['create','resume','continue'].includes(positionals[0])) throw new Error('--context-stdin requires session create or resume');
@@ -221,7 +225,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       }
       const result = await runSessionClient(db, {
         review_packet: withContext ? undefined : packet, turn_context: withContext ? packet : undefined,
-        retry_before_send: flags['retry-before-send'] === true,
+        check_login: checkLogin, retry_before_send: flags['retry-before-send'] === true,
         provider_stopped: flags['provider-stopped'] === true,
         outcome: flag('outcome') ?? undefined, note: flag('note') ?? undefined,
         action: positionals[0] || 'providers',

@@ -2827,7 +2827,7 @@ async function loadDoctor(force = false) {
 
 async function loadHealth() {
   if (state.demo) {
-    state.health = { ok: true, version: '3.3.0', pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
+    state.health = { ok: true, pid: 'demo', uptime_s: 3 * 86400 + 4 * 3600, mail_hub: { ok: true, version: '1.4.2' }, toolkit: state.toolkit || {} };
     renderHealth();
     state.flags.healthLoaded = true;
     return;
@@ -2843,6 +2843,11 @@ function renderHealth() {
   const box = $('#healthBox');
   if (!box) return;
   const h = state.health || {};
+  const version = $('#brandVersion');
+  if (version) {
+    version.hidden = state.demo || !h.version;
+    version.textContent = version.hidden ? '' : `v${h.version}`;
+  }
   const toolkit = (state.toolkit && Object.keys(state.toolkit).length) ? state.toolkit : (h.toolkit || {});
   const installed = Object.values(toolkit).filter((v) => v && v.installed).length;
   const mode = state.static ? t('health.modeStatic') : (state.demo ? t('health.modeDemo') : t('health.modeLive'));

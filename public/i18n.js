@@ -6,9 +6,9 @@ export const I18N = { en: {}, zh: {} };
 
 // A shared label needs only its English value (for example a product name).
 for (const [key, en, zh = en] of [
-  ['app.title', 'CollabHub v3.3 | Host-Native Multi-Agent Mission Control', 'CollabHub v3.3 | 全端原生常驻多 Agent 指挥舱'],
-  ['app.titleDemo', 'CollabHub v3.3 | Interactive Demo Preview', 'CollabHub v3.3 | 交互式演示预览'],
-  ['app.titleStatic', 'CollabHub v3.3 | Interactive Demo | GitHub Pages', 'CollabHub v3.3 | 静态交互式演示 | GitHub Pages'],
+  ['app.title', 'CollabHub | Host-Native Multi-Agent Mission Control', 'CollabHub | 全端原生常驻多 Agent 指挥舱'],
+  ['app.titleDemo', 'CollabHub | Interactive Demo Preview', 'CollabHub | 交互式演示预览'],
+  ['app.titleStatic', 'CollabHub | Interactive Demo | GitHub Pages', 'CollabHub | 静态交互式演示 | GitHub Pages'],
 
   ['lang.glyphZh', '中'],
   ['lang.switch', 'Switch language / 切换语言', '切换语言 / Switch language'],
@@ -24,7 +24,7 @@ for (const [key, en, zh = en] of [
   ['common.copyFail', 'Copy failed: the browser denied clipboard access.', '复制失败：浏览器未授予剪贴板权限。'],
   ['common.dismiss', 'Dismiss', '关闭提示'],
 
-  ['brand.foot', 'CollabHub v3.3'],
+  ['brand.foot', 'CollabHub'],
   ['brand.deps', '0 npm deps', '0 个 npm 依赖'],
   ['brand.upgrade', 'Local IDE + CLI hub | 57 MCP tools', 'IDE + 终端本地协作 | 57 个工具'],
 
@@ -655,7 +655,7 @@ for (const [key, en, zh = en] of [
   ['drawer.pollFail', 'Poll failed: {error}', '轮询失败：{error}'],
   ['drawer.openFail', 'Failed to open the task: {error}', '打开任务失败：{error}'],
   ['drawer.missing', 'Task not found.', '任务不存在。'],
-  ['drawer.reconcileNote', 'Updated from the CollabHub v1.3 workbench', '由 CollabHub v1.3 工作台更新'],
+  ['drawer.reconcileNote', 'Updated from the CollabHub workbench', '由 CollabHub 工作台更新'],
 
   ['log.title', 'Live Output', '实时日志'],
   ['log.live', 'streaming', '流式输出'],

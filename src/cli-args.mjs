@@ -1,6 +1,6 @@
 const BOOLEAN_FLAGS = new Set([
   'force', 'confirm', 'strict', 'json', 'demo', 'pin', 'dock', 'dry-run',
-  'full', 'active', 'no-record', 'ephemeral', 'help', 'version', 'watch', 'split',
+  'full', 'active', 'no-record', 'ephemeral', 'check-login', 'help', 'version', 'watch', 'split',
   'fallback', 'graph-context', 'no-memory', 'backup', 'no-lessons', 'disable',
   'no-pointers', 'no-git', 'no-overwrite', 'save', 'dispatch', 'poll',
   'auto-synthesize', 'no-hud', 'no-hooks', 'bootstrap', 'no-clis', 'autostart',

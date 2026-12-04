@@ -41,7 +41,7 @@
 
 ## 从 CLI 和桌面端发起会话
 
-用 `collab-hub session providers` 查看已安装的命令和支持的参数。`authentication` 字段说明是否检查了登录，实际发起一轮对话可以验证账号可用。在项目内运行 `collab-hub session create --provider agy --dir . --prompt "检查发布说明"`，返回引擎自己的会话 ID。用 `session resume --provider agy --dir . --session-id ID --prompt "再检查命令示例"` 可以接着工作。重试同一轮时使用相同的 `--request-id`。Windows 默认启动本机程序，需要指定 Linux 账号时使用 `--runtime wsl`。
+用 `collab-hub session providers` 查看已安装的命令和支持的参数。加 `--check-login` 可用 Codex 或 Claude 的官方命令核对所选运行环境与配置目录的登录状态，AGY 当前缺少独立登录状态命令，会返回 `unsupported`。在项目内运行 `collab-hub session create --provider agy --dir . --prompt "检查发布说明"`，返回引擎自己的会话 ID。用 `session resume --provider agy --dir . --session-id ID --prompt "再检查命令示例"` 可以接着工作。重试同一轮时使用相同的 `--request-id`。Windows 默认启动本机程序，需要指定 Linux 账号时使用 `--runtime wsl`。
 
 写代码时在关联工作树使用 `--intent implement` 并批准返回的请求。独立审核时，把含 `spec`、`diff`、`evidence` 三个字符串字段的 JSON 管道传给 `collab-hub session review --provider claude --dir .`。首次响应包含审查结论，随后可按请求 ID 查回执。桌面端已连接的 MCP 客户端可通过 `collab_dispatch` 的 `session_action` 发起相同操作。查看各家桌面侧栏本身的会话控制能力，用 `collab-hub session providers --surface desktop`。
 

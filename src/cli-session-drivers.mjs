@@ -133,11 +133,11 @@ function launchSpec(config,runtime,dir) {
 
 // Framed stdout stays separate from diagnostics. Never store provider logs,
 // MCP environment, tool transcripts or unrelated local session history.
-function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = false, cap = 8*1024*1024 }) {
+function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = false, inspectExit, cap = 8*1024*1024 }) {
   return new Promise((resolve,reject) => {
     const containment=spec.wslCommand?['/usr/bin/timeout','--kill-after=2s',String(Math.ceil(timeout/1000))+'s',spec.wslCommand]:[];
     let scratch;
-    try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent); }
+    try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent,{writableRoot:spec.cwd ?? spec.scratchParent}); }
     catch { throw failure('CLI_SCRATCH_UNAVAILABLE','Cannot create the private turn directory'); }
     const localTmp = scratch && { TEMP: scratch.directory, TMP: scratch.directory, TMPDIR: scratch.directory };
     const guestTmp = scratch && spec.wslCommand
@@ -201,6 +201,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
       if(settled) return;
       try {
         buffer+=decoder.end();
+        if(inspectExit) return finish(null,inspectExit(code,buffer,diagnostic+diagnosticDecoder.end()));
         if(!raw) line(buffer);
         if(code!==0) throw failure('CLI_EXIT_FAILED',`Provider exited with code ${code ?? 'unknown'}`);
         // Some CLIs use stderr for help. Never mix diagnostics into framed stdout.
@@ -215,7 +216,37 @@ const windowsSandboxHelp = 'The elevated native Codex sandbox must be provisione
 const missingWindowsSandbox = /(?:windows sandbox|elevated sandbox)[^\r\n]{0,140}(?:not (?:installed|configured|provisioned)|setup (?:failed|required)|requires? (?:setup|provisioning))|sandbox setup (?:failed|required)|(?:CreateProcessAsUserW|LogonUserW)[^\r\n]{0,90}\b(?:1314|1385)\b/i;
 const windowsCodex = (config,runtime) => process.platform==='win32' && runtime==='native' && config.protocol==='codex';
 
-export async function probeCliProvider(provider,config,runtime,resolveLaunch=launchSpec) {
+async function probeLogin(config,spec) {
+  const command=config.protocol;
+  if (!['codex','claude'].includes(command) || config.command!==command) {
+    return {authentication:'unsupported',authentication_reason:'NO_OFFICIAL_LOGIN_STATUS'};
+  }
+  try {
+    return await interact(spec,command==='codex'?['login','status']:['auth','status','--json'],{
+      timeout:6000,raw:true,cap:32*1024,begin:stream=>stream.end(),
+      inspectExit(code,stdout,stderr) {
+        if(command==='claude') {
+          try {
+            const status=JSON.parse(stdout);
+            if(code===0 && status.loggedIn===true) return {authentication:'logged_in'};
+            if((code===0 || code===1) && status.loggedIn===false) return {authentication:'logged_out'};
+          } catch { /* Unknown output is not a sign-out receipt. */ }
+        } else {
+          const status=stdout+'\n'+stderr;
+          if(code===0 && /^Logged in\b/im.test(status)) return {authentication:'logged_in'};
+          if(code===1 && /^Not logged in\s*$/im.test(status)) return {authentication:'logged_out'};
+        }
+        return {authentication:'unknown',authentication_reason:'UNRECOGNIZED_LOGIN_STATUS'};
+      },
+    });
+  } catch(err) {
+    return {authentication:'unknown',authentication_reason:err.code || 'LOGIN_CHECK_FAILED'};
+  }
+}
+
+export async function probeCliProvider(provider,config,runtime,options={}) {
+  const resolveLaunch=typeof options==='function'?options:options.resolveLaunch ?? launchSpec;
+  const checkLogin=options.checkLogin===true;
   try {
     const spec={...resolveLaunch(config,runtime),protocol:config.protocol,profile:profileEnvironment(config,runtime)};
     const probe=args=>interact(spec,args,{timeout:6000,begin:s=>s.end(),raw:true,cap:256*1024});
@@ -231,8 +262,10 @@ export async function probeCliProvider(provider,config,runtime,resolveLaunch=lau
       ephemeral_review:supported && Boolean(ephemeralFlags[config.protocol] && help.includes(ephemeralFlags[config.protocol])),
       intents:supported?(config.protocol==='acp'?['review']:['review','implement']):[],isolation_tier:cliIsolationTier(config,runtime),
       ...(windowsCodex(config,runtime)?{runtime_requirement:windowsSandboxHelp}:{}),
-      ...(!supported?{error_code:'CLI_FLAGS_UNSUPPORTED'}:{}),authentication:'not_checked'};
-  } catch(err){return {provider,runtime,protocol:config.protocol,available:false,intents:[],ephemeral_review:false,authentication:'not_checked',error_code:err.code||'PROBE_FAILED'};}
+      ...(!supported?{error_code:'CLI_FLAGS_UNSUPPORTED'}:{}),
+      ...(checkLogin?await probeLogin(config,spec):{authentication:'not_checked'})};
+  } catch(err){return {provider,runtime,protocol:config.protocol,available:false,intents:[],ephemeral_review:false,error_code:err.code||'PROBE_FAILED',
+    ...(checkLogin?{authentication:'unknown',authentication_reason:err.code||'PROBE_FAILED'}:{authentication:'not_checked'})};}
 }
 
 export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,onSpawn,intent='review',role,ephemeral=false,

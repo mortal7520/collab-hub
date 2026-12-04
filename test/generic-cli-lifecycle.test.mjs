@@ -9,6 +9,10 @@ import {after,test} from 'node:test';
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'ch-generic-lease-'));
 const runtime=path.join(root,'runtime');
 process.env.COLLAB_HUB_APP_ROOT=runtime;
+const fixtureHome=path.join(root,'test-home');
+fs.mkdirSync(fixtureHome);
+process.env.HOME=process.env.USERPROFILE=fixtureHome;
+delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;
 const {privateTurnDirectory,reclaimTurnDirectories}=await import('../src/turn-directory.mjs');
 const {runGenericCliDriver}=await import('../src/executor-drivers.mjs');
 after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -72,4 +76,41 @@ test('Windows WSL generic registration sees three translated task paths', {skip:
   const out=await run(cwd,wsl,[...prefix,'/bin/sh','-c',script]);
   assert.match(out.stdout,/^\/.+\/\.collabhub-tmp-[^/]+$/);
   assert.deepEqual(fs.readdirSync(cwd),[]);
+});
+
+test('recursive deletion runs in private staging and leaves a newly reused project path intact',()=>{
+  const cwd=project(), receipt=privateTurnDirectory(cwd,{recoverable:true});
+  const remove=fs.rmSync;let stage;
+  fs.rmSync=function(file,options){
+    if(options?.recursive) {
+      stage=path.dirname(file);
+      assert.equal(stage,path.join(runtime,'data','cli-turn-staging'));
+      fs.mkdirSync(receipt.directory);
+      fs.writeFileSync(path.join(receipt.directory,'new-contents'),'preserve');
+    }
+    return remove.call(this,file,options);
+  };
+  try {receipt.removeTemp();} finally {fs.rmSync=remove;}
+  assert.ok(stage);assert.equal(fs.readFileSync(path.join(receipt.directory,'new-contents'),'utf8'),'preserve');
+  assert.deepEqual(fs.readdirSync(stage),[]);
+});
+
+test('a different volume needs private same-volume staging before dispatch',async t=>{
+  const candidates=process.platform==='win32'?[process.cwd(),process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA,'Temp')]:['/dev/shm'];
+  const device=fs.statSync(root,{bigint:true}).dev;
+  const volume=candidates.find(dir=>dir && fs.statSync(dir,{bigint:true,throwIfNoEntry:false})?.dev!==device && fs.existsSync(dir));
+  if(!volume){t.skip('A second writable volume is required');return;}
+  const base=fs.mkdtempSync(path.join(volume,'ch-volume-')), cwd=path.join(base,'project');
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  fs.mkdirSync(cwd);
+  assert.throws(()=>privateTurnDirectory(cwd,{recoverable:true}),{code:'CLI_SCRATCH_UNAVAILABLE'});
+  assert.deepEqual(fs.readdirSync(cwd),[]);
+  const staging=path.join(base,'host-staging');
+  process.env.COLLAB_HUB_TURN_STAGING_ROOT=staging;
+  try {
+    const runResult=await run(cwd,process.execPath,['-e','process.stdout.write(process.env.TMPDIR)']);
+    assert.equal(path.dirname(runResult.stdout),cwd);
+    assert.deepEqual(fs.readdirSync(cwd),[]);
+    assert.deepEqual(fs.readdirSync(staging),[]);
+  } finally {delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;}
 });
