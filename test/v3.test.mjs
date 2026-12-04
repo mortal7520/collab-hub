@@ -193,6 +193,28 @@ test('v3.0: Real-Time Cross-Agent Usage Engine (MCP telemetry + local JSONL scan
   }
 });
 
+test('local usage cache respects the requested file and byte bounds', t => {
+  const tmp = makeTempDir('ch-usage-cache-');
+  t.after(tmp.cleanup);
+  const dir = path.join(tmp.dir, '.claude', 'projects', 'demo');
+  fs.mkdirSync(dir, { recursive: true });
+  let now = new Date(2026, 10, 27, 23, 59, 59).getTime();
+  t.mock.method(Date, 'now', () => now);
+  const entry = JSON.stringify({
+    timestamp: new Date(now).toISOString(),
+    message: { model: 'claude-sonnet', usage: { input_tokens: 100, output_tokens: 20 } },
+  }) + '\n';
+  for (const file of ['a.jsonl', 'b.jsonl']) fs.writeFileSync(path.join(dir, file), entry);
+  const scan = bounds => scanLocalAgentUsage({ homedir: tmp.dir, cacheTtlMs: 30000, ...bounds }).buckets[0];
+  assert.equal(scan({ maxFilesPerAgent: 2 }).sessions_7d, 2);
+  assert.equal(scan({ maxFilesPerAgent: 1 }).sessions_7d, 1);
+  assert.equal(scan({ maxFilesPerAgent: 1, maxBytesPerFile: 1 }).today_tokens, 0);
+  assert.equal(scan({ maxFilesPerAgent: 1 }).today_tokens, 120);
+  assert.equal(scan({ maxFilesPerAgent: 2 }).today_tokens, 240);
+  now += 2000;
+  assert.equal(scan({ maxFilesPerAgent: 2 }).today_tokens, 0);
+});
+
 test('v3.0: MCP Profiles (16/36/57), Streamable HTTP /mcp security, and SDK createCollabHub', async () => {
   assert.equal(TOOLS.length, 57);
   assert.equal(getToolsForProfile('core').length, 16);

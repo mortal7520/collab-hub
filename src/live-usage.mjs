@@ -432,15 +432,16 @@ export function scanLocalAgentUsage({
   maxBytesPerFile = 512 * 1024,
 } = {}) {
   const nowMs = Date.now();
+  const todayStart = new Date(nowMs);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayStartMs = todayStart.getTime();
   const cached = scanCacheByHome.get(homedir);
-  if (cached && cacheTtlMs > 0 && (nowMs - cached.at) < cacheTtlMs) {
+  if (cached && cached.maxFilesPerAgent === maxFilesPerAgent && cached.maxBytesPerFile === maxBytesPerFile
+    && cached.todayStartMs === todayStartMs && nowMs >= cached.at && nowMs - cached.at < cacheTtlMs) {
     return cached.data;
   }
 
   const cutoffMs = nowMs - SEVEN_DAYS_MS;
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
-  const todayStartMs = todayStart.getTime();
   const hourly = new Array(24).fill(0);
 
   const claudeFiles = collectRecentFiles(path.join(homedir, '.claude', 'projects'), { ext: '.jsonl', cutoffMs, maxFiles: maxFilesPerAgent });
@@ -480,7 +481,7 @@ export function scanLocalAgentUsage({
     buckets: localBuckets,
     hourly_buckets: hourly,
   };
-  scanCacheByHome.set(homedir, { at: nowMs, data });
+  scanCacheByHome.set(homedir, { at: nowMs, todayStartMs, maxFilesPerAgent, maxBytesPerFile, data });
   return data;
 }
 
