@@ -29,6 +29,7 @@
 
 import path from 'node:path';
 
+import { canReplaceTerminalReader } from './db.mjs';
 import { cancelTask } from './executors.mjs';
 import {
   collectHudSnapshot,
@@ -1604,11 +1605,7 @@ export async function startInteractiveTui(db, {
     const canReopen = () => typeof reopenDb === 'function' && db?.__collabHubSnapshot === true;
 
     const replaceDb = (next) => {
-      if (currentDb?.__collabHubSnapshotMode === 'windows-backup' && next?.__collabHubSnapshotMode === 'checkpoint') {
-        closeHandle(next);
-        return false;
-      }
-      if (closed || !next || typeof next.prepare !== 'function' || next === currentDb) {
+      if (closed || !canReplaceTerminalReader(currentDb, next) || !next || typeof next.prepare !== 'function' || next === currentDb) {
         if (next && next !== currentDb) closeHandle(next);
         return false;
       }

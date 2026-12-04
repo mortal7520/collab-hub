@@ -1387,8 +1387,8 @@ function openReadOnlyHandle(spec, dbPath) {
     db.__collabHubPath = dbPath;
     db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
     db.exec('PRAGMA query_only = ON;');
-    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     db.exec('PRAGMA busy_timeout = 2000;');
+    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     return enableQueryCache(db);
   } catch (err) {
     db.close();
@@ -1460,6 +1460,11 @@ async function openNativeTerminalSnapshot(dbPath, backingPath) {
 
 export async function openTerminalDbReadOnly(dbPath = DB_PATH) {
   return openReadOnlyDb(dbPath, openNativeTerminalSnapshot);
+}
+
+export function canReplaceTerminalReader(current, next) {
+  return next?.__collabHubSnapshotMode !== 'checkpoint' || !current || current.isOpen === false
+    || current?.__collabHubSnapshotMode === 'checkpoint';
 }
 
 /**

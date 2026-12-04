@@ -446,13 +446,14 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       });
     },
     async hud() {
-      await runHudCli(db, {
+      const hud = await runHudCli(db, {
         format: flag('format', 'statusline'),
         watch: Boolean(flags.watch),
         intervalMs: Number(flag('interval', '250')),
         width: flag('width') ? Number(flag('width')) : undefined,
         reopenDb: openTerminalDbReadOnly,
       });
+      await hud.done;
     },
     async room() {
       const sub = positionals[0] || 'list';

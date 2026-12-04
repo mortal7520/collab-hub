@@ -14,7 +14,7 @@
  *     without a real TTY.
  */
 
-import { getMemberStatuses } from './db.mjs';
+import { canReplaceTerminalReader, getMemberStatuses } from './db.mjs';
 import { getSelfImproveSummary } from './self-improve.mjs';
 import { getTaskStepStats } from './step-parser.mjs';
 
@@ -945,6 +945,7 @@ export async function runHudCli(db, {
   const colorLevel = detectColorSupport({ stream, env, allowPipedAnsi: Boolean(context) }).level;
   let frame = 0;
   let stopped = false;
+  const { promise: done, resolve: finish } = Promise.withResolvers();
   let timer = null;
   let cursorHidden = false;
   let altScreen = false;
@@ -960,12 +961,11 @@ export async function runHudCli(db, {
   // Swap in a fresh handle without ever dropping the one we still hold: any
   // failure (throw, unusable handle, self-return) leaves `activeDb` untouched.
   const replaceReader = (next) => {
-    const older = activeDb?.__collabHubSnapshotMode === 'windows-backup' && next?.__collabHubSnapshotMode === 'checkpoint';
-    if (stopped || older || !next || typeof next.prepare !== 'function') {
+    if (next === activeDb) return;
+    if (stopped || !canReplaceTerminalReader(activeDb, next) || !next || typeof next.prepare !== 'function') {
       if (next) { try { if (typeof next.close === 'function') next.close(); } catch {} }
       return;
     }
-    if (next === activeDb) return;
     const prev = activeDb;
     activeDb = next;
     ownedDb = next;
@@ -1012,6 +1012,7 @@ export async function runHudCli(db, {
       try { if (typeof ownedDb.close === 'function') ownedDb.close(); } catch {}
       ownedDb = null;
     }
+    finish();
   };
 
   const onSignal = () => {
@@ -1025,7 +1026,7 @@ export async function runHudCli(db, {
   if (!watch || !stream?.isTTY) {
     try { stream.write(`${rendered}\n`); } catch {}
     stop();
-    return { snapshot, rendered, stop };
+    return { snapshot, rendered, stop, done };
   }
 
   const tick = Math.max(100, Math.min(1000, Math.round(Number(intervalMs) || 250)));
@@ -1073,7 +1074,7 @@ export async function runHudCli(db, {
   // Deliberately keep the process alive while watch mode is active.
   timer = setInterval(draw, tick);
 
-  return { snapshot, rendered, stop };
+  return { snapshot, rendered, stop, done };
 }
 
 export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
