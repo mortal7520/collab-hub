@@ -6,4 +6,6 @@ export const STUDIO_ASSETS = Object.freeze([
   'studio-comments.js',
   'studio-copy.js',
   'studio-dom.js',
+  'ops-studio-panels.js',
+  'graph-studio-panels.js',
 ]);
