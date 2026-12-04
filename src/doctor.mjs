@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { APP_ROOT, DB_PATH, INTEGRATIONS, WORKSPACE_ROOT, WORKTREE_DIR, checkVersionDrift } from './config.mjs';
+import { APP_ROOT, DB_PATH, INTEGRATIONS, MAIL_PORT, WORKSPACE_ROOT, WORKTREE_DIR, checkVersionDrift } from './config.mjs';
 import { getMemberStatuses, logEvent } from './db.mjs';
 import { probeMailHub } from './prober.mjs';
 import { getCassStats, getToolkitStatus } from './toolkit.mjs';
@@ -177,7 +177,7 @@ export async function runSystemDoctor(db, { dbPath = DB_PATH, worktreeDir = WORK
 
   if (!db || db.isOpen === false) return;
 
-  const mailRequired = Boolean(process.env.COLLAB_HUB_MAIL_PORT || process.env.COLLAB_HUB_MAIL_REQUIRED);
+  const mailRequired = MAIL_PORT !== 0 && Boolean(process.env.COLLAB_HUB_MAIL_PORT || process.env.COLLAB_HUB_MAIL_REQUIRED);
   checks.push({
     id: 'agent_mail_hub',
     status: mail.ok ? 'pass' : (mailRequired ? 'fail' : 'warn'),
