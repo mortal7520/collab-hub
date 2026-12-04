@@ -14,7 +14,7 @@
  *     without a real TTY.
  */
 
-import { getMemberStatuses } from './db.mjs';
+import { canReplaceTerminalReader, getMemberStatuses } from './db.mjs';
 import { getSelfImproveSummary } from './self-improve.mjs';
 import { getTaskStepStats } from './step-parser.mjs';
 
@@ -574,6 +574,7 @@ export function collectHudSnapshot(db, { worktreeDir, now } = {}) {
 
   return {
     generated_at: new Date(nowMs).toISOString(),
+    ...(db.__collabHubSnapshotAt ? { snapshot_at: db.__collabHubSnapshotAt, snapshot_mode: db.__collabHubSnapshotMode } : {}),
     worktree_dir: worktreeDir || null,
     agents: agentCounts,
     tasks,
@@ -620,6 +621,11 @@ function healthGlyphValue(health) {
 
 /* -------------------------- one-line statusline --------------------------- */
 
+function snapshotLabel(snap) {
+  if (snap.snapshot_at) return (snap.snapshot_mode === 'checkpoint' ? 'CHECKPOINT ' : 'SNAP ') + snap.snapshot_at.slice(11, 16);
+  return snap.snapshot_ro ? 'SNAP' : '';
+}
+
 function renderOneLine(snap, { width, level, frame }) {
   const s = makePainter(level);
   const agents = snap.agents || {};
@@ -633,8 +639,10 @@ function renderOneLine(snap, { width, level, frame }) {
   const pulse = PULSE_FRAMES[mod(frame, PULSE_FRAMES.length)];
   const sep = ` ${s('│', P.slate)} `;
 
-  const brand = `${s(pulse, P.emerald, { bold: true })} ${gradientText('COLLAB HUB', P.indigo, P.cyan, level, { bold: true })}${snap.snapshot_ro ? ` ${s('SNAP', P.amber)}` : ''}`;
-  const shortBrand = `${s(pulse, P.emerald, { bold: true })} ${s('HUB', P.indigo, { bold: true })}${snap.snapshot_ro ? ` ${s('SNAP', P.amber)}` : ''}`;
+  const label = snapshotLabel(snap);
+  const badge = label ? ' ' + s(label, P.amber) : '';
+  const brand = `${s(pulse, P.emerald, { bold: true })} ${gradientText('COLLAB HUB', P.indigo, P.cyan, level, { bold: true })}${badge}`;
+  const shortBrand = `${s(pulse, P.emerald, { bold: true })} ${s('HUB', P.indigo, { bold: true })}${badge}`;
   const healthSeg = `${s('♥', hcolor)}${s(healthGlyphValue(health), hcolor, { bold: true })}`;
 
   const agentSeg = (agents.items || []).slice(0, 5)
@@ -747,6 +755,8 @@ function renderCard(snap, { width, level, frame }) {
     .join(' ') || s('—', P.slate);
 
   const rows = [];
+  const label = snapshotLabel(snap);
+  if (label) rows.push(cardRow(inner, ' ' + s(label, P.amber), '', s));
   rows.push(cardRow(inner,
     ` ${s(pulse, P.emerald)} ${s('FLEET', P.slate)}  ${glyphs}`,
     `${s(`${toInt(agents.online)}/${toInt(agents.total)}`, P.emerald, { bold: true })} `, s));
@@ -795,6 +805,7 @@ function renderJson(snap) {
   const health = snap.health || {};
   return JSON.stringify({
     ts: snap.generated_at || null,
+    ...(snap.snapshot_at ? { snapshot_at: snap.snapshot_at, snapshot_mode: snap.snapshot_mode } : {}),
     health: Number.isFinite(health.score) ? health.score : null,
     overall: health.overall || 'unknown',
     agents: { online: toInt(agents.online), total: toInt(agents.total) },
@@ -919,6 +930,7 @@ export async function runHudCli(db, {
   // snapshot file, …); `ownedDb` tracks the handle we opened and must close.
   let activeDb = db;
   let ownedDb = null;
+  let reopenPending = false;
   let context = stdinJson;
   if (typeof context === 'string') {
     try { context = JSON.parse(context); } catch { context = null; }
@@ -933,6 +945,7 @@ export async function runHudCli(db, {
   const colorLevel = detectColorSupport({ stream, env, allowPipedAnsi: Boolean(context) }).level;
   let frame = 0;
   let stopped = false;
+  const { promise: done, resolve: finish } = Promise.withResolvers();
   let timer = null;
   let cursorHidden = false;
   let altScreen = false;
@@ -947,24 +960,12 @@ export async function runHudCli(db, {
 
   // Swap in a fresh handle without ever dropping the one we still hold: any
   // failure (throw, unusable handle, self-return) leaves `activeDb` untouched.
-  const tryReopen = () => {
-    if (!watch) return false;
-    if (typeof reopenDb !== 'function') return false;
-    // Gate on the CALLER's handle: that is the one that proved WSL could not open the
-    // live WAL. A later replacement may well come back without the flag (the plain
-    // read-only open succeeds once the lock clears) and must not kill the refresh loop.
-    if (db?.__collabHubSnapshot !== true) return false;
-    let next = null;
-    try {
-      next = reopenDb();
-    } catch {
-      return false;
-    }
-    if (!next || typeof next.prepare !== 'function') {
+  const replaceReader = (next) => {
+    if (next === activeDb) return;
+    if (stopped || !canReplaceTerminalReader(activeDb, next) || !next || typeof next.prepare !== 'function') {
       if (next) { try { if (typeof next.close === 'function') next.close(); } catch {} }
-      return false;
+      return;
     }
-    if (next === activeDb) return false;
     const prev = activeDb;
     activeDb = next;
     ownedDb = next;
@@ -976,7 +977,20 @@ export async function runHudCli(db, {
       if (snapshot.context) fresh.context = snapshot.context;
       snapshot = fresh;
     } catch { /* keep the last good snapshot */ }
-    return true;
+  };
+
+  const tryReopen = () => {
+    if (reopenPending || !watch || typeof reopenDb !== 'function' || db?.__collabHubSnapshot !== true) return;
+    try {
+      const next = reopenDb();
+      if (next?.then) {
+        reopenPending = true;
+        void Promise.resolve(next).then(replaceReader).catch(() => { /* keep the last readable handle */ })
+          .finally(() => { reopenPending = false; });
+      } else {
+        replaceReader(next);
+      }
+    } catch { /* keep the last readable handle */ }
   };
 
   const stop = () => {
@@ -998,6 +1012,7 @@ export async function runHudCli(db, {
       try { if (typeof ownedDb.close === 'function') ownedDb.close(); } catch {}
       ownedDb = null;
     }
+    finish();
   };
 
   const onSignal = () => {
@@ -1011,7 +1026,7 @@ export async function runHudCli(db, {
   if (!watch || !stream?.isTTY) {
     try { stream.write(`${rendered}\n`); } catch {}
     stop();
-    return { snapshot, rendered, stop };
+    return { snapshot, rendered, stop, done };
   }
 
   const tick = Math.max(100, Math.min(1000, Math.round(Number(intervalMs) || 250)));
@@ -1059,7 +1074,7 @@ export async function runHudCli(db, {
   // Deliberately keep the process alive while watch mode is active.
   timer = setInterval(draw, tick);
 
-  return { snapshot, rendered, stop };
+  return { snapshot, rendered, stop, done };
 }
 
 export function buildGlanceState(db, { nowMs = Date.now() } = {}) {
