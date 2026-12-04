@@ -13,7 +13,7 @@ after(()=>fs.rmSync(directory,{recursive:true,force:true}));
 const file=path.join(directory,'fake-backend.mjs');
 fs.writeFileSync(file,`
 const args=process.argv.slice(2);
-const [cmd]=args.slice(5);
+const [cmd]=args.slice(6);
 if (cmd==='blocked') { console.error('denied'); process.exitCode=13; }
 else if (cmd==='large') { process.stdout.write('x'.repeat(256*1024)); process.stderr.write('y'.repeat(70*1024)); }
 else if (cmd==='credentials') console.log(process.env.ANTHROPIC_API_KEY?'present':'absent');
@@ -40,7 +40,7 @@ test('MCP exposes just run and binds identity before the untrusted argv separato
   assert.deepEqual(replies[1].result.tools.map(t=>t.name),['run']);
   assert.deepEqual(Object.keys(replies[1].result.tools[0].inputSchema.properties),['argv']);
   const success=JSON.parse(replies[2].result.content[0].text);
-  assert.deepEqual(JSON.parse(success.stdout),['env','run','--id',id,'--',...argv]);
+  assert.deepEqual(JSON.parse(success.stdout),['env','run','--id',id,'--mcp-control-stdin','--',...argv]);
   assert.equal(success.exit_code,0);assert.equal(success.stderr,'');
   const denied=JSON.parse(replies[3].result.content[0].text);
   assert.equal(replies[3].result.isError,true);assert.equal(denied.exit_code,13);

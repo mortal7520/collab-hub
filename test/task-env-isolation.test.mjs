@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const cli = process.env.COLLAB_HUB_TEST_CLI || fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 const enabled = process.env.COLLAB_HUB_TEST_TASK_ENVS === '1';
@@ -172,6 +172,7 @@ test('task env CLI isolates concurrent writers and a reviewer, resumes state and
     'python3', '-c', 'import sys; print("still resumable", file=sys.stderr); sys.exit(17)'],
   { cwd: root, env, expected: 17 });
   assert.equal(failed.stderr.trim(), 'still resumable');
+  await testCancellation(cli,env,ids[0],ids[1]);
   for (const [i, id] of ids.slice(0, 2).entries()) {
     assert.deepEqual(JSON.parse((await run(id, 'resume')).stdout), Array(4).fill(id + '\n'));
     const exported = await hub('export', '--id', id);
@@ -196,4 +197,67 @@ test('task env CLI isolates concurrent writers and a reviewer, resumes state and
   assert.equal(await fs.readFile(hostMarker, 'utf8'), 'host-only\n');
   assert.equal(await fs.readFile(path.join(repo, 'tracked.txt'), 'utf8'), 'original\n');
 });
+
+async function testCancellation(cli,env,id,other) {
+  const request={jsonrpc:'2.0',id:17,method:'tools/call',params:{name:'run',arguments:{argv:['/bin/sleep','40']}}};
+  const frame=JSON.stringify(request)+'\n';
+  const hub=args=>execute(process.execPath,[cli,'env',...args],{env});
+  async function waitBusy(id,expected) {
+    const deadline=Date.now()+10000;
+    do {
+      if(JSON.parse((await hub(['status','--id',id])).stdout).task.busy===expected) return;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    } while(Date.now()<deadline);
+    assert.fail('Task '+id+' did not reach busy='+expected);
+  }
+  function running(taskId) {
+    const processHandle=spawn(process.execPath,[cli,'env','mcp','--id',taskId],{env,windowsHide:true,stdio:'pipe'});
+    const chunks=[];
+    processHandle.stdout.on('data',chunk=>chunks.push(chunk));
+    const ended=new Promise((resolve,reject)=>{
+      processHandle.once('error',reject);processHandle.once('close',()=>resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    processHandle.stdin.on('error',err=>{if(err.code!=='EPIPE') throw err;});
+    processHandle.stdin.write(frame);
+    return {processHandle,ended};
+  }
+  // One client's cancellation or sudden death must leave another guest alive.
+  const independent=running(other);
+  try {
+    await waitBusy(other,true);
+    for (const kind of ['cancel','server-exit']) {
+      const {processHandle,ended}=running(id);
+      try {
+        await waitBusy(id,true);
+        if(kind==='cancel') {
+          processHandle.stdin.end(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:17}})+'\n');
+          assert.equal(JSON.parse(await ended).error.code,-32800);
+        } else {processHandle.kill('SIGKILL');await ended;}
+        await waitBusy(id,false);
+        assert.equal(JSON.parse((await hub(['status','--id',other])).stdout).task.busy,true);
+      } finally {processHandle.kill('SIGKILL');}
+    }
+    // A client can exit without sending a cancellation or signalling the server.
+    const clientCode=`const {spawn}=require('node:child_process');const server=spawn(process.execPath,
+      [process.argv[1],'env','mcp','--id',process.argv[2]],{windowsHide:true,stdio:'pipe'});
+      server.stdin.write(process.argv[3]);server.stdout.resume();server.stderr.resume();`;
+    const client=spawn(process.execPath,['-e',clientCode,cli,id,frame],{env,windowsHide:true,stdio:'ignore'});
+    try {
+      await waitBusy(id,true);client.kill('SIGKILL');await waitBusy(id,false);
+      assert.equal(JSON.parse((await hub(['status','--id',other])).stdout).task.busy,true);
+    } finally {client.kill('SIGKILL');}
+  } finally {independent.processHandle.kill('SIGKILL');await independent.ended;await waitBusy(other,false);}
+  const server=pathToFileURL(path.join(path.dirname(path.dirname(cli)),'src/task-env-mcp.mjs')).href;
+  const code='import {serveTaskEnvironment} from '+JSON.stringify(server)+';'+
+    'await serveTaskEnvironment(process.argv[1],process.argv[2],process.stdin,process.stdout,{timeoutMs:1000})';
+  const timed=await execute(process.execPath,['--input-type=module','-e',code,id,cli],{env,input:frame});
+  assert.equal(JSON.parse(timed.stdout).error.code,-32001);
+  await waitBusy(id,false);
+  // Half-closing stdin after sending a complete RPC is legal.
+  request.params.arguments.argv=['/bin/pwd'];
+  const normal=await execute(process.execPath,[cli,'env','mcp','--id',id],{env,input:JSON.stringify(request)+'\n'});
+  assert.equal(JSON.parse(JSON.parse(normal.stdout).result.content[0].text).stdout,'/workspace\n');
+  const piped=await execute(process.execPath,[cli,'env','run','--id',id,'--','/bin/cat'],{env,input:'ordinary stdin\n'});
+  assert.equal(piped.stdout.toString(),'ordinary stdin\n');
+}
 

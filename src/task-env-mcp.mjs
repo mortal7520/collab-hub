@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { killProcessTree } from './executor-drivers.mjs';
 
 export const defaultCliPath = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 export const isTaskId = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
@@ -29,7 +30,7 @@ function capture(stream) {
   return () => ({ text:Buffer.concat(chunks).toString('utf8'), truncated });
 }
 
-export async function runBoundCommand(id, argv, cliPath=defaultCliPath) {
+export async function runBoundCommand(id, argv, cliPath=defaultCliPath, {signal,timeoutMs=300000}={}) {
   if (!isTaskId(id) || !path.isAbsolute(cliPath)) throw new Error('Invalid task environment binding');
   if (!Array.isArray(argv) || !argv.length || argv.length > 256 || !argv[0] ||
       argv.some(arg=>typeof arg !== 'string' || arg.includes('\0')) ||
@@ -38,17 +39,30 @@ export async function runBoundCommand(id, argv, cliPath=defaultCliPath) {
   for (const key of ['PATH','HOME','USERPROFILE','USERNAME','SystemRoot','windir','SystemDrive','TEMP','TMP','TMPDIR','LANG','LC_ALL','COLLAB_HUB_ENV_DISTRO','COLLAB_HUB_ENV_STORE']) {
     if (process.env[key]!==undefined) env[key]=process.env[key];
   }
-  const child = spawn(process.execPath,[cliPath,'env','run','--id',id,'--',...argv],{stdio:['ignore','pipe','pipe'],windowsHide:true,env});
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs<1 || timeoutMs>2147483647) throw new Error('Invalid task deadline');
+  const lifetime=AbortSignal.any([AbortSignal.timeout(timeoutMs),...(signal?[signal]:[])]);
+  lifetime.throwIfAborted();
+  const child = spawn(process.execPath,[cliPath,'env','run','--id',id,'--mcp-control-stdin','--',...argv],{stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',env});
+  // Closing only this pipe asks the guest-side supervisor to stop its own PID
+  // namespace; Windows process-tree signals do not cross the WSL boundary.
+  let watchdog;
+  const cancel=()=>{
+    child.stdin.destroy();
+    watchdog ??= setTimeout(()=>{killProcessTree(child);child.stdout.destroy();child.stderr.destroy();},5000);
+  };
+  lifetime.addEventListener('abort',cancel,{once:true});
+  child.stdin.on('error',()=>cancel());
   const out = capture(child.stdout), err = capture(child.stderr);
-  const [code,signal] = await new Promise((resolve,reject)=>{
+  const [code,exitSignal] = await new Promise((resolve,reject)=>{
     child.once('error',reject);
     child.once('close',(code,signal)=>resolve([code,signal]));
-  });
+  }).finally(()=>{lifetime.removeEventListener('abort',cancel);clearTimeout(watchdog);});
+  lifetime.throwIfAborted();
   const stdout = out(), stderr = err();
-  return {exit_code:code,signal,stdout:stdout.text,stderr:stderr.text,stdout_truncated:stdout.truncated,stderr_truncated:stderr.truncated};
+  return {exit_code:code,signal:exitSignal,stdout:stdout.text,stderr:stderr.text,stdout_truncated:stdout.truncated,stderr_truncated:stderr.truncated};
 }
 
-async function dispatch(id,cliPath,message) {
+async function dispatch(id,cliPath,message,lifetime) {
   const {method,params, id:requestId}=message;
   const response = {jsonrpc:'2.0',id:requestId ?? null};
   const error=(code,message)=>({...response,error:{code,message}});
@@ -65,41 +79,89 @@ async function dispatch(id,cliPath,message) {
     const args=params?.arguments;
     if (params?.name!=='run' || !args || Object.keys(args).length!==1 || !Object.hasOwn(args,'argv')) return error(-32602,'Expected run({argv})');
     try {
-      const output=await runBoundCommand(id,args.argv,cliPath);
+      const output=await runBoundCommand(id,args.argv,cliPath,lifetime);
       result={content:[{type:'text',text:JSON.stringify(output)}],isError:output.exit_code!==0};
-    } catch(err) { return error(-32602,err.message); }
+    } catch(err) {
+      if (err.name==='AbortError') return error(-32800,'Task command cancelled');
+      if (err.name==='TimeoutError') return error(-32001,'Task command deadline exceeded');
+      return error(-32602,err.message);
+    }
   } else return error(-32601,'Method not found');
   return {...response,result};
 }
 
-export async function serveTaskEnvironment(id,cliPath=defaultCliPath,input=process.stdin,output=process.stdout) {
+export async function serveTaskEnvironment(id,cliPath=defaultCliPath,input=process.stdin,output=process.stdout,{timeoutMs=300000}={}) {
   if (!isTaskId(id) || !path.isAbsolute(cliPath)) throw new Error('Invalid task environment binding');
-  let parts=[], size=0;
-  // MCP stdio frames are newline-delimited UTF-8. Bound unfinished frames too.
-  for await (const chunk of input) {
-    let offset=0;
-    while (offset<chunk.length) {
-      const newline=chunk.indexOf(10,offset);
-      const part=chunk.subarray(offset,newline<0?chunk.length:newline);
-      size+=part.length;
-      if (size>2*limit) throw new Error('Task RPC frame exceeded its size limit');
-      parts.push(part);
-      if(newline<0) break;
-      const frame=Buffer.concat(parts).toString('utf8').trim();
-      parts=[];size=0;offset=newline+1;
-      if (!frame) continue;
-      let reply;
-      try {
-        const request=JSON.parse(frame);
-        reply=request && typeof request==='object' && !Array.isArray(request) ? await dispatch(id,cliPath,request) :
-          {jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid request'}};
-      } catch (err) {
-        if (!(err instanceof SyntaxError)) throw err;
-        reply={jsonrpc:'2.0',id:null,error:{code:-32700,message:'Parse error'}};
-      }
-      if (reply) await new Promise((resolve,reject)=>output.write(JSON.stringify(reply)+'\n',err=>err?reject(err):resolve()));
-    }
+  let parts=[], size=0, queued=0, closing=false, queue=Promise.resolve(), failure;
+  const pending=new Map();
+  function shutdown() {
+    if (closing) return;
+    closing=true;
+    for (const controller of pending.values()) controller.abort();
+    input.destroy();
   }
+  function schedule(frame) {
+    let req, malformed;
+    try { req=JSON.parse(frame); } catch { malformed={code:-32700,message:'Parse error'}; }
+    if (req?.jsonrpc==='2.0' && req.method==='notifications/cancelled' && !Object.hasOwn(req,'id')) {
+      pending.get(req.params?.requestId)?.abort();
+      return;
+    }
+    if (++queued>64) throw new Error('Too many pending task RPC requests');
+    if (!malformed && (!req || typeof req!=='object' || Array.isArray(req))) malformed={code:-32600,message:'Invalid request'};
+    let controller;
+    if (!malformed && req.method==='tools/call' && Object.hasOwn(req,'id')) {
+      if (pending.has(req.id)) malformed={code:-32600,message:'Request ID already in use'};
+      else {controller=new AbortController(); pending.set(req.id,controller);}
+    }
+    // Execute requests in wire order while the reader can receive cancellation.
+    queue=queue.then(async()=>{
+      if (closing) return;
+      const reply=malformed ? {jsonrpc:'2.0',id:req?.id??null,error:malformed} :
+        await dispatch(id,cliPath,req,{signal:controller?.signal,timeoutMs});
+      if (reply && !closing) await new Promise((resolve,reject)=>output.write(JSON.stringify(reply)+'\n',err=>err?reject(err):resolve()));
+    }).catch(err=>{failure=err;shutdown();}).finally(()=>{
+      queued--;
+      if (controller) pending.delete(req.id);
+    });
+  }
+  const host = input===process.stdin;
+  const parent=process.ppid;
+  // EOF on stdin alone is a legal half-close. For a dead local client, also
+  // watch the parent identity while awaiting completion of its final request.
+  const monitor = host && parent>1 ? setInterval(()=>{
+    if (!pending.size) return;
+    try {
+      if (process.ppid!==parent) shutdown();
+      else process.kill(parent,0);
+    } catch(err){if(err.code==='ESRCH') shutdown();}
+  },1000) : null;
+  monitor?.unref();
+  if (host) for (const signal of ['SIGTERM','SIGINT']) process.on(signal,shutdown);
+  output.on('error',shutdown);output.on('close',shutdown);
+  try {
+    for await (const chunk of input) {
+      let offset=0;
+      while (offset<chunk.length) {
+        const newline=chunk.indexOf(10,offset);
+        const part=chunk.subarray(offset,newline<0?chunk.length:newline);
+        size+=part.length;
+        if (size>2*limit) throw new Error('Task RPC frame exceeded its size limit');
+        parts.push(part);
+        if(newline<0) break;
+        const frame=Buffer.concat(parts).toString('utf8').trim();
+        parts=[];size=0;offset=newline+1;
+        if (frame) schedule(frame);
+      }
+    }
+  } catch(err) {if (!closing) {failure=err;shutdown();}}
+  finally {
+    await queue;
+    clearInterval(monitor);
+    if (host) for (const signal of ['SIGTERM','SIGINT']) process.off(signal,shutdown);
+    output.off('error',shutdown);output.off('close',shutdown);
+  }
+  if (failure) throw failure;
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url) {

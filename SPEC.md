@@ -44,6 +44,8 @@ A missing own property can be inherited. A factory return value, computed key co
 
 ### Isolated task environments
 
+A bound MCP command has a five-minute default deadline. Cancellation targets the active request in its task. If the client disconnects, the guest command stops and releases its task lease. Closing the input stream after a complete request still allows the client to read the response. Operator commands launched directly through `env run` inherit the operator's stdin.
+
 `env create` imports one committed Git archive into private Linux storage. A task ID binds its revision, source, home, temporary files and immutable review or implementation role. Each guest command gets new mount, user, network, IPC, UTS and PID namespaces. It sees the mounted task workspace and a read-only system toolchain. A review command may write to its task home and temporary files. Its source mount is read-only. Independent task IDs can run concurrently. The original checkout changes only if an operator applies an exported patch.
 
 On Windows the coordinator invokes the guest through WSL2. A native Claude task turn authenticates in the host and receives one stdio MCP tool bound to the assigned environment. Its receipt records the observed tool names, argument vectors and exit codes. Other desktop clients may attach that same single-environment MCP server. Each host controls the other tools it exposes. A missing guest backend causes a failed command. Regular provider sessions below continue to use the selected provider's own execution policy.
