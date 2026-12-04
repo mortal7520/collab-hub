@@ -1,4 +1,4 @@
-import { buildDemoFleet } from '../public/demo-fleet.js';
+import { buildDemoFleet } from './demo-fleet.mjs';
 import { sendJsonResult, sendJsonResultAsync } from './http-json-result.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
@@ -72,7 +72,7 @@ const TERMINAL_STATES = new Set(['completed', 'failed', 'rerouted', 'cancelled']
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
-// Flat allowlist: the only files the dashboard will ever serve from PUBLIC_DIR.
+// Flat allowlist for standalone assets; the shared demo module has an explicit source path.
 const STATIC_ASSETS = new Map([
   ['index.html', 'text/html; charset=utf-8'],
   ['styles.css', 'text/css; charset=utf-8'],
@@ -145,6 +145,9 @@ function resolveStaticAsset(rawPathname) {
   try { name = decodeURIComponent(encodedName); } catch { return null; }
   if (!STATIC_ASSETS.has(name)) return null;
   if (name.includes('\0') || name.includes('/') || name.includes('\\') || name.includes('..')) return null;
+  if (name === 'demo-fleet.js') {
+    return { name, filePath: fileURLToPath(new URL('./demo-fleet.mjs', import.meta.url)), contentType: STATIC_ASSETS.get(name) };
+  }
   const filePath = path.resolve(PUBLIC_DIR, name);
   if (path.dirname(filePath) !== PUBLIC_DIR) return null;
   return { name, filePath, contentType: STATIC_ASSETS.get(name) };

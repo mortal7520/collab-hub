@@ -47,11 +47,12 @@ jobs:
           import path from 'node:path';
           import { buildCockpitAppHtml } from './src/mcp-app-ui.mjs';
           fs.mkdirSync('_site', { recursive: true });
-          for (const f of ['styles.css', 'glance-diagrams.css', 'glance-diagrams.js', 'i18n.js', 'demo-fleet.js', 'app.js', 'studios.js', 'ops-studio.js', 'graph-studio.js', 'llms.txt', 'manifest.webmanifest']) {
+          for (const f of ['styles.css', 'glance-diagrams.css', 'glance-diagrams.js', 'i18n.js', 'app.js', 'studios.js', 'ops-studio.js', 'graph-studio.js', 'llms.txt', 'manifest.webmanifest']) {
             let content = fs.readFileSync(path.join('public', f), 'utf8');
             if (f === 'manifest.webmanifest') content = content.replace('./cockpit?mode=dock', './cockpit.html?mode=dock');
             fs.writeFileSync(path.join('_site', f), content, 'utf8');
           }
+          fs.copyFileSync('src/demo-fleet.mjs', path.join('_site', 'demo-fleet.js'));
           let html = fs.readFileSync(path.join('public', 'index.html'), 'utf8');
           html = html
             .replaceAll('href=\"/assets/styles.css\"', 'href=\"./styles.css\"')

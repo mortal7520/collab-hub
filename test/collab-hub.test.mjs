@@ -1261,6 +1261,7 @@ test('v1.1: static assets served from jailed public allowlist with strict CSP', 
       assert.ok(csp.includes("base-uri 'none'") && csp.includes("frame-ancestors 'none'"));
       assert.doesNotMatch(csp, /script-src[^;]*unsafe-inline/);
       assert.ok(res.body.length > 0);
+      if (pathName === '/assets/demo-fleet.js') assert.match(res.body, /export function buildDemoFleet/);
 
       const headRes = await rawHttpRequest({ port, method: 'HEAD', pathName, headers: { Host: host } });
       assert.equal(headRes.status, 200);
