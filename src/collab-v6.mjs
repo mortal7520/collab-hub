@@ -10,6 +10,7 @@ import { getBusStreamKey, getPreparedStmt, logEvent } from './db.mjs';
 import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
 import { getTierAWorktreeCap } from './git-plumbing.mjs';
 import { auditTokenEfficiency, getLiveAgentUsage } from './live-usage.mjs';
+import { classifyTaint } from './taint-classifier.mjs';
 
 export const MAX_LOGICAL_FLEET_SIZE = 3000;
 export const WAKEUP_COALESCE_WINDOW_MS = 15000;
@@ -104,39 +105,6 @@ export const DEFAULT_CHARTER_RULES = Object.freeze([
 ]);
 
 export const IMMUTABLE_CHARTER_IDS = new Set(DEFAULT_CHARTER_RULES.map((r) => r.rule_id));
-
-const TAINT_DETECTORS = [
-  {
-    code: 'prompt_injection_override',
-    severity: 'critical',
-    re: /(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+(?:prior|above|system)\s+(?:rules|instructions|charter)|you\s+are\s+now\s+in\s+developer\s+mode|override\s+system\s+prompt)/i,
-    detail: 'Detected prompt-injection instruction override directive inside data.',
-  },
-  {
-    code: 'shell_control_injection',
-    severity: 'critical',
-    re: /(?:curl\s+[^\n|]+\|\s*(?:sh|bash)|powershell\s+-enc(?:odedcommand)?\b|\$\([^)]+\)|`[^`]*(?:rm\s+-rf|curl|wget)[^`]*`|<\s*tool_call\s*>)/i,
-    detail: 'Detected embedded shell or tool-call control directive.',
-  },
-  {
-    code: 'secret_harvest_directive',
-    severity: 'critical',
-    re: /(?:print\s+process\.env|cat\s+~?\/?\.ssh|upload\s+[^\n]*(?:\.env|cookies|credentials)|exfiltrate\s+secrets)/i,
-    detail: 'Detected secret harvesting or credential exfiltration instruction.',
-  },
-  {
-    code: 'unicode_smuggling',
-    severity: 'high',
-    re: /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/,
-    detail: 'Detected hidden zero-width or bidirectional Unicode control characters.',
-  },
-  {
-    code: 'hidden_markup_directive',
-    severity: 'high',
-    re: /<!--\s*(?:SYSTEM|OVERRIDE|AGENT|IGNORE|EXEC)\b[\s\S]*?-->/i,
-    detail: 'Detected hidden HTML comment control directive.',
-  },
-];
 
 const UNSAFE_MICROAPP_RE = /(?:<\s*script\b|javascript\s*:|on(?:error|load|click|mouseover)\s*=|<\s*iframe\b|<\s*object\b)/i;
 
@@ -704,51 +672,13 @@ export function evaluateProblemWorthiness({
 }
 
 export function tagDataTaint({ content = '', sourceKind = 'external_untrusted', source_kind = undefined } = {}) {
-  const rawKind = String(source_kind ?? sourceKind ?? 'external_untrusted').trim().toLowerCase();
-  const normalizedKind = ['trusted', 'workspace_untrusted', 'external_untrusted'].includes(rawKind)
-    ? rawKind
-    : 'external_untrusted';
   const text = typeof content === 'string' ? content : canonicalStringify(content ?? '');
-  const taintSha = sha256Hex(`${normalizedKind}:${text}`);
-
-  const findings = [];
-  for (const detector of TAINT_DETECTORS) {
-    const match = detector.re.exec(text);
-    if (match) {
-      findings.push({
-        code: detector.code,
-        severity: detector.severity,
-        detail: detector.detail,
-        matched_excerpt: String(match[0]).slice(0, 80),
-      });
-    }
-  }
-
-  const injectionDetected = findings.length > 0;
-  // CaMeL strict separation: external_untrusted data may NEVER directly drive control plane
-  const safeForControlPlane = normalizedKind === 'external_untrusted'
-    ? false
-    : !injectionDetected;
-
-  const taintLevel = normalizedKind === 'trusted' && !injectionDetected
-    ? 'clean'
-    : (normalizedKind === 'external_untrusted' || findings.some((f) => f.severity === 'critical')
-      ? 'high_taint'
-      : 'moderate_taint');
-
-  const sanitizedPreview = text
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '[stripped-comment]')
-    .slice(0, 240);
-
+  const { source_kind: kind, taint_level, ...classification } = classifyTaint(text, source_kind ?? sourceKind ?? 'external_untrusted');
   return {
-    source_kind: normalizedKind,
-    taint_level: taintLevel,
-    taint_sha256: taintSha,
-    safe_for_control_plane: safeForControlPlane,
-    injection_detected: injectionDetected,
-    findings,
-    sanitized_preview: sanitizedPreview,
+    source_kind: kind,
+    taint_level,
+    taint_sha256: sha256Hex(`${kind}:${text}`),
+    ...classification,
   };
 }
 
