@@ -3310,7 +3310,7 @@ export function findRoomForProjectDir(db, projectDir) {
     if (!raw) return null;
     const norm = (p) => {
       try {
-        const s = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p);
+        const s = fs.existsSync(p) ? fs.realpathSync.native(p) : path.resolve(p);
         return process.platform === 'win32' ? s.toLowerCase().replaceAll('\\', '/') : s;
       } catch {
         return String(p).toLowerCase().replaceAll('\\', '/');
@@ -3321,7 +3321,18 @@ export function findRoomForProjectDir(db, projectDir) {
     for (const r of rooms) {
       if (norm(r.room_dir) === target) return r;
     }
-    const wt = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?').get(String(raw).toLowerCase().replaceAll('\\', '/'));
+    const worktreeByPath = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?');
+    const pathKey = (value) => value.toLowerCase().replaceAll('\\', '/');
+    const rawKey = pathKey(raw);
+    const targetKey = pathKey(target);
+    let wt = worktreeByPath.get(rawKey) || (targetKey !== rawKey ? worktreeByPath.get(targetKey) : null);
+    // SQLite LOWER only folds ASCII. Use the same JavaScript comparison on both sides for Unicode aliases.
+    if (!wt && /[^\x00-\x7F]/.test(rawKey + targetKey)) {
+      for (const candidate of db.prepare('SELECT repo_dir, worktree_path FROM worktrees').iterate()) {
+        const key = pathKey(candidate.worktree_path);
+        if (key === rawKey || key === targetKey) { wt = candidate; break; }
+      }
+    }
     if (wt?.repo_dir) {
       const repoNorm = norm(wt.repo_dir);
       for (const r of rooms) {

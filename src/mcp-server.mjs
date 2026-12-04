@@ -66,10 +66,8 @@ import { auditTokenEfficiency, getLiveAgentUsage, recordMcpClientActivity } from
 import { encodeToon } from './toon.mjs';
 import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './triggers.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
-import {
-  appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
-} from './workspace-room.mjs';
+import { listCollabRooms } from './workspace-room.mjs';
+import { roomOps } from './room-ops.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, createWorktree, listWorktrees, mergeWorktree, reconcileWorktreeMerge, reviewWorktree, verifyWorktree } from './worktree.mjs';
 import * as v6Core from './collab-v6.mjs';
@@ -1779,61 +1777,8 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       }
       throw new Error(`Unsupported collab_merge_queue action: ${args.action}`);
     }
-    case 'collab_room': {
-      const act = args.action;
-      if (act === 'list') return { rooms: listCollabRooms(db, { skipExpire: true }) };
-      if (act === 'status') return { room: getRoomStatus(db, args.room_id || args.name || args.project_dir) };
-      if (act === 'reconcile_stale') return reconcileStaleClaimsInAllRooms(db);
-      if (act === 'create') {
-        if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
-        return createCollabRoom(db, {
-          name: args.name,
-          goal: args.goal || '',
-          projectDir: args.project_dir || null,
-          writeAgentPointers: args.write_agent_pointers !== false,
-          agents: args.agents,
-          createGitRepo: args.create_git_repo !== false,
-          autoRegisterClis: args.auto_register_clis || [],
-          launchApps: args.launch_apps || [],
-          confirmed: args.confirmed === true,
-        });
-      }
-      if (act === 'stage') {
-        return stageInboxFile(db, {
-          roomId: args.room_id || args.name || args.project_dir,
-          agent: args.agent || args.owner_agent,
-          relPath: args.rel_path,
-          content: args.content,
-          overwrite: args.overwrite !== false,
-        });
-      }
-      if (act === 'log') {
-        return { entry: appendRoomLog(db, { roomId: args.room_id || args.name || args.project_dir, actor: args.actor || 'collab-hub', kind: args.kind || 'note', message: args.message }) };
-      }
-      if (act === 'claim') {
-        const claim = claimRoomPath(db, { roomId: args.room_id || args.name || args.project_dir, pathGlob: args.path_glob, ownerAgent: args.owner_agent || args.agent, taskScope: args.task_scope || '', ttlMinutes: args.ttl_minutes ?? 30, notes: args.notes || '' });
-        return { ...claim, claim };
-      }
-      if (act === 'renew') {
-        return { claim: renewRoomClaim(db, { claimId: args.claim_id, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null, ttlMinutes: args.ttl_minutes ?? 30 }) };
-      }
-      if (act === 'release') {
-        return { claim: releaseRoomClaim(db, { claimId: args.claim_id || null, roomId: args.room_id || args.name || args.project_dir || null, pathGlob: args.path_glob || null, ownerAgent: args.owner_agent || args.agent || null, taskScope: args.task_scope ?? null }) };
-      }
-      if (act === 'promote') {
-        if (args.confirmed !== undefined && typeof args.confirmed !== 'boolean') throw new Error('confirmed must be a strict boolean');
-        return promoteInboxFile(db, {
-          roomId: args.room_id || args.name || args.project_dir,
-          agent: args.agent || args.owner_agent,
-          relPath: args.rel_path,
-          destRelPath: args.dest_rel_path || null,
-          taskScope: args.task_scope || '',
-          confirmed: args.confirmed === true,
-          approvalId: args.approval_id || null,
-        });
-      }
-      throw new Error(`Unsupported collab_room action: ${act}`);
-    }
+    case 'collab_room':
+      return roomOps.dispatch(db, args.action, args);
     case 'collab_handoff_pack':
       return buildHandoffPack(db, {
         projectDir: args.project_dir || WORKSPACE_ROOT,
