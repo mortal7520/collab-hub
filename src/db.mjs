@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { DB_PATH, DESKTOP_FRESHNESS_TTL_MS, MEMBERS, assertValidAgentId } from './config.mjs';
 import { DB_STREAM_KEY_SYM, hubBus, setAuditEventLogger } from './event-bus.mjs';
 import { ensureRecipesTable } from './recipes.mjs';
 import { ensureAgentsTable, listAgents } from './registry.mjs';
+import { createWslNativeDbSnapshot } from './native-db-snapshot.mjs';
 import { canonicalCasePath, isSqliteMemoryTarget, listRestoreJournalEntries, parseSqliteTarget, validateRestoreJournalMetadata } from './kernel/contracts.mjs';
 
 const PENDING_TX_EVENTS = new WeakMap();
@@ -1379,41 +1381,90 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
 
 const READONLY_FALLBACK_CODES = new Set([5, 8, 10, 14]); // SQLITE_BUSY, SQLITE_READONLY, SQLITE_IOERR, SQLITE_CANTOPEN
 
-/**
- * Fast read-only handle for HUD / TUI renderers.
- * - Returns `null` when the DB does not exist yet (never silently creates or migrates a DB!).
- * - Narrows fallback strictly to I/O/lock/readonly SQLite primary error codes, and tags
- *   the immutable fallback handle with `__collabHubSnapshot = true` so UIs display a snapshot badge.
- */
-export function openHubDbReadOnly(dbPath = DB_PATH) {
-  assertNoActiveRestoreLock(dbPath);
-  const parsed = parseSqliteTarget(dbPath);
-  const isMem = parsed.isMemory;
-  if (!isMem && (!parsed.backingPath || !fs.existsSync(parsed.backingPath))) return null;
+function openReadOnlyHandle(spec, dbPath) {
+  const db = new DatabaseSync(spec, { readOnly: true });
   try {
-    const db = new DatabaseSync(parsed.openSpec, { readOnly: true });
     db.__collabHubPath = dbPath;
     db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
     db.exec('PRAGMA query_only = ON;');
     db.exec('PRAGMA busy_timeout = 2000;');
-    db.prepare('SELECT 1').get();
-    db.__collabHubSnapshot = false;
+    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     return enableQueryCache(db);
   } catch (err) {
-    const primaryCode = Number(err?.errcode || 0) & 0xff;
-    if (!isMem && parsed.backingPath && err?.code === 'ERR_SQLITE_ERROR' && READONLY_FALLBACK_CODES.has(primaryCode)) {
-      const normalized = parsed.backingPath.replaceAll('\\', '/');
-      const uri = `file:${encodeURI(normalized).replaceAll('#', '%23').replaceAll('?', '%3F')}?immutable=1`;
-      const db = new DatabaseSync(uri, { readOnly: true });
-      db.__collabHubPath = dbPath;
-      db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
-      db.exec('PRAGMA query_only = ON;');
-      db.prepare('SELECT 1').get();
-      db.__collabHubSnapshot = true;
-      return enableQueryCache(db);
-    }
+    db.close();
     throw err;
   }
+}
+
+function openCheckpointDb(dbPath, backingPath) {
+  const snapshotAt = fs.statSync(backingPath).mtime.toISOString();
+  const db = openReadOnlyHandle(pathToFileURL(backingPath).href + '?immutable=1', dbPath);
+  db.__collabHubSnapshot = true;
+  db.__collabHubSnapshotMode = 'checkpoint';
+  db.__collabHubSnapshotAt = snapshotAt;
+  return db;
+}
+
+function openReadOnlyDb(dbPath, onLock) {
+  assertNoActiveRestoreLock(dbPath);
+  const { openSpec, backingPath, isMemory } = parseSqliteTarget(dbPath);
+  if (!isMemory && (!backingPath || !fs.existsSync(backingPath))) return null;
+  try {
+    const db = openReadOnlyHandle(openSpec, dbPath);
+    db.__collabHubSnapshot = false;
+    return db;
+  } catch (err) {
+    const primaryCode = Number(err?.errcode || 0) & 0xff;
+    if (isMemory || err?.code !== 'ERR_SQLITE_ERROR' || !READONLY_FALLBACK_CODES.has(primaryCode)) throw err;
+    return onLock(dbPath, backingPath);
+  }
+}
+
+export function openHubDbReadOnly(dbPath = DB_PATH) {
+  return openReadOnlyDb(dbPath, openCheckpointDb);
+}
+
+async function openNativeTerminalSnapshot(dbPath, backingPath) {
+  let backupError;
+  try {
+    const snapshot = await createWslNativeDbSnapshot(backingPath);
+    if (!snapshot) return openCheckpointDb(dbPath, backingPath);
+    let db;
+    try {
+      db = openReadOnlyHandle(pathToFileURL(snapshot.file).href + '?immutable=1', dbPath);
+      db.__collabHubSnapshot = true;
+      db.__collabHubSnapshotMode = 'windows-backup';
+      db.__collabHubSnapshotAt = new Date().toISOString();
+      const close = db.close.bind(db);
+      db.close = () => {
+        if (db.isOpen) close();
+        snapshot.dispose();
+      };
+      return db;
+    } catch (error) {
+      if (db?.isOpen) db.close();
+      snapshot.dispose();
+      throw error;
+    }
+  } catch (error) {
+    backupError = error;
+  }
+  try {
+    const checkpoint = openCheckpointDb(dbPath, backingPath);
+    checkpoint.__collabHubSnapshotError = backupError.message;
+    return checkpoint;
+  } catch (error) {
+    throw new AggregateError([backupError, error], 'Could not open the Windows backup or the checkpoint view: ' + error.message);
+  }
+}
+
+export async function openTerminalDbReadOnly(dbPath = DB_PATH) {
+  return openReadOnlyDb(dbPath, openNativeTerminalSnapshot);
+}
+
+export function canReplaceTerminalReader(current, next) {
+  return next?.__collabHubSnapshotMode !== 'checkpoint' || !current || current.isOpen === false
+    || current?.__collabHubSnapshotMode === 'checkpoint';
 }
 
 /**
