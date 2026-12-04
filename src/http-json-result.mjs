@@ -1,20 +1,20 @@
-function sendBadRequest(res, sendJson, error) {
-  sendJson(res, 400, { error: String(error.message || error) });
+function sendJsonError(res, sendJson, error, status = 400) {
+  sendJson(res, status, { error: String(error.message || error) });
 }
 
 export function sendJsonResult(res, sendJson, action) {
   try {
     sendJson(res, 200, action());
   } catch (error) {
-    sendBadRequest(res, sendJson, error);
+    sendJsonError(res, sendJson, error);
   }
 }
 
-export async function sendJsonResultAsync(res, sendJson, action) {
+export async function sendJsonResultAsync(res, sendJson, action, errorStatus = 400) {
   try {
     sendJson(res, 200, await action());
   } catch (error) {
-    sendBadRequest(res, sendJson, error);
+    sendJsonError(res, sendJson, error, errorStatus);
   }
 }
 

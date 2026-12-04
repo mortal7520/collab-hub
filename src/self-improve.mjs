@@ -1,3 +1,4 @@
+import { selectActiveGuardrails } from './incident-guardrails.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -137,24 +138,10 @@ export function toggleIncidentLesson(db, id, active) {
  */
 export function matchGuardrailsForDispatch(db, { projectDir = '', member = '*', role = '*' } = {}) {
   const projName = projectDir ? path.basename(String(projectDir)).toLowerCase() : '*';
-  const rows = db.prepare(`
-    SELECT * FROM incident_lessons
-    WHERE active = 1
-      AND (project = '*' OR LOWER(project) = ?)
-      AND (member = '*' OR LOWER(member) = ?)
-      AND (role = '*' OR LOWER(role) = ?)
-    ORDER BY
-      (CASE WHEN LOWER(project) = ? THEN 4 ELSE 0 END) +
-      (CASE WHEN LOWER(member) = ? THEN 2 ELSE 0 END) +
-      (CASE WHEN LOWER(role) = ? THEN 1 ELSE 0 END) DESC,
-      hits DESC,
-      updated_at DESC
-    LIMIT ?
-  `).all(
-    projName, String(member || '*').toLowerCase(), String(role || '*').toLowerCase(),
-    projName, String(member || '*').toLowerCase(), String(role || '*').toLowerCase(),
-    MAX_INJECTED_GUARDRAILS,
-  );
+  const rows = selectActiveGuardrails(db, {
+    projectName: projName, member: String(member || '*').toLowerCase(), role: String(role || '*').toLowerCase(),
+    limit: MAX_INJECTED_GUARDRAILS,
+  });
 
   if (!rows.length) return { lessons: [], block: '' };
   const selected = [];
