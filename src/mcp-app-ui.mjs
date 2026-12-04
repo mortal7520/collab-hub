@@ -17,6 +17,15 @@ export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
 export const CHAT_STRIP_RESOURCE_URI = 'ui://collab-hub/chat-strip.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
+export function formatTaskLogText(response) {
+  const entries = response?.live_logs?.logs ?? response?.logs;
+  const lines = Array.isArray(entries)
+    ? entries.map((entry) => '[' + (entry.ts || '') + '] ' + (entry.text ?? entry.line ?? '')).join('\n')
+    : '';
+  const task = response?.task ?? response;
+  return lines || task?.result_text || task?.error_message || JSON.stringify(response, null, 2);
+}
+
 /**
  * Compact Cyber-HUD Unicode summary card for text-only chat hosts (graceful fallback ladder).
  */
@@ -1513,15 +1522,24 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     } catch (err) { showToast(err.message); }
   });
 
+  ${formatTaskLogText.toString()}
+  function showTaskDetail(id, row = (appState.data.tasks || []).find((task) => task.task_id === id)) {
+    appState.selectedTask = id;
+    $('#taskDetailCard').hidden = false;
+    $('#tdTitle').textContent = row?.title || id;
+    $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
+    $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+  }
+
   $('#btnTdClose').addEventListener('click', () => { $('#taskDetailCard').hidden = true; });
   $('#btnTdLogs')?.addEventListener('click', async () => {
-    if (!appState.selectedTask) return;
+    const taskId = appState.selectedTask;
+    if (!taskId) return;
     try {
       const res = appState.mode === 'standalone'
-        ? await fetch('/api/tasks/logs?task_id=' + encodeURIComponent(appState.selectedTask)).then((r) => r.json())
-        : await callServer('collab_poll', { task_id: appState.selectedTask, wait_sec: 0 });
-      const lines = Array.isArray(res.logs) ? res.logs.map((l) => '[' + (l.ts || '') + '] ' + (l.line || '')).join('\\n') : '';
-      $('#tdBody').textContent = lines || res.result_text || res.error_message || JSON.stringify(res, null, 2);
+        ? await fetch('/api/tasks/logs?task_id=' + encodeURIComponent(taskId)).then((r) => r.json())
+        : await callServer('collab_tasks', { task_id: taskId });
+      if (appState.selectedTask === taskId && !$('#taskDetailCard').hidden) $('#tdBody').textContent = formatTaskLogText(res);
     } catch (err) { showToast(err.message); }
   });
   $('#btnTdPoll').addEventListener('click', async () => {
@@ -1578,12 +1596,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
           switchTab('tasks');
           appState.selectedTask = id;
           const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === id);
-          if (row) {
-            $('#taskDetailCard').hidden = false;
-            $('#tdTitle').textContent = row.title || id;
-            $('#tdMeta').textContent = id + ' | ' + (row.member || '') + ' | ' + (row.state || '');
-            $('#tdBody').textContent = row.result_text || row.error_message || row.prompt || '(no output yet)';
-          }
+          if (row) showTaskDetail(id, row);
         }
         return;
       }
@@ -1606,25 +1619,13 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     const ckIns = el.closest('[data-ck-inspect]');
     if (ckIns) {
-      const tid = ckIns.getAttribute('data-ck-inspect');
       switchTab('tasks');
-      appState.selectedTask = tid;
-      const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === tid);
-      $('#taskDetailCard').hidden = false;
-      $('#tdTitle').textContent = row?.title || tid;
-      $('#tdMeta').textContent = tid + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
-      $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+      showTaskDetail(ckIns.getAttribute('data-ck-inspect'));
       return;
     }
     const tk = el.closest('[data-open-task]');
     if (tk) {
-      const id = tk.getAttribute('data-open-task');
-      appState.selectedTask = id;
-      const row = (appState.data.tasks || []).find((t) => t.task_id === id);
-      $('#taskDetailCard').hidden = false;
-      $('#tdTitle').textContent = row?.title || id;
-      $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
-      $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+      showTaskDetail(tk.getAttribute('data-open-task'));
       return;
     }
     const pr = el.closest('[data-probe-mcp]');
