@@ -1657,7 +1657,10 @@ export function completeIntent(db, {
 }
 
 export function computeAssetCoverage(db, { project = null, missionId = null, limit = 5000 } = {}) {
-  const assetRes = readAssetNodes(db, { project, limit });
+  return computeCoverageForAssets(db, readAssetNodes(db, { project, limit }), project, missionId);
+}
+
+function computeCoverageForAssets(db, assetRes, project, missionId) {
   const assets = assetRes.assets;
   const projLow = project ? normalizeProjectKey(project) : null;
 
@@ -1986,8 +1989,9 @@ export function rankAssetsPageRank(db, {
 }
 
 function computePageRank(db, project, focusQueries, d, iters, cap) {
-  const { assets, edges, assets_truncated, edges_truncated, truncated } = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
-  const coverage = computeAssetCoverage(db, { project, limit: 5000 });
+  const graph = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
+  const { assets, edges, assets_truncated, edges_truncated, truncated } = graph;
+  const coverage = computeCoverageForAssets(db, graph, project, null);
   const covMap = new Map(coverage.assets.map((a) => [a.asset_id, a.coverage_status]));
   const n = assets.length;
   if (n === 0) return { project: project || null, total_ranked: 0, focus_matched: 0, truncated: false, assets: [] };
