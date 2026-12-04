@@ -163,14 +163,17 @@ test('TUI cancel: a terminal task answers immediately instead of arming', async 
 
 test('TUI cancel: a read-only handle answers immediately instead of arming', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'collabhub-tui-cancel-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let db;
+  t.after(() => {
+    db?.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
   const dbPath = path.join(dir, 'hub.db');
   const writable = openHubDb(dbPath);
   putTask(writable, 'task-E', 'running', LATER);
   writable.close();
 
-  const db = openHubDbReadOnly(dbPath);
-  t.after(() => db?.close());
+  db = openHubDbReadOnly(dbPath);
   const nowRef = { now: Date.parse(LATER) + 60_000 };
   const ui = openCockpit(t, db, nowRef);
 
