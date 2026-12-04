@@ -17,12 +17,12 @@ export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
 export const CHAT_STRIP_RESOURCE_URI = 'ui://collab-hub/chat-strip.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
-export function formatTaskLogText(response) {
+function formatTaskLogText(response, fallbackTask = response) {
   const entries = response?.live_logs?.logs ?? response?.logs;
   const lines = Array.isArray(entries)
     ? entries.map((entry) => '[' + (entry.ts || '') + '] ' + (entry.text ?? entry.line ?? '')).join('\n')
     : '';
-  const task = response?.task ?? response;
+  const task = response?.task ?? fallbackTask;
   return lines || task?.result_text || task?.error_message || JSON.stringify(response, null, 2);
 }
 
@@ -1523,7 +1523,9 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   });
 
   ${formatTaskLogText.toString()}
+  let logRequest = 0;
   function showTaskDetail(id, row = (appState.data.tasks || []).find((task) => task.task_id === id)) {
+    logRequest++;
     appState.selectedTask = id;
     $('#taskDetailCard').hidden = false;
     $('#tdTitle').textContent = row?.title || id;
@@ -1535,12 +1537,16 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   $('#btnTdLogs')?.addEventListener('click', async () => {
     const taskId = appState.selectedTask;
     if (!taskId) return;
+    const request = ++logRequest;
+    const isCurrent = () => request === logRequest && appState.selectedTask === taskId && !$('#taskDetailCard').hidden;
     try {
       const res = appState.mode === 'standalone'
         ? await fetch('/api/tasks/logs?task_id=' + encodeURIComponent(taskId)).then((r) => r.json())
         : await callServer('collab_tasks', { task_id: taskId });
-      if (appState.selectedTask === taskId && !$('#taskDetailCard').hidden) $('#tdBody').textContent = formatTaskLogText(res);
-    } catch (err) { showToast(err.message); }
+      if (!isCurrent()) return;
+      const task = (appState.data.tasks || []).find((row) => row.task_id === taskId);
+      $('#tdBody').textContent = formatTaskLogText(res, task);
+    } catch (err) { if (isCurrent()) showToast(err.message); }
   });
   $('#btnTdPoll').addEventListener('click', async () => {
     if (!appState.selectedTask) return;

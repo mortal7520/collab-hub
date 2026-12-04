@@ -14,17 +14,23 @@ function cockpitLogButton(mode, transport) {
     '#btnTdClose': { addEventListener() {} },
     '#btnTdLogs': { addEventListener(_, listener) { this.click = listener; } },
     '#taskDetailCard': { hidden: false },
+    '#tdTitle': {},
+    '#tdMeta': {},
     '#tdBody': { textContent: 'task detail' },
   };
-  const appState = { mode, selectedTask: 'cockpit-log-test' };
+  const appState = {
+    mode,
+    selectedTask: 'cockpit-log-test',
+    data: { tasks: [{ task_id: 'cockpit-log-test', result_text: 'task result' }] },
+  };
   assert.ok(start >= 0 && end > start, 'generated Cockpit has a log button handler');
-  runInNewContext(html.slice(start, end), {
+  const openTask = runInNewContext(html.slice(start, end) + '\nshowTaskDetail;', {
     $: (selector) => dom[selector],
     appState,
     showToast: assert.fail,
     ...transport,
   });
-  return { appState, dom, click: () => dom['#btnTdLogs'].click() };
+  return { appState, dom, openTask, click: () => dom['#btnTdLogs'].click() };
 }
 
 test('Cockpit renders task log text from the actual HTTP and MCP contracts', async (t) => {
@@ -68,8 +74,30 @@ test('Cockpit renders task log text from the actual HTTP and MCP contracts', asy
   assert.equal(standalone.dom['#tdBody'].textContent, expected);
   assert.equal(embedded.dom['#tdBody'].textContent, expected);
   db.prepare('DELETE FROM task_logs WHERE task_id = ?').run(taskId);
-  await embedded.click();
+  await Promise.all([standalone.click(), embedded.click()]);
+  assert.equal(standalone.dom['#tdBody'].textContent, 'task result');
   assert.equal(embedded.dom['#tdBody'].textContent, 'task result');
+});
+
+test('Cockpit renders the newest request and keeps details intact when a task reopens', async () => {
+  const pending = [];
+  const { dom, click, openTask } = cockpitLogButton('mcp-app', {
+    callServer: () => new Promise((resolve) => pending.push(resolve)),
+  });
+  const old = click();
+  const current = click();
+  pending[1]({ live_logs: { logs: [{ text: 'newest' }] } });
+  await current;
+  pending[0]({ live_logs: { logs: [{ text: 'outdated' }] } });
+  await old;
+  assert.equal(dom['#tdBody'].textContent, '[] newest');
+
+  const beforeReopen = click();
+  dom['#taskDetailCard'].hidden = true;
+  openTask('cockpit-log-test');
+  pending[2]({ live_logs: { logs: [{ text: 'before reopening' }] } });
+  await beforeReopen;
+  assert.equal(dom['#tdBody'].textContent, 'task result');
 });
 
 test('Cockpit does not render a log response into another task or a closed card', async () => {
