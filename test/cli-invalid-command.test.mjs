@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const bin = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 const dashboard = fileURLToPath(new URL('../src/dashboard.mjs', import.meta.url));
+const launcher = fileURLToPath(new URL('../src/dashboard-process.mjs', import.meta.url));
 
 function runtime(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'collabhub-command-'));
@@ -98,7 +99,9 @@ test('failed dashboard startup removes its signal handlers', t => {
     "import assert from 'node:assert/strict';",
     "import net from 'node:net';",
     "import { pathToFileURL } from 'node:url';",
-    "const { startDashboardProcess } = await import(pathToFileURL(process.argv[2]));",
+    "const api = await import(pathToFileURL(process.argv[2]));",
+    "const { startDashboardProcess } = await import(pathToFileURL(process.argv[3]));",
+    "assert.equal(Object.hasOwn(api, 'startDashboardProcess'), false);",
     "const profiles = () => ['SIGINT', 'SIGTERM'].map(signal => process.listeners(signal));",
     "const before = profiles();",
     "net.Server.prototype.listen = function () {",
@@ -107,10 +110,10 @@ test('failed dashboard startup removes its signal handlers', t => {
     "    this.emit('error', new Error('fixture startup error'));",
     "  });",
     "};",
-    "await assert.rejects(startDashboardProcess({ port: 0 }), /fixture startup error/);",
+    "await assert.rejects(startDashboardProcess(api.createCollabHub, { port: 0 }), /fixture startup error/);",
     "assert.deepEqual(profiles(), before);",
   ].join('\n'));
-  const result = spawnSync(process.execPath, [probe, dashboard], {
+  const result = spawnSync(process.execPath, [probe, dashboard, launcher], {
     cwd: dir, env, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(result.status, 0, result.error?.message || result.stderr);

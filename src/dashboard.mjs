@@ -12,6 +12,7 @@ import {
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
 import { canonicalFilePath, clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getDbSnapshotKey, getMemberStatuses, getPreparedStmt, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
+import { startDashboardProcess } from './dashboard-process.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { computeAssetCoverage } from './dual-graph.mjs';
@@ -2944,51 +2945,6 @@ export async function createCollabHub(options = {}) {
   return openDashboardRuntime(options);
 }
 
-export async function startDashboardProcess({ port = DASHBOARD_PORT, json = false, cli = false } = {}) {
-  const opening = openDashboardRuntime({ host: DASHBOARD_HOST, port }, !cli);
-  let stopping = false;
-  const gracefulExit = async () => {
-    if (stopping) return;
-    stopping = true;
-    const runtime = await opening.catch(() => null);
-    if (!runtime) return;
-    try {
-      await runtime.close();
-    } catch (error) {
-      console.error('Dashboard shutdown failed:', error);
-      process.exit(1);
-    }
-    process.exit(0);
-  };
-  process.on('SIGINT', gracefulExit);
-  process.on('SIGTERM', gracefulExit);
-  let runtime;
-  try {
-    runtime = await opening;
-  } catch (error) {
-    process.off('SIGINT', gracefulExit);
-    process.off('SIGTERM', gracefulExit);
-    throw error;
-  }
-  if (stopping) return;
-  const { db, url } = runtime;
-  if (json || !process.stdout.isTTY) {
-    console.log(JSON.stringify({
-      event: 'dashboard.listening', version: APP_VERSION, url,
-      ...(cli ? { app_root: APP_ROOT, workspace_root: WORKSPACE_ROOT } : {}),
-      pid: process.pid,
-    }));
-  } else {
-    console.log([
-      `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
-      `  Web Workbench:    ${url}`,
-      `  Interactive Demo: ${url}/?demo=1`,
-      `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
-    ].join('\n'));
-  }
-  probeAllMembers(db).catch(() => {});
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  await startDashboardProcess({ json: process.argv.includes('--json') });
+  await startDashboardProcess(options => openDashboardRuntime(options, true), { json: process.argv.includes('--json') });
 }

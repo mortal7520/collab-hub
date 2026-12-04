@@ -12,7 +12,8 @@ import {
   addSteeringNote, auditRuleParity, buildReviewInbox, buildTraceReplay,
   computeSteeringIdempotencyKey, detectWorktreeCollisions, listHandoffContracts,
 } from './collab-v4.mjs';
-import { startDashboardProcess } from './dashboard.mjs';
+import { startDashboardProcess } from './dashboard-process.mjs';
+import { createCollabHub } from './dashboard.mjs';
 import { getMemberStatuses, openHubDb, openHubDbReadOnly, openTerminalDbReadOnly, parseTaskRow } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
@@ -81,7 +82,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     console.error('Invalid --port. Expected an integer from 0 to 65535.');
     process.exit(1);
   }
-  await startDashboardProcess({ port, json: rawArgs.includes('--json'), cli: true });
+  await startDashboardProcess(createCollabHub, { port, json: rawArgs.includes('--json'), cli: true });
 } else {
   const RAW_RO_CMDS = new Set([
     'hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces',
