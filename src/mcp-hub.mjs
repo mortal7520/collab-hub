@@ -673,6 +673,19 @@ function normalizeServerSignature(s) {
   return createHash('sha1').update(`${s.transport}:${String(stripUrlCredentials(s.url) || '').toLowerCase()}`).digest('hex').slice(0, 12);
 }
 
+function discoveredTransportFields(id, srv) {
+  return {
+    id,
+    name: id,
+    transport: srv.transport,
+    command: srv.command,
+    args: srv.args,
+    url: srv.url,
+    env_keys: srv.env_keys,
+    header_keys: srv.header_keys,
+  };
+}
+
 /**
  * Build the unified All-Agent MCP Hub snapshot: canonical registry + discovered local clients + sync/drift matrix.
  */
@@ -691,14 +704,7 @@ export function buildMcpHubSnapshot(db, { clientSpecs = null } = {}) {
     for (const [id, srv] of Object.entries(map)) {
       if (!byId.has(id)) {
         byId.set(id, {
-          id,
-          name: id,
-          transport: srv.transport,
-          command: srv.command,
-          args: srv.args,
-          url: srv.url,
-          env_keys: srv.env_keys,
-          header_keys: srv.header_keys,
+          ...discoveredTransportFields(id, srv),
           tags: [client.id],
           group_name: 'discovered',
           source: `discovered:${client.id}`,
@@ -793,14 +799,7 @@ export function importDiscoveredMcpServers(db, { clientId = null, clientSpecs = 
       }
       try {
         const saved = registerMcpServer(db, {
-          id,
-          name: id,
-          transport: srv.transport,
-          command: srv.command,
-          args: srv.args,
-          url: srv.url,
-          env_keys: srv.env_keys,
-          header_keys: srv.header_keys,
+          ...discoveredTransportFields(id, srv),
           tags: [client.id],
           group_name: 'imported',
         }, { source: `imported:${client.id}` });
@@ -930,16 +929,8 @@ async function executeMcpJsonRpc(clean, { method, params = {}, timeoutMs = 8000 
   return { initRes: parsedInit.result, result: parsedCall?.result || null };
 }
 
-/**
- * Live-probe an MCP server (`initialize` + `tools/list`) with strict timeouts, SSRF guard, and minimal env.
- */
-export async function probeMcpServer(db, id, { clientSpecs = null, timeoutMs = 8000 } = {}) {
-  const safeId = assertValidMcpId(id);
-  const snap = buildMcpHubSnapshot(db, { clientSpecs });
-  const server = snap.servers.find((s) => s.id === safeId);
-  if (!server) throw new Error(`MCP server not found: ${safeId}`);
-
-  const clean = validateMcpServerSpec({
+function validateDiscoveredTransport(server) {
+  return validateMcpServerSpec({
     id: server.id,
     name: server.name,
     transport: server.transport,
@@ -950,6 +941,18 @@ export async function probeMcpServer(db, id, { clientSpecs = null, timeoutMs = 8
     header_keys: server.header_keys,
     group_name: server.group_name,
   });
+}
+
+/**
+ * Live-probe an MCP server (`initialize` + `tools/list`) with strict timeouts, SSRF guard, and minimal env.
+ */
+export async function probeMcpServer(db, id, { clientSpecs = null, timeoutMs = 8000 } = {}) {
+  const safeId = assertValidMcpId(id);
+  const snap = buildMcpHubSnapshot(db, { clientSpecs });
+  const server = snap.servers.find((s) => s.id === safeId);
+  if (!server) throw new Error(`MCP server not found: ${safeId}`);
+
+  const clean = validateDiscoveredTransport(server);
 
   const t0 = Date.now();
   let ok = false;
@@ -1078,17 +1081,7 @@ export async function callMcpServerTool(db, {
   if (!server) throw new Error(`MCP server not found: ${safeId}`);
   if (!server.enabled) throw new Error(`MCP server "${safeId}" is disabled`);
 
-  const clean = validateMcpServerSpec({
-    id: server.id,
-    name: server.name,
-    transport: server.transport,
-    command: server.command,
-    args: server.args,
-    url: server.url,
-    env_keys: server.env_keys,
-    header_keys: server.header_keys,
-    group_name: server.group_name,
-  });
+  const clean = validateDiscoveredTransport(server);
 
   // Enforce SEP-1865 app-only visibility fail-closed: check cached catalog first, and on cache miss live-probe tools/list!
   if (callerRole !== 'app') {

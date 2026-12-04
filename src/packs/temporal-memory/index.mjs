@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from '../../kernel/contracts.mjs';
+import { normalizeTelemetryTitle } from '../../kernel/telemetry-title.mjs';
 
 // Legacy clients stored validity times verbatim. Keep the ordinary UTC range scan
 // indexed while allowing offset-bearing rows to be read and split without rewriting history.
@@ -340,15 +341,7 @@ export function queryTemporalFactsRrf({
  * before hashing self-evolution fingerprints so 1 root cause never spawns 46 duplicate items!
  */
 export function normalizeTelemetryFingerprint({ category = '', project = '*', component = '', title = '' } = {}) {
-  const normalizedTitle = String(title || '')
-    .toLowerCase()
-    .replace(/\b\d+\s*\/\s*\d+\b/g, '#/#')
-    .replace(/\(\s*\d+x\s*\)/g, '(#x)')
-    .replace(/\bhit\s+\d+\s+tool\s+error/g, 'hit # tool error')
-    .replace(/\b(?:ch|imp|wt|aud)_[a-z0-9_]+/g, '<id>')
-    .replace(/\b\d+\b/g, '#')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const normalizedTitle = normalizeTelemetryTitle(title);
 
   const rawKey = [
     String(category || 'general').trim().toLowerCase(),

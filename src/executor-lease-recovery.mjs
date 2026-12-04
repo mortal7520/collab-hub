@@ -132,6 +132,31 @@ function claimAndReleaseMailCleanupRow(db, cleanId, {
 
   const releaseFn = customReleaseMailPaths || PENDING_MAIL_CLEANUP_FNS.get(cleanId) || releaseMailPaths;
   const findFn = customFindMailByToken || PENDING_MAIL_FIND_FNS.get(cleanId) || findMailReservationsByToken;
+  function finishRelease(fulfilled, mailRes) {
+    try {
+      if (db.isOpen !== false) {
+        if (fulfilled && (!mailRes || mailRes.synced !== false)) {
+          const del = db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ? AND in_flight_token = ?')
+            .run(cleanId, attemptToken);
+          if (Number(del?.changes || 0) === 1) {
+            PENDING_MAIL_CLEANUP_FNS.delete(cleanId);
+            PENDING_MAIL_FIND_FNS.delete(cleanId);
+          }
+        } else {
+          db.prepare(`
+            UPDATE pre_send_lease_cleanups
+            SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
+            WHERE clean_id = ? AND in_flight_token = ?
+          `).run(cleanId, attemptToken);
+        }
+      }
+    } catch {}
+    if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
+      IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
+    }
+    settleOp();
+  }
+
   Promise.resolve()
     .then(async () => {
       if (claimedRequireTokenVerify) {
@@ -180,47 +205,7 @@ function claimAndReleaseMailCleanupRow(db, cleanId, {
         ...(claimedReservationIds.length > 0 ? { requireReservationIds: true } : {}),
       });
     })
-    .then(
-      (mailRes) => {
-        try {
-          if (db.isOpen !== false) {
-            if (!mailRes || mailRes.synced !== false) {
-              const del = db.prepare('DELETE FROM pre_send_lease_cleanups WHERE clean_id = ? AND in_flight_token = ?')
-                .run(cleanId, attemptToken);
-              if (Number(del?.changes || 0) === 1) {
-                PENDING_MAIL_CLEANUP_FNS.delete(cleanId);
-                PENDING_MAIL_FIND_FNS.delete(cleanId);
-              }
-            } else {
-              db.prepare(`
-                UPDATE pre_send_lease_cleanups
-                SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
-                WHERE clean_id = ? AND in_flight_token = ?
-              `).run(cleanId, attemptToken);
-            }
-          }
-        } catch {}
-        if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
-          IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
-        }
-        settleOp();
-      },
-      () => {
-        try {
-          if (db.isOpen !== false) {
-            db.prepare(`
-              UPDATE pre_send_lease_cleanups
-              SET in_flight_pid = NULL, in_flight_at = NULL, in_flight_token = NULL
-              WHERE clean_id = ? AND in_flight_token = ?
-            `).run(cleanId, attemptToken);
-          }
-        } catch {}
-        if (IN_FLIGHT_MAIL_CLEANUPS.get(cleanId)?.token === attemptToken) {
-          IN_FLIGHT_MAIL_CLEANUPS.delete(cleanId);
-        }
-        settleOp();
-      },
-    );
+    .then((mailRes) => finishRelease(true, mailRes), () => finishRelease(false));
 
   return { claimed: true, promise: opPromise };
 }

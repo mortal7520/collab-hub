@@ -241,6 +241,20 @@ export function TodayView({
     );
   };
 
+  const contextualInspector = (
+    <ContextualInspector
+      lang={lang}
+      selectedEntity={selectedEntity}
+      activeTaskId={activeTaskId}
+      tasks={tasks}
+      members={members}
+      topology={topology}
+      inbox={inbox}
+      onRefresh={onRefresh}
+      onOpenDispatch={onOpenDispatch}
+    />
+  );
+
   if (isMobile) {
     const mobileTabs: Array<{ id: typeof mobilePane; label: string }> = [
       { id: 'rail', label: tr(lang, 'Inbox', '收件箱') },
@@ -304,19 +318,7 @@ export function TodayView({
               />
             </div>
           )}
-          {mobilePane === 'inspector' && (
-            <ContextualInspector
-              lang={lang}
-              selectedEntity={selectedEntity}
-              activeTaskId={activeTaskId}
-              tasks={tasks}
-              members={members}
-              topology={topology}
-              inbox={inbox}
-              onRefresh={onRefresh}
-              onOpenDispatch={onOpenDispatch}
-            />
-          )}
+          {mobilePane === 'inspector' && contextualInspector}
         </div>
       </div>
     );
@@ -425,17 +427,7 @@ export function TodayView({
             collapsedSize="0%"
             className="min-w-0 h-full overflow-hidden"
           >
-            <ContextualInspector
-              lang={lang}
-              selectedEntity={selectedEntity}
-              activeTaskId={activeTaskId}
-              tasks={tasks}
-              members={members}
-              topology={topology}
-              inbox={inbox}
-              onRefresh={onRefresh}
-              onOpenDispatch={onOpenDispatch}
-            />
+            {contextualInspector}
           </Panel>
         </Group>
       </div>

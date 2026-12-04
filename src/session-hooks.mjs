@@ -144,18 +144,7 @@ export function buildSessionBrief(db, {
 
   const lines = [`[CollabHub Session Brief | project=${projectName} | client=${client}]`];
 
-  if (safeMode === 'glance') {
-    const coreShort = topRanked.length > 0
-      ? topRanked.slice(0, 3).map((a) => a.ref_path || a.name).filter(Boolean).join(', ')
-      : 'unindexed (run collab-hub bootstrap)';
-    const contracts = detectProjectContracts(effectiveDir);
-    const budget = Math.max(200, Math.min(540, Number(maxChars) || 540));
-    lines.push(`State: online=${onlineMembers.length}${onlineMembers.length ? ` (${onlineMembers.slice(0, 4).join(', ')})` : ''} | approvals=${pendingApprovalsCount} | claims=${activeClaimsCount} | issues=${openImprovementsCount}`);
-    lines.push(`Core: ${coreShort}`);
-    lines.push(`Checks: SPEC=${contracts.has_spec_md ? 'yes' : 'no'} | DESIGN=${contracts.has_design_md ? 'yes' : 'no'} | glance: collab-hub glance`);
-    if (guidesTopicLine && lines.join('\n').length + 1 + guidesTopicLine.length <= budget) {
-      lines.push(guidesTopicLine);
-    }
+  function finishBrief(contracts, budget) {
     const brief = clampText(lines.join('\n').replaceAll('\u00b7', ' | '), budget);
     const chars = brief.length;
     return {
@@ -177,6 +166,21 @@ export function buildSessionBrief(db, {
         contracts,
       },
     };
+  }
+
+  if (safeMode === 'glance') {
+    const coreShort = topRanked.length > 0
+      ? topRanked.slice(0, 3).map((a) => a.ref_path || a.name).filter(Boolean).join(', ')
+      : 'unindexed (run collab-hub bootstrap)';
+    const contracts = detectProjectContracts(effectiveDir);
+    const budget = Math.max(200, Math.min(540, Number(maxChars) || 540));
+    lines.push(`State: online=${onlineMembers.length}${onlineMembers.length ? ` (${onlineMembers.slice(0, 4).join(', ')})` : ''} | approvals=${pendingApprovalsCount} | claims=${activeClaimsCount} | issues=${openImprovementsCount}`);
+    lines.push(`Core: ${coreShort}`);
+    lines.push(`Checks: SPEC=${contracts.has_spec_md ? 'yes' : 'no'} | DESIGN=${contracts.has_design_md ? 'yes' : 'no'} | glance: collab-hub glance`);
+    if (guidesTopicLine && lines.join('\n').length + 1 + guidesTopicLine.length <= budget) {
+      lines.push(guidesTopicLine);
+    }
+    return finishBrief(contracts, budget);
   }
 
   if (topRanked.length > 0) {
@@ -221,27 +225,7 @@ export function buildSessionBrief(db, {
     }
   }
 
-  const brief = clampText(lines.join('\n').replaceAll('\u00b7', ' | '), Math.max(200, Number(maxChars) || 1100));
-  const chars = brief.length;
-  return {
-    project: projectName,
-    project_dir: effectiveDir,
-    mode: safeMode,
-    chars,
-    estimated_tokens: Math.ceil(chars / 4),
-    brief,
-    metrics: {
-      assets: coverage.total_assets || 0,
-      coverage_pct: coverage.coverage_pct || 0,
-      memories: memories.length,
-      lessons: lessons.length,
-      pending_approvals: pendingApprovalsCount,
-      active_claims: activeClaimsCount,
-      open_improvements: openImprovementsCount,
-      online_members: onlineMembers.length,
-      contracts,
-    },
-  };
+  return finishBrief(contracts, Math.max(200, Number(maxChars) || 1100));
 }
 
 function normalizeHostMember(client) {

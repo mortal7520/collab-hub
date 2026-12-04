@@ -23,6 +23,7 @@ import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
 import { dispatchBackgroundTask } from './executors.mjs';
 import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs';
+import { normalizeTelemetryTitle } from './kernel/telemetry-title.mjs';
 import { writeMemoryNote } from './memory.mjs';
 import { enqueueMergeQueue, validateMergeQueue } from './merge-queue.mjs';
 import { planDispatch } from './prober.mjs';
@@ -44,18 +45,6 @@ function legacyItemFingerprint({ source, category, component, title }) {
   return createHash('sha256').update(key).digest('hex').slice(0, 24);
 }
 
-function normalizeTitleFallback(title) {
-  return String(title || '')
-    .toLowerCase()
-    .replace(/\b\d+\s*\/\s*\d+\b/g, '#/#')
-    .replace(/\(\s*\d+x\s*\)/g, '(#x)')
-    .replace(/\bhit\s+\d+\s+tool\s+error/g, 'hit # tool error')
-    .replace(/\b(?:ch|imp|wt|aud)_[a-z0-9_]+/g, '<id>')
-    .replace(/\b\d+\b/g, '#')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function itemFingerprint({ source, category, component, title }) {
   ensureKernelPacksBooted();
   const catKey = `${String(source || 'manual').trim().toLowerCase()}:${String(category || 'reliability').trim().toLowerCase()}`;
@@ -66,7 +55,7 @@ function itemFingerprint({ source, category, component, title }) {
     {
       fallback: () => ({
         fingerprint: createHash('sha256')
-          .update(`${catKey}|*|${compKey}|${normalizeTitleFallback(title).slice(0, 140)}`, 'utf8')
+          .update(`${catKey}|*|${compKey}|${normalizeTelemetryTitle(title).slice(0, 140)}`, 'utf8')
           .digest('hex')
           .slice(0, 24),
       }),

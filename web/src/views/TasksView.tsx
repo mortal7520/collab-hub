@@ -169,6 +169,17 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
     }
   };
 
+  const runWorkflowButton = (
+    <button
+      type="button"
+      onClick={() => setPlaybookDrawer(true)}
+      className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl accent-btn text-xs font-medium"
+    >
+      <Play className="w-3.5 h-3.5" />
+      {tr(lang, 'Run Multi-Agent Workflow', '启动多助手流水线')}
+    </button>
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -317,14 +328,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
             <p className="text-[13px] text-[var(--text-secondary)]">
               {tr(lang, 'Click any node to inject mid-flight steering or view logs.', '点击任意节点可打开右侧抽屉补充要求或查看日志；连线显示交接校验状态。')}
             </p>
-            <button
-              type="button"
-              onClick={() => setPlaybookDrawer(true)}
-              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl accent-btn text-xs font-medium"
-            >
-              <Play className="w-3.5 h-3.5" />
-              {tr(lang, 'Run Multi-Agent Workflow', '启动多助手流水线')}
-            </button>
+            {runWorkflowButton}
           </div>
 
           <div className="relative">
@@ -352,14 +356,7 @@ export function TasksView({ lang, theme, tasks, projectDir, onOpenTask, onRefres
                       '启动多助手流水线或派发任务后，即可在此查看上下游交接关系并连线编排依赖。',
                     )}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setPlaybookDrawer(true)}
-                    className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl accent-btn text-xs font-medium"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {tr(lang, 'Run Multi-Agent Workflow', '启动多助手流水线')}
-                  </button>
+                  {runWorkflowButton}
                 </div>
               </div>
             )}

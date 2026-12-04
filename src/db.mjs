@@ -8,7 +8,7 @@ import { DB_STREAM_KEY_SYM, hubBus, setAuditEventLogger } from './event-bus.mjs'
 import { ensureRecipesTable } from './recipes.mjs';
 import { ensureAgentsTable, listAgents } from './registry.mjs';
 import { createWslNativeDbSnapshot } from './native-db-snapshot.mjs';
-import { canonicalCasePath, isSqliteMemoryTarget, listRestoreJournalEntries, parseSqliteTarget, validateRestoreJournalMetadata } from './kernel/contracts.mjs';
+import { canonicalCasePath, isPidAlive, isSqliteMemoryTarget, listRestoreJournalEntries, parseSqliteTarget, validateRestoreJournalMetadata } from './kernel/contracts.mjs';
 
 const PENDING_TX_EVENTS = new WeakMap();
 const PENDING_TX_LOGS = new WeakMap();
@@ -882,7 +882,7 @@ function assertNoActiveRestoreLock(dbPath) {
       if (meta?.released === true) {
         isActive = false;
       } else if (hasValidPid) {
-        isActive = isProcessAlive(ownerPid);
+        isActive = isPidAlive(ownerPid);
       } else {
         isActive = (Date.now() - lockStat.mtimeMs) <= 30_000;
       }
@@ -1244,6 +1244,30 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
     }, Math.max(1, Number(delayMs) || 1));
   };
 
+  function notifyFlush(succeededCount) {
+    if (succeededCount > 0 && typeof onFlush === 'function') {
+      const sp = `sp_mb_onflush_${++savepointSeq}`;
+      db.exec(`SAVEPOINT ${sp};`);
+      try {
+        onFlush(db, succeededCount);
+        db.exec(`RELEASE SAVEPOINT ${sp};`);
+      } catch (cbErr) {
+        try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
+        console.error(`[collab-hub] WAL micro-batcher onFlush error: ${cbErr?.message || cbErr}`);
+      }
+    }
+  }
+
+  function settleBatch(t0, succeeded, failed) {
+    const ms = +(performance.now() - t0).toFixed(2);
+    totalFlushes += 1;
+    totalOps += succeeded.length;
+    lastFlushMs = ms;
+    for (const item of succeeded) item.resolve(item.result);
+    for (const item of failed) item.reject(item.error);
+    return ms;
+  }
+
   const runBatchInsideSavepoints = (batch) => {
     const succeeded = [];
     const failed = [];
@@ -1283,23 +1307,8 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
       const batch = queue.splice(0, maxBatch);
       const t0 = performance.now();
       const { succeeded, failed } = runBatchInsideSavepoints(batch);
-      if (succeeded.length > 0 && typeof onFlush === 'function') {
-        const sp = `sp_mb_onflush_${++savepointSeq}`;
-        db.exec(`SAVEPOINT ${sp};`);
-        try {
-          onFlush(db, succeeded.length);
-          db.exec(`RELEASE SAVEPOINT ${sp};`);
-        } catch (cbErr) {
-          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
-          console.error(`[collab-hub] WAL micro-batcher onFlush error: ${cbErr?.message || cbErr}`);
-        }
-      }
-      const ms = +(performance.now() - t0).toFixed(2);
-      totalFlushes += 1;
-      totalOps += succeeded.length;
-      lastFlushMs = ms;
-      for (const item of succeeded) item.resolve(item.result);
-      for (const item of failed) item.reject(item.error);
+      notifyFlush(succeeded.length);
+      const ms = settleBatch(t0, succeeded, failed);
       if (queue.length > 0 && !closed) scheduleFlush(Math.min(10, Math.max(2, flushMs)));
       return { flushed: succeeded.length, failed: failed.length, ms };
     }
@@ -1311,25 +1320,10 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
       db.exec('BEGIN IMMEDIATE;');
       txStarted = true;
       const { succeeded, failed } = runBatchInsideSavepoints(batch);
-      if (succeeded.length > 0 && typeof onFlush === 'function') {
-        const sp = `sp_mb_onflush_${++savepointSeq}`;
-        db.exec(`SAVEPOINT ${sp};`);
-        try {
-          onFlush(db, succeeded.length);
-          db.exec(`RELEASE SAVEPOINT ${sp};`);
-        } catch (cbErr) {
-          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`); } catch {}
-          console.error(`[collab-hub] WAL micro-batcher onFlush error: ${cbErr?.message || cbErr}`);
-        }
-      }
+      notifyFlush(succeeded.length);
       db.exec('COMMIT;');
       txStarted = false;
-      const ms = +(performance.now() - t0).toFixed(2);
-      totalFlushes += 1;
-      totalOps += succeeded.length;
-      lastFlushMs = ms;
-      for (const item of succeeded) item.resolve(item.result);
-      for (const item of failed) item.reject(item.error);
+      const ms = settleBatch(t0, succeeded, failed);
       if (queue.length > 0 && !closed) scheduleFlush(flushMs);
       return { flushed: succeeded.length, failed: failed.length, ms };
     } catch (err) {
@@ -1467,29 +1461,7 @@ export function canReplaceTerminalReader(current, next) {
     || current?.__collabHubSnapshotMode === 'checkpoint';
 }
 
-/**
- * Cross-platform PID liveness probe (treats EPERM as alive, ESRCH as dead).
- */
-export function isProcessAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    if (process.platform === 'linux') {
-      try {
-        const stat = fs.readFileSync(`/proc/${n}/stat`, 'utf8');
-        const closeIdx = stat.lastIndexOf(')');
-        if (closeIdx >= 0) {
-          const state = stat.slice(closeIdx + 1).trim().charAt(0);
-          if (state === 'Z' || state === 'X') return false;
-        }
-      } catch { /* ignore /proc unavailable or exit race */ }
-    }
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
+export { isPidAlive as isProcessAlive };
 
 function ensureColumn(db, table, column, definition) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -2945,6 +2917,21 @@ export function memoryNoteKeyHash(project, slug) {
   return createHash('sha256').update(`${project}\0${slug}`).digest('hex').slice(0, 24);
 }
 
+export function formatStoredMemoryMarkdown(committed, project = committed.project, slug = committed.slug) {
+  return formatMemoryMarkdown({
+    project,
+    slug,
+    title: committed.title,
+    tags: committed.tags,
+    author: committed.author,
+    updatedAt: committed.updated_at,
+    content: committed.content,
+    trustTier: committed.trust_tier || 'observed',
+    supersedesSlug: committed.supersedes_slug || null,
+    supersededBy: committed.superseded_by || null,
+  });
+}
+
 export function formatMemoryMarkdown({
   project, slug, title, tags, author, updatedAt, content,
   trustTier = 'observed', supersedesSlug = null, supersededBy = null,
@@ -3221,18 +3208,7 @@ export function flushPendingMemoryExports(db, { project = null, slug = null, bes
           }
         }
 
-        const md = formatMemoryMarkdown({
-          project: committed.project,
-          slug: committed.slug,
-          title: committed.title,
-          tags: committed.tags,
-          author: committed.author,
-          updatedAt: committed.updated_at,
-          content: committed.content,
-          trustTier: committed.trust_tier || 'observed',
-          supersedesSlug: committed.supersedes_slug || null,
-          supersededBy: committed.superseded_by || null,
-        });
+        const md = formatStoredMemoryMarkdown(committed);
         tmp = `${committedPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}.tmp`;
         fs.writeFileSync(tmp, md, 'utf8');
         fs.renameSync(tmp, committedPath);

@@ -19,6 +19,17 @@ export function createDispatchLeases(db, plan, deps) {
   const { reservePaths, member, safeTaskId, resolvedDir, dispatchToken } = plan;
   const state = { mailReserveAttemptedInCall: false, leaseInfo: null, mailReservationIds: [], acquiredRoomClaims: [] };
   const expClaimNote = expectedRoomClaimNote(safeTaskId, dispatchToken);
+  function releaseWithIds(releaseFn, reservationIds) {
+    return releaseFn({ projectDir: resolvedDir.windows, member, paths: reservePaths, reservationIds, requireReservationIds: true });
+  }
+
+  function pendingMailRelease(releaseFn, reservationIds, extra = {}) {
+    return {
+      projectDir: resolvedDir.windows, member, paths: [...reservePaths], reservationIds, requireTokenVerify: false, releaseFn,
+      ...extra, inFlight: false,
+    };
+  }
+
   const releasePreSendLeases = async () => {
     let pendingMailLease = null;
     const leaseClass = (Array.isArray(reservePaths) && reservePaths.length > 0)
@@ -29,27 +40,13 @@ export function createDispatchLeases(db, plan, deps) {
       const resIds = leaseClass.resIds;
       let mailConfirmed = false;
       try {
-        const mailRes = await releaseFn({
-          projectDir: resolvedDir.windows,
-          member,
-          paths: reservePaths,
-          reservationIds: resIds,
-          requireReservationIds: true,
-        });
+        const mailRes = await releaseWithIds(releaseFn, resIds);
         if (!mailRes || mailRes.synced !== false) mailConfirmed = true;
       } catch {
         mailConfirmed = false;
       }
       if (!mailConfirmed) {
-        pendingMailLease = {
-          projectDir: resolvedDir.windows,
-          member,
-          paths: [...reservePaths],
-          reservationIds: resIds,
-          requireTokenVerify: false,
-          releaseFn,
-          inFlight: false,
-        };
+        pendingMailLease = pendingMailRelease(releaseFn, resIds);
       }
     } else if (leaseClass.kind === 'unknown_require_verify') {
       const releaseFn = deps.releaseMailPaths || releaseMailPaths;
@@ -93,27 +90,13 @@ export function createDispatchLeases(db, plan, deps) {
           }
         } else {
           try {
-            const mailRes = await releaseFn({
-              projectDir: resolvedDir.windows,
-              member,
-              paths: reservePaths,
-              reservationIds: allIds,
-              requireReservationIds: true,
-            });
+            const mailRes = await releaseWithIds(releaseFn, allIds);
             if (!mailRes || mailRes.synced !== false) mailConfirmed = true;
           } catch {
             mailConfirmed = false;
           }
           if (!mailConfirmed) {
-            pendingMailLease = {
-              projectDir: resolvedDir.windows,
-              member,
-              paths: [...reservePaths],
-              reservationIds: allIds,
-              requireTokenVerify: false,
-              releaseFn,
-              inFlight: false,
-            };
+            pendingMailLease = pendingMailRelease(releaseFn, allIds);
           }
         }
       }
@@ -235,16 +218,7 @@ export function createDispatchLeases(db, plan, deps) {
         settleOp();
       }
       if (!mailConfirmed) {
-        pendingMailLease = {
-          projectDir: resolvedDir.windows,
-          member,
-          paths: [...reservePaths],
-          reservationIds: resIds,
-          requireTokenVerify: false,
-          releaseFn,
-          findFn: deps.findMailReservationsByToken || findMailReservationsByToken,
-          inFlight: false,
-        };
+        pendingMailLease = pendingMailRelease(releaseFn, resIds, { findFn: deps.findMailReservationsByToken || findMailReservationsByToken });
       }
     }
     state.leaseInfo = null;
