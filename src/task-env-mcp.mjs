@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { killProcessTree } from './executor-drivers.mjs';
 
-export const defaultCliPath = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
-export const isTaskId = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
+import { defaultCliPath, inspectTaskEnvironment, isTaskId, taskBindingEnvironment } from './task-env.mjs';
+export { defaultCliPath, isTaskId };
 const versions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
 const limit = 64 * 1024;
 const tool = {
@@ -30,7 +30,7 @@ function capture(stream) {
   return () => ({ text:Buffer.concat(chunks).toString('utf8'), truncated });
 }
 
-export async function runBoundCommand(id, argv, cliPath=defaultCliPath, {signal,timeoutMs=300000}={}) {
+export async function runBoundCommand(id, argv, cliPath=defaultCliPath, {signal,timeoutMs=300000,binding}={}) {
   if (!isTaskId(id) || !path.isAbsolute(cliPath)) throw new Error('Invalid task environment binding');
   if (!Array.isArray(argv) || !argv.length || argv.length > 256 || !argv[0] ||
       argv.some(arg=>typeof arg !== 'string' || arg.includes('\0')) ||
@@ -42,7 +42,12 @@ export async function runBoundCommand(id, argv, cliPath=defaultCliPath, {signal,
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs<1 || timeoutMs>2147483647) throw new Error('Invalid task deadline');
   const lifetime=AbortSignal.any([AbortSignal.timeout(timeoutMs),...(signal?[signal]:[])]);
   lifetime.throwIfAborted();
-  const child = spawn(process.execPath,[cliPath,'env','run','--id',id,'--mcp-control-stdin','--',...argv],{stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',env});
+  const args = [cliPath, 'env', 'run', '--id', id, '--mcp-control-stdin'];
+  if (binding) {
+    Object.assign(env, taskBindingEnvironment(binding));
+    args.push('--binding-id', binding.binding_id);
+  }
+  const child = spawn(process.execPath,[...args,'--',...argv],{stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',env});
   // Closing only this pipe asks the guest-side supervisor to stop its own PID
   // namespace; Windows process-tree signals do not cross the WSL boundary.
   let watchdog;
@@ -90,7 +95,7 @@ async function dispatch(id,cliPath,message,lifetime) {
   return {...response,result};
 }
 
-export async function serveTaskEnvironment(id,cliPath=defaultCliPath,input=process.stdin,output=process.stdout,{timeoutMs=300000}={}) {
+async function serveTaskEnvironment(id,cliPath,input,output,binding,{timeoutMs=300000}={}) {
   if (!isTaskId(id) || !path.isAbsolute(cliPath)) throw new Error('Invalid task environment binding');
   let parts=[], size=0, queued=0, closing=false, queue=Promise.resolve(), failure;
   const pending=new Map();
@@ -118,7 +123,7 @@ export async function serveTaskEnvironment(id,cliPath=defaultCliPath,input=proce
     queue=queue.then(async()=>{
       if (closing) return;
       const reply=malformed ? {jsonrpc:'2.0',id:req?.id??null,error:malformed} :
-        await dispatch(id,cliPath,req,{signal:controller?.signal,timeoutMs});
+        await dispatch(id,cliPath,req,{signal:controller?.signal,timeoutMs,binding});
       if (reply && !closing) await new Promise((resolve,reject)=>output.write(JSON.stringify(reply)+'\n',err=>err?reject(err):resolve()));
     }).catch(err=>{failure=err;shutdown();}).finally(()=>{
       queued--;
@@ -164,9 +169,17 @@ export async function serveTaskEnvironment(id,cliPath=defaultCliPath,input=proce
   if (failure) throw failure;
 }
 
+export function startBoundTaskEnvironment(id, expectedBinding, cliPath=defaultCliPath, options) {
+  const binding = inspectTaskEnvironment(id, cliPath);
+  if (expectedBinding !== undefined && binding.binding_id !== expectedBinding) {
+    throw Object.assign(new Error('This client is attached to a different task instance'), { code: 'TASK_BINDING_CHANGED' });
+  }
+  return serveTaskEnvironment(id,cliPath,process.stdin,process.stdout,binding,options);
+}
+
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href===import.meta.url) {
   try {
-    const {values}=parseArgs({options:{id:{type:'string'},cli:{type:'string'}}});
-    await serveTaskEnvironment(values.id,values.cli);
+    const {values}=parseArgs({options:{id:{type:'string'},cli:{type:'string'},'binding-id':{type:'string'}}});
+    await startBoundTaskEnvironment(values.id,values['binding-id'],values.cli);
   } catch(err) {console.error(err.message);process.exitCode=1;}
 }

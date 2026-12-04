@@ -242,6 +242,8 @@ Windows 使用本机 CLI 协调，隔离命令在 WSL2 中运行。Linux 直接�
 
 要使用本机提供商自己的会话，运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
 
+桌面客户端支持配置 stdio MCP 时，运行 `collab-hub env attach --id UUID`，将输出中的 `mcpServers.task_env` 条目加入该客户端。绑定具体任务实例、Linux 存储目录以及 Windows 上使用的 WSL 发行版。任务被删除并用同一个 UUID 重建后，旧附件无法访问新任务。命令只输出配置，聊天创建、登录和工具审批由桌面客户端管理。
+
 实现完成后，运行 `collab-hub env handoff --id IMPLEMENTATION_UUID` 生成只读快照。把返回的新 ID 交给 `env ask`，审核会话会在独立的 HOME 和临时目录中启动。回执含来源任务 ID 和快照树哈希，后续实现者的编辑不会改变这份审核输入。
 
 ```sh

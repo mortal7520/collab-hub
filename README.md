@@ -229,6 +229,8 @@ Tasks have separate workspaces, homes and temporary directories. Each command ge
 
 To use a configured native Claude account, pass its name to `env ask`, for example `--provider review-team`. Register that Claude provider and its `profile_dir` in `integrations.json`. The receipt identifies the selected provider and task. Clients using `env mcp` manage their own tool approval.
 
+For a desktop client that accepts a stdio MCP configuration, run `collab-hub env attach --id UUID` and use the returned `mcpServers.task_env` entry in that client. It pins the task instance and Linux store, and on Windows pins the WSL distribution. After removal, an old attachment cannot follow a new task created with the same UUID. The command prints the configuration without writing client settings. The desktop client continues to own its chat creation, login, and tool approvals.
+
 For independent review, run `collab-hub env handoff --id IMPLEMENTATION_UUID` after the implementation turn. Use the returned ID with `env ask` to open a fresh session in a read-only copy of its final workspace. The reviewer gets fresh home and temporary directories. The receipt identifies the source task and exact workspace tree.
 
 `collab-hub session providers` discovers local CLI providers. Use an explicit project directory and a stable request ID for each submitted turn. Keep the returned provider session ID for continuation.

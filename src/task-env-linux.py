@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -92,9 +93,39 @@ def catalog(store):
         os.close(fd)
 
 
-def unpack(workspace, revision):
+class ConfirmedArchive:
+    """Stream the tar, withholding its producer acknowledgement from tarfile."""
+    def __init__(self, stream, expected):
+        self.stream = stream
+        self.expected = expected.encode("ascii")
+        self.tail = b""
+        self.finished = False
+
+    def read(self, size):
+        if self.finished:
+            return b""
+        while True:
+            chunk = self.stream.read(size)
+            if not chunk:
+                if self.tail != self.expected:
+                    raise Failure("INCOMPLETE_ARCHIVE", "Git archive did not report a successful exit")
+                self.finished = True
+                return b""
+            block = self.tail + chunk
+            keep = len(self.expected)
+            self.tail = block[-keep:]
+            if len(block) > keep:
+                return block[:-keep]
+
+    def confirm(self):
+        while self.read(10240):
+            pass
+
+
+def unpack(workspace, revision, expected_trailer):
     seen = set()
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+    stream = ConfirmedArchive(sys.stdin.buffer, expected_trailer)
+    with tarfile.open(fileobj=stream, mode="r|") as archive:
         for member in archive:
             name = Path(member.name)
             if name.is_absolute() or ".." in name.parts or not name.parts or any(p.lower() == ".git" for p in name.parts):
@@ -120,6 +151,7 @@ def unpack(workspace, revision):
         claimed = archive.pax_headers.get("comment")
         if claimed and re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", claimed) and claimed.lower() != revision:
             raise Failure("REVISION_MISMATCH", "Git archive commit differs from the requested revision")
+    stream.confirm()
 
 
 def git_environment(repo, overlay):
@@ -272,7 +304,7 @@ def create(store, key, revision, role, populate, source_task_id=None):
         base = make_tree(repo, staging / "workspace")
         git(repo, ["update-ref", "refs/task/source", base])
         metadata = dict(id=key, role=role, revision=revision, snapshot_tree=base,
-                        created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                        instance_id=uuid.uuid4().hex, created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
         if source_task_id is not None:
             metadata["source_task_id"] = source_task_id
         (staging / "task.json").write_text(json.dumps(metadata), encoding="utf-8")
@@ -298,7 +330,15 @@ def handoff(store, source, destination):
         return create(store, destination, info["revision"], "review", copy_workspace, source)
 
 
-def metadata(path, report_state=False):
+def task_binding(handle, info):
+    generation = info.get("instance_id")
+    if not generation:
+        generation = [os.fstat(handle.fileno()).st_ino, info.get("created_at")]
+    identity = [info["id"], info["role"], info.get("snapshot_tree"), generation]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def metadata(path, report_state=False, report_binding=False):
     try:
         with (path / "task.json").open(encoding="utf-8") as handle:
             result = json.load(handle)
@@ -308,6 +348,8 @@ def metadata(path, report_state=False):
                     result["busy"] = False
                 except BlockingIOError:
                     result["busy"] = True
+            if report_binding:
+                return result, task_binding(handle, result)
             return result
     except FileNotFoundError:
         raise Failure("TASK_NOT_FOUND", "Unknown task")
@@ -425,6 +467,12 @@ def run(task, info, argv, lease, controlled=False):
     return status if status >= 0 else 128 - status
 
 
+def binding_id(value):
+    if not re.fullmatch(r"[a-f0-9]{64}", value):
+        raise Failure("INVALID_TASK_BINDING", "Invalid task binding ID")
+    return value
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Failure("INVALID_ARGUMENT", message)
@@ -441,10 +489,12 @@ def main():
         if name == "create":
             sub.add_argument("--revision", required=True)
             sub.add_argument("--role", required=True, choices=("implement", "review"))
+            sub.add_argument("--archive-trailer", required=True, type=binding_id)
         if name == "handoff":
             sub.add_argument("--destination", required=True, type=task_id)
         if name == "run":
             sub.add_argument("--mcp-control-stdin", action="store_true")
+            sub.add_argument("--binding-id", type=binding_id)
             sub.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     store = private_store()
@@ -456,11 +506,12 @@ def main():
     key = options.id
     target = store / key
     if options.action == "status":
-        emit(dict(ok=True, task=metadata(target, report_state=True)))
+        info, binding = metadata(target, report_state=True, report_binding=True)
+        emit(dict(ok=True, task=info, binding_id=binding, store=str(store), distro=os.environ.get("WSL_DISTRO_NAME")))
         return 0
     if options.action == "create":
         emit(dict(ok=True, task=create(store, key, options.revision, options.role,
-                                      lambda workspace: unpack(workspace, options.revision.lower()))))
+                                      lambda workspace: unpack(workspace, options.revision.lower(), options.archive_trailer))))
         return 0
     if options.action == "handoff":
         emit(dict(ok=True, task=handoff(store, key, options.destination)))
@@ -471,7 +522,11 @@ def main():
     with exclusive(target) as lease:
         if options.action == "run":
             cmd = options.command
-            return run(target, metadata(target), cmd[1:] if cmd[:1] == ["--"] else cmd, lease, options.mcp_control_stdin)
+            with os.fdopen(os.dup(lease), encoding="utf-8") as handle:
+                info = json.load(handle)
+                if options.binding_id and task_binding(handle, info) != options.binding_id:
+                    raise Failure("TASK_BINDING_CHANGED", "This client is attached to a different task instance")
+            return run(target, info, cmd[1:] if cmd[:1] == ["--"] else cmd, lease, options.mcp_control_stdin)
         else:
             info = metadata(target)
             repo = target / "baseline.git"

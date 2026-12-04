@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -38,10 +39,9 @@ test('CLI and MCP both honor an explicit Linux store without WSLENV', {skip: !en
   const list = await execute(process.execPath, [cli, 'env', 'list'], {env, expected:1});
   assert.equal(JSON.parse(list.stderr).code, 'INVALID_STORE');
   const request = JSON.stringify({jsonrpc:'2.0', id:1, method:'tools/call', params:{name:'run', arguments:{argv:['/bin/pwd']}}});
-  const rpc = await execute(process.execPath, [cli,'env','mcp','--id',randomUUID()], {env, input:request + '\n'});
-  const result = JSON.parse(rpc.stdout).result;
-  assert.equal(result.isError, true);
-  assert.equal(JSON.parse(JSON.parse(result.content[0].text).stderr).code, 'INVALID_STORE');
+  const rpc = await execute(process.execPath, [cli,'env','mcp','--id',randomUUID()], {env, input:request + '\n', expected:1});
+  assert.equal(rpc.stdout.length, 0);
+  assert.match(rpc.stderr, /Store must be an absolute native path/);
 });
 
 test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, timeout: 60000}, async t => {
@@ -338,8 +338,8 @@ async function testCancellation(cli,env,id,other) {
     } finally {client.kill('SIGKILL');}
   } finally {independent.processHandle.kill('SIGKILL');await independent.ended;await waitBusy(other,false);}
   const server=pathToFileURL(path.join(path.dirname(path.dirname(cli)),'src/task-env-mcp.mjs')).href;
-  const code='import {serveTaskEnvironment} from '+JSON.stringify(server)+';'+
-    'await serveTaskEnvironment(process.argv[1],process.argv[2],process.stdin,process.stdout,{timeoutMs:1000})';
+  const code='import {startBoundTaskEnvironment} from '+JSON.stringify(server)+';'+
+    'await startBoundTaskEnvironment(process.argv[1],undefined,process.argv[2],{timeoutMs:1000})';
   const timed=await execute(process.execPath,['--input-type=module','-e',code,id,cli],{env,input:frame});
   assert.equal(JSON.parse(timed.stdout).error.code,-32001);
   await waitBusy(id,false);
@@ -350,4 +350,95 @@ async function testCancellation(cli,env,id,other) {
   const piped=await execute(process.execPath,[cli,'env','run','--id',id,'--','/bin/cat'],{env,input:'ordinary stdin\n'});
   assert.equal(piped.stdout.toString(),'ordinary stdin\n');
 }
+
+
+test('desktop attachments stay pinned to the original task instance and store', {skip: !enabled, timeout: 90000}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-env-attach-'));
+  const env = {...process.env, WSLENV:''};
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'store');
+  const id = randomUUID();
+  const hub = (...args) => execute(process.execPath, [cli,'env',...args], {cwd:root,env});
+  const git = (...args) => execute('git',args,{cwd:root});
+  let client;
+  t.after(async () => {
+    client?.kill();
+    try { await hub('remove','--id',id); }
+    finally { await fs.rm(root,{recursive:true,force:true}); }
+  });
+  await git('init','-q');
+  await fs.writeFile(path.join(root,'probe.txt'),'isolated');
+  await git('add','probe.txt');
+  await git('-c','user.name=Fixture','-c','user.email=fixture@localhost','commit','-qm','fixture');
+  await hub('create','--id',id,'--dir',root,'--role','review');
+  const attachment = JSON.parse((await hub('attach','--id',id)).stdout);
+  const entry = attachment.mcpServers.task_env;
+  assert.equal(attachment.task.role,'review');
+  assert.equal(entry.env.COLLAB_HUB_ENV_STORE,env.COLLAB_HUB_ENV_STORE);
+  if (process.platform === 'win32') assert.ok(entry.env.COLLAB_HUB_ENV_DISTRO);
+  assert.equal(path.basename(entry.args[0]),'task-env-mcp.mjs');
+  const configArgs = entry.args.slice(1);
+  assert.deepEqual(configArgs.slice(0,3),['--id',id,'--binding-id']);
+  assert.deepEqual(configArgs.slice(4),['--cli',cli]);
+  client = spawn(entry.command,entry.args,{cwd:root,env:{...env,...entry.env},windowsHide:true,stdio:'pipe'});
+  const lines = createInterface({input:client.stdout})[Symbol.asyncIterator]();
+  let seq = 0;
+  const rpc = async (method, params) => {
+    const id = ++seq;
+    client.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params}) + '\n');
+    const next = await lines.next();
+    assert.equal(next.done,false,'MCP disconnected');
+    const result = JSON.parse(next.value);
+    assert.equal(result.id,id);
+    return result.result;
+  };
+  await rpc('initialize',{protocolVersion:'2025-06-18'});
+  assert.deepEqual((await rpc('tools/list')).tools.map(x=>x.name),['run']);
+  const call = (...argv) => rpc('tools/call',{name:'run',arguments:{argv}});
+  const read = await call('/bin/cat','/workspace/probe.txt');
+  assert.equal(JSON.parse(read.content[0].text).stdout,'isolated');
+  await hub('remove','--id',id);
+  await hub('create','--id',id,'--dir',root,'--role','implement');
+  const denied = await call('/bin/touch','/workspace/changed');
+  assert.equal(denied.isError,true);
+  assert.equal(JSON.parse(JSON.parse(denied.content[0].text).stderr).code,'TASK_BINDING_CHANGED');
+  await hub('run','--id',id,'--','/bin/test','!','-e','/workspace/changed');
+  const reopened = await execute(entry.command,entry.args,{cwd:root,env:{...env,...entry.env},expected:1});
+  assert.match(reopened.stderr,/different task instance/);
+  client.stdin.end();
+});
+
+test('an unconfirmed Git archive never publishes a task', {skip: !enabled, timeout: 60000}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-env-archive-'));
+  const win = process.platform === 'win32';
+  const python = fileURLToPath(new URL('../src/task-env-linux.py',import.meta.url));
+  const distro = process.env.COLLAB_HUB_ENV_DISTRO ? ['--distribution',process.env.COLLAB_HUB_ENV_DISTRO] : [];
+  const env = {...process.env,WSLENV:''};
+  const store = win ? env.COLLAB_HUB_ENV_STORE : path.join(root,'store');
+  assert.ok(store);
+  env.COLLAB_HUB_ENV_STORE = store;
+  const id=randomUUID();
+  const hub = (action) => execute(process.execPath,[cli,'env',action,'--id',id],{cwd:root,env});
+  t.after(async () => {
+    try { await hub('remove'); }
+    finally { await fs.rm(root,{recursive:true,force:true}); }
+  });
+  const git = (...args) => execute('git',args,{cwd:root});
+  await git('init','-q');
+  await fs.writeFile(path.join(root,'probe.txt'),'isolated');
+  await git('add','probe.txt');
+  await git('-c','user.name=Fixture','-c','user.email=fixture@localhost','commit','-qm','fixture');
+  const revision = (await git('rev-parse','HEAD')).stdout.toString().trim();
+  const archive = (await git('archive','--format=tar',revision)).stdout;
+  const guestPath = win
+    ? (await execute('wsl.exe',[...distro,'--cd','/','--exec','wslpath','-a','-u',python])).stdout.toString().trim()
+    : python;
+  const args = ['python3',guestPath,'create','--id',id,'--revision',revision,'--role','review','--archive-trailer','a'.repeat(64)];
+  const rejected = win
+    ? await execute('wsl.exe',[...distro,'--cd','/','--exec','/usr/bin/env','COLLAB_HUB_ENV_STORE='+store,...args],{env,input:archive,expected:1})
+    : await execute(args[0],args.slice(1),{env,input:archive,expected:1});
+  assert.equal(JSON.parse(rejected.stderr).code,'INCOMPLETE_ARCHIVE');
+  assert.equal(rejected.stdout.length,0);
+  const missing = await execute(process.execPath,[cli,'env','status','--id',id],{env,expected:1});
+  assert.equal(JSON.parse(missing.stderr).code,'TASK_NOT_FOUND');
+});
 
