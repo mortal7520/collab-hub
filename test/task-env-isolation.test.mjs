@@ -190,6 +190,16 @@ test('task env CLI isolates concurrent writers and a reviewer, resumes state and
   assert.match(refused.stderr, /Read-only file system/);
   assert.equal((await hub('export','--id',review.id)).stdout.length, 0);
   ids.push(review.id);
+  await hub('run', '--id', ids[0], '--', 'sh', '-c',
+    'mkdir 00-locked && touch 00-locked/probe && chmod 555 00-locked && mkfifo 99-pipe');
+  const blockedHandoff = await execute(process.execPath, [cli, 'env', 'handoff', '--id', ids[0]],
+    {cwd:root, env, expected:1});
+  assert.match(JSON.parse(blockedHandoff.stderr).error, /named pipe/);
+  if (process.platform !== 'win32') {
+    assert.equal((await fs.readdir(env.COLLAB_HUB_ENV_STORE)).filter(name => name.startsWith('.')).length, 0);
+  }
+  await hub('run', '--id', ids[0], '--', 'sh', '-c',
+    'chmod 700 00-locked && rm 00-locked/probe 99-pipe && rmdir 00-locked');
   for (const [i, id] of ids.slice(0, 2).entries()) {
     assert.deepEqual(JSON.parse((await run(id, 'resume')).stdout), Array(4).fill(id + '\n'));
     const exported = await hub('export', '--id', id);

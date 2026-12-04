@@ -198,7 +198,7 @@ def create(store, key, revision, role, populate, source_task_id=None):
         return metadata
     finally:
         if staging.exists():
-            shutil.rmtree(staging)
+            delete_tomb(staging)
 
 
 def handoff(store, source, destination):
