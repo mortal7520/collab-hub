@@ -238,6 +238,8 @@ git apply --check task.patch
 
 Windows 使用本机 CLI 协调，隔离命令在 WSL2 中运行。Linux 直接使用本机内核。后端需要 Python 3.12+、Git、bubblewrap 和普通用户命名空间。每个任务有自己的工作目录、HOME 和临时目录；每次命令运行在独立的挂载、进程与网络命名空间中。项目快照来自提交，未提交的编辑保留在原工作区。任务内没有宿主账号，也没有外网。Claude 的 Windows 登录留在宿主，模型通过绑定这一个任务的 MCP 工具执行命令。其他支持 stdio MCP 的客户端可连接 `collab-hub env mcp --id UUID`。结束时可用 `env remove --id UUID` 释放文件。
 
+如果已经在 `integrations.json` 里登记原生 Claude 账号及其 `profile_dir`，可用 `env ask --provider 账号名` 选择，例如 `--provider review-team`。回执会记录提供商与任务 ID。通过 `env mcp` 接入时，客户端依照自己的工具审批设置授权调用。
+
 要使用本机提供商自己的会话，运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
 
 实现完成后，运行 `collab-hub env handoff --id IMPLEMENTATION_UUID` 生成只读快照。把返回的新 ID 交给 `env ask`，审核会话会在独立的 HOME 和临时目录中启动。回执含来源任务 ID 和快照树哈希，后续实现者的编辑不会改变这份审核输入。
