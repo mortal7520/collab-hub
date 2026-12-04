@@ -72,7 +72,8 @@ for (const [entry, args] of [['CLI dashboard', [bin, 'start', '--port=0', '--jso
 for (const [label, exitCode] of [
   ['without announcing readiness', 0],
   ['and reports shutdown failure', 1],
-  ['and allows a second signal to force exit', 130],
+  ['and allows a second interrupt to force exit', 130],
+  ['and allows a second terminate signal to force exit', 143],
 ]) {
   test('dashboard handles an early signal ' + label, t => {
     const { dir, env } = runtime(t);
@@ -86,7 +87,10 @@ for (const [label, exitCode] of [
       "};",
     ];
     if (exitCode === 1) fixture.push("net.Server.prototype.close = () => { throw new Error('fixture close error'); };");
-    if (exitCode === 130) fixture.push("net.Server.prototype.close = () => setTimeout(() => process.emit('SIGINT'), 25);");
+    if (exitCode > 1) {
+      const signal = exitCode === 130 ? 'SIGINT' : 'SIGTERM';
+      fixture.push("net.Server.prototype.close = () => setTimeout(() => process.emit('" + signal + "'), 25);");
+    }
     fs.writeFileSync(preload, fixture.join('\n'));
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, bin, 'start', '--port=0', '--json'], {
       cwd: dir, env, encoding: 'utf8', timeout: 10000,
@@ -122,10 +126,43 @@ test('failed dashboard startup removes its signal handlers', t => {
     "  error instanceof AggregateError && error.cause.message === 'fixture startup error'",
     "    && error.errors[1].message === 'fixture cleanup error');",
     "assert.deepEqual(profiles(), before);",
+    "net.Server.prototype.listen = function () { queueMicrotask(() => this.emit('error', null)); };",
+    "await assert.rejects(startDashboardProcess(api.createCollabHub, { port: 0 }), error =>",
+    "  error instanceof AggregateError && error.cause === null && error.errors[0] === null);",
+    "assert.deepEqual(profiles(), before);",
   ].join('\n'));
   const result = spawnSync(process.execPath, [probe, dashboard, launcher], {
     cwd: dir, env, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(result.status, 0, result.error?.message || result.stderr);
   assert.equal(result.stdout, '');
+});
+
+test('a stalled HTTP request cannot hold dashboard shutdown open', t => {
+  const { dir, env } = runtime(t);
+  const probe = path.join(dir, 'stalled-http.mjs');
+  fs.writeFileSync(probe, [
+    "import assert from 'node:assert/strict';",
+    "import { once } from 'node:events';",
+    "import http from 'node:http';",
+    "import { pathToFileURL } from 'node:url';",
+    "const { createCollabHub } = await import(pathToFileURL(process.argv[2]));",
+    "const { server, port, close } = await createCollabHub({ port: 0, autoPoll: false, triggers: false, webhooks: false });",
+    "let connection;",
+    "server.removeAllListeners('request');",
+    "server.on('request', (_request, response) => { connection = response.socket; response.write('still running'); });",
+    "const client = http.get({ host: '127.0.0.1', port });",
+    "const [response] = await once(client, 'response');",
+    "response.on('error', () => {});",
+    "response.resume();",
+    "assert.equal(connection.destroyed, false);",
+    "await server.shutdown({ drainMs: 25 });",
+    "assert.equal(connection.destroyed, true);",
+    "client.destroy();",
+    "await close();",
+  ].join('\n'));
+  const result = spawnSync(process.execPath, [probe, dashboard], {
+    cwd: dir, env, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
 });

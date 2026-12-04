@@ -2840,8 +2840,13 @@ export function createDashboardServer(db, {
     isShuttingDown = true;
     cleanupSse();
     const closePromise = new Promise((resolve) => server.close(() => resolve()));
-    try { server.closeIdleConnections?.(); } catch {}
-    await closePromise;
+    server.closeIdleConnections();
+    const forceClose = setTimeout(() => server.closeAllConnections(), drainMs).unref();
+    try {
+      await closePromise;
+    } finally {
+      clearTimeout(forceClose);
+    }
     await awaitActiveRuns(db, { timeoutMs: drainMs });
   };
   server.on('close', cleanupSse);
@@ -2939,7 +2944,7 @@ async function openDashboardRuntime({
     try {
       await shutdown();
     } catch (cleanupError) {
-      throw new AggregateError([error, cleanupError], error.message, { cause: error });
+      throw new AggregateError([error, cleanupError], error?.message || 'Dashboard startup failed', { cause: error });
     }
     throw error;
   }
