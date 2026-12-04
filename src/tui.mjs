@@ -29,11 +29,7 @@
 
 import path from 'node:path';
 
-import {
-  CONFIRM_WINDOW_MS,
-  armConfirm,
-  confirmVerdict,
-} from './confirm-arm.mjs';
+import { CONFIRM_WINDOW_MS, armConfirm, confirmVerdict } from './confirm-arm.mjs';
 import { cancelTask } from './executors.mjs';
 import {
   collectHudSnapshot,
@@ -86,8 +82,6 @@ export const TUI_KEYBINDINGS = Object.freeze([
   Object.freeze({ key: 'q / Ctrl+C', action: 'quit', description: 'Leave the cockpit and restore the terminal' }),
 ]);
 
-/** Arm key for the self-heal slot, which is not tied to a task id. */
-const SELF_HEAL_ACTION = 'self-heal';
 /** Hard cap on the drawer overlay height (rows). */
 const DRAWER_MAX_LINES = 16;
 const PREVIEW_LOG_LINES = 8;
@@ -1578,24 +1572,29 @@ export async function startInteractiveTui(db, {
 
     const clearArm = () => {
       if (armTimer) { clearTimeout(armTimer); armTimer = null; }
-      state.cancelArm = null;
-      state.forceArm = null;
-      state.healArm = null;
+      Object.assign(state, { cancelArm: null, forceArm: null, healArm: null });
     };
 
-    /**
-     * Arm one confirmation slot (cancel / forced retry / self-heal) for 4 s.
-     * The timer only repaints; `confirmVerdict` checks expiry against the clock too,
-     * so a slept or throttled timer can never extend a window.
-     */
+    /** Arm one slot for the shared 4 s window; expiry is clock-checked, the timer only repaints. */
     const setArm = (slot, key, now) => {
       state[slot] = armConfirm(key, now);
-      if (armTimer) clearTimeout(armTimer);
       armTimer = setTimeout(() => {
         armTimer = null;
         state[slot] = null;
         if (!closed) draw(true);
       }, CONFIRM_WINDOW_MS);
+    };
+
+    /** The one confirmation gate: first ready/early slot wins, otherwise re-arm the last slot. */
+    const pressSlot = (slots, key, now) => {
+      for (const slot of slots) {
+        const verdict = confirmVerdict(state[slot], key, now);
+        if (verdict === 'early') return { early: true };
+        if (verdict === 'ready') { clearArm(); return { slot }; }
+      }
+      clearArm();
+      setArm(slots.at(-1), key, now);
+      return null;
     };
 
     const taskList = () => orderedTasks(Array.isArray(data.tasks) ? data.tasks : []);
@@ -1761,6 +1760,7 @@ export async function startInteractiveTui(db, {
           }
           const unconfirmed = /Cannot confirm cancellation/i.test(String(err?.message || err));
           if (!force && unconfirmed) {
+            clearArm();
             setArm('forceArm', id, Date.now());
             setStatus(`Cancel unconfirmed for ${id} — press x again within 4s to force`, 'error', CONFIRM_WINDOW_MS);
           } else {
@@ -1799,22 +1799,14 @@ export async function startInteractiveTui(db, {
         return;
       }
       const now = Date.now();
-      const forced = confirmVerdict(state.forceArm, id, now);
-      const armed = confirmVerdict(state.cancelArm, id, now);
-      if (forced === 'early' || armed === 'early') {
-        return; // ignore key-repeat / fast double-tap within 400 ms
-      }
-      if (forced !== 'ready' && armed !== 'ready') {
-        // idle, another task's arm, or a window that expired while its timer slept:
-        // every one of those arms again instead of executing.
-        clearArm();
-        setArm('cancelArm', id, now);
+      const press = pressSlot(['forceArm', 'cancelArm'], id, now);
+      if (press?.early) return; // ignore key-repeat / fast double-tap within 400 ms
+      if (!press) {
         setStatus(`Confirm cancel ${id}? Press x again within 4s`, 'warn', CONFIRM_WINDOW_MS);
         draw(true);
         return;
       }
-      clearArm();
-      runCancel(id, forced === 'ready');
+      runCancel(id, press.slot === 'forceArm');
     };
 
     /** h / Shift+H — diagnose + dry-run preview, then optional real self-heal. */
@@ -1865,17 +1857,13 @@ export async function startInteractiveTui(db, {
           draw(true);
           return;
         }
-        const now = Date.now();
-        const healVerdict = confirmVerdict(state.healArm, SELF_HEAL_ACTION, now);
-        if (healVerdict === 'early') return;
-        if (healVerdict !== 'ready') {
-          clearArm();
-          setArm('healArm', SELF_HEAL_ACTION, now);
+        const press = pressSlot(['healArm'], 'self-heal', Date.now());
+        if (press?.early) return;
+        if (!press) {
           setStatus(`Confirm apply self-heal (${healable} healable)? Press Shift+H again within 4s`, 'warn', CONFIRM_WINDOW_MS);
           draw(true);
           return;
         }
-        clearArm();
         try {
           const res = applySelfHeal(currentDb, { apply: true });
           const healed = Number.isFinite(res?.healed_count) ? res.healed_count : 0;

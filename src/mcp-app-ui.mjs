@@ -11,36 +11,12 @@
  * Zero external runtime dependencies, zero CDN calls, CSP-safe (`default-src 'none'` + inline script/style),
  * bidirectional JSON-RPC 2.0 `postMessage` bridge implementing SEP-1865 (`2026-01-26` / `modelcontextprotocol/ext-apps`).
  */
-import { readFileSync } from 'node:fs';
-
+import { CONFIRM_MIN_AGE_MS, CONFIRM_WINDOW_MS, armConfirm, confirmVerdict } from './confirm-arm.mjs';
 import { APP_VERSION, checkVersionDrift } from './config.mjs';
 
 export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
 export const CHAT_STRIP_RESOURCE_URI = 'ui://collab-hub/chat-strip.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
-
-let confirmArmInline = null;
-
-/**
- * Classic-script body of the shared confirmation gate, inlined into the MCP App.
- *
- * The document is served under `default-src 'none'` plus inline script/style, and the
- * static GitHub Pages copy is a single `cockpit.html`, so loading `confirm-arm.mjs`
- * through a `<script src>` is not an option. The module is plain declarations only,
- * which makes dropping its `export` keywords a faithful (and dependency-free) inline.
- */
-export function buildConfirmArmInlineScript() {
-  if (confirmArmInline === null) {
-    const body = readFileSync(new URL('./confirm-arm.mjs', import.meta.url), 'utf8')
-      .replace(/^\s*export\s+/gm, '')
-      .trim();
-    if (/(^|\n)\s*(?:import|export)\b/.test(body)) {
-      throw new Error('confirm-arm.mjs must stay a flat module to be inlined into the Cockpit CSP');
-    }
-    confirmArmInline = body;
-  }
-  return confirmArmInline;
-}
 
 function formatTaskLogText(response, fallbackTask = response) {
   const entries = response?.live_logs?.logs ?? response?.logs;
@@ -1548,14 +1524,14 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   });
 
   ${formatTaskLogText.toString()}
-  ${buildConfirmArmInlineScript()}
-  let cancelArm = null;
-  let cancelArmTimer = null;
+  const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}, CONFIRM_WINDOW_MS = ${CONFIRM_WINDOW_MS};
+  const armConfirm = ${armConfirm.toString()};
+  const confirmVerdict = ${confirmVerdict.toString()};
+  let cancelArm = null, cancelArmTimer = null;
   function disarmCancel() {
-    if (cancelArmTimer) { clearTimeout(cancelArmTimer); cancelArmTimer = null; }
-    cancelArm = null;
-    const btn = $('#btnTdCancel');
-    if (btn) btn.textContent = 'Cancel';
+    clearTimeout(cancelArmTimer);
+    cancelArm = cancelArmTimer = null;
+    $('#btnTdCancel').textContent = 'Cancel';
   }
   let logRequest = 0;
   function showTaskDetail(id, row = (appState.data.tasks || []).find((task) => task.task_id === id)) {
@@ -1594,17 +1570,14 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     } catch (err) { showToast(err.message); }
   });
   $('#btnTdCancel').addEventListener('click', async () => {
-    const taskId = appState.selectedTask;
+    const now = Date.now(), taskId = appState.selectedTask;
     if (!taskId) return;
-    const now = Date.now();
     const verdict = confirmVerdict(cancelArm, taskId, now);
     if (verdict === 'early') return;
     if (verdict !== 'ready') {
-      // idle, another task's arm, or an arm whose 4 s timer slept through its window:
-      // every one of those arms again instead of confirming.
+      disarmCancel();
       cancelArm = armConfirm(taskId, now);
       $('#btnTdCancel').textContent = 'Confirm Cancel?';
-      if (cancelArmTimer) clearTimeout(cancelArmTimer);
       cancelArmTimer = setTimeout(disarmCancel, CONFIRM_WINDOW_MS);
       showToast('Click "Confirm Cancel?" within 4s to abort this task');
       return;

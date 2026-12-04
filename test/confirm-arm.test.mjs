@@ -11,14 +11,17 @@ import {
   armConfirm,
   confirmVerdict,
 } from '../src/confirm-arm.mjs';
-import { buildCockpitAppHtml, buildConfirmArmInlineScript } from '../src/mcp-app-ui.mjs';
+import { buildCockpitAppHtml } from '../src/mcp-app-ui.mjs';
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const T0 = 1_700_000_000_000;
 
-function inlineGate() {
+function inlineGate(html = buildCockpitAppHtml()) {
+  const start = html.indexOf(`const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}`);
+  const end = html.indexOf('let cancelArm', start);
+  assert.ok(start > 0 && end > start, 'Cockpit must inline the shared gate');
   return runInNewContext(
-    buildConfirmArmInlineScript() + '\n;({ armConfirm, confirmVerdict, CONFIRM_MIN_AGE_MS, CONFIRM_WINDOW_MS })',
+    html.slice(start, end) + ';({ armConfirm, confirmVerdict, CONFIRM_MIN_AGE_MS, CONFIRM_WINDOW_MS })',
   );
 }
 
@@ -47,13 +50,11 @@ test('an overdue arm can never confirm, and another task can never confirm it', 
 });
 
 test('Cockpit inlines the shared gate as classic script instead of loading it', () => {
-  const inline = buildConfirmArmInlineScript();
-  assert.match(inline, /function confirmVerdict\(/);
-  assert.match(inline, /const CONFIRM_WINDOW_MS = 4000;/);
-  assert.equal(/(^|\n)\s*(?:import|export)\b/.test(inline), false);
-  assert.equal(inline.includes('<script'), false);
+  const html = buildCockpitAppHtml();
+  assert.ok(html.includes(armConfirm.toString()) && html.includes(confirmVerdict.toString()));
+  assert.equal(/<script[^>]*\ssrc=/i.test(html), false);
 
-  const gate = inlineGate();
+  const gate = inlineGate(html);
   assert.equal(gate.CONFIRM_MIN_AGE_MS, CONFIRM_MIN_AGE_MS);
   assert.equal(gate.CONFIRM_WINDOW_MS, CONFIRM_WINDOW_MS);
   const arm = gate.armConfirm('task-a', T0);
