@@ -948,7 +948,9 @@ export function renderTuiFrame(data, uiState = {}) {
   lines.push(`${s('╭', P.indigo)}${s('─'.repeat(W - 2), P.slate)}${s('╮', P.indigo)}`);
 
   const titleLeft = ` ${s(pulse, P.emerald, { bold: true })} ${gradientText('COLLAB HUB', P.indigo, P.cyan, level, { bold: true })} ${s('·', P.slate)} ${s('MISSION CONTROL', P.white, { bold: true })}`;
-  const live = `${s('●', P.emerald, { bold: true })} ${s('LIVE', P.emerald, { bold: true })}`;
+  const indicatorColor = d.snapshot_at ? P.amber : P.emerald;
+  const indicator = d.snapshot_at ? 'SNAPSHOT ' + timeOf(d.snapshot_at) : 'LIVE';
+  const live = `${s('●', indicatorColor, { bold: true })} ${s(indicator, indicatorColor, { bold: true })}`;
   const scoreLabel = score === null ? '—' : String(score);
   const gauge = `${s('♥', hcolor)}${s(scoreLabel, hcolor, { bold: true })} ${healthMeter(score, 10, s)}`;
   lines.push(boxRow(inner, titleLeft, `${live}  ${gauge} `, s));
@@ -1259,6 +1261,7 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
 
   return {
     generated_at: generatedAt,
+    ...(db.__collabHubSnapshotAt ? { snapshot_at: db.__collabHubSnapshotAt } : {}),
     project_name: path.basename(projectDir || 'workspace'),
     color_level: colorLevel,
     hud,

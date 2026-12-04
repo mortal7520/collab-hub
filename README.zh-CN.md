@@ -92,6 +92,8 @@ npm start
 
 习惯命令行？直接运行 `npm run setup -- --confirm` 一键配置客户端、`node bin/collab-hub.mjs tui` 打开 24-bit 真彩终端工作台，或 `node bin/collab-hub.mjs --help` 查看精简帮助。
 
+当 WSL 无法取得 Windows 数据库的 SQLite 读锁时，CollabHub 使用 Windows 原生 Node.js 生成私有快照，包含 WAL 中已提交的数据。终端会显示取样时间。若 Windows Node.js 装在自定义位置，可以将 `COLLAB_HUB_WINDOWS_NODE` 设为 WSL 中看到的可执行文件路径。
+
 ---
 
 ## 适合谁用

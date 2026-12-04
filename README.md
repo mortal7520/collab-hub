@@ -142,6 +142,7 @@ Process overhead should match team size, not slow down small tasks:
 ### 5. Native Everywhere: Web, Desktop, IDE, or Terminal
 - **Desktop Chat Cockpit (SEP-1865 MCP App)**: Inline 6-tab cockpit inside Antigravity, Claude Desktop, and Codex Desktop.
 - **24-bit TrueColor Terminal UI & `<3 ms` HUD**: `node bin/collab-hub.mjs tui` and Claude Code / shell statusline shim (`bin/collab-hub-hud.cmd`).
+  If WSL cannot acquire SQLite read locks on a Windows-hosted database, CollabHub reads a private backup made by Windows Node.js. The backup includes committed WAL entries. The terminal shows when it was captured. Set `COLLAB_HUB_WINDOWS_NODE` to the executable path as seen from WSL if Node.js is installed in a custom location.
 - **IDE Sidebar & Browser Companion**: Native companion plugins in [`extensions/`](./extensions/).
 
 ### 6. Modular, Detachable & 5-Pillar Auditable Micro-Kernel

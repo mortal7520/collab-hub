@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { DB_PATH, DESKTOP_FRESHNESS_TTL_MS, MEMBERS, assertValidAgentId } from './config.mjs';
 import { DB_STREAM_KEY_SYM, hubBus, setAuditEventLogger } from './event-bus.mjs';
 import { ensureRecipesTable } from './recipes.mjs';
 import { ensureAgentsTable, listAgents } from './registry.mjs';
+import { createWslNativeDbSnapshot } from './native-db-snapshot.mjs';
 import { canonicalCasePath, isSqliteMemoryTarget, listRestoreJournalEntries, parseSqliteTarget, validateRestoreJournalMetadata } from './kernel/contracts.mjs';
 
 const PENDING_TX_EVENTS = new WeakMap();
@@ -1382,37 +1384,49 @@ const READONLY_FALLBACK_CODES = new Set([5, 8, 10, 14]); // SQLITE_BUSY, SQLITE_
 /**
  * Fast read-only handle for HUD / TUI renderers.
  * - Returns `null` when the DB does not exist yet (never silently creates or migrates a DB!).
- * - Narrows fallback strictly to I/O/lock/readonly SQLite primary error codes, and tags
- *   the immutable fallback handle with `__collabHubSnapshot = true` so UIs display a snapshot badge.
+ * - When WSL cannot lock a Windows database, reads a private native SQLite backup.
+ *   The backup includes committed WAL state and is tagged `__collabHubSnapshot`.
  */
 export function openHubDbReadOnly(dbPath = DB_PATH) {
   assertNoActiveRestoreLock(dbPath);
   const parsed = parseSqliteTarget(dbPath);
   const isMem = parsed.isMemory;
   if (!isMem && (!parsed.backingPath || !fs.existsSync(parsed.backingPath))) return null;
+  let db;
   try {
-    const db = new DatabaseSync(parsed.openSpec, { readOnly: true });
+    db = new DatabaseSync(parsed.openSpec, { readOnly: true });
     db.__collabHubPath = dbPath;
     db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
     db.exec('PRAGMA query_only = ON;');
     db.exec('PRAGMA busy_timeout = 2000;');
-    db.prepare('SELECT 1').get();
+    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     db.__collabHubSnapshot = false;
     return enableQueryCache(db);
   } catch (err) {
+    if (db?.isOpen) db.close();
     const primaryCode = Number(err?.errcode || 0) & 0xff;
-    if (!isMem && parsed.backingPath && err?.code === 'ERR_SQLITE_ERROR' && READONLY_FALLBACK_CODES.has(primaryCode)) {
-      const normalized = parsed.backingPath.replaceAll('\\', '/');
-      const uri = `file:${encodeURI(normalized).replaceAll('#', '%23').replaceAll('?', '%3F')}?immutable=1`;
-      const db = new DatabaseSync(uri, { readOnly: true });
+    if (isMem || !parsed.backingPath || err?.code !== 'ERR_SQLITE_ERROR' || !READONLY_FALLBACK_CODES.has(primaryCode)) throw err;
+    const snapshot = createWslNativeDbSnapshot(parsed.backingPath);
+    if (!snapshot) throw err;
+    try {
+      db = new DatabaseSync(pathToFileURL(snapshot.file).href + '?immutable=1', { readOnly: true });
       db.__collabHubPath = dbPath;
       db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
       db.exec('PRAGMA query_only = ON;');
-      db.prepare('SELECT 1').get();
+      db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
       db.__collabHubSnapshot = true;
+      db.__collabHubSnapshotAt = new Date().toISOString();
+      const close = db.close.bind(db);
+      db.close = () => {
+        close();
+        snapshot.dispose();
+      };
       return enableQueryCache(db);
+    } catch (error) {
+      if (db?.isOpen) db.close();
+      snapshot.dispose();
+      throw error;
     }
-    throw err;
   }
 }
 
