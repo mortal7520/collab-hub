@@ -53,11 +53,11 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     if (!load) {
       throw new Error(`Unknown command "${cmd}". Run collab-hub --help for usage.`);
     }
+    const { commands } = await load();
     if (!isReadOnlyCmd) ensureRuntimeDirs();
     if (name === 'tui' || name === 'hud') db = await openTerminalDbReadOnly();
     else db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
     if (readSession && !db) db = openHubDb(':memory:');
-    const { commands } = await load();
     await commands[name]({ cmd, db, flag, flags, positionals, rawArgs });
   } catch (err) {
     console.error(JSON.stringify({ ok: false, error: String(err.message || err),

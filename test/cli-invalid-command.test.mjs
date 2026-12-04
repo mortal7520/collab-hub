@@ -36,6 +36,27 @@ test('CLI rejects unknown commands, inherited object keys and invalid ports befo
   assert.deepEqual(JSON.parse(call('agent','list').stdout),JSON.parse(call('agents','list').stdout));
 });
 
+test('CLI reports a missing command module before initializing the runtime or ledger', (t) => {
+  const { dir, home, env } = runtime(t);
+  const preload = path.join(dir, 'missing-module.mjs');
+  fs.writeFileSync(preload, [
+    "import { registerHooks } from 'node:module';",
+    'registerHooks({ resolve(specifier, context, nextResolve) {',
+    "  if (specifier === './cli-tasks-commands.mjs' && context.parentURL?.endsWith('/cli-full.mjs')) {",
+    "    return nextResolve('./missing-cli-tasks-commands.mjs', context);",
+    '  }',
+    '  return nextResolve(specifier, context);',
+    '} });',
+  ].join('\n'));
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, bin, 'tasks', 'list'], {
+    cwd: dir, env, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(result.status, 1, result.error?.message || result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(JSON.parse(result.stderr).error, /Cannot find module.*missing-cli-tasks-commands\.mjs/);
+  assert.equal(fs.existsSync(home), false, 'a failed command import must leave the runtime absent');
+});
+
 for (const [entry, args] of [['CLI dashboard', [bin, 'start', '--port=0', '--json']],
   ['direct dashboard', [dashboard, '--json']]]) {
   test(entry + ' announces a reachable kernel-assigned port', async (t) => {
