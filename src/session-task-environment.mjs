@@ -1,25 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { killProcessTree } from './executor-drivers.mjs';
 import { nativeExecutable, childEnvironment, cliRegistry, profileEnvironment } from './cli-session-drivers.mjs';
 import { privateTurnDirectory } from './turn-directory.mjs';
-import { defaultCliPath, isTaskId } from './task-env-mcp.mjs';
-
-const mcpFile = fileURLToPath(new URL('./task-env-mcp.mjs',import.meta.url));
+import { defaultCliPath, inspectTaskEnvironment, isTaskId, taskEnvironmentAttachment } from './task-env.mjs';
 const toolName = 'mcp__task_env__run';
 const failure = (code,message)=>Object.assign(new Error(message),{code});
 
-function buildArguments(id,cliPath) {
-  const env={};
-  for (const key of ['COLLAB_HUB_ENV_DISTRO','COLLAB_HUB_ENV_STORE']) {
-    if (process.env[key]!==undefined) env[key]=process.env[key];
-  }
-  const server = {command:process.execPath,args:[mcpFile,'--id',id,'--cli',cliPath],env};
-  const config = JSON.stringify({mcpServers:{task_env:server}});
+function buildArguments(binding,cliPath) {
+  const config = JSON.stringify(taskEnvironmentAttachment(binding,cliPath));
   // Windows Claude Code 2.1.336 retained OAuth in --safe-mode but reported
   // tools:[] and mcp_servers:[] even with this explicit --mcp-config.
   return ['--print','--verbose','--output-format','stream-json','--no-session-persistence',
@@ -76,13 +68,14 @@ export async function runClaudeTaskEnvironment({id,prompt,provider,executable,cl
       !Number.isSafeInteger(timeout) || timeout<=0 || timeout>2147483647) throw failure('INVALID_TASK_ASK','Expected a task UUID, prompt and positive timeout.');
   const profile=profileEnvironment(config,'native');
   const exe=nativeExecutable({...config,native_path:executable ?? config.native_path});
+  const binding=inspectTaskEnvironment(id,cliPath);
   const scratch=privateTurnDirectory(os.tmpdir(),{hostManaged:true,writableRoot:path.dirname(path.dirname(cliPath)),recoverable:true});
-  const receipt={task_id:id,provider:provider ?? 'claude',runtime:'native',session_id:null,tools:null,text:null}, calls=new Map();
+  const receipt={task_id:id,binding_id:binding.binding_id,provider:provider ?? 'claude',runtime:'native',session_id:null,tools:null,text:null}, calls=new Map();
   let child, abnormal=false;
   try {
     const cwd=path.join(scratch.directory,'cwd');
     fs.mkdirSync(cwd,{mode:0o700});
-    child=spawn(exe,buildArguments(id,cliPath),{cwd,stdio:['pipe','pipe','ignore'],windowsHide:true,
+    child=spawn(exe,buildArguments(binding,cliPath),{cwd,stdio:['pipe','pipe','ignore'],windowsHide:true,
       detached:process.platform!=='win32',env:{...childEnvironment('claude',profile),...profile,ENABLE_TOOL_SEARCH:'false'}});
     await new Promise((resolve,reject)=>{
       let error=null, pending='', bytes=0;
