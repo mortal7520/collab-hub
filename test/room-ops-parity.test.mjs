@@ -57,6 +57,7 @@ async function mcp(name, args) {
       profile: 'full', allowlist: null, transport: 'http', allowOperatorMutations: true,
       sessionState: { id: null, profile: 'full', allowlist: null, detectedHostMember: null, detectedClientName: 'room-test', cancelledIds: new Set() },
     });
+  assert.ifError(out?.error ? new Error(out.error.message) : null);
   const result = out?.result;
   if (result?.isError) return { isError: true, text: String(result.content?.[0]?.text || '') };
   try { return { isError: false, payload: JSON.parse(result?.content?.[0]?.text) }; } catch { return { isError: false, raw: result?.content?.[0]?.text }; }
@@ -104,7 +105,9 @@ test('Shared Rooms keep one contract across HTTP, MCP and CLI', async () => {
   assert.equal(created.payload.room_id, 'room_parity-room');
 
   assert.equal((await http('POST', '/api/rooms/log', { room_id: 'room_parity-room', message: 'http' })).payload.entry.actor, 'cockpit');
-  assert.equal((await mcp('collab_room', { action: 'log', project_dir: proj, message: 'mcp' })).payload.entry.actor, 'collab-hub');
+  const mcpLog = await mcp('collab_room', { action: 'log', project_dir: proj, message: 'mcp' });
+  assert.equal(mcpLog.isError, false, mcpLog.text);
+  assert.equal(mcpLog.payload.entry.actor, 'collab-hub');
   assert.equal(cli(['room', 'log', '--room', 'room_parity-room', '--message', 'cli']).entry.actor, 'cli');
   assert.equal((await http('GET', '/api/rooms?room_id=parity-room')).status, 200);
   assert.equal((await mcp('collab_room', { action: 'status', name: 'parity-room' })).payload.room.name, 'parity-room');
