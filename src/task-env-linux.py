@@ -258,13 +258,12 @@ def run_with_lease(args, lease):
     if waiter == 0:
         try:
             os.setsid()
-            for item in os.listdir("/proc/self/fd"):
-                fd = int(item)
-                if fd not in (reader, lease):
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            # The lease keeper only needs these two descriptors. Closing ranges
+            # avoids racing the descriptor used to enumerate /proc/self/fd.
+            low, high = sorted((reader, lease))
+            os.closerange(0, low)
+            os.closerange(low + 1, high)
+            os.closerange(high + 1, os.sysconf("SC_OPEN_MAX"))
             while os.read(reader, 4096):
                 pass
         finally:
