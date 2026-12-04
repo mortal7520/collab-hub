@@ -16,7 +16,7 @@ delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;
 const {privateTurnDirectory,reclaimTurnDirectories}=await import('../src/turn-directory.mjs');
 const {runProviderTurn}=await import('../src/cli-session-drivers.mjs');
 const {runGenericCliDriver}=await import('../src/executor-drivers.mjs');
-after(()=>fs.rmSync(root,{recursive:true,force:true}));
+after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:8,retryDelay:100}));
 const project=()=>fs.mkdtempSync(path.join(root,'project-'));
 const run=(cwd,command,args)=>runGenericCliDriver({id:'fixture',config:{command,args}},
   {cwd,prompt:'fixture'});
@@ -27,7 +27,7 @@ function pipeFixture(t, entry) {
   // repository being reviewed. Both scratch and receipt must live elsewhere.
   const stage=fs.mkdtempSync(path.join(os.tmpdir(),'ch-external-review-'));
   process.env.COLLAB_HUB_TURN_STAGING_ROOT=stage;
-  t.after(()=>{delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;fs.rmSync(stage,{recursive:true,force:true});});
+  t.after(()=>{delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;fs.rmSync(stage,{recursive:true,force:true,maxRetries:8,retryDelay:100});});
   return {cwd:root,code:'CLI_TIMEOUT',
     ledger:()=>path.join(stage,fs.readdirSync(stage).find(name=>name.startsWith('.leases-'))),
     run:(cwd,exe,prefix)=>runProviderTurn({protocol:'codex',command:'fixture'},

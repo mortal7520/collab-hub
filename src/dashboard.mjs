@@ -1,3 +1,4 @@
+import { sendJsonResult, sendJsonResultAsync } from './http-json-result.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
@@ -1897,16 +1898,12 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/recipes/save') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, { recipe: saveRecipe(db, { recipeId: parsed.recipe_id, title: parsed.title, role: parsed.role, tags: parsed.tags, prompt: parsed.prompt }) });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => ({ recipe: saveRecipe(db, { recipeId: parsed.recipe_id, title: parsed.title, role: parsed.role, tags: parsed.tags, prompt: parsed.prompt }) }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/recipes/delete') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, deleteRecipe(db, parsed.recipe_id));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => deleteRecipe(db, parsed.recipe_id));
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/doctor') {
@@ -1942,8 +1939,7 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/lessons/save') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             lesson: saveIncidentLesson(db, {
               project: parsed.project || '*',
               member: parsed.member || '*',
@@ -1954,15 +1950,12 @@ export function createDashboardServer(db, {
               active: parsed.active !== false,
               autoLearned: false,
             }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/lessons/toggle') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, { lesson: toggleIncidentLesson(db, parsed.id, Boolean(parsed.active)) });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => ({ lesson: toggleIncidentLesson(db, parsed.id, Boolean(parsed.active)) }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/system/backup') {
@@ -2118,35 +2111,28 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/mcp-hub/register') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, { server: registerMcpServer(db, parsed, { source: 'registered' }) });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => ({ server: registerMcpServer(db, parsed, { source: 'registered' }) }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/mcp-hub/remove') {
         const parsed = await readBoundedJson(req);
-        try { sendJson(res, 200, removeMcpServer(db, parsed.id || parsed.server_id)); }
-        catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => removeMcpServer(db, parsed.id || parsed.server_id));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/mcp-hub/import') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, importDiscoveredMcpServers(db, {
+        sendJsonResult(res, sendJson, () => importDiscoveredMcpServers(db, {
             clientId: parsed.client_id || null,
             clientSpecs: dispatchDeps.mcpClientSpecs,
           }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/mcp-hub/probe') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await probeMcpServer(db, parsed.id || parsed.server_id, {
+        await sendJsonResultAsync(res, sendJson, () => probeMcpServer(db, parsed.id || parsed.server_id, {
             clientSpecs: dispatchDeps.mcpClientSpecs,
             timeoutMs: Math.max(2000, Math.min(20000, Number(parsed.timeout_ms) || 8000)),
           }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/mcp-hub/snippet') {
@@ -2182,15 +2168,13 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/mcp-hub/call') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await callMcpServerTool(db, {
+        await sendJsonResultAsync(res, sendJson, () => callMcpServerTool(db, {
             serverId: parsed.server_id,
             toolName: parsed.tool_name,
             toolArgs: parsed.arguments || parsed.tool_args || {},
             clientSpecs: dispatchDeps.mcpClientSpecs,
             timeoutMs: Number(parsed.timeout_ms) || 15000,
           }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
         return;
       }
       // ---- Pillar 2: Cross-Agent Skills & Rules Sync Hub ----
@@ -2252,8 +2236,7 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/comments/add') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             comment: addWorktreeComment(db, {
               taskId: parsed.task_id,
               filePath: parsed.file_path,
@@ -2262,17 +2245,14 @@ export function createDashboardServer(db, {
               author: parsed.author || 'reviewer',
               body: parsed.body,
             }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/comments/resolve') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             comment: resolveWorktreeComment(db, { commentId: parsed.comment_id, status: parsed.status || 'resolved' }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/rework') {
@@ -2294,21 +2274,18 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/merge-queue/enqueue') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             item: enqueueMergeQueue(db, {
               taskId: parsed.task_id,
               priority: parsed.priority ?? 100,
               verifyPreset: parsed.verify_preset || 'auto',
             }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/merge-queue/remove') {
         const parsed = await readBoundedJson(req);
-        try { sendJson(res, 200, removeMergeQueueItem(db, { taskId: parsed.task_id })); }
-        catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => removeMergeQueueItem(db, { taskId: parsed.task_id }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/merge-queue/validate') {
@@ -2656,42 +2633,32 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/toolkit/ast') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await searchAstGrep({ projectDir: parsed.project_dir, pattern: parsed.pattern, lang: parsed.lang || null, maxMatches: 60, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        await sendJsonResultAsync(res, sendJson, () => searchAstGrep({ projectDir: parsed.project_dir, pattern: parsed.pattern, lang: parsed.lang || null, maxMatches: 60, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/toolkit/pack') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await packRepoRepomix({ projectDir: parsed.project_dir, include: parsed.include || null, compress: true, maxChars: 48000, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        await sendJsonResultAsync(res, sendJson, () => packRepoRepomix({ projectDir: parsed.project_dir, include: parsed.include || null, compress: true, maxChars: 48000, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/toolkit/doc2md') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await convertDocToMd({ filePath: parsed.file_path, maxChars: 32000, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        await sendJsonResultAsync(res, sendJson, () => convertDocToMd({ filePath: parsed.file_path, maxChars: 32000, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/toolkit/beads') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, await runBeads({ projectDir: parsed.project_dir, action: parsed.action, title: parsed.title || null, issueId: parsed.issue_id || null, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        await sendJsonResultAsync(res, sendJson, () => runBeads({ projectDir: parsed.project_dir, action: parsed.action, title: parsed.title || null, issueId: parsed.issue_id || null, workspaceRoot: dispatchDeps.workspaceRoot, extraRoots: dispatchDeps.extraRoots }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/review') {
         const parsed = await readBoundedJson(req);
-        try { sendJson(res, 200, reviewWorktree(db, { taskId: parsed.task_id, maxDiffChars: 16000 })); }
-        catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => reviewWorktree(db, { taskId: parsed.task_id, maxDiffChars: 16000 }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/verify') {
         const parsed = await readBoundedJson(req);
-        try { sendJson(res, 200, await verifyWorktree(db, { taskId: parsed.task_id, preset: parsed.preset || 'auto', timeoutSec: parsed.timeout_sec || 90 })); }
-        catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        await sendJsonResultAsync(res, sendJson, () => verifyWorktree(db, { taskId: parsed.task_id, preset: parsed.preset || 'auto', timeoutSec: parsed.timeout_sec || 90 }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/worktrees/merge') {
@@ -2740,20 +2707,17 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/agents/register') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             agent: registerAgent(db, {
               agentId: parsed.agent_id, name: parsed.name, driver: parsed.driver,
               roles: parsed.roles || ['researcher', 'reviewer'], capabilities: parsed.capabilities || [], config: parsed.config || {},
             }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/agents/remove') {
         const parsed = await readBoundedJson(req);
-        try { sendJson(res, 200, removeAgent(db, parsed.agent_id)); }
-        catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+        sendJsonResult(res, sendJson, () => removeAgent(db, parsed.agent_id));
         return;
       }
       if (req.method === 'POST' && url.pathname === '/api/probe') {
@@ -2801,8 +2765,7 @@ export function createDashboardServer(db, {
       }
       if (req.method === 'POST' && url.pathname === '/api/memory/write') {
         const parsed = await readBoundedJson(req);
-        try {
-          sendJson(res, 200, {
+        sendJsonResult(res, sendJson, () => ({
             note: writeMemoryNote(db, {
               project: parsed.project, slug: parsed.slug, title: parsed.title, content: parsed.content,
               tags: parsed.tags || [], author: parsed.author || 'cockpit',
@@ -2810,8 +2773,7 @@ export function createDashboardServer(db, {
               supersedesSlug: parsed.supersedes_slug || null,
               memoryDir: dispatchDeps.memoryDir,
             }),
-          });
-        } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
+          }));
         return;
       }
       if (req.method === 'GET' && url.pathname === '/api/sessions') {
