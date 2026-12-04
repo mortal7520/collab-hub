@@ -3321,7 +3321,10 @@ export function findRoomForProjectDir(db, projectDir) {
     for (const r of rooms) {
       if (norm(r.room_dir) === target) return r;
     }
-    const wt = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?').get(String(raw).toLowerCase().replaceAll('\\', '/'));
+    const worktreeByPath = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?');
+    const rawKey = raw.toLowerCase().replaceAll('\\', '/');
+    const targetKey = target.toLowerCase().replaceAll('\\', '/');
+    const wt = worktreeByPath.get(rawKey) || (targetKey !== rawKey ? worktreeByPath.get(targetKey) : null);
     if (wt?.repo_dir) {
       const repoNorm = norm(wt.repo_dir);
       for (const r of rooms) {
