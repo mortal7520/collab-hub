@@ -1,16 +1,9 @@
 /**
  * CollabHub v3.0 — Programmatic Zero-Dependency ESM SDK Entrypoint
  */
-import { ensureRuntimeDirs } from './config.mjs';
-import { createDashboardServer, startReadOnlyAutoPoller } from './dashboard.mjs';
-import { openHubDb, openHubDbReadOnly, pruneRetentionTables } from './db.mjs';
-import { sweepOrphanTasks } from './executors.mjs';
-import { startTriggerScheduler } from './triggers.mjs';
-import { startWebhookDispatcher } from './webhooks.mjs';
-
 export { APP_VERSION, APP_ROOT, WORKSPACE_ROOT, DASHBOARD_HOST, DASHBOARD_PORT, ROLE_ALIASES, normalizeRole } from './config.mjs';
 export { openHubDb, openHubDbReadOnly, getMemberStatuses, touchPassiveDesktopHeartbeat } from './db.mjs';
-export { createDashboardServer, startReadOnlyAutoPoller } from './dashboard.mjs';
+export { createCollabHub, createDashboardServer, startReadOnlyAutoPoller } from './dashboard.mjs';
 export {
   MCP_APP_RESOURCES, MCP_PROFILES, TOOLS, getToolsForProfile,
   handleMcpJsonRpcMessage, handleToolCall, startMcpStdioServer,
@@ -74,47 +67,3 @@ export { allocateIsolatedPort, reconcileWorktreeMerge } from './worktree.mjs';
 export {
   DESIGN_PRESETS, detectProjectContracts, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd,
 } from './quality-gate.mjs';
-
-export async function createCollabHub({
-  dbPath,
-  host = '127.0.0.1',
-  port = 5290,
-  autoPoll = true,
-  triggers = true,
-  webhooks = true,
-} = {}) {
-  ensureRuntimeDirs();
-  const db = openHubDb(dbPath);
-  let server;
-  const workers = [];
-  let closing;
-  async function shutdown() {
-    try {
-      for (const worker of workers) worker.stop();
-      await server?.shutdown();
-    } finally {
-      if (db.isOpen) db.close();
-    }
-  }
-  try {
-    pruneRetentionTables(db);
-    sweepOrphanTasks(db);
-    server = createDashboardServer(db, { host, port });
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, host, () => {
-        server.off('error', reject);
-        resolve();
-      });
-    });
-    if (autoPoll) workers.push(startReadOnlyAutoPoller(db));
-    if (triggers) workers.push(startTriggerScheduler(db));
-    if (webhooks) workers.push(startWebhookDispatcher(db));
-    const boundPort = server.address().port;
-    const urlHost = host.includes(':') ? `[${host}]` : host;
-    return { db, server, port: boundPort, url: `http://${urlHost}:${boundPort}`, close: () => closing ??= shutdown() };
-  } catch (error) {
-    await shutdown();
-    throw error;
-  }
-}
