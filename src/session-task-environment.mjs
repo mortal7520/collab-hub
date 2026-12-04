@@ -20,6 +20,8 @@ function buildArguments(id,cliPath) {
   }
   const server = {command:process.execPath,args:[mcpFile,'--id',id,'--cli',cliPath],env};
   const config = JSON.stringify({mcpServers:{task_env:server}});
+  // Windows Claude Code 2.1.336 retained OAuth in --safe-mode but reported
+  // tools:[] and mcp_servers:[] even with this explicit --mcp-config.
   return ['--print','--verbose','--output-format','stream-json','--no-session-persistence',
     '--restricted','--disable-slash-commands','--setting-sources','','--settings','{"disableAllHooks":true}',
     '--no-chrome','--strict-mcp-config','--mcp-config',config,

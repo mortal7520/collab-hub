@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 
 
@@ -248,11 +250,13 @@ def trusted_executable(path):
             and not entry.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022) and os.access(path, os.X_OK))
 
 
-def run_with_lease(args, lease):
+def run_with_lease(args, lease, controlled):
     # Bubblewrap's PID 1 retains --sync-fd. Give it only an anonymous pipe,
     # never a descriptor for the host ledger or workspace. A host-side waiter
     # owns the same flock until the sandbox closes its pipe, even if our
     # coordinator dies between fork and spawn.
+    if controlled and select.select([sys.stdin.buffer], [], [], 0)[0]:
+        return 130
     reader, writer = os.pipe()
     waiter = os.fork()
     if waiter == 0:
@@ -271,11 +275,19 @@ def run_with_lease(args, lease):
     os.close(reader)
     try:
         try:
-            child = subprocess.Popen([args[0], "--sync-fd", str(writer), *args[1:]],
+            child = subprocess.Popen([args[0], "--sync-fd", str(writer), *args[1:]], stdin=subprocess.DEVNULL if controlled else None,
                                      cwd="/", pass_fds=(writer,), env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
         finally:
             os.close(writer)
         try:
+            # The dedicated MCP control pipe belongs to this invocation only.
+            # EOF includes server death. The guest gets /dev/null, never this fd.
+            if controlled:
+                deadline = time.monotonic() + 300
+                while child.poll() is None:
+                    if time.monotonic() >= deadline or select.select([sys.stdin.buffer], [], [], 0.1)[0]:
+                        child.kill()
+                        break
             return child.wait()
         except BaseException:
             child.kill()
@@ -285,7 +297,7 @@ def run_with_lease(args, lease):
         os.waitpid(waiter, 0)
 
 
-def run(task, info, argv, lease):
+def run(task, info, argv, lease, controlled=False):
     if not argv:
         raise Failure("MISSING_COMMAND", "Supply a guest command after --")
     bwrap = next((p for p in (Path.home() / ".local/bin/bwrap", Path("/usr/bin/bwrap")) if trusted_executable(p)), None)
@@ -310,7 +322,7 @@ def run(task, info, argv, lease):
                  "--setenv", "HOME", "/home/agent", "--setenv", "TMPDIR", "/tmp", "--setenv", "TEMP", "/tmp",
                  "--setenv", "TMP", "/tmp", "--setenv", "LANG", "C.UTF-8",
                  "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--chdir", "/workspace", "--remount-ro", "/", "--", *argv])
-    status = run_with_lease(args, lease)
+    status = run_with_lease(args, lease, controlled)
     return status if status >= 0 else 128 - status
 
 
@@ -331,6 +343,7 @@ def main():
             sub.add_argument("--revision", required=True)
             sub.add_argument("--role", required=True, choices=("implement", "review"))
         if name == "run":
+            sub.add_argument("--mcp-control-stdin", action="store_true")
             sub.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     store = private_store()
@@ -353,7 +366,7 @@ def main():
     with exclusive(target) as lease:
         if options.action == "run":
             cmd = options.command
-            return run(target, metadata(target), cmd[1:] if cmd[:1] == ["--"] else cmd, lease)
+            return run(target, metadata(target), cmd[1:] if cmd[:1] == ["--"] else cmd, lease, options.mcp_control_stdin)
         else:
             info = metadata(target)
             repo = target / "baseline.git"

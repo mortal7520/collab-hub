@@ -52,6 +52,7 @@ export async function taskEnvCli(args) {
   const definitions = {create:['id','dir','role','revision'],run:['id'],ask:['id','prompt'],mcp:['id'],status:['id'],list:[],export:['id','output'],remove:['id']};
   if (!Object.hasOwn(definitions, action)) throw new Error(usage);
   const options = Object.fromEntries(definitions[action].map(name => [name, {type:'string'}]));
+  if (action === 'run') options['mcp-control-stdin'] = {type:'boolean'};
   const { values } = parseArgs({args:separator < 0 ? rest : rest.slice(0, separator),options});
   if ((action === 'run') !== (separator >= 0 && guest.length > 0) || (action !== 'run' && separator >= 0)) throw new Error(usage);
   const id = values.id ?? (action === 'create' ? randomUUID() : '');
@@ -63,8 +64,9 @@ export async function taskEnvCli(args) {
     return 0;
   }
   if (action === 'mcp') {
-    const server = fileURLToPath(new URL('./task-env-mcp.mjs', import.meta.url));
-    return finished(spawn(process.execPath, [server,'--id',id], {stdio:'inherit',windowsHide:true}));
+    const { serveTaskEnvironment } = await import('./task-env-mcp.mjs');
+    await serveTaskEnvironment(id);
+    return 0;
   }
   const [command, ...prefix] = guestLauncher();
   const start = (params, stdio) => spawn(command, [...prefix, ...params], {stdio,windowsHide:true});
@@ -81,7 +83,10 @@ export async function taskEnvCli(args) {
     return received || sent;
   }
   const params = action === 'list' ? [action] : [action,'--id',id];
-  if (action === 'run') params.push('--',...guest);
+  if (action === 'run') {
+    if (values['mcp-control-stdin']) params.push('--mcp-control-stdin');
+    params.push('--',...guest);
+  }
   if (!values.output) return finished(start(params, 'inherit'));
   const staged = path.join(path.dirname(values.output), '.collabhub-export-' + randomUUID());
   const fd = openSync(staged, 'wx', 0o600);
