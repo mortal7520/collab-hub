@@ -234,10 +234,10 @@ test('v3.4 Silent triggers, version drift, dogfood audit, adversarial brief & ze
     assert.equal(dog.runtime_probes.every((p) => p.ok), true);
 
     const publicFiles = fs.readdirSync(path.join(REPO_DIR, 'public'))
-      .filter((f) => /\.(js|css|html)$/i.test(f));
-    for (const f of publicFiles) {
-      const content = fs.readFileSync(path.join(REPO_DIR, 'public', f), 'utf8');
-      assert.equal(content.includes('\u00b7'), false, `public/${f} must not contain U+00B7 middle dot`);
+      .filter((f) => /\.(js|css|html)$/i.test(f)).map((f) => `public/${f}`);
+    for (const f of [...publicFiles, 'src/demo-fleet.mjs']) {
+      const content = fs.readFileSync(path.join(REPO_DIR, f), 'utf8');
+      assert.equal(content.includes('\u00b7'), false, `${f} must not contain U+00B7 middle dot`);
     }
     assert.equal(buildCockpitAppHtml().includes('\u00b7'), false);
     assert.equal(buildChatStripAppHtml().includes('\u00b7'), false);
