@@ -766,6 +766,30 @@ async function readBoundedJson(req, limitBytes = MAX_BODY_BYTES) {
 // Coordinates remote DB tailing onto shared hubBus across multiple Dashboard instances for one DB stream.
 const STREAM_RELAY_STATE = new Map();
 
+function streamFrame(payload, cursor = null) {
+  return (cursor ? `id: ${cursor}\n` : '') + `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function eventStreamPayload(event, remote = false) {
+  const { id, event_type, task_id, actor, payload_json, created_at } = event;
+  let payload = null;
+  try { payload = payload_json ? JSON.parse(payload_json) : null; } catch { /* tolerate older invalid payloads */ }
+  return {
+    id, type: event_type, ...(remote ? { event_type } : null),
+    task_id, actor, payload, created_at, at: created_at,
+    ...(remote ? { remote_replayed: true } : null),
+  };
+}
+
+function logStreamPayload({ id, task_id, stream, text, created_at }) {
+  return { log_id: id, type: 'task.log', task_id, stream, text, at: created_at };
+}
+
+function readStreamRange(prepare, table, after, through, limit) {
+  if (after >= through || limit <= 0) return [];
+  return prepare(`SELECT * FROM ${table} WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?`).all(after, through, limit);
+}
+
 export function createDashboardServer(db, {
   host = DASHBOARD_HOST,
   port = DASHBOARD_PORT,
@@ -877,8 +901,7 @@ export function createDashboardServer(db, {
   };
 
   const broadcastSse = (evt, sseId = null) => {
-    const idLine = sseId ? `id: ${sseId}\n` : '';
-    const frame = `${idLine}data: ${JSON.stringify(evt)}\n\n`;
+    const frame = streamFrame(evt, sseId);
     for (const [res, meta] of sseClients.entries()) {
       if (res.destroyed || res.writableEnded || res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         try { meta.cleanupWaiters?.(); } catch {}
@@ -896,27 +919,11 @@ export function createDashboardServer(db, {
     }
   };
 
-  const buildRemoteEventPayload = (ev) => {
-    let payload = null;
-    try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
-    return {
-      id: ev.id,
-      type: ev.event_type,
-      event_type: ev.event_type,
-      task_id: ev.task_id,
-      actor: ev.actor,
-      payload,
-      created_at: ev.created_at,
-      at: ev.created_at,
-      remote_replayed: true,
-    };
-  };
-
   const deliverRemoteEventSseOnly = (ev, ssePayload = null) => {
     if (ev.id <= lastEventId) return;
     lastEventId = Math.max(lastEventId, ev.id);
     if (localEventIds.delete(ev.id)) return;
-    const msg = ssePayload || buildRemoteEventPayload(ev);
+    const msg = ssePayload || eventStreamPayload(ev, true);
     broadcastSse(msg, `e${lastEventId}-l${lastLogId}`);
   };
 
@@ -935,7 +942,7 @@ export function createDashboardServer(db, {
         sharedStreamRelay.automationEvCursor = ev.id;
         advanceAutomationCursorContiguously();
       }
-      const ssePayload = buildRemoteEventPayload(ev);
+      const ssePayload = eventStreamPayload(ev, true);
       batch.push({
         eventType: ev.event_type,
         payload: {
@@ -955,69 +962,36 @@ export function createDashboardServer(db, {
     const handle = openCommittedReadDb(db);
     if (!handle) return { ok: false, reason: 'committed_reader_unavailable' };
     drainingTail = true;
-    const pendingEvs = [];
-    const extraAutomationEvs = [];
-    const pendingLogs = [];
-    let evCapExceeded = false;
-    let lgCapExceeded = false;
     try {
       const prep = handle.reader === db ? (db.__origPrepare || db.prepare.bind(db)) : handle.reader.prepare.bind(handle.reader);
       const MAX_CATCHUP = 2000;
       const MAX_AUTOMATION_CATCHUP = 20000;
+      let events = [];
+      let logs = [];
+      let evCapExceeded = false;
       try {
         if (beforeEventId !== null) {
-          const minNeededEv = (sharedStreamRelay && sharedStreamRelay.automationEvCursor !== null)
-            ? Math.min(lastEventId, sharedStreamRelay.automationEvCursor)
-            : lastEventId;
-          if (beforeEventId > minNeededEv + 1) {
-            let evCursor = minNeededEv;
-            while (evCursor < beforeEventId - 1 && pendingEvs.length < MAX_CATCHUP) {
-              const takeLimit = Math.min(200, MAX_CATCHUP - pendingEvs.length);
-              const chunk = prep('SELECT * FROM events WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(evCursor, beforeEventId, takeLimit);
-              if (!chunk.length) break;
-              for (const ev of chunk) {
-                pendingEvs.push(ev);
-                evCursor = ev.id;
-              }
-            }
-            if (evCursor < beforeEventId - 1 && pendingEvs.length >= MAX_CATCHUP) {
-              evCapExceeded = Boolean(prep('SELECT 1 FROM events WHERE id > ? AND id < ? LIMIT 1').get(evCursor, beforeEventId));
-              while (evCursor < beforeEventId - 1 && (pendingEvs.length + extraAutomationEvs.length) < MAX_AUTOMATION_CATCHUP) {
-                const takeLimit = Math.min(500, MAX_AUTOMATION_CATCHUP - pendingEvs.length - extraAutomationEvs.length);
-                const chunk = prep('SELECT * FROM events WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(evCursor, beforeEventId, takeLimit);
-                if (!chunk.length) break;
-                for (const ev of chunk) {
-                  extraAutomationEvs.push(ev);
-                  evCursor = ev.id;
-                }
-              }
-            }
+          const after = Math.min(lastEventId, sharedStreamRelay?.automationEvCursor ?? lastEventId);
+          const through = beforeEventId - 1;
+          events = readStreamRange(prep, 'events', after, through, MAX_CATCHUP);
+          const cursor = events.at(-1)?.id ?? after;
+          if (events.length === MAX_CATCHUP && cursor < through) {
+            const extra = readStreamRange(prep, 'events', cursor, through, MAX_AUTOMATION_CATCHUP - MAX_CATCHUP);
+            evCapExceeded = extra.length > 0;
+            events.push(...extra);
           }
         }
-        if (beforeLogId !== null && beforeLogId > lastLogId + 1) {
-          if (sseClients.size > 0) {
-            let lgCursor = lastLogId;
-            while (lgCursor < beforeLogId - 1 && pendingLogs.length < MAX_CATCHUP) {
-              const takeLimit = Math.min(200, MAX_CATCHUP - pendingLogs.length);
-              const chunk = prep('SELECT * FROM task_logs WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?').all(lgCursor, beforeLogId, takeLimit);
-              if (!chunk.length) break;
-              for (const lg of chunk) {
-                pendingLogs.push(lg);
-                lgCursor = lg.id;
-              }
-            }
-            if (lgCursor < beforeLogId - 1 && pendingLogs.length >= MAX_CATCHUP) {
-              lgCapExceeded = Boolean(prep('SELECT 1 FROM task_logs WHERE id > ? AND id < ? LIMIT 1').get(lgCursor, beforeLogId));
-            }
-          } else {
-            lastLogId = Math.max(lastLogId, beforeLogId - 1);
-          }
+        if (beforeLogId !== null) {
+          if (sseClients.size > 0) logs = readStreamRange(prep, 'task_logs', lastLogId, beforeLogId - 1, MAX_CATCHUP + 1);
+          else lastLogId = Math.max(lastLogId, beforeLogId - 1);
         }
       } finally {
         handle.close();
       }
-      for (const ev of pendingEvs) {
-        deliverRemoteEventSseOnly(ev);
+      const lgCapExceeded = logs.length > MAX_CATCHUP;
+      if (lgCapExceeded) logs.pop();
+      for (let i = 0; i < Math.min(events.length, MAX_CATCHUP); i++) {
+        deliverRemoteEventSseOnly(events[i]);
       }
       if (evCapExceeded) {
         lastEventId = Math.max(lastEventId, beforeEventId - 1);
@@ -1027,17 +1001,10 @@ export function createDashboardServer(db, {
           at: new Date().toISOString(),
         }, `e${lastEventId}-l${lastLogId}`);
       }
-      for (const lg of pendingLogs) {
+      for (const lg of logs) {
         lastLogId = Math.max(lastLogId, lg.id);
         if (localLogIds.delete(lg.id)) continue;
-        broadcastSse({
-          log_id: lg.id,
-          type: 'task.log',
-          task_id: lg.task_id,
-          stream: lg.stream,
-          text: lg.text,
-          at: lg.created_at,
-        }, `e${lastEventId}-l${lastLogId}`);
+        broadcastSse(logStreamPayload(lg), `e${lastEventId}-l${lastLogId}`);
       }
       if (lgCapExceeded) {
         lastLogId = Math.max(lastLogId, beforeLogId - 1);
@@ -1047,9 +1014,7 @@ export function createDashboardServer(db, {
           at: new Date().toISOString(),
         }, `e${lastEventId}-l${lastLogId}`);
       }
-      if (pendingEvs.length > 0 || extraAutomationEvs.length > 0) {
-        publishRemoteBatchToHubBus(extraAutomationEvs.length > 0 ? [...pendingEvs, ...extraAutomationEvs] : pendingEvs);
-      }
+      publishRemoteBatchToHubBus(events);
       return { ok: true, evCapExceeded, lgCapExceeded };
     } catch (err) {
       return { ok: false, reason: String(err?.code || 'catchup_error') };
@@ -1181,14 +1146,7 @@ export function createDashboardServer(db, {
           for (const lg of newLogs) {
             lastLogId = Math.max(lastLogId, lg.id);
             if (localLogIds.delete(lg.id)) continue;
-            broadcastSse({
-              log_id: lg.id,
-              type: 'task.log',
-              task_id: lg.task_id,
-              stream: lg.stream,
-              text: lg.text,
-              at: lg.created_at,
-            }, `e${lastEventId}-l${lastLogId}`);
+            broadcastSse(logStreamPayload(lg), `e${lastEventId}-l${lastLogId}`);
           }
         } else {
           const maxLog = Number(db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM task_logs').get()?.m || 0);
@@ -1808,34 +1766,41 @@ export function createDashboardServer(db, {
             }
             if (sinceEv !== null || sinceLog !== null) {
               const MAX_REPLAY_ROWS = 2000;
-              let replayed = 0;
               let curEv = sinceEv ?? tipEventId;
               let curLog = sinceLog ?? tipLogId;
+              let frames = '';
+              let resetReason = null;
+              const flushFrames = () => {
+                const pending = frames;
+                frames = '';
+                if (pending) res.write(pending);
+              };
+              const enqueueFrame = (payload) => {
+                frames += streamFrame(payload, `e${curEv}-l${curLog}`);
+                if (frames.length >= 16384) flushFrames();
+              };
               try {
-                while (curEv < tipEventId && replayed < MAX_REPLAY_ROWS) {
-                  const chunk = rdb.prepare('SELECT * FROM events WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curEv, tipEventId);
-                  if (!chunk.length) break;
-                  for (const ev of chunk) {
-                    curEv = ev.id;
-                    replayed += 1;
-                    let payload = null;
-                    try { payload = ev.payload_json ? JSON.parse(ev.payload_json) : null; } catch {}
-                    res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ id: ev.id, type: ev.event_type, task_id: ev.task_id, actor: ev.actor, payload, created_at: ev.created_at, at: ev.created_at })}\n\n`);
-                  }
+                const prepare = rdb.prepare.bind(rdb);
+                const events = readStreamRange(prepare, 'events', curEv, tipEventId, MAX_REPLAY_ROWS);
+                for (const ev of events) {
+                  curEv = ev.id;
+                  enqueueFrame(eventStreamPayload(ev));
                 }
-                while (curLog < tipLogId && replayed < MAX_REPLAY_ROWS) {
-                  const chunk = rdb.prepare('SELECT * FROM task_logs WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT 100').all(curLog, tipLogId);
-                  if (!chunk.length) break;
-                  for (const lg of chunk) {
-                    curLog = lg.id;
-                    replayed += 1;
-                    res.write(`id: e${curEv}-l${curLog}\ndata: ${JSON.stringify({ log_id: lg.id, type: 'task.log', task_id: lg.task_id, stream: lg.stream, text: lg.text, at: lg.created_at })}\n\n`);
-                  }
+                for (const lg of readStreamRange(prepare, 'task_logs', curLog, tipLogId, MAX_REPLAY_ROWS - events.length)) {
+                  curLog = lg.id;
+                  enqueueFrame(logStreamPayload(lg));
                 }
-                if (curEv < tipEventId || curLog < tipLogId) {
-                  res.write(`id: e${tipEventId}-l${tipLogId}\ndata: ${JSON.stringify({ type: 'sync.reset', reason: 'replay_cap_exceeded', at: new Date().toISOString() })}\n\n`);
+                if (curEv < tipEventId || curLog < tipLogId) resetReason = 'replay_cap_exceeded';
+              } catch {
+                resetReason = 'replay_read_error';
+              }
+              try {
+                flushFrames();
+                if (resetReason) {
+                  res.write(streamFrame({ type: 'sync.reset', reason: resetReason, at: new Date().toISOString() },
+                    `e${tipEventId}-l${tipLogId}`));
                 }
-              } catch { /* best-effort replay */ }
+              } catch { /* client disconnected during replay */ }
             }
             // Align tail cursor to exact committed tip snapshot when first subscriber becomes ready after idle
             const hasReadyClients = [...sseClients.values()].some((m) => m.ready);
