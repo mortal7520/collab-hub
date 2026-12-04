@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { killProcessTree } from './executor-drivers.mjs';
+import { killProcessTree } from './process-tree.mjs';
 import { nativeExecutable, childEnvironment, cliRegistry, profileEnvironment } from './cli-session-drivers.mjs';
-import { privateTurnDirectory } from './turn-directory.mjs';
+import { privateTurnDirectory, turnTemporaryEnvironment } from './turn-directory.mjs';
 import { defaultCliPath, inspectTaskEnvironment, isTaskId, taskEnvironmentAttachment } from './task-env.mjs';
 const toolName = 'mcp__task_env__run';
 const failure = (code,message)=>Object.assign(new Error(message),{code});
@@ -74,9 +74,12 @@ export async function runClaudeTaskEnvironment({id,prompt,provider,executable,cl
   let child, abnormal=false;
   try {
     const cwd=path.join(scratch.directory,'cwd');
+    const temporary=path.join(scratch.directory,'tmp');
     fs.mkdirSync(cwd,{mode:0o700});
+    fs.mkdirSync(temporary,{mode:0o700});
     child=spawn(exe,buildArguments(binding,cliPath),{cwd,stdio:['pipe','pipe','ignore'],windowsHide:true,
-      detached:process.platform!=='win32',env:{...childEnvironment('claude',profile),...profile,ENABLE_TOOL_SEARCH:'false'}});
+      detached:process.platform!=='win32',env:{...childEnvironment('claude',profile),...profile,
+        ...turnTemporaryEnvironment(temporary),ENABLE_TOOL_SEARCH:'false'}});
     await new Promise((resolve,reject)=>{
       let error=null, pending='', bytes=0;
       const decoder=new StringDecoder('utf8');

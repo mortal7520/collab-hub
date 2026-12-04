@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { killProcessTree } from './executor-drivers.mjs';
+import { killProcessTree } from './process-tree.mjs';
 
 import { defaultCliPath, inspectTaskEnvironment, isTaskId, taskBindingEnvironment } from './task-env.mjs';
 export { defaultCliPath, isTaskId };

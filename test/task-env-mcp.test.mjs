@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isTaskId, runBoundCommand } from '../src/task-env-mcp.mjs';
 import { taskEnvironmentAttachment } from '../src/task-env.mjs';
+import { runClaudeTaskEnvironment } from '../src/session-task-environment.mjs';
 
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'collabhub-task-mcp-'));
 after(()=>fs.rmSync(directory,{recursive:true,force:true}));
@@ -90,4 +92,39 @@ test('env ask selects the named native provider and checks its profile before la
     {encoding:'utf8',env,timeout:5000});
   assert.equal(defaultProvider.status,1);
   assert.match(defaultProvider.stderr,/Expected a task UUID, prompt and positive timeout/);
+});
+
+test('native task turns keep host temporary files separate from each other and from the host default', async t => {
+  const fakeProvider = `
+    process.stdin.resume();
+    process.stdin.on('end', () => {
+      const session_id = 'fixture';
+      const tools = ['mcp__task_env__run'];
+      const { TEMP, TMP, TMPDIR } = process.env;
+      console.log(JSON.stringify({type:'system',subtype:'init',session_id,tools,mcp_servers:[{name:'task_env',status:'connected'}]}));
+      console.log(JSON.stringify({type:'result',subtype:'success',session_id,result:JSON.stringify({TEMP,TMP,TMPDIR,cwd:process.cwd()})}));
+    });
+  `;
+  const spawn = childProcess.spawn;
+  const fake = t.mock.method(childProcess, 'spawn', (command, args, options) => {
+    assert.equal(command, process.execPath);
+    assert.equal(args[0], '--print');
+    return spawn(command, ['-e', fakeProvider], options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const ask = () => runClaudeTaskEnvironment({id,prompt:'Read the fixture.',cliPath:file,executable:process.execPath});
+    const results = await Promise.all([ask(),ask()]);
+    const [left,right] = results.map(result => JSON.parse(result.text));
+    for (const result of [left,right]) {
+      assert.equal(result.TEMP,path.join(path.dirname(result.cwd),'tmp'));
+      assert.equal(result.TMP,result.TEMP);
+      assert.equal(result.TMPDIR,result.TEMP);
+      assert.equal(fs.existsSync(result.TEMP),false,'the host turn cleans its scratch');
+    }
+    assert.notEqual(left.TEMP,right.TEMP);
+  } finally {
+    fake.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

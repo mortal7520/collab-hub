@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { privateTurnDirectory } from './turn-directory.mjs';
+import { privateTurnDirectory, turnTemporaryEnvironment } from './turn-directory.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { INTEGRATIONS, INTEGRATIONS_PATH, toWslPath } from './config.mjs';
-import { killProcessTree } from './executor-drivers.mjs';
+import { killProcessTree } from './process-tree.mjs';
 
 const builtins = {
   codex: { protocol: 'codex', command: 'codex' },
@@ -138,7 +138,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     let scratch;
     try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent,{recoverable:true,writableRoot:spec.cwd ?? spec.scratchParent,hostManaged:spec.reviewScratch}); }
     catch { throw failure('CLI_SCRATCH_UNAVAILABLE','Cannot create the private turn directory'); }
-    const localTmp = scratch && { TEMP: scratch.directory, TMP: scratch.directory, TMPDIR: scratch.directory };
+    const localTmp = scratch && turnTemporaryEnvironment(scratch.directory);
     const guestTmp = scratch && spec.wslCommand
       ? Object.keys(localTmp).map(key => key + '=' + toWslPath(scratch.directory)) : [];
     let child;
