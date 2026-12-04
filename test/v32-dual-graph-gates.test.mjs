@@ -579,7 +579,8 @@ test('v3.2 MCP Tools, dual-graph-mission playbook, triggers, Handoff Pack & HTTP
     assert.equal(indexRes.status, 200);
     const indexHtml = await indexRes.text();
     assert.match(indexHtml, /data-view="graph"/);
-    assert.match(indexHtml, /CollabHub v\d+\.\d+/);
+    assert.match(indexHtml, /<title>CollabHub[^<]*<\/title>/);
+    assert.match(indexHtml, /id="brandVersion" hidden/);
 
     // 6. Aider PageRank, Blast Radius & Stuck HTTP routes
     const rankRes = await fetch(`${baseUrl}/api/graph/rank?project=sample-service`);

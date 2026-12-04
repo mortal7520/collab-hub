@@ -132,9 +132,10 @@ test('the same search observes clock movement, legacy writes, rollback and repla
   writer.prepare(insert).run('replacement', before, null, before);
   assert.deepEqual(ids(), ['replacement']);
   writer.exec('ALTER TABLE p_temporal_edges ADD COLUMN rrf_score REAL NOT NULL DEFAULT 0');
-  assert.deepEqual(ids(), []);
+  assert.deepEqual(ids(), ['replacement']);
   writer.exec('UPDATE p_temporal_edges SET rrf_score=1');
   assert.deepEqual(ids(), ['replacement']);
+  assert.deepEqual(ids('nonmatch'), []);
 });
 
 test('SQL and fallback choose the same tied current facts after ANALYZE', (t) => {
@@ -151,3 +152,71 @@ test('SQL and fallback choose the same tied current facts after ANALYZE', (t) =>
     assert.equal(query('2026-02-01', { query: search, limit: 1 })[0].edge_id, 'A');
   }
 });
+
+test('rank ties use the same key for transaction visibility and fractional slicing', t => {
+  const { db, query } = fixture(t);
+  ensureTemporalMemorySchema(db);
+  const insert = db.prepare("INSERT INTO p_temporal_edges VALUES (?, 'workspace', 's', 'r', 'd', 'fact', 'test', 'verified', ?, NULL, ?, NULL)");
+  for (const [id, day] of [['B', '02'], ['A', '01'], ['Z', '01']]) {
+    const dt = '2026-01-' + day + 'T00:00:00.000Z';
+    insert.run(id, dt, dt);
+  }
+  db.exec('ANALYZE; PRAGMA reverse_unordered_selects=ON');
+  for (const offset of [false, true]) {
+    if (offset) db.exec("UPDATE p_temporal_edges SET valid_at='2026-01-01T01:00:00+01:00' WHERE edge_id='A'");
+    for (const tx_as_of of [null, '2026-02-01']) {
+      for (const limit of [1, 1.5, 2, -1]) {
+        const rows = query('2026-02-01', { query: 'test', tx_as_of, limit });
+        assert.deepEqual(rows.map(row => row.edge_id), ['A', 'Z', 'B'].slice(0, limit));
+        assert.ok(rows.every(row => !Object.hasOwn(row, 'rowid')));
+      }
+    }
+    const earlier = query('2026-02-01', { query: 'test', tx_as_of: '2026-01-01', limit: 5 });
+    assert.deepEqual(earlier.map(row => row.edge_id), ['A', 'Z']);
+  }
+});
+
+function createRankingFixture(t, transform) {
+  const { db, query } = fixture(t);
+  ensureTemporalMemorySchema(db);
+  const { sql } = db.prepare("SELECT sql FROM sqlite_schema WHERE name='p_temporal_edges'").get();
+  db.exec('DROP TABLE p_temporal_edges');
+  db.exec(transform(sql));
+  const insert = db.prepare(`INSERT INTO p_temporal_edges
+    (edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text, cjk_tokens, trust_tier, valid_at, created_at)
+    VALUES (?, 'workspace', 's', 'r', 'd', 'fact', ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+  for (const [id, words, tier] of [['B', 'test', 'observed'], ['A', 'test', 'observed'],
+    ['C', 'test', 'VERIFIED'], ['D', 'other', 'verified']]) {
+    insert.run(id, words, tier);
+  }
+  return { db, read: (text, limit, tx_as_of = null) =>
+    query('2026-06-01', { query: text, limit, tx_as_of }).map(row => [row.edge_id, row.rrf_score]) };
+}
+
+test('an unshadowed prefix and full SQL scorer both ignore NOCASE trust collation', t => {
+  const { read } = createRankingFixture(t, sql => sql.replace('trust_tier TEXT', 'trust_tier TEXT COLLATE NOCASE'));
+  assert.deepEqual(read('test', 1), [['B', 1.1]]);
+  assert.deepEqual(read('test', 33), [['B', 1.1], ['A', 1.1], ['C', 1]]);
+});
+
+for (const layout of ['shadowed rowid', 'without rowid']) {
+  test('ranked searches use the physical primary key on a table with ' + layout, t => {
+    const { db, read } = createRankingFixture(t, sql => layout === 'without rowid'
+      ? sql + ', WITHOUT ROWID'
+      : sql.replace('edge_id TEXT PRIMARY KEY,', 'edge_id TEXT PRIMARY KEY, rowid INTEGER DEFAULT 0,'));
+    db.exec('ALTER TABLE p_temporal_edges ADD COLUMN rrf_score REAL DEFAULT 0');
+    db.exec("UPDATE p_temporal_edges SET rrf_score=2 WHERE edge_id != 'A'");
+    if (layout === 'shadowed rowid') db.exec('CREATE INDEX custom_sort ON p_temporal_edges(valid_at, rowid, edge_id DESC)');
+    db.exec('ANALYZE; PRAGMA reverse_unordered_selects=ON');
+    const many = ['test', ...Array.from({ length: 64 }, (_, i) => 'absent' + i)].join(' ');
+    for (const text of ['test', many]) {
+      for (const tx of [null, '2026-06-01']) {
+        for (const limit of [1, 1.5, 33]) {
+          assert.deepEqual(read(text, limit, tx), [['A', 1.1], ['B', 1.1], ['C', 1]].slice(0, limit));
+        }
+      }
+    }
+    assert.deepEqual(read('missing', 33), []);
+    assert.deepEqual(read('other', 1), [['D', 1.25]]);
+  });
+}

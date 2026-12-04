@@ -6,7 +6,7 @@ import test from 'node:test';
 import { cachedGraphQuery } from '../src/graph-query-cache.mjs';
 import { DatabaseSync, constants } from 'node:sqlite';
 import { openHubDb, openHubDbReadOnly } from '../src/db.mjs';
-import { analyzeArchitectureHealth, computeBlastRadius, linkAssets, upsertAsset } from '../src/dual-graph.mjs';
+import { analyzeArchitectureHealth, computeBlastRadius, linkAssets, rankAssetsPageRank, upsertAsset } from '../src/dual-graph.mjs';
 
 test('graph queries isolate results, readers, transactions and concurrent commits', t => {
   const root = mkdtempSync(join(tmpdir(), 'hub-graph-cache-'));
@@ -95,4 +95,33 @@ test('graph snapshots preserve aliases and user-defined property names across in
   assert.equal(next.related.__proto__.name, 'original');
   assert.equal(Object.getPrototypeOf(next.related), Object.prototype);
   assert.notEqual(next.related, read().related);
+});
+
+test('PageRank isolates options and observes coverage commits and rollbacks', t => {
+  const root = mkdtempSync(join(tmpdir(), 'hub-rank-cache-'));
+  const dbFile = join(root, 'graph.db');
+  const db = openHubDb(dbFile);
+  const reader = openHubDbReadOnly(dbFile);
+  t.after(() => { reader.close(); db.close(); rmSync(root, {recursive:true,force:true}); });
+  const project = 'rank';
+  const a = upsertAsset(db, {project, kind:'module', name:'a', meta:{exports:['a']}});
+  const b = upsertAsset(db, {project, kind:'module', name:'b', meta:{exports:['b']}});
+  const rank = (handle, focus) => rankAssetsPageRank(handle, {project, focusAssets:[focus], limit:1});
+  const initial = rank(reader, a.asset_id);
+  assert.equal(initial.assets[0].asset_id, a.asset_id);
+  initial.assets[0].exports.push('mutated');
+  assert.deepEqual(rank(reader, a.asset_id).assets[0].exports, ['a']);
+  assert.equal(rank(reader, b.asset_id).assets[0].asset_id, b.asset_id);
+  db.exec('BEGIN');
+  db.prepare(`INSERT INTO evidence_receipts
+    (receipt_id,project,asset_id,kind,summary,payload_sha256,payload_text,created_at)
+    VALUES ('rank-receipt', ?, ?, 'command_output', 'verified', 'digest', 'output', '2026-01-01')`).run(project, a.asset_id);
+  assert.equal(rank(db, a.asset_id).assets[0].coverage_status, 'covered');
+  assert.equal(rank(reader, a.asset_id).assets[0].coverage_status, 'unexplored');
+  db.exec('COMMIT');
+  assert.equal(rank(reader, a.asset_id).assets[0].coverage_status, 'covered');
+  db.exec("BEGIN; DELETE FROM evidence_receipts WHERE receipt_id='rank-receipt'");
+  assert.equal(rank(db, a.asset_id).assets[0].coverage_status, 'unexplored');
+  db.exec('ROLLBACK');
+  assert.equal(rank(db, a.asset_id).assets[0].coverage_status, 'covered');
 });

@@ -12,14 +12,9 @@ import { approveAndResumeWithRuntime } from './approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
 import { APP_VERSION, normalizeRole } from './config.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
-import {
-  analyzeArchitectureHealth, anchorNodeToAsset, claimIntent, completeIntent, computeAssetCoverage,
-  computeBlastRadius, distillGraphContext, getMissionGraph, linkAssets, linkExplorationNodes,
-  listEvidenceReceipts, rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset,
-  upsertExplorationNode, verifyFindingWithReceipt,
-} from './dual-graph.mjs';
+import { analyzeArchitectureHealth, scanProjectAssets } from './dual-graph.mjs';
+import { evidenceActions, graphActions } from './graph-actions.mjs';
 import { compressContextPayload } from './context-compressor.mjs';
-import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import { MCP_PROFILE_NAMES, handleMcpJsonRpcMessage, resolveEffectiveMcpScope } from './mcp-server.mjs';
 import { getAutostartStatus, installAutostart } from './autostart.mjs';
@@ -46,6 +41,13 @@ import {
 } from './workspace-room.mjs';
 import { reconcileWorktreeMerge } from './worktree.mjs';
 import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
+
+const graphNodeMutations = new Map([
+  ['link', graphActions.link_nodes],
+  ['anchor', graphActions.anchor],
+  ['claim_intent', graphActions.claim_intent],
+  ['complete_intent', graphActions.complete_intent],
+]);
 
 const HTTP_MCP_SESSIONS = new Map();
 const HTTP_MCP_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -831,46 +833,39 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
   }
 
   // ---- v3.2 Dual-Graph, Evidence Receipts & Runtime Approval Gates ----
+  function graphQuery() {
+    return { project: url.searchParams.get('project'), mission_id: url.searchParams.get('mission_id') };
+  }
+  function graphFocus() {
+    return (url.searchParams.get('focus') || '').split(',').map(s => s.trim()).filter(Boolean);
+  }
   if (req.method === 'GET' && url.pathname === '/api/graph/overview') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, getMissionGraph(db, { project, missionId }));
+    sendJson(res, 200, graphActions.graph(db, graphQuery()));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/coverage') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, computeAssetCoverage(db, { project, missionId }));
+    sendJson(res, 200, graphActions.coverage(db, graphQuery()));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/distill') {
-    const project = url.searchParams.get('project') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    const maxChars = Number(url.searchParams.get('max_chars')) || 1800;
-    const focus = url.searchParams.get('focus') ? url.searchParams.get('focus').split(',').map((s) => s.trim()).filter(Boolean) : [];
-    sendJson(res, 200, { markdown: distillGraphContext(db, { project, missionId, focusFiles: focus, maxChars }) });
+    sendJson(res, 200, graphActions.distill(db, {
+      ...graphQuery(), focus_files: graphFocus(), max_chars: Number(url.searchParams.get('max_chars')) || 1800,
+    }));
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/rank') {
-    const project = url.searchParams.get('project') || null;
-    const focus = url.searchParams.get('focus') ? url.searchParams.get('focus').split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const limit = Number(url.searchParams.get('limit')) || 50;
-    sendJson(res, 200, rankAssetsPageRank(db, { project, focusAssets: focus, limit }));
+    sendJson(res, 200, graphActions.rank_assets(db, {
+      project: url.searchParams.get('project'), focus_assets: graphFocus(), limit: Number(url.searchParams.get('limit')) || 50,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/graph/blast-radius') {
-    return postJson(parsed => computeBlastRadius(db, {
-      project: parsed.project || null,
-      targetAssets: parsed.target_assets || (parsed.asset_id ? [parsed.asset_id] : []),
-      maxDepth: parsed.max_depth ?? 4,
-    }));
+    return postJson(parsed => graphActions.blast_radius(db, parsed));
   }
   if (req.method === 'GET' && url.pathname === '/api/graph/stuck') {
-    const windowMinutes = Number(url.searchParams.get('window_minutes')) || 120;
-    const project = url.searchParams.get('project') || null;
-    const batchId = url.searchParams.get('batch_id') || null;
-    const missionId = url.searchParams.get('mission_id') || null;
-    sendJson(res, 200, detectStuckPatterns(db, { windowMinutes, project, batchId, missionId }));
+    sendJson(res, 200, graphActions.stuck_check(db, {
+      ...graphQuery(), batch_id: url.searchParams.get('batch_id'), window_minutes: Number(url.searchParams.get('window_minutes')) || 120,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/graph/scan-assets') {
@@ -886,20 +881,8 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'upsert').trim();
     try {
-      if (act === 'link') {
-        sendJson(res, 200, { edge: linkAssets(db, { fromAssetId: parsed.from_asset_id, toAssetId: parsed.to_asset_id, relation: parsed.relation || 'contains' }) });
-      } else {
-        sendJson(res, 200, {
-          asset: upsertAsset(db, {
-            project: parsed.project || '*',
-            kind: parsed.kind,
-            name: parsed.name,
-            refPath: parsed.ref_path || '',
-            parentAssetId: parsed.parent_asset_id || null,
-            scopeStatus: parsed.scope_status || 'in_scope',
-          }),
-        });
-      }
+      const run = act === 'link' ? graphActions.link_assets : graphActions.upsert_asset;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
     return true;
   }
@@ -907,106 +890,27 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'upsert').trim();
     try {
-      if (act === 'link') {
-        sendJson(res, 200, {
-          edge: linkExplorationNodes(db, {
-            missionId: parsed.mission_id || null,
-            fromNodeId: parsed.from_node_id,
-            toNodeId: parsed.to_node_id,
-            relation: parsed.relation || 'spawns',
-          }),
-        });
-      } else if (act === 'anchor') {
-        sendJson(res, 200, {
-          anchor: anchorNodeToAsset(db, {
-            missionId: parsed.mission_id || null,
-            nodeId: parsed.node_id,
-            assetId: parsed.asset_id,
-            anchorRole: parsed.anchor_role || 'targets',
-          }),
-        });
-      } else if (act === 'claim_intent') {
-        sendJson(res, 200, {
-          intent: claimIntent(db, {
-            nodeId: parsed.node_id,
-            ownerAgent: parsed.owner_agent,
-            ttlMinutes: parsed.ttl_minutes ?? 30,
-          }),
-        });
-      } else if (act === 'complete_intent') {
-        if (parsed.force !== undefined && typeof parsed.force !== 'boolean') {
-          sendJson(res, 400, { error: 'force must be a strict boolean' });
-          return true;
-        }
-        sendJson(res, 200, completeIntent(db, {
-          nodeId: parsed.node_id,
-          ownerAgent: parsed.owner_agent || null,
-          status: parsed.status || 'completed',
-          outcomeSummary: parsed.outcome_summary || '',
-          yieldedNodes: parsed.yielded_nodes || [],
-          receipt: parsed.receipt || null,
-          force: parsed.force === true,
-        }));
-      } else {
-        sendJson(res, 200, {
-          node: upsertExplorationNode(db, {
-            nodeId: parsed.node_id || null,
-            missionId: parsed.mission_id,
-            project: parsed.project || '*',
-            kind: parsed.kind,
-            title: parsed.title,
-            detail: parsed.detail || '',
-            status: parsed.status || null,
-            priority: parsed.priority ?? 50,
-            severity: parsed.severity || 'info',
-            ownerAgent: parsed.owner_agent || null,
-            linkedTaskId: parsed.linked_task_id || null,
-            verifiedReceiptId: parsed.verified_receipt_id || null,
-            dedupeKey: parsed.dedupe_key || null,
-          }),
-        });
-      }
+      const run = graphNodeMutations.get(act) || graphActions.upsert_node;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined }); }
     return true;
   }
   if (req.method === 'GET' && url.pathname === '/api/evidence') {
-    const missionId = url.searchParams.get('mission_id') || null;
-    const project = url.searchParams.get('project') || null;
-    const nodeId = url.searchParams.get('node_id') || null;
-    const assetId = url.searchParams.get('asset_id') || null;
-    const taskId = url.searchParams.get('task_id') || null;
-    const limit = Number(url.searchParams.get('limit')) || 50;
-    sendJson(res, 200, { receipts: listEvidenceReceipts(db, { missionId, project, nodeId, assetId, taskId, limit }) });
+    sendJson(res, 200, evidenceActions.list(db, {
+      ...graphQuery(),
+      node_id: url.searchParams.get('node_id'),
+      asset_id: url.searchParams.get('asset_id'),
+      task_id: url.searchParams.get('task_id'),
+      limit: Number(url.searchParams.get('limit')) || 50,
+    }));
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/evidence') {
     const parsed = await readBoundedJson(req);
     const act = String(parsed.action || 'record').trim();
     try {
-      if (act === 'verify_finding') {
-        sendJson(res, 200, verifyFindingWithReceipt(db, {
-          findingNodeId: parsed.finding_node_id,
-          receiptId: parsed.receipt_id,
-          actor: parsed.actor || 'collab-hub',
-          note: parsed.note || '',
-        }));
-      } else {
-        sendJson(res, 200, {
-          receipt: recordEvidenceReceipt(db, {
-            missionId: parsed.mission_id || null,
-            project: parsed.project || '*',
-            taskId: parsed.task_id || null,
-            nodeId: parsed.node_id || null,
-            assetId: parsed.asset_id || null,
-            kind: parsed.kind || 'command_output',
-            actor: parsed.actor || 'collab-hub',
-            summary: parsed.summary,
-            commandOrRef: parsed.command_or_ref || '',
-            exitCode: parsed.exit_code ?? null,
-            payloadText: parsed.payload_text || '',
-          }),
-        });
-      }
+      const run = act === 'verify_finding' ? evidenceActions.verify_finding : evidenceActions.record;
+      sendJson(res, 200, run(db, parsed));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined }); }
     return true;
   }

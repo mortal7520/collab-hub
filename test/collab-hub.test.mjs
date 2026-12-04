@@ -1233,7 +1233,8 @@ test('v1.0: Real token usage telemetry aggregation + Kanban board HTML & /api/wo
     const html = (await rawHttpRequest({ port, pathName: '/?legacy=1', headers: { Host: `127.0.0.1:${port}` } })).body;
     assert.match(html, /tasksKanbanWrap/);
     assert.match(html, /btnViewKanban/);
-    assert.match(html, /CollabHub v\d+\.\d+/);
+    assert.match(html, /<title>CollabHub[^<]*<\/title>/);
+    assert.match(html, /id="brandVersion" hidden/);
   } finally {
     server.close();
     env.cleanup();

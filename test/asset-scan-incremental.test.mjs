@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { openHubDb } from '../src/db.mjs';
-import { scanProjectAssets } from '../src/dual-graph.mjs';
+import { linkAssets, scanProjectAssets, upsertAsset } from '../src/dual-graph.mjs';
 import { registerCapability } from '../src/kernel/capability-bus.mjs';
 
 function fixture(t) {
@@ -79,4 +79,20 @@ test('provider extraction and specifier resolution still run on unchanged input'
   scan();
   assert.equal(targetOf(),'two.js');
   assert.equal(extractions,2);
+});
+
+test('previously indexed turn files cannot become import targets', t => {
+  const {dir, db, scan} = fixture(t);
+  const scratch = '.collabhub-tmp-abc';
+  fs.mkdirSync(path.join(dir, scratch));
+  fs.writeFileSync(path.join(dir, scratch, 'dep.js'), 'export const value = 1;');
+  fs.writeFileSync(path.join(dir, 'app.js'), `import {value} from './${scratch}/dep.js';`);
+  const add = refPath => upsertAsset(db, {project:'repo', kind:'module', name:path.basename(refPath), refPath});
+  const entry = add('app.js'), stale = add(scratch + '/dep.js');
+  linkAssets(db, {fromAssetId:entry.asset_id, toAssetId:stale.asset_id, relation:'depends_on', meta:{scanner_owned:true}});
+  linkAssets(db, {fromAssetId:entry.asset_id, toAssetId:stale.asset_id, relation:'verifies', meta:{note:'manual'}});
+  const result = scan();
+  assert.equal(result.import_edges_linked, 0);
+  assert.deepEqual(db.prepare('SELECT relation FROM asset_edges WHERE to_asset_id=?').all(stale.asset_id)
+    .map(edge => edge.relation), ['verifies']);
 });

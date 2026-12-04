@@ -7,14 +7,16 @@ const LEGACY_VALIDITY = `valid_at NOT GLOB '????-??-??T??:??:??.???Z'
   OR invalid_at NOT GLOB '????-??-??T??:??:??.???Z'`;
 const UTC_FORMAT = '%Y-%m-%dT%H:%M:%fZ';
 
-function temporalSource(db, scope) {
+const FACT_COLUMNS = 'edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text, cjk_tokens, trust_tier, valid_at, invalid_at, created_at, expired_at';
+
+function temporalSource(db, scope, includeRowid = false) {
   const legacy = db.prepare(`SELECT 1 FROM p_temporal_edges
     WHERE project_scope = ? AND (${LEGACY_VALIDITY}) LIMIT 1`).get(scope);
   if (!legacy) return 'p_temporal_edges';
   return `(SELECT edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text, cjk_tokens, trust_tier,
     COALESCE(strftime('${UTC_FORMAT}', valid_at), valid_at) AS valid_at,
     COALESCE(strftime('${UTC_FORMAT}', invalid_at), invalid_at) AS invalid_at,
-    created_at, expired_at FROM p_temporal_edges)`;
+    created_at, expired_at${includeRowid ? ', rowid' : ''} FROM p_temporal_edges)`;
 }
 
 function utcTimestamp(db, value, field) {
@@ -44,6 +46,7 @@ export function ensureTemporalMemorySchema(db) {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS idx_p_temporal_legacy ON p_temporal_edges(project_scope) WHERE ${LEGACY_VALIDITY};
     CREATE INDEX IF NOT EXISTS idx_p_temporal_active ON p_temporal_edges(project_scope, expired_at, valid_at);
+    CREATE INDEX IF NOT EXISTS idx_p_temporal_validity_order ON p_temporal_edges(project_scope, valid_at COLLATE BINARY);
     CREATE INDEX IF NOT EXISTS idx_p_temporal_subject ON p_temporal_edges(project_scope, src_entity, rel_type, valid_at) WHERE expired_at IS NULL;
   `);
 }
@@ -212,6 +215,23 @@ export function upsertTemporalFact({
   return { ok: true, edge_id: edgeId, valid_at: validIso };
 }
 
+// Use the physical key only when the table owns the name rowid or has no
+// implicit rowid. Inspect the current schema to account for replacement tables.
+function rankLayout(db) {
+  let columns;
+  let useRowid;
+  try {
+    columns = db.prepare('SELECT *, rowid FROM p_temporal_edges LIMIT 0').columns().slice(0, -1);
+    useRowid = !columns.some(column => column.name.toLowerCase() === 'rowid');
+  } catch (err) {
+    if (err.code !== 'ERR_SQLITE_ERROR' || err.message !== 'no such column: rowid') throw err;
+    columns = db.prepare('SELECT * FROM p_temporal_edges LIMIT 0').columns();
+    useRowid = false;
+  }
+  // The last SELECT column is the computed score regardless of physical column names.
+  return { key: useRowid ? 'rowid' : 'edge_id COLLATE BINARY', scorePosition: columns.length + 1 };
+}
+
 export function queryTemporalFactsRrf({
   db,
   project_scope = 'workspace',
@@ -224,8 +244,12 @@ export function queryTemporalFactsRrf({
   ensureTemporalMemorySchema(db);
   const asOfIso = as_of == null ? new Date().toISOString() : utcTimestamp(db, as_of, 'as_of');
   const txIso = tx_as_of == null ? null : utcTimestamp(db, tx_as_of, 'tx_as_of');
-  const source = temporalSource(db, project_scope);
   const qTokens = tokenizeMixedCjk(query);
+  const hasQuery = Boolean(String(query ?? '').trim());
+  if ((hasQuery && !qTokens.length) || limit === 0) return { ok: true, results: [] };
+  const { key, scorePosition } = rankLayout(db);
+  const source = temporalSource(db, project_scope, key === 'rowid');
+  const tieOrder = 'valid_at COLLATE BINARY, ' + key;
   const matchesTerm = "(instr(' ' || cjk_tokens || ' ', ?) > 0)";
   const terms = qTokens.map(term => ' ' + term + ' ');
 
@@ -239,33 +263,34 @@ export function queryTemporalFactsRrf({
     if (limit > 0 && limit <= 32) {
       const best = db.prepare(`
         SELECT * FROM p_temporal_edges
-        WHERE rowid IN (
-          SELECT rowid FROM p_temporal_edges
+        WHERE ${key} IN (
+          SELECT ${key} FROM p_temporal_edges
           WHERE project_scope=? AND expired_at IS NULL AND valid_at<=?
-          ORDER BY valid_at, rowid LIMIT ?
-        ) AND (invalid_at IS NULL OR invalid_at>?) AND trust_tier='verified'
+          ORDER BY ${tieOrder} LIMIT ?
+        ) AND (invalid_at IS NULL OR invalid_at>?) AND trust_tier COLLATE BINARY='verified'
           AND ${qTokens.map(() => matchesTerm).join(' AND ')}
-        ORDER BY valid_at, rowid LIMIT ?
+        ORDER BY ${tieOrder} LIMIT ?
       `).all(project_scope, asOfIso, limit * 8, asOfIso, ...terms, limit);
-      // A custom schema can shadow SQLite's rowid or our score alias.
-      if (best.length === limit && !Object.keys(best[0]).some(name => /^(?:rowid|rrf_score)$/i.test(name))) {
+      if (best.length === limit) {
         return { ok: true, results: best.map(row => ({ ...row, rrf_score: qTokens.length + 0.25 })) };
       }
     }
     const score = qTokens.map(() => matchesTerm).join(' + ');
     const rows = db.prepare(`
-      SELECT *, (${score}) + CASE trust_tier WHEN 'verified' THEN 0.25 WHEN 'observed' THEN 0.1 ELSE 0 END AS rrf_score
+      SELECT *, (${score}) + CASE trust_tier COLLATE BINARY WHEN 'verified' THEN 0.25 WHEN 'observed' THEN 0.1 ELSE 0 END AS rrf_score
       FROM p_temporal_edges
       WHERE project_scope=? AND expired_at IS NULL AND valid_at<=? AND (invalid_at IS NULL OR invalid_at>?)
-        AND rrf_score >= 1
-      ORDER BY rrf_score DESC, valid_at, rowid LIMIT ?
-    `).all(...terms, project_scope, asOfIso, asOfIso, limit);
+        AND (${qTokens.map(() => matchesTerm).join(' OR ')})
+      ORDER BY ${scorePosition} DESC, ${tieOrder} LIMIT ?
+    `).all(...terms, project_scope, asOfIso, asOfIso, ...terms, limit);
     return { ok: true, results: rows.map(row => ({ ...row })) };
   }
 
+  // The normalized legacy source carries the native tie key internally.
+  const fields = source === 'p_temporal_edges' ? '*' : FACT_COLUMNS;
   const visible = txIso
     ? `
-        SELECT * FROM ${source}
+        SELECT ${fields} FROM ${source}
         WHERE project_scope = ?
           AND created_at <= ?
           AND (expired_at IS NULL OR expired_at > ?)
@@ -273,30 +298,19 @@ export function queryTemporalFactsRrf({
           AND (invalid_at IS NULL OR invalid_at > ?)
       `
     : `
-        SELECT * FROM ${source}
+        SELECT ${fields} FROM ${source}
         WHERE project_scope = ?
           AND expired_at IS NULL
           AND valid_at <= ?
           AND (invalid_at IS NULL OR invalid_at > ?)
       `;
 
-  // Match the ranked SQL path for current facts even if ANALYZE changes the
-  // access plan. Historical replay keeps its transaction-time scan order.
-  const rankedFallback = qTokens.length > 64 && Number.isSafeInteger(limit) && limit >= 0;
-  const ordered = rankedFallback && !txIso && source === 'p_temporal_edges'
-    ? visible + ' ORDER BY valid_at, rowid' : visible;
-  const hasQuery = Boolean(String(query ?? '').trim());
   const args = txIso ? [project_scope, txIso, txIso, asOfIso, asOfIso] : [project_scope, asOfIso, asOfIso];
-  // OFFSET prevents SQLite from flattening the inner scan. Keep its existing
-  // order for tied rows while avoiding transfer of nonmatching text to JS.
   const filterTerms = qTokens.length > 0 && qTokens.length <= 64;
-  const statement = db.prepare(filterTerms
-    ? `SELECT * FROM (${ordered} LIMIT -1 OFFSET 0)
-       WHERE typeof(cjk_tokens) != 'text' OR ${qTokens.map(() => matchesTerm).join(' OR ')}`
-    : ordered);
+  const filter = filterTerms ? ` AND (typeof(cjk_tokens) != 'text' OR ${qTokens.map(() => matchesTerm).join(' OR ')})` : '';
+  const statement = db.prepare(visible + filter + ' ORDER BY ' + tieOrder);
   if (filterTerms) args.push(...terms);
-  if ((hasQuery && !qTokens.length) || limit === 0) return { ok: true, results: [] };
-  // Use the original scan order for equal scores, including legacy dates.
+  // Stable JS sort preserves the explicit validity/key order for equal scores.
   // Negative and noninteger limits retain Array.slice semantics below.
   const bounded = Number.isSafeInteger(limit) && limit > 0;
   const best = [];

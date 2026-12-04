@@ -333,18 +333,19 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
       throw error;
     }
     // A descendant may retain stdout after the registered launcher exits.
-    let drainTimer;
-    child.once('close', () => {clearTimeout(drainTimer);removeTemp();});
+    let drainTimer, uncertainIO=false;
+    child.once('close', () => {clearTimeout(drainTimer);removeTemp({uncertain:uncertainIO});});
     try { registerChild(child.pid); }
     catch(error) {
+      uncertainIO=true;
       killProcessTree(child);
-      child.on('error',removeTemp);
+      child.on('error',()=>removeTemp({uncertain:true}));
       reject(error);
       return;
     }
     child.once('exit', () => {
-      removeTemp();
       drainTimer=setTimeout(()=>{
+        uncertainIO=true;
         finish(reject,Object.assign(new Error('Output pipes remained open after the CLI exited'),{code:'GENERIC_CLI_OUTPUT_OPEN'}));
         child.stdout.destroy(); child.stderr.destroy();
       },1500);
@@ -378,6 +379,7 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
         async cancel(reason) {
           if (cancelled) return exitedPromise.then(() => childClosed);
           cancelled = true;
+          uncertainIO=true;
           cancelReason = reason || 'Cancelled by operator';
           killProcessTree(child);
           await Promise.race([exitedPromise, new Promise((r) => setTimeout(r, 2500))]);
@@ -391,6 +393,7 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
       ensureCancelWatcher?.(db);
     }
     const timer = setTimeout(() => {
+      uncertainIO=true;
       killProcessTree(child);
       finish(reject, Object.assign(new Error(`generic-cli "${agent.id}" timed out after ${timeoutMs}ms`), { code: 'GENERIC_CLI_TIMEOUT' }));
     }, timeoutMs);

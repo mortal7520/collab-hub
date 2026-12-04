@@ -410,9 +410,8 @@ export function listAssets(db, options = {}) {
   return readAssetGraph(db, options, false);
 }
 
-function readAssetGraph(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 }, linksOnly) {
+function readAssetNodes(db, { project = null, kind = null, limit = 200 }) {
   const cap = Math.max(1, Math.min(5000, Math.trunc(Number(limit) || 200)));
-  const edgeCap = Math.max(1, Math.min(100000, Math.trunc(Number(edgeLimit) || 10000)));
   const conds = [];
   const params = [];
   const projLow = project ? normalizeProjectKey(project) : null;
@@ -431,7 +430,13 @@ function readAssetGraph(db, { project = null, kind = null, limit = 200, edgeLimi
   const totalAssets = assetsTruncated
     ? Number(db.prepare(`SELECT COUNT(*) AS c FROM asset_nodes ${where}`).get(...params).c)
     : assetRows.length;
-  const assets = assetRows.map(parseAssetRow);
+  return { assets: assetRows.map(parseAssetRow), total_assets: totalAssets, assets_truncated: assetsTruncated };
+}
+
+function readAssetGraph(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 }, linksOnly) {
+  const { assets, total_assets: totalAssets, assets_truncated: assetsTruncated } = readAssetNodes(db, { project, kind, limit });
+  const edgeCap = Math.max(1, Math.min(100000, Math.trunc(Number(edgeLimit) || 10000)));
+  const projLow = project ? normalizeProjectKey(project) : null;
   const idSet = new Set(assets.map((a) => a.asset_id));
   const edgeFrom = projLow ? `FROM asset_edges e
       JOIN asset_nodes a1 ON a1.asset_id = e.from_asset_id
@@ -978,6 +983,12 @@ export function scanProjectAssets(db, {
   for (const oldNode of existingProjectNodes) {
     const oldKey = String(oldNode.ref_path || '').replaceAll('\\', '/').toLowerCase();
     if (!oldKey || scannedMap.has(oldKey)) continue;
+    const parts = String(oldNode.ref_path || '').replaceAll('\\', '/').split('/');
+    if (parts.slice(0, -1).some(part => part.startsWith('.collabhub-tmp-'))) {
+      getPreparedStmt(db, `DELETE FROM asset_edges WHERE (from_asset_id = ? OR to_asset_id = ?)
+        AND json_extract(meta_json, '$.scanner_owned') = 1`).run(oldNode.asset_id, oldNode.asset_id);
+      continue;
+    }
     let provenAbsent = false;
     if (!hitCap && !unreadableRelPaths.has(oldKey)) {
       try { fs.lstatSync(path.join(rootDir, oldNode.ref_path)); } catch (absErr) {
@@ -1661,7 +1672,7 @@ export function completeIntent(db, {
 }
 
 export function computeAssetCoverage(db, { project = null, missionId = null, limit = 5000 } = {}) {
-  const assetRes = listAssets(db, { project, limit });
+  const assetRes = readAssetNodes(db, { project, limit });
   const assets = assetRes.assets;
   const projLow = project ? normalizeProjectKey(project) : null;
 
@@ -1980,7 +1991,17 @@ export function rankAssetsPageRank(db, {
   iterations = 20,
   limit = 50,
 } = {}) {
-  const { assets, edges, assets_truncated, edges_truncated, truncated } = listAssets(db, { project, limit: 5000, edgeLimit: 100000 });
+  const queries = Array.isArray(focusAssets) ? focusAssets : [focusAssets].filter(Boolean);
+  const d = Math.max(0.5, Math.min(0.95, Number(damping) || 0.85));
+  const iters = Math.max(5, Math.min(50, Math.round(Number(iterations) || 20)));
+  const cap = Math.max(1, Math.min(500, Number(limit) || 50));
+  const compute = () => computePageRank(db, project, queries, d, iters, cap);
+  if ((project !== null && typeof project !== 'string') || !queries.every(q => typeof q === 'string')) return compute();
+  return cachedGraphQuery(db, JSON.stringify(['rank', project, queries, d, iters, cap]), compute);
+}
+
+function computePageRank(db, project, focusQueries, d, iters, cap) {
+  const { assets, edges, assets_truncated, edges_truncated, truncated } = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
   const coverage = computeAssetCoverage(db, { project, limit: 5000 });
   const covMap = new Map(coverage.assets.map((a) => [a.asset_id, a.coverage_status]));
   const n = assets.length;
@@ -2000,7 +2021,6 @@ export function rankAssetsPageRank(db, {
     inDegree[v] += 1;
   }
 
-  const focusQueries = Array.isArray(focusAssets) ? focusAssets : [focusAssets].filter(Boolean);
   const focusIdx = [];
   for (let i = 0; i < n; i += 1) {
     if (focusQueries.length > 0 && matchAssetTokens(assets[i], focusQueries)) focusIdx.push(i);
@@ -2012,8 +2032,6 @@ export function rankAssetsPageRank(db, {
     for (const fi of focusIdx) personal[fi] += boost;
   }
 
-  const d = Math.max(0.5, Math.min(0.95, Number(damping) || 0.85));
-  const iters = Math.max(5, Math.min(50, Math.round(Number(iterations) || 20)));
   let rank = new Array(n).fill(1 / n);
 
   for (let step = 0; step < iters; step += 1) {
@@ -2034,7 +2052,6 @@ export function rankAssetsPageRank(db, {
     rank = next;
   }
 
-  const cap = Math.max(1, Math.min(500, Number(limit) || 50));
   const ranked = assets
     .map((a, i) => ({
       asset_id: a.asset_id,

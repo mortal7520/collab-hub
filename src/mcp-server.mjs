@@ -18,12 +18,10 @@ import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import {
   ANCHOR_ROLES, ASSET_EDGE_RELATIONS, ASSET_KINDS, EXPLORATION_EDGE_RELATIONS,
-  EXPLORATION_NODE_KINDS, RECEIPT_KINDS, analyzeArchitectureHealth, anchorNodeToAsset, claimIntent,
-  completeIntent, computeAssetCoverage, computeBlastRadius, distillGraphContext, getEvidenceReceipt,
-  getMissionGraph, linkAssets, linkExplorationNodes, listAssets, listEvidenceReceipts,
-  rankAssetsPageRank, recordEvidenceReceipt, scanProjectAssets, upsertAsset, upsertExplorationNode,
-  verifyFindingWithReceipt,
+  EXPLORATION_NODE_KINDS, RECEIPT_KINDS, analyzeArchitectureHealth, computeAssetCoverage,
+  getEvidenceReceipt, listAssets, scanProjectAssets,
 } from './dual-graph.mjs';
+import { evidenceActions, graphActions } from './graph-actions.mjs';
 import { compressContextPayload } from './context-compressor.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
@@ -2099,36 +2097,8 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           maxFiles: args.max_files ?? 200,
         });
       }
-      if (act === 'upsert_asset') {
-        return {
-          asset: upsertAsset(db, {
-            project: args.project || '*',
-            kind: args.kind,
-            name: args.name,
-            refPath: args.ref_path || '',
-            parentAssetId: args.parent_asset_id || null,
-            scopeStatus: args.scope_status || 'in_scope',
-          }),
-        };
-      }
-      if (act === 'link_assets') {
-        return { edge: linkAssets(db, { fromAssetId: args.from_asset_id, toAssetId: args.to_asset_id, relation: args.relation || 'contains' }) };
-      }
+      if (typeof act === 'string' && Object.hasOwn(graphActions, act)) return graphActions[act](db, args);
       if (act === 'list_assets') return listAssets(db, { project: args.project || null, kind: args.kind || null, limit: args.limit ?? 200 });
-      if (act === 'rank_assets') {
-        return rankAssetsPageRank(db, {
-          project: args.project || null,
-          focusAssets: args.focus_assets || args.focus_files || [],
-          limit: args.limit ?? 50,
-        });
-      }
-      if (act === 'blast_radius') {
-        return computeBlastRadius(db, {
-          project: args.project || null,
-          targetAssets: args.target_assets || (args.asset_id ? [args.asset_id] : []),
-          maxDepth: args.max_depth ?? 4,
-        });
-      }
       if (act === 'arch_health') {
         return analyzeArchitectureHealth(db, {
           projectDir: args.project_dir || null,
@@ -2137,110 +2107,12 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
           persistScan: args.persist_scan !== false,
         });
       }
-      if (act === 'stuck_check') {
-        return detectStuckPatterns(db, {
-          windowMinutes: args.window_minutes ?? 120,
-          project: args.project || null,
-          batchId: args.batch_id || null,
-          missionId: args.mission_id || null,
-        });
-      }
-      if (act === 'upsert_node') {
-        return {
-          node: upsertExplorationNode(db, {
-            nodeId: args.node_id || null,
-            missionId: args.mission_id,
-            project: args.project || '*',
-            kind: args.kind,
-            title: args.title,
-            detail: args.detail || '',
-            status: args.status || null,
-            priority: args.priority ?? 50,
-            severity: args.severity || 'info',
-            ownerAgent: args.owner_agent || null,
-            linkedTaskId: args.linked_task_id || null,
-            verifiedReceiptId: args.verified_receipt_id || null,
-            dedupeKey: args.dedupe_key || null,
-          }),
-        };
-      }
-      if (act === 'link_nodes') {
-        return { edge: linkExplorationNodes(db, { missionId: args.mission_id || null, fromNodeId: args.from_node_id, toNodeId: args.to_node_id, relation: args.relation || 'spawns' }) };
-      }
-      if (act === 'anchor') {
-        return { anchor: anchorNodeToAsset(db, { missionId: args.mission_id || null, nodeId: args.node_id, assetId: args.asset_id, anchorRole: args.anchor_role || 'targets' }) };
-      }
-      if (act === 'claim_intent') {
-        return { intent: claimIntent(db, { nodeId: args.node_id, ownerAgent: args.owner_agent, ttlMinutes: args.ttl_minutes ?? 30 }) };
-      }
-      if (act === 'complete_intent') {
-        if (args.force !== undefined && typeof args.force !== 'boolean') {
-          throw new Error('force must be a strict boolean');
-        }
-        return completeIntent(db, {
-          nodeId: args.node_id,
-          ownerAgent: args.owner_agent || null,
-          status: args.status || 'completed',
-          outcomeSummary: args.outcome_summary || '',
-          yieldedNodes: args.yielded_nodes || [],
-          receipt: args.receipt || null,
-          force: args.force === true,
-        });
-      }
-      if (act === 'graph') return getMissionGraph(db, { missionId: args.mission_id || null, project: args.project || null, limit: args.limit ?? 200 });
-      if (act === 'coverage') return computeAssetCoverage(db, { project: args.project || null, missionId: args.mission_id || null });
-      if (act === 'distill') {
-        return {
-          markdown: distillGraphContext(db, {
-            missionId: args.mission_id || null,
-            project: args.project || null,
-            focusFiles: args.focus_files || args.focus_assets || [],
-            maxChars: args.max_chars ?? 1800,
-          }),
-        };
-      }
       throw new Error(`Unsupported collab_graph action: ${act}`);
     }
     case 'collab_evidence': {
       const act = args.action;
-      if (act === 'record') {
-        return {
-          receipt: recordEvidenceReceipt(db, {
-            missionId: args.mission_id || null,
-            project: args.project || '*',
-            taskId: args.task_id || null,
-            nodeId: args.node_id || null,
-            assetId: args.asset_id || null,
-            kind: args.kind || 'command_output',
-            actor: args.actor || 'collab-hub',
-            summary: args.summary,
-            commandOrRef: args.command_or_ref || '',
-            exitCode: args.exit_code ?? null,
-            payloadText: args.payload_text || '',
-          }),
-        };
-      }
-      if (act === 'list') {
-        return {
-          receipts: listEvidenceReceipts(db, {
-            missionId: args.mission_id || null,
-            project: args.project || null,
-            nodeId: args.node_id || null,
-            assetId: args.asset_id || null,
-            taskId: args.task_id || null,
-            limit: args.limit ?? 50,
-          }),
-        };
-      }
+      if (typeof act === 'string' && Object.hasOwn(evidenceActions, act)) return evidenceActions[act](db, args);
       if (act === 'get') return { receipt: getEvidenceReceipt(db, args.receipt_id) };
-      if (act === 'verify_finding') {
-        return verifyFindingWithReceipt(db, {
-          findingNodeId: args.finding_node_id,
-          receiptId: args.receipt_id,
-          actor: args.actor || 'collab-hub',
-          note: args.note || '',
-        });
-      }
       if (act === 'quality_audit') {
         if (args.strict !== undefined && typeof args.strict !== 'boolean') throw new Error('strict must be a strict boolean');
         if (args.record_receipt !== undefined && typeof args.record_receipt !== 'boolean') throw new Error('record_receipt must be a strict boolean');

@@ -5,7 +5,13 @@ const require = createRequire(import.meta.url);
 
 export function parseTypedModule(source, plugins) {
   const parser = require('../../vendor/babel-parser/parser.cjs');
-  return parser.parse(source, { sourceType: 'module', plugins }).program;
+  const parsed = parser.parse(source, { sourceType: 'module', plugins, errorRecovery: true });
+  // In TS experimental-decorator mode this form is valid and Babel preserves
+  // the parameter decorators in its recovered AST, including exact offsets.
+  const typescript = plugins.some(plugin => (Array.isArray(plugin) ? plugin[0] : plugin) === 'typescript');
+  const error = parsed.errors.find(issue => !typescript || issue.reasonCode !== 'UnsupportedParameterDecorator');
+  if (error) throw error;
+  return parsed.program;
 }
 
 const options = { ecmaVersion: 'latest', sourceType: 'module' };

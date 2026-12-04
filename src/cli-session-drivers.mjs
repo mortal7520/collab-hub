@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { privateTurnDirectory } from './turn-directory.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { INTEGRATIONS, INTEGRATIONS_PATH, toWslPath } from './config.mjs';
@@ -137,7 +136,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
   return new Promise((resolve,reject) => {
     const containment=spec.wslCommand?['/usr/bin/timeout','--kill-after=2s',String(Math.ceil(timeout/1000))+'s',spec.wslCommand]:[];
     let scratch;
-    try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent,{writableRoot:spec.cwd ?? spec.scratchParent}); }
+    try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent,{recoverable:true,writableRoot:spec.cwd ?? spec.scratchParent,hostManaged:spec.reviewScratch}); }
     catch { throw failure('CLI_SCRATCH_UNAVAILABLE','Cannot create the private turn directory'); }
     const localTmp = scratch && { TEMP: scratch.directory, TMP: scratch.directory, TMPDIR: scratch.directory };
     const guestTmp = scratch && spec.wslCommand
@@ -152,7 +151,8 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
       scratch?.removeTemp();
       throw failure('CLI_SPAWN_FAILED','Unable to start provider CLI');
     }
-    if (scratch) child.once('close', scratch.removeTemp);
+    let uncertainIO=false;
+    if (scratch) child.once('close', ()=>scratch.removeTemp({uncertain:uncertainIO}));
     const decoder=new StringDecoder('utf8');
     let buffer='',diagnostic='',bytes=0,error=null,settled=false;
     const diagnosticDecoder=new StringDecoder('utf8');
@@ -166,6 +166,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     }
     function stop(err) {
       if(error) return;
+      uncertainIO=true;
       error=err;killProcessTree(child);child.stdin.destroy();
       child.stdout.destroy(); child.stderr.destroy();
       finish(err);
@@ -208,7 +209,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
         finish(null,raw?(buffer.trim()?buffer:diagnostic+diagnosticDecoder.end()):result());
       } catch(err) {finish(err);}
     });
-    child.on('spawn',()=>{try{onSpawn?.({pid:child.pid});begin(child.stdin);}catch(err){stop(err);}});
+    child.on('spawn',()=>{try{scratch?.registerChild(child.pid);onSpawn?.({pid:child.pid});begin(child.stdin);}catch(err){stop(err);}});
   });
 }
 
@@ -274,7 +275,7 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
   if(ephemeral && !ephemeralFlags[config.protocol]) throw failure('EPHEMERAL_UNSUPPORTED','Provider has no supported no-history mode');
   const persistenceArgs=ephemeral?[ephemeralFlags[config.protocol]]:[];
   const spec = { ...resolveLaunch(config, runtime, dir), protocol:config.protocol,profile:profileEnvironment(config,runtime),windowsCodex:windowsCodex(config,runtime),
-    scratchParent: intent === 'implement' ? dir.path : os.tmpdir() };
+    scratchParent: dir.path, reviewScratch: intent === 'review' };
   let id=null,text='',completed=false;
   function remember(value) {
     if (!isSessionId(value) || (sessionId && sessionId!==value) || (id && value!==id)) throw failure('SESSION_ID_MISMATCH','Provider returned an unexpected session identity');

@@ -14,21 +14,53 @@ fs.mkdirSync(fixtureHome);
 process.env.HOME=process.env.USERPROFILE=fixtureHome;
 delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;
 const {privateTurnDirectory,reclaimTurnDirectories}=await import('../src/turn-directory.mjs');
+const {runProviderTurn}=await import('../src/cli-session-drivers.mjs');
 const {runGenericCliDriver}=await import('../src/executor-drivers.mjs');
 after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const project=()=>fs.mkdtempSync(path.join(root,'project-'));
 const run=(cwd,command,args)=>runGenericCliDriver({id:'fixture',config:{command,args}},
   {cwd,prompt:'fixture'});
 
-test('launcher exit releases scratch while inherited stdout remains open',async ()=>{
-  const cwd=project();
-  const worker="const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},3500)'],{stdio:['ignore',1,'ignore'],windowsHide:true,cwd:require('node:path').dirname(process.execPath)}); child.unref()";
-  const result=await run(cwd,process.execPath,['-e',worker]).then(value=>value,error=>error);
-  // Windows can close inherited Node pipes with the launcher. POSIX retains
-  // the descriptor and the driver reports an incomplete output stream.
-  if(process.platform==='win32' && result.exitCode===0) assert.equal(result.stdout,'');
-  else assert.equal(result.code,'GENERIC_CLI_OUTPUT_OPEN');
-  assert.deepEqual(fs.readdirSync(cwd),[]);
+function pipeFixture(t, entry) {
+  if(entry==='generic') return {cwd:project(), run, code:'GENERIC_CLI_OUTPUT_OPEN', ledger:()=>path.join(runtime,'data','cli-turn-leases')};
+  // Model the release harness: APP_ROOT and the fixture home are inside the
+  // repository being reviewed. Both scratch and receipt must live elsewhere.
+  const stage=fs.mkdtempSync(path.join(os.tmpdir(),'ch-external-review-'));
+  process.env.COLLAB_HUB_TURN_STAGING_ROOT=stage;
+  t.after(()=>{delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;fs.rmSync(stage,{recursive:true,force:true});});
+  return {cwd:root,code:'CLI_TIMEOUT',
+    ledger:()=>path.join(stage,fs.readdirSync(stage).find(name=>name.startsWith('.leases-'))),
+    run:(cwd,exe,prefix)=>runProviderTurn({protocol:'codex',command:'fixture'},
+      {runtime:'native',dir:{path:cwd},prompt:'fixture',onId:()=>{},timeout:1200},()=>({exe,prefix,cwd}))};
+}
+
+for(const entry of ['generic','session']) test(entry+' inherited stdout keeps POSIX scratch usable after launcher exit', {skip:process.platform==='win32'},async t=>{
+  const fixture=pipeFixture(t,entry), cwd=fixture.cwd, report=path.join(root,entry+'-continued.json'), childScript=path.join(root,entry+'-continued.cjs');
+  fs.writeFileSync(childScript,`
+    const fs=require('node:fs'),path=require('node:path');
+    const dir=process.env.TMPDIR, file=path.join(dir,'ongoing');
+    fs.writeFileSync(file,'before');
+    setTimeout(()=>{
+      fs.appendFileSync(file,'+after');
+      fs.writeFileSync(process.argv[2],JSON.stringify({dir,value:fs.readFileSync(file,'utf8')}));
+    },2100);`);
+  const launch="require('node:child_process').spawn(process.execPath,[process.argv[1],process.argv[2]],{stdio:['ignore',1,'ignore']}).unref()";
+  await assert.rejects(fixture.run(cwd,process.execPath,['-e',launch,childScript,report]),{code:fixture.code});
+  const location=fixture.ledger();
+  const early=fs.readdirSync(location).map(f=>JSON.parse(fs.readFileSync(path.join(location,f)))).find(r=>r.project===cwd);
+  assert.ok(early.childPid);assert.equal(early.childPid,early.groupPid);
+  reclaimTurnDirectories();
+  for(let tries=0;tries<100 && !fs.existsSync(report);tries++) await new Promise(r=>setTimeout(r,30));
+  const {dir,value}=JSON.parse(fs.readFileSync(report,'utf8'));
+  assert.equal(value,'before+after');
+  for(let tries=0;tries<25 && fs.existsSync(dir);tries++){reclaimTurnDirectories();await new Promise(r=>setTimeout(r,20));}
+  // Some container init systems leave an orphan zombie group visible to
+  // kill(-pgid, 0). Its evidence is intentionally retained.
+  if(fs.existsSync(dir)){
+    const ledger=fixture.ledger();
+    const stored=fs.readdirSync(ledger).map(f=>JSON.parse(fs.readFileSync(path.join(ledger,f)))).find(r=>r.directory===dir);
+    assert.equal(stored.state,'waiting_for_group');assert.doesNotThrow(()=>process.kill(-stored.groupPid,0));
+  }
 });
 
 test('cleanup preserves replaced directories and missing ownership markers',()=>{
@@ -63,7 +95,13 @@ test('a restarted coordinator preserves an active provider then reclaims only it
   assert.ok(fs.statSync(dir).isDirectory());
   provider.stdin.end();await finished;
   reclaimTurnDirectories();
-  assert.equal(fs.existsSync(dir),false); assert.ok(fs.statSync(decoy).isDirectory());
+  if(process.platform==='win32'){
+    assert.ok(fs.statSync(dir).isDirectory());
+    const ledger=path.join(runtime,'data','cli-turn-leases');
+    const stored=fs.readdirSync(ledger).map(f=>JSON.parse(fs.readFileSync(path.join(ledger,f)))).find(r=>r.directory===dir);
+    assert.equal(stored.state,'inspection');assert.equal(stored.recovery_path,dir);
+  } else assert.equal(fs.existsSync(dir),false);
+  assert.ok(fs.statSync(decoy).isDirectory());
 });
 
 test('Windows WSL generic registration sees three translated task paths', {skip:process.platform!=='win32'},async t=>{
@@ -103,6 +141,10 @@ test('a different volume needs private same-volume staging before dispatch',asyn
   const base=fs.mkdtempSync(path.join(volume,'ch-volume-')), cwd=path.join(base,'project');
   t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
   fs.mkdirSync(cwd);
+  const review=privateTurnDirectory(cwd,{hostManaged:true});
+  assert.notEqual(fs.statSync(review.directory,{bigint:true}).dev,fs.statSync(cwd,{bigint:true}).dev);
+  review.removeTemp();
+  assert.deepEqual(fs.readdirSync(cwd),[]);
   assert.throws(()=>privateTurnDirectory(cwd,{recoverable:true}),{code:'CLI_SCRATCH_UNAVAILABLE'});
   assert.deepEqual(fs.readdirSync(cwd),[]);
   const staging=path.join(base,'host-staging');
@@ -113,4 +155,68 @@ test('a different volume needs private same-volume staging before dispatch',asyn
     assert.deepEqual(fs.readdirSync(cwd),[]);
     assert.deepEqual(fs.readdirSync(staging),[]);
   } finally {delete process.env.COLLAB_HUB_TURN_STAGING_ROOT;}
+});
+
+for(const entry of ['generic','session']) test(entry+' Windows launcher with inherited handles retains usable scratch for inspection', {skip:process.platform!=='win32'},async t=>{
+  const compiler=path.join(process.env.WINDIR,'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
+  if(!fs.existsSync(compiler)){t.skip('Windows .NET Framework compiler is unavailable');return;}
+  const exe=path.join(root,entry+'-pipe.exe'), source=path.join(root,entry+'-pipe.cs'), report=path.join(root,entry+'-win-report');
+  fs.writeFileSync(source,`using System; using System.IO; using System.Threading; using System.Diagnostics;
+    class Pipe {
+      static void Main(string[] args) {
+        if(args[0]!="child"){
+          var p=new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName,"child "+Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(args[0])));
+          p.UseShellExecute=false; p.CreateNoWindow=true; Process.Start(p); return;
+        }
+        var report=System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
+        var dir=Environment.GetEnvironmentVariable("TMPDIR");
+        var file=Path.Combine(dir,"active"); File.WriteAllText(file,"before"); Thread.Sleep(2200);
+        File.AppendAllText(file,"+after"); File.WriteAllText(report,File.ReadAllText(file));
+      }
+    }`);
+  const build=spawnSync(compiler,['/nologo','/out:'+exe,source],{encoding:'utf8',windowsHide:true});
+  assert.equal(build.status,0,build.stdout);
+  const fixture=pipeFixture(t,entry), cwd=fixture.cwd;
+  await assert.rejects(fixture.run(cwd,exe,[report]),{code:fixture.code});
+  reclaimTurnDirectories();
+  for(let i=0;i<100 && !fs.existsSync(report);i++) await new Promise(r=>setTimeout(r,30));
+  assert.equal(fs.readFileSync(report,'utf8'),'before+after');
+  reclaimTurnDirectories();
+  const ledger=fixture.ledger();
+  const record=fs.readdirSync(ledger).map(f=>JSON.parse(fs.readFileSync(path.join(ledger,f)))).find(r=>r.project===cwd);
+  assert.equal(record.state,'inspection');assert.ok(record.childPid);
+  assert.equal(record.recovery_path,record.directory);assert.ok(fs.existsSync(record.recovery_path));
+});
+
+test('a foreign directory moved during cleanup stays discoverable without replacing later output',()=>{
+  for(const occupied of [false,true]){
+    const turn=privateTurnDirectory(project(),{recoverable:true}), rename=fs.renameSync;
+    fs.renameSync=function(from,to){
+      if(from!==turn.directory) return rename.call(this,from,to);
+      rename.call(this,from,from+'-original');
+      fs.mkdirSync(from);fs.writeFileSync(path.join(from,'foreign'),'foreign');
+      rename.call(this,from,to);
+      if(occupied){fs.mkdirSync(from);fs.writeFileSync(path.join(from,'later'),'later');}
+    };
+    try {turn.removeTemp();} finally {fs.renameSync=rename;}
+    const ledger=path.join(runtime,'data','cli-turn-leases');
+    const rec=fs.readdirSync(ledger).map(f=>JSON.parse(fs.readFileSync(path.join(ledger,f)))).find(r=>r.directory===turn.directory);
+    assert.equal(rec.state,'inspection');
+    assert.equal(fs.readFileSync(path.join(rec.recovery_path,'foreign'),'utf8'),'foreign');
+    assert.equal(fs.readFileSync(path.join(turn.directory,occupied?'later':'foreign'),'utf8'),occupied?'later':'foreign');
+    reclaimTurnDirectories();assert.ok(fs.existsSync(rec.recovery_path));
+  }
+});
+
+test('busy cleanup retains its receipt and staged data across another sweep',()=>{
+  const turn=privateTurnDirectory(project(),{recoverable:true}), remove=fs.rmSync;
+  fs.rmSync=function(file,options){
+    if(options?.recursive) throw Object.assign(new Error('fixture busy'),{code:'EBUSY'});
+    return remove.call(this,file,options);
+  };
+  try {turn.removeTemp();} finally {fs.rmSync=remove;}
+  const ledger=path.join(runtime,'data','cli-turn-leases');
+  const record=fs.readdirSync(ledger).map(f=>JSON.parse(fs.readFileSync(path.join(ledger,f)))).find(r=>r.directory===turn.directory);
+  assert.equal(record.state,'inspection');assert.ok(fs.existsSync(record.recovery_path));
+  reclaimTurnDirectories();assert.ok(fs.existsSync(record.recovery_path));
 });
