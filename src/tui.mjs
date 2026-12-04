@@ -582,7 +582,7 @@ function renderKanbanTab(ctx) {
   const logH = Math.max(3, Math.min(8, contentH - lines.length - 3));
   lines.push(sectionBar(ctx, `LOG TAIL · ${selectedTask.task_id} · ${String(selectedTask.state || '').toUpperCase()}`));
 
-  const logs = (d.logs && d.logs[selectedTask.task_id]) || [];
+  const logs = Object.hasOwn(d.logs ?? {}, selectedTask.task_id) ? d.logs[selectedTask.task_id] : [];
   if (logs.length === 0) {
     lines.push(fillLine(ctx, `  ${s('(no log lines yet — output streams here)', P.slate)}`));
   } else {
@@ -1115,7 +1115,7 @@ function getSkillsSnapshot(projectDir) {
 /**
  * Collect everything the cockpit needs. Called on refresh boundaries only.
  */
-export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, height = 32, projectDir = process.cwd() } = {}) {
+export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, height = 32, projectDir = process.cwd(), drawerTaskId } = {}) {
   const generatedAt = new Date().toISOString();
   if (demo || !db || typeof db.prepare !== 'function') {
     if (demo) return buildDemoData({ colorLevel, width, height });
@@ -1179,12 +1179,22 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
     LIMIT 20
   `);
 
-  const logs = {};
-  for (const row of logRows) {
-    const bucket = logs[row.task_id] || (logs[row.task_id] = []);
-    if (bucket.length < 8) bucket.push({ stream: row.stream, text: row.text, created_at: row.created_at });
+  const logBuckets = new Map();
+  for (const { task_id, stream, text, created_at } of logRows) {
+    const bucket = logBuckets.get(task_id) ?? [];
+    if (bucket.length === 0) logBuckets.set(task_id, bucket);
+    if (bucket.length < 8) bucket.unshift({ stream, text, created_at });
   }
-  for (const key of Object.keys(logs)) logs[key].reverse();
+  if (drawerTaskId && tasks.some((task) => task.task_id === drawerTaskId)) {
+    const tail = safeAll(db, `
+      SELECT stream, text, created_at
+      FROM task_logs
+      WHERE task_id = ?
+      ORDER BY id DESC
+      LIMIT ?
+    `, drawerTaskId, DRAWER_MAX_LINES).reverse();
+    logBuckets.set(drawerTaskId, tail);
+  }
 
   // v2.2 — optional Shared Room claims + budget policies. Both probes are wrapped in
   // safe helpers, so a pre-v2.2 database (no `room_claims` / `budget_policies`) renders
@@ -1251,7 +1261,7 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
     tasks,
     stats,
     events,
-    logs,
+    logs: Object.fromEntries(logBuckets),
     worktrees,
     merge_queue: mergeQueue,
     rooms,
@@ -1493,7 +1503,9 @@ export async function startInteractiveTui(db, {
     drawer: null, status: null,
     cancelArm: null, forceArm: null,
   };
-  const collect = () => collectTuiData(currentDb, { demo, colorLevel, width: cols, height: rows, projectDir });
+  const collect = () => collectTuiData(currentDb, {
+    demo, colorLevel, width: cols, height: rows, projectDir, drawerTaskId: state.drawer?.task_id,
+  });
 
   const closeHandle = (handle) => {
     if (!handle || typeof handle.close !== 'function') return;
@@ -1668,6 +1680,8 @@ export async function startInteractiveTui(db, {
       } else {
         state.drawer = { task_id: id };
         setStatus(`Task detail · ${id} · Enter closes · x cancels`, 'info', 4000);
+        refresh(true);
+        return;
       }
       draw(true);
     };

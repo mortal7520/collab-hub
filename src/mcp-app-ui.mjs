@@ -17,6 +17,15 @@ export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
 export const CHAT_STRIP_RESOURCE_URI = 'ui://collab-hub/chat-strip.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
+function formatTaskLogText(response, fallbackTask = response) {
+  const entries = response?.live_logs?.logs ?? response?.logs;
+  const lines = Array.isArray(entries)
+    ? entries.map((entry) => '[' + (entry.ts || '') + '] ' + (entry.text ?? entry.line ?? '')).join('\n')
+    : '';
+  const task = response?.task ?? fallbackTask;
+  return lines || task?.result_text || task?.error_message || JSON.stringify(response, null, 2);
+}
+
 /**
  * Compact Cyber-HUD Unicode summary card for text-only chat hosts (graceful fallback ladder).
  */
@@ -64,7 +73,7 @@ export function formatCyberHudCard(snap = {}) {
  * All dynamic data is delivered securely over the JSON-RPC 2.0 `postMessage` bridge (`ui/notifications/tool-result`
  * and `tools/call` -> `collab_cockpit_state`), or fetched from `/api/overview` when previewed standalone at `/cockpit`.
  */
-export function buildCockpitAppHtml() {
+export function buildCockpitAppHtml({ showTaskLogs = true } = {}) {
   return `<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -509,7 +518,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         </div>
         <div style="display:flex;gap:6px">
           <button type="button" class="btn cyan" id="btnTdPoll">Poll</button>
-          <button type="button" class="btn" id="btnTdLogs">Live Logs</button>
+          ${showTaskLogs ? '<button type="button" class="btn" id="btnTdLogs">Live Logs</button>' : ''}
           <button type="button" class="btn warn" id="btnTdCancel">Cancel</button>
           <button type="button" class="btn" id="btnTdClose" aria-label="Close task details">×</button>
         </div>
@@ -1513,16 +1522,31 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     } catch (err) { showToast(err.message); }
   });
 
+  ${formatTaskLogText.toString()}
+  let logRequest = 0;
+  function showTaskDetail(id, row = (appState.data.tasks || []).find((task) => task.task_id === id)) {
+    logRequest++;
+    appState.selectedTask = id;
+    $('#taskDetailCard').hidden = false;
+    $('#tdTitle').textContent = row?.title || id;
+    $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
+    $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+  }
+
   $('#btnTdClose').addEventListener('click', () => { $('#taskDetailCard').hidden = true; });
   $('#btnTdLogs')?.addEventListener('click', async () => {
-    if (!appState.selectedTask) return;
+    const taskId = appState.selectedTask;
+    if (!taskId) return;
+    const request = ++logRequest;
+    const isCurrent = () => request === logRequest && appState.selectedTask === taskId && !$('#taskDetailCard').hidden;
     try {
       const res = appState.mode === 'standalone'
-        ? await fetch('/api/tasks/logs?task_id=' + encodeURIComponent(appState.selectedTask)).then((r) => r.json())
-        : await callServer('collab_poll', { task_id: appState.selectedTask, wait_sec: 0 });
-      const lines = Array.isArray(res.logs) ? res.logs.map((l) => '[' + (l.ts || '') + '] ' + (l.line || '')).join('\\n') : '';
-      $('#tdBody').textContent = lines || res.result_text || res.error_message || JSON.stringify(res, null, 2);
-    } catch (err) { showToast(err.message); }
+        ? await fetch('/api/tasks/logs?task_id=' + encodeURIComponent(taskId)).then((r) => r.json())
+        : await callServer('collab_tasks', { task_id: taskId });
+      if (!isCurrent()) return;
+      const task = (appState.data.tasks || []).find((row) => row.task_id === taskId);
+      $('#tdBody').textContent = formatTaskLogText(res, task);
+    } catch (err) { if (isCurrent()) showToast(err.message); }
   });
   $('#btnTdPoll').addEventListener('click', async () => {
     if (!appState.selectedTask) return;
@@ -1578,12 +1602,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
           switchTab('tasks');
           appState.selectedTask = id;
           const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === id);
-          if (row) {
-            $('#taskDetailCard').hidden = false;
-            $('#tdTitle').textContent = row.title || id;
-            $('#tdMeta').textContent = id + ' | ' + (row.member || '') + ' | ' + (row.state || '');
-            $('#tdBody').textContent = row.result_text || row.error_message || row.prompt || '(no output yet)';
-          }
+          if (row) showTaskDetail(id, row);
         }
         return;
       }
@@ -1606,25 +1625,13 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     const ckIns = el.closest('[data-ck-inspect]');
     if (ckIns) {
-      const tid = ckIns.getAttribute('data-ck-inspect');
       switchTab('tasks');
-      appState.selectedTask = tid;
-      const row = (appState.data.tasks || []).find((tItem) => tItem.task_id === tid);
-      $('#taskDetailCard').hidden = false;
-      $('#tdTitle').textContent = row?.title || tid;
-      $('#tdMeta').textContent = tid + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
-      $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+      showTaskDetail(ckIns.getAttribute('data-ck-inspect'));
       return;
     }
     const tk = el.closest('[data-open-task]');
     if (tk) {
-      const id = tk.getAttribute('data-open-task');
-      appState.selectedTask = id;
-      const row = (appState.data.tasks || []).find((t) => t.task_id === id);
-      $('#taskDetailCard').hidden = false;
-      $('#tdTitle').textContent = row?.title || id;
-      $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
-      $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
+      showTaskDetail(tk.getAttribute('data-open-task'));
       return;
     }
     const pr = el.closest('[data-probe-mcp]');
