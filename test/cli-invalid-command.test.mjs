@@ -36,14 +36,18 @@ test('CLI rejects unknown commands, inherited object keys and invalid ports befo
   assert.deepEqual(JSON.parse(call('agent','list').stdout),JSON.parse(call('agents','list').stdout));
 });
 
-test('CLI reports a missing command module before initializing the runtime or ledger', (t) => {
+for (const [condition, moduleName, message] of [
+  ['missing module', 'missing-cli-tasks-commands.mjs', /Cannot find module.*missing-cli-tasks-commands\.mjs/],
+  ['missing handler', 'incomplete-cli-tasks-commands.mjs', /CLI module does not provide command "tasks"/],
+]) test(`CLI reports a ${condition} before initializing the runtime or ledger`, (t) => {
   const { dir, home, env } = runtime(t);
   const preload = path.join(dir, 'missing-module.mjs');
+  fs.writeFileSync(path.join(dir, 'incomplete-cli-tasks-commands.mjs'), 'export const commands = {};');
   fs.writeFileSync(preload, [
     "import { registerHooks } from 'node:module';",
     'registerHooks({ resolve(specifier, context, nextResolve) {',
     "  if (specifier === './cli-tasks-commands.mjs' && context.parentURL?.endsWith('/cli-full.mjs')) {",
-    "    return nextResolve('./missing-cli-tasks-commands.mjs', context);",
+    `    return nextResolve(new URL('./${moduleName}', import.meta.url).href, context);`,
     '  }',
     '  return nextResolve(specifier, context);',
     '} });',
@@ -53,8 +57,8 @@ test('CLI reports a missing command module before initializing the runtime or le
   });
   assert.equal(result.status, 1, result.error?.message || result.stderr);
   assert.equal(result.stdout, '');
-  assert.match(JSON.parse(result.stderr).error, /Cannot find module.*missing-cli-tasks-commands\.mjs/);
-  assert.equal(fs.existsSync(home), false, 'a failed command import must leave the runtime absent');
+  assert.equal(fs.existsSync(home), false, 'an unavailable CLI command must leave the runtime absent');
+  assert.match(JSON.parse(result.stderr).error, message);
 });
 
 for (const [entry, args] of [['CLI dashboard', [bin, 'start', '--port=0', '--json']],

@@ -54,6 +54,9 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       throw new Error(`Unknown command "${cmd}". Run collab-hub --help for usage.`);
     }
     const { commands } = await load();
+    if (typeof commands?.[name] !== 'function') {
+      throw new Error(`CLI module does not provide command "${name}".`);
+    }
     if (!isReadOnlyCmd) ensureRuntimeDirs();
     if (name === 'tui' || name === 'hud') db = await openTerminalDbReadOnly();
     else db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
