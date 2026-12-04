@@ -43,6 +43,23 @@ function escapeJsonPointer(segment) {
   return String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
 }
 
+function createAcpSession(sessionId, params, subagentRunId, now, { cwd = null, mode = 'supervised' } = {}) {
+  const session = {
+    session_id: sessionId,
+    cwd,
+    mode,
+    actor: String(params.actor || 'acp-agent').trim(),
+    subagentRunId,
+    status: 'active',
+    cancelled: false,
+    turns: [],
+    created_at: now,
+    updated_at: now,
+  };
+  rememberAcpSession(session);
+  return session;
+}
+
 function rememberAcpSession(session) {
   if (ACP_SESSIONS.size >= MAX_ACP_SESSIONS && !ACP_SESSIONS.has(session.session_id)) {
     const oldestKey = ACP_SESSIONS.keys().next().value;
@@ -190,19 +207,10 @@ export function handleAcpRpcMessage(db, msg, opts = {}) {
   if (method === 'session/new') {
     const sessionId = String(params.sessionId || params.session_id || `acp_${randomBytes(8).toString('hex')}`).trim();
     const now = nowIso();
-    const session = {
-      session_id: sessionId,
+    const session = createAcpSession(sessionId, params, subagentRunId, now, {
       cwd: String(params.cwd || '').trim() || null,
       mode: String(params.mode || 'supervised').trim(),
-      actor: String(params.actor || 'acp-agent').trim(),
-      subagentRunId,
-      status: 'active',
-      cancelled: false,
-      turns: [],
-      created_at: now,
-      updated_at: now,
-    };
-    rememberAcpSession(session);
+    });
     if (db) {
       logEvent(db, {
         eventType: 'v6.acp.session_new',
@@ -232,23 +240,7 @@ export function handleAcpRpcMessage(db, msg, opts = {}) {
       return rpcErr(id, -32602, 'prompt or content string is required for session/prompt');
     }
 
-    let session = ACP_SESSIONS.get(sessionId);
-    if (!session) {
-      const now = nowIso();
-      session = {
-        session_id: sessionId,
-        cwd: null,
-        mode: 'supervised',
-        actor: String(params.actor || 'acp-agent').trim(),
-        subagentRunId,
-        status: 'active',
-        cancelled: false,
-        turns: [],
-        created_at: now,
-        updated_at: now,
-      };
-      rememberAcpSession(session);
-    }
+    const session = ACP_SESSIONS.get(sessionId) || createAcpSession(sessionId, params, subagentRunId, nowIso());
     if (session.cancelled) {
       return rpcErr(id, -32002, `ACP session "${sessionId}" has been cancelled`, { sessionId, subagentRunId });
     }

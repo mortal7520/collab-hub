@@ -321,7 +321,7 @@ export async function runModuleCli(rawArgs = []) {
     return;
   }
 
-  if (sub === 'audit-verify') {
+  if (sub === 'audit-verify' || sub === 'roi') {
     const dbFile = getFlag(rawArgs, '--db', DB_PATH);
     const db = isSqliteMemoryTarget(dbFile) ? openHubDb(dbFile) : openHubDbReadOnly(dbFile);
     if (!db) {
@@ -331,9 +331,11 @@ export async function runModuleCli(rawArgs = []) {
     }
     try {
       bootAllEnabledPacks({ repoRoot, appRoot: effAppRoot, db });
-      const res = callCapabilitySync('audit-ledger:verify', { db });
+      const res = sub === 'audit-verify'
+        ? callCapabilitySync('audit-ledger:verify', { db })
+        : callCapabilitySync('perf-optimizer:token-roi', { db, action: 'summary' });
       console.log(JSON.stringify(res, null, 2));
-      if (!passOrDetached(res)) process.exitCode = 1;
+      if (sub === 'audit-verify' && !passOrDetached(res)) process.exitCode = 1;
     } finally {
       db.close();
     }
@@ -355,24 +357,6 @@ export async function runModuleCli(rawArgs = []) {
       });
       console.log(JSON.stringify(res, null, 2));
       if (!passOrDetached(res)) process.exitCode = 1;
-    } finally {
-      db.close();
-    }
-    return;
-  }
-
-  if (sub === 'roi') {
-    const dbFile = getFlag(rawArgs, '--db', DB_PATH);
-    const db = isSqliteMemoryTarget(dbFile) ? openHubDb(dbFile) : openHubDbReadOnly(dbFile);
-    if (!db) {
-      console.log(JSON.stringify({ ok: false, error: 'DB_NOT_FOUND', db_path: dbFile }, null, 2));
-      process.exitCode = 1;
-      return;
-    }
-    try {
-      bootAllEnabledPacks({ repoRoot, appRoot: effAppRoot, db });
-      const res = callCapabilitySync('perf-optimizer:token-roi', { db, action: 'summary' });
-      console.log(JSON.stringify(res, null, 2));
     } finally {
       db.close();
     }

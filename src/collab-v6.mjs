@@ -1937,38 +1937,22 @@ export function recomputeFleetRollups(db, { clusterKeys = null } = {}) {
     ? [...new Set(clusterKeys.map((k) => String(k || 'default').trim() || 'default'))]
     : null;
 
-  let rows;
-  if (targetKeys) {
-    const ph = targetKeys.map(() => '?').join(', ');
-    rows = db.prepare(`
-      SELECT
-        cluster_key,
-        COUNT(*) AS total_workers,
-        SUM(CASE WHEN paused = 0 AND state IN ('active', 'running') THEN 1 ELSE 0 END) AS active_workers,
-        SUM(CASE WHEN paused = 0 AND state = 'idle' THEN 1 ELSE 0 END) AS idle_workers,
-        SUM(CASE WHEN paused = 1 OR state = 'paused' THEN 1 ELSE 0 END) AS paused_workers,
-        SUM(CASE WHEN paused = 0 AND state = 'error' THEN 1 ELSE 0 END) AS error_workers,
-        COALESCE(SUM(monthly_spent_usd), 0.0) AS total_spent_usd,
-        COALESCE(SUM(monthly_budget_usd), 0.0) AS total_budget_usd
-      FROM v6_logical_fleet
-      WHERE cluster_key IN (${ph})
-      GROUP BY cluster_key
-    `).all(...targetKeys);
-  } else {
-    rows = getPreparedStmt(db, `
-      SELECT
-        cluster_key,
-        COUNT(*) AS total_workers,
-        SUM(CASE WHEN paused = 0 AND state IN ('active', 'running') THEN 1 ELSE 0 END) AS active_workers,
-        SUM(CASE WHEN paused = 0 AND state = 'idle' THEN 1 ELSE 0 END) AS idle_workers,
-        SUM(CASE WHEN paused = 1 OR state = 'paused' THEN 1 ELSE 0 END) AS paused_workers,
-        SUM(CASE WHEN paused = 0 AND state = 'error' THEN 1 ELSE 0 END) AS error_workers,
-        COALESCE(SUM(monthly_spent_usd), 0.0) AS total_spent_usd,
-        COALESCE(SUM(monthly_budget_usd), 0.0) AS total_budget_usd
-      FROM v6_logical_fleet
-      GROUP BY cluster_key
-    `).all();
-  }
+  const where = targetKeys ? 'WHERE cluster_key IN (' + targetKeys.map(() => '?').join(', ') + ')' : '';
+  const sql = `
+    SELECT
+      cluster_key,
+      COUNT(*) AS total_workers,
+      SUM(CASE WHEN paused = 0 AND state IN ('active', 'running') THEN 1 ELSE 0 END) AS active_workers,
+      SUM(CASE WHEN paused = 0 AND state = 'idle' THEN 1 ELSE 0 END) AS idle_workers,
+      SUM(CASE WHEN paused = 1 OR state = 'paused' THEN 1 ELSE 0 END) AS paused_workers,
+      SUM(CASE WHEN paused = 0 AND state = 'error' THEN 1 ELSE 0 END) AS error_workers,
+      COALESCE(SUM(monthly_spent_usd), 0.0) AS total_spent_usd,
+      COALESCE(SUM(monthly_budget_usd), 0.0) AS total_budget_usd
+    FROM v6_logical_fleet
+    ${where}
+    GROUP BY cluster_key
+  `;
+  const rows = targetKeys ? db.prepare(sql).all(...targetKeys) : getPreparedStmt(db, sql).all();
 
   const seenKeys = new Set();
   for (const r of rows) {

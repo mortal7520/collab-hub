@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   ArrowUpRight,
@@ -44,6 +44,29 @@ interface OnboardingLaunchpadProps {
   onRefresh: () => void;
   onOpenDispatch: () => void;
   onOpenTopology?: () => void;
+}
+
+function StepHeader({ number, icon, title, description, minWidth = false }: {
+  number: string;
+  icon: ReactNode;
+  title: string;
+  description: string;
+  minWidth?: boolean;
+}) {
+  return (
+    <div className={`flex items-start gap-3${minWidth ? ' min-w-0' : ''}`}>
+      <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
+        {number}
+      </span>
+      <div className="min-w-0">
+        <h2 className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+          {icon}
+          <span>{title}</span>
+        </h2>
+        <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">{description}</p>
+      </div>
+    </div>
+  );
 }
 
 export function OnboardingLaunchpad({
@@ -160,24 +183,17 @@ export function OnboardingLaunchpad({
           {/* Step 1: Detect & Connect AI Tools */}
           <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex items-start gap-3 min-w-0">
-                <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
-                  01
-                </span>
-                <div className="min-w-0">
-                  <h2 className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                    <PlugZap className="w-3.5 h-3.5 text-[var(--sky-accent)] shrink-0" />
-                    <span>{tr(lang, 'Detect & Connect My AI Tools', '检测并一键接入本机 AI 工具')}</span>
-                  </h2>
-                  <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                    {tr(
-                      lang,
-                      'Inspects local configs for Claude Code, Codex, Cursor, Windsurf, and Antigravity, then writes safe MCP entries with automatic .bak backups.',
-                      '自动扫描 Claude Code、Codex、Cursor、Windsurf、Antigravity 等客户端配置，并在备份 .bak 后写入 MCP 入口。',
-                    )}
-                  </p>
-                </div>
-              </div>
+              <StepHeader
+                number="01"
+                icon={<PlugZap className="w-3.5 h-3.5 text-[var(--sky-accent)] shrink-0" />}
+                title={tr(lang, 'Detect & Connect My AI Tools', '检测并一键接入本机 AI 工具')}
+                description={tr(
+                  lang,
+                  'Inspects local configs for Claude Code, Codex, Cursor, Windsurf, and Antigravity, then writes safe MCP entries with automatic .bak backups.',
+                  '自动扫描 Claude Code、Codex、Cursor、Windsurf、Antigravity 等客户端配置，并在备份 .bak 后写入 MCP 入口。',
+                )}
+                minWidth
+              />
               <button
                 type="button"
                 aria-label={tr(lang, 'Re-detect installed AI tools', '重新检测本机 AI 工具')}
@@ -244,24 +260,16 @@ export function OnboardingLaunchpad({
 
           {/* Step 2: Scan Workspace & Enable Safety Brakes */}
           <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
-            <div className="flex items-start gap-3">
-              <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
-                02
-              </span>
-              <div className="min-w-0">
-                <h2 className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                  <FolderSearch className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" />
-                  <span>{tr(lang, 'Scan Workspace & Enable Safety Brakes', '扫描工作区图谱并开启安全闸门')}</span>
-                </h2>
-                <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                  {tr(
-                    lang,
-                    'Indexes module dependencies for PageRank blast-radius analysis, seeds project memory, and activates default secret/fanout safety brakes.',
-                    '建立代码模块依赖与 PageRank 影响面索引，初始化项目记忆，并自动开启密钥与扇出安全闸门。',
-                  )}
-                </p>
-              </div>
-            </div>
+            <StepHeader
+              number="02"
+              icon={<FolderSearch className="w-3.5 h-3.5 text-[var(--status-ok)] shrink-0" />}
+              title={tr(lang, 'Scan Workspace & Enable Safety Brakes', '扫描工作区图谱并开启安全闸门')}
+              description={tr(
+                lang,
+                'Indexes module dependencies for PageRank blast-radius analysis, seeds project memory, and activates default secret/fanout safety brakes.',
+                '建立代码模块依赖与 PageRank 影响面索引，初始化项目记忆，并自动开启密钥与扇出安全闸门。',
+              )}
+            />
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <button
@@ -291,24 +299,16 @@ export function OnboardingLaunchpad({
 
           {/* Step 3: Explore Interactive Sample Mission */}
           <section className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3.5 space-y-2">
-            <div className="flex items-start gap-3">
-              <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--bg-solid)] border border-[var(--border-hairline)] text-[var(--sky-accent)] shrink-0">
-                03
-              </span>
-              <div className="min-w-0">
-                <h2 className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                  <Compass className="w-3.5 h-3.5 text-[var(--sky-accent)] shrink-0" />
-                  <span>{tr(lang, 'Explore Interactive Sample Mission', '体验完整交互式示例任务')}</span>
-                </h2>
-                <p className="text-[12px] text-[var(--text-secondary)] mt-0.5 leading-relaxed">
-                  {tr(
-                    lang,
-                    'Test-drive multi-agent diffs, line-anchored comments, Dagre topology, checkpoint forks, and AI governance inside a live resettable sandbox.',
-                    '无需等待真实任务，立即在可重置的交互沙盒中体验多 Agent 代码 Diff、行级批注、空间拓扑、检查点分叉与 AI 治理。',
-                  )}
-                </p>
-              </div>
-            </div>
+            <StepHeader
+              number="03"
+              icon={<Compass className="w-3.5 h-3.5 text-[var(--sky-accent)] shrink-0" />}
+              title={tr(lang, 'Explore Interactive Sample Mission', '体验完整交互式示例任务')}
+              description={tr(
+                lang,
+                'Test-drive multi-agent diffs, line-anchored comments, Dagre topology, checkpoint forks, and AI governance inside a live resettable sandbox.',
+                '无需等待真实任务，立即在可重置的交互沙盒中体验多 Agent 代码 Diff、行级批注、空间拓扑、检查点分叉与 AI 治理。',
+              )}
+            />
 
             <div className="pt-1">
               <a

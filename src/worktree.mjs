@@ -1200,6 +1200,23 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
       };
     }
 
+    function cleanedResult(approvalStatus) {
+      return {
+        reconciled: true,
+        outcome: 'already_cleaned',
+        task_id: safeTask,
+        base_ref: baseRef,
+        head_sha: baseTipSha,
+        worktree_state: 'cleaned',
+        approval_id: execApr?.approval_id || null,
+        approval_status: approvalStatus,
+        receipt_id: null,
+        applied_upgrades: [],
+        cleaned: true,
+        cleanup_warning: null,
+    };
+    }
+
     if (row.state === 'cleaned') {
       let finalized = false;
       let released = false;
@@ -1218,20 +1235,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
           throw err;
         }
       }
-      return {
-        reconciled: true,
-        outcome: 'already_cleaned',
-        task_id: safeTask,
-        base_ref: baseRef,
-        head_sha: baseTipSha,
-        worktree_state: 'cleaned',
-        approval_id: execApr?.approval_id || null,
-        approval_status: finalized ? 'consumed' : (released ? 'approved' : null),
-        receipt_id: null,
-        applied_upgrades: [],
-        cleaned: true,
-        cleanup_warning: null,
-      };
+      return cleanedResult(finalized ? 'consumed' : released ? 'approved' : null);
     }
 
     if (isMerged) {
@@ -1264,22 +1268,7 @@ export function reconcileWorktreeMerge(db, { taskId, approvalId = null, cleanup 
         throw err;
       }
 
-      if (latestWasCleaned) {
-        return {
-          reconciled: true,
-          outcome: 'already_cleaned',
-          task_id: safeTask,
-          base_ref: baseRef,
-          head_sha: baseTipSha,
-          worktree_state: 'cleaned',
-          approval_id: execApr?.approval_id || null,
-          approval_status: finalized ? 'consumed' : null,
-          receipt_id: null,
-          applied_upgrades: [],
-          cleaned: true,
-          cleanup_warning: null,
-        };
-      }
+      if (latestWasCleaned) return cleanedResult(finalized ? 'consumed' : null);
 
       callCapabilitySync('self-evolution:export-side-effects', { db, upgrades: appliedUpgrades, taskId: safeTask, opts: { repoDir: row.repo_dir } }, { fallback: null });
 

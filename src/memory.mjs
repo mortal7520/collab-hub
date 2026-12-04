@@ -5,7 +5,7 @@ import { MEMORY_DIR } from './config.mjs';
 import {
   canonicalFilePath,
   flushPendingMemoryExports,
-  formatMemoryMarkdown,
+  formatStoredMemoryMarkdown,
   logEvent,
   memoryNoteKeyHash,
   onDbTransactionSettled,
@@ -228,18 +228,7 @@ export function writeMemoryNote(db, {
       }
       const committedPath = String(committed.file_path || filePath);
       const committedDir = path.dirname(committedPath);
-      const md = formatMemoryMarkdown({
-        project: safeProject,
-        slug: safeSlug,
-        title: committed.title,
-        tags: committed.tags,
-        author: committed.author,
-        updatedAt: committed.updated_at,
-        content: committed.content,
-        trustTier: committed.trust_tier || 'observed',
-        supersedesSlug: committed.supersedes_slug || null,
-        supersededBy: committed.superseded_by || null,
-      });
+      const md = formatStoredMemoryMarkdown(committed, safeProject, safeSlug);
       fs.mkdirSync(committedDir, { recursive: true });
       try {
         const st = fs.lstatSync(committedPath);

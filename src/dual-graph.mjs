@@ -222,6 +222,29 @@ export function upsertAsset(db, {
   const metaJson = JSON.stringify(meta && typeof meta === 'object' ? meta : {});
 
   const cleanProjNorm = normProjectForAssetKey(cleanProj);
+  function migrateAssetIdentity(assetId) {
+    getPreparedStmt(db, `
+      UPDATE asset_nodes
+      SET asset_key = ?,
+          name = ?,
+          ref_path = ?,
+          parent_asset_id = COALESCE(?, parent_asset_id),
+          scope_status = ?,
+          meta_json = ?,
+          updated_at = ?
+      WHERE asset_id = ?
+    `).run(
+      assetKey,
+      cleanName,
+      cleanRef,
+      parentAssetId || null,
+      cleanScope,
+      metaJson,
+      now,
+      assetId,
+    );
+  }
+
   let row = null;
   const ownTx = !db.isTransaction;
   if (ownTx) db.exec('BEGIN IMMEDIATE;');
@@ -254,26 +277,7 @@ export function upsertAsset(db, {
     if (!existingByKey && legacyAssetKey !== assetKey) {
       const legacyRow = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(legacyAssetKey);
       if (legacyRow && normProjectForAssetKey(legacyRow.project) === cleanProjNorm) {
-        getPreparedStmt(db, `
-          UPDATE asset_nodes
-          SET asset_key = ?,
-              name = ?,
-              ref_path = ?,
-              parent_asset_id = COALESCE(?, parent_asset_id),
-              scope_status = ?,
-              meta_json = ?,
-              updated_at = ?
-          WHERE asset_id = ?
-        `).run(
-          assetKey,
-          cleanName,
-          cleanRef,
-          parentAssetId || null,
-          cleanScope,
-          metaJson,
-          now,
-          legacyRow.asset_id,
-        );
+        migrateAssetIdentity(legacyRow.asset_id);
         migratedLegacy = true;
       }
     }
@@ -288,26 +292,7 @@ export function upsertAsset(db, {
         const fullSiblings = getPreparedStmt(db, 'SELECT project, ref_path FROM asset_nodes WHERE kind = ?').all(cleanKind)
           .filter((r) => normProjectForAssetKey(r.project) === cleanProjNorm && String(r.ref_path || '').length > 320 && canonicalAssetKey(cleanProj, cleanKind, String(r.ref_path || '').slice(0, 320)) === truncKey);
         if (fullSiblings.length === 0) {
-          getPreparedStmt(db, `
-            UPDATE asset_nodes
-            SET asset_key = ?,
-                name = ?,
-                ref_path = ?,
-                parent_asset_id = COALESCE(?, parent_asset_id),
-                scope_status = ?,
-                meta_json = ?,
-                updated_at = ?
-            WHERE asset_id = ?
-          `).run(
-            assetKey,
-            cleanName,
-            cleanRef,
-            parentAssetId || null,
-            cleanScope,
-            metaJson,
-            now,
-            truncCandidates[0].asset_id,
-          );
+          migrateAssetIdentity(truncCandidates[0].asset_id);
           migratedLegacy = true;
         }
       }

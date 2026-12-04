@@ -44,6 +44,39 @@ function memberDotTone(state: string): string {
   return 'bg-[var(--text-muted)]';
 }
 
+function MemberRailRow({ member: m, active, optional = false, label, onSelect }: {
+  member: MemberStatus;
+  active: boolean;
+  optional?: boolean;
+  label: string;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-rail-member={m.member}
+      onClick={onSelect}
+      className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 border-l-2 transition-colors${optional ? ' opacity-80' : ''} ${
+        active
+          ? 'border-l-[var(--sky-accent)] bg-[var(--bg-active)]'
+          : 'border-l-transparent hover:bg-[var(--bg-hover)]'
+      }`}
+    >
+      <span className="flex items-center gap-2 min-w-0">
+        <span className={`w-2 h-2 rounded-sm shrink-0 ${memberDotTone(m.state)}`} />
+        <span className={optional
+            ? 'font-medium text-[11px] text-[var(--text-secondary)] truncate'
+            : 'font-medium text-[12px] text-[var(--text-primary)] truncate'}>
+          {m.name || m.member}
+        </span>
+      </span>
+      <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+        {label}
+      </span>
+    </button>
+  );
+}
+
 export function AttentionRail({
   lang,
   inbox,
@@ -467,38 +500,17 @@ export function AttentionRail({
                   tasks.find((t) => t.member === m.member && ['running', 'needs_input', 'dispatched'].includes(t.state))?.task_id ||
                   tasks.find((t) => t.member === m.member)?.task_id ||
                   undefined;
-                const active = selectedEntity?.kind === 'agent' && selectedEntity.member === m.member;
+                const label = info && info.activeTasks > 0
+                  ? tr(lang, `${info.activeTasks} active`, `${info.activeTasks} 进行中`)
+                  : formatStateLabel(lang, m.state || 'idle');
                 return (
-                  <button
+                  <MemberRailRow
                     key={m.member}
-                    type="button"
-                    data-rail-member={m.member}
-                    onClick={() =>
-                      onSelectEntity({
-                        kind: 'agent',
-                        id: m.member,
-                        member: m.member,
-                        taskId: primaryTask,
-                      })
-                    }
-                    className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 border-l-2 transition-colors ${
-                      active
-                        ? 'border-l-[var(--sky-accent)] bg-[var(--bg-active)]'
-                        : 'border-l-transparent hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className={`w-2 h-2 rounded-sm shrink-0 ${memberDotTone(m.state)}`} />
-                      <span className="font-medium text-[12px] text-[var(--text-primary)] truncate">
-                        {m.name || m.member}
-                      </span>
-                    </span>
-                    <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
-                      {info && info.activeTasks > 0
-                        ? tr(lang, `${info.activeTasks} active`, `${info.activeTasks} 进行中`)
-                        : formatStateLabel(lang, m.state || 'idle')}
-                    </span>
-                  </button>
+                    member={m}
+                    active={selectedEntity?.kind === 'agent' && selectedEntity.member === m.member}
+                    label={label}
+                    onSelect={() => onSelectEntity({ kind: 'agent', id: m.member, member: m.member, taskId: primaryTask })}
+                  />
                 );
               })}
 
@@ -515,38 +527,16 @@ export function AttentionRail({
                       <span>{tr(lang, `Optional Bridges (${optionalBridges.length})`, `可选桥接 (${optionalBridges.length})`)}</span>
                     </span>
                   </button>
-                  {showOptionalBridges && optionalBridges.map((m) => {
-                    const active = selectedEntity?.kind === 'agent' && selectedEntity.member === m.member;
-                    return (
-                      <button
-                        key={m.member}
-                        type="button"
-                        data-rail-member={m.member}
-                        onClick={() =>
-                          onSelectEntity({
-                            kind: 'agent',
-                            id: m.member,
-                            member: m.member,
-                          })
-                        }
-                        className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 border-l-2 transition-colors opacity-80 ${
-                          active
-                            ? 'border-l-[var(--sky-accent)] bg-[var(--bg-active)]'
-                            : 'border-l-transparent hover:bg-[var(--bg-hover)]'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <span className={`w-2 h-2 rounded-sm shrink-0 ${memberDotTone(m.state)}`} />
-                          <span className="font-medium text-[11px] text-[var(--text-secondary)] truncate">
-                            {m.name || m.member}
-                          </span>
-                        </span>
-                        <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
-                          {formatStateLabel(lang, m.state || 'unconfigured')}
-                        </span>
-                      </button>
-                    );
-                  })}
+                  {showOptionalBridges && optionalBridges.map((m) => (
+                    <MemberRailRow
+                      key={m.member}
+                      member={m}
+                      active={selectedEntity?.kind === 'agent' && selectedEntity.member === m.member}
+                      optional
+                      label={formatStateLabel(lang, m.state || 'unconfigured')}
+                      onSelect={() => onSelectEntity({ kind: 'agent', id: m.member, member: m.member })}
+                    />
+                  ))}
                 </div>
               )}
 
