@@ -33,8 +33,11 @@ try {
     TMP: scratch,
     TMPDIR: scratch,
   });
-  const { status, error } = spawnSync(process.execPath,
-    ['--test', ...process.argv.slice(2), 'test/*.test.mjs'], { env, stdio: 'inherit' });
+  const args = process.argv.slice(2);
+  // A file can come first, or follow -- when passing Node test options.
+  const hasFiles = args.includes('--') || (args.length > 0 && !args[0].startsWith('-'));
+  const testArgs = hasFiles ? args : [...args, 'test/*.test.mjs'];
+  const { status, error } = spawnSync(process.execPath, ['--test', ...testArgs], { env, stdio: 'inherit' });
   if (error) throw error;
   process.exitCode = status ?? 1;
 } finally {
