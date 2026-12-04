@@ -112,7 +112,7 @@ test('Shared Rooms keep one contract across HTTP, MCP and CLI', async () => {
   assert.equal((await http('GET', '/api/rooms?room_id=parity-room')).status, 200);
   assert.equal((await mcp('collab_room', { action: 'status', name: 'parity-room' })).payload.room.name, 'parity-room');
   assert.equal((await mcp('collab_room', { action: 'status', project_dir: proj })).payload.room.name, 'parity-room');
-  const worktree = path.join(root, 'worktree');
+  const worktree = path.join(root, 'worktree-Épreuve');
   const worktreeAlias = path.join(root, 'worktree-link');
   fs.mkdirSync(worktree);
   fs.symlinkSync(worktree, worktreeAlias, 'junction');
@@ -121,6 +121,9 @@ test('Shared Rooms keep one contract across HTTP, MCP and CLI', async () => {
   const aliasStatus = await mcp('collab_room', { action: 'status', project_dir: worktreeAlias });
   assert.equal(aliasStatus.isError, false, aliasStatus.text);
   assert.equal(aliasStatus.payload.room.name, 'parity-room');
+  const unicodeStatus = await mcp('collab_room', { action: 'status', project_dir: worktree });
+  assert.equal(unicodeStatus.isError, false, unicodeStatus.text);
+  assert.equal(unicodeStatus.payload.room.name, 'parity-room');
   assert.equal((await http('GET', '/api/rooms?room_id=missing')).status, 404);
 
   const httpClaim = await http('POST', '/api/rooms/claim', {

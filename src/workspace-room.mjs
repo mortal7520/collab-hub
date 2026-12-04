@@ -3322,9 +3322,17 @@ export function findRoomForProjectDir(db, projectDir) {
       if (norm(r.room_dir) === target) return r;
     }
     const worktreeByPath = db.prepare('SELECT repo_dir FROM worktrees WHERE LOWER(REPLACE(worktree_path, \'\\\', \'/\')) = ?');
-    const rawKey = raw.toLowerCase().replaceAll('\\', '/');
-    const targetKey = target.toLowerCase().replaceAll('\\', '/');
-    const wt = worktreeByPath.get(rawKey) || (targetKey !== rawKey ? worktreeByPath.get(targetKey) : null);
+    const pathKey = (value) => value.toLowerCase().replaceAll('\\', '/');
+    const rawKey = pathKey(raw);
+    const targetKey = pathKey(target);
+    let wt = worktreeByPath.get(rawKey) || (targetKey !== rawKey ? worktreeByPath.get(targetKey) : null);
+    // SQLite LOWER only folds ASCII. Use the same JavaScript comparison on both sides for Unicode aliases.
+    if (!wt && /[^\x00-\x7F]/.test(rawKey + targetKey)) {
+      for (const candidate of db.prepare('SELECT repo_dir, worktree_path FROM worktrees').iterate()) {
+        const key = pathKey(candidate.worktree_path);
+        if (key === rawKey || key === targetKey) { wt = candidate; break; }
+      }
+    }
     if (wt?.repo_dir) {
       const repoNorm = norm(wt.repo_dir);
       for (const r of rooms) {
