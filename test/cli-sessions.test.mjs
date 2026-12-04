@@ -78,9 +78,9 @@ test('one-shot review approval binds the lifecycle and retains only a receipt af
   await assert.rejects(run(input,guarded),err=>{approval=err.approval;return err.code==='APPROVAL_REQUIRED';});
   decideApprovalRequest(db,{approvalId:approval.approval_id,decision:'approve',decidedBy:'fixture operator'});
   await assert.rejects(run({...start,prompt:input.prompt,approval_id:approval.approval_id},guarded),{code:'APPROVAL_PAYLOAD_MISMATCH'});
-  const executed=await approveAndResumeWithRuntime(db,{approvalId:approval.approval_id,allowAlreadyApproved:true},{cliSessions:guarded});
-  assert.equal(executed.result.result,'done');
-  assert.equal(executed.approval.resume_payload,null);
+  assert.equal(approval.resume_payload,null);
+  const executed=await run({...input,approval_id:approval.approval_id},guarded);
+  assert.equal(executed.result,'done');
   const replay=await run(input,guarded);
   assert.equal(Object.hasOwn(replay,'result'),false);
   assert.equal(replay.session.ephemeral,true);

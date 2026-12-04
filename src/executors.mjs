@@ -2834,6 +2834,7 @@ export async function cancelTask(db, taskId, { reason = 'Cancelled by operator',
   const safeTaskId = assertValidTaskId(taskId, 'task_id');
   const existing = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   if (!existing) throw new Error(`Task not found: ${safeTaskId}`);
+  if (existing.channel?.startsWith('cli-session/')) throw Object.assign(new Error('Inspect the original request with session get. Use session reconcile after confirming the provider has stopped.'), { code: 'CLI_SESSION_RECOVERY_REQUIRED' });
   if (TERMINAL_STATES.has(existing.state)) {
     throw new Error(`Task ${safeTaskId} is already in terminal state=${existing.state}; cannot cancel.`);
   }
@@ -3364,6 +3365,7 @@ export function reconcileTask(db, {
   const safeTaskId = assertValidTaskId(taskId, 'task_id');
   const existing = parseTaskRow(db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(safeTaskId));
   if (!existing) throw new Error(`Task not found: ${safeTaskId}`);
+  if (existing.channel?.startsWith('cli-session/')) throw Object.assign(new Error('Use the local session reconcile command with the original request ID.'), { code: 'CLI_SESSION_RECOVERY_REQUIRED' });
   if (TERMINAL_STATES.has(existing.state)) {
     throw new Error(`Task ${safeTaskId} is already in terminal state=${existing.state}; refusing to overwrite.`);
   }

@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactArtifactSecrets } from './artifacts.mjs';
 import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
-import { logEvent } from './db.mjs';
+import { getPreparedStmt, logEvent } from './db.mjs';
 import { cachedGraphQuery } from './graph-query-cache.mjs';
 import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs';
 
@@ -185,7 +185,7 @@ function allocateFreeAssetId(db, assetKey) {
   let candidate = `ast_${sha256Hex(assetKey).slice(0, 12)}`;
   let salt = 1;
   while (true) {
-    const held = db.prepare('SELECT asset_key FROM asset_nodes WHERE asset_id = ?').get(candidate);
+    const held = getPreparedStmt(db, 'SELECT asset_key FROM asset_nodes WHERE asset_id = ?').get(candidate);
     if (!held || held.asset_key === assetKey) return candidate;
     candidate = `ast_${sha256Hex(`${assetKey}#${salt}`).slice(0, 12)}`;
     salt += 1;
@@ -226,7 +226,7 @@ export function upsertAsset(db, {
   const ownTx = !db.isTransaction;
   if (ownTx) db.exec('BEGIN IMMEDIATE;');
   try {
-    let existingByKey = db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey);
+    let existingByKey = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey);
     // Reverse migration guard: if a pre-Round-5 legacy row from a different case project (e.g. Équipe)
     // is still parked on the lowercase key (équipe::...), evacuate it to its canonical key in place
     // before inserting the distinct lowercase project's asset!
@@ -237,24 +237,24 @@ export function upsertAsset(db, {
         existingByKey.ref_path || existingByKey.name,
       );
       let evacKey = ownerCanonicalKey;
-      if (evacKey === existingByKey.asset_key || db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
+      if (evacKey === existingByKey.asset_key || getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
         evacKey = `${ownerCanonicalKey}::legacy::${existingByKey.asset_id}`;
         let suffix = 1;
-        while (evacKey === existingByKey.asset_key || db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
+        while (evacKey === existingByKey.asset_key || getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_key = ?').get(evacKey)) {
           evacKey = `${ownerCanonicalKey}::legacy::${existingByKey.asset_id}#${suffix}`;
           suffix += 1;
         }
       }
-      db.prepare('UPDATE asset_nodes SET asset_key = ?, updated_at = ? WHERE asset_id = ?')
+      getPreparedStmt(db, 'UPDATE asset_nodes SET asset_key = ?, updated_at = ? WHERE asset_id = ?')
         .run(evacKey, now, existingByKey.asset_id);
       existingByKey = null;
     }
 
     let migratedLegacy = false;
     if (!existingByKey && legacyAssetKey !== assetKey) {
-      const legacyRow = db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(legacyAssetKey);
+      const legacyRow = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(legacyAssetKey);
       if (legacyRow && normProjectForAssetKey(legacyRow.project) === cleanProjNorm) {
-        db.prepare(`
+        getPreparedStmt(db, `
           UPDATE asset_nodes
           SET asset_key = ?,
               name = ?,
@@ -282,13 +282,13 @@ export function upsertAsset(db, {
       const truncKey = canonicalAssetKey(cleanProj, cleanKind, truncRef);
       const truncLegacyRef = truncRef.replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
       const truncLegacyKey = `${legacyProj}::${cleanKind.toLowerCase()}::${truncLegacyRef}`;
-      const truncCandidates = db.prepare('SELECT * FROM asset_nodes WHERE asset_key IN (?, ?)').all(truncKey, truncLegacyKey)
+      const truncCandidates = getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key IN (?, ?)').all(truncKey, truncLegacyKey)
         .filter((r) => normProjectForAssetKey(r.project) === cleanProjNorm && r.kind === cleanKind && String(r.ref_path || '').length === 320);
       if (truncCandidates.length === 1) {
-        const fullSiblings = db.prepare('SELECT project, ref_path FROM asset_nodes WHERE kind = ?').all(cleanKind)
+        const fullSiblings = getPreparedStmt(db, 'SELECT project, ref_path FROM asset_nodes WHERE kind = ?').all(cleanKind)
           .filter((r) => normProjectForAssetKey(r.project) === cleanProjNorm && String(r.ref_path || '').length > 320 && canonicalAssetKey(cleanProj, cleanKind, String(r.ref_path || '').slice(0, 320)) === truncKey);
         if (fullSiblings.length === 0) {
-          db.prepare(`
+          getPreparedStmt(db, `
             UPDATE asset_nodes
             SET asset_key = ?,
                 name = ?,
@@ -314,7 +314,7 @@ export function upsertAsset(db, {
     }
     if (!migratedLegacy) {
       const targetAssetId = existingByKey ? existingByKey.asset_id : allocateFreeAssetId(db, assetKey);
-      db.prepare(`
+      getPreparedStmt(db, `
         INSERT INTO asset_nodes (asset_id, project, asset_key, kind, name, ref_path, parent_asset_id, scope_status, meta_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(asset_key) DO UPDATE SET
@@ -339,7 +339,7 @@ export function upsertAsset(db, {
       );
     }
 
-    row = parseAssetRow(db.prepare('SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey));
+    row = parseAssetRow(getPreparedStmt(db, 'SELECT * FROM asset_nodes WHERE asset_key = ?').get(assetKey));
     if (ownTx) db.exec('COMMIT;');
   } catch (err) {
     if (ownTx) {
@@ -362,27 +362,48 @@ export function linkAssets(db, { fromAssetId, toAssetId, relation = 'contains', 
     throw new Error(`Invalid asset relation "${relation}". Allowed: ${ASSET_EDGE_RELATIONS.join(', ')}`);
   }
   if (!fromAssetId || !toAssetId) throw new Error('from_asset_id and to_asset_id are required');
-  const fromRow = db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(fromAssetId);
-  const toRow = db.prepare('SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(toAssetId);
+  const fromRow = getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(fromAssetId);
+  const toRow = getPreparedStmt(db, 'SELECT asset_id FROM asset_nodes WHERE asset_id = ?').get(toAssetId);
   if (!fromRow) throw new Error(`Source asset not found: ${fromAssetId}`);
   if (!toRow) throw new Error(`Target asset not found: ${toAssetId}`);
 
   if (preserveManual) {
-    const existingEdge = db.prepare('SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel);
+    const existingEdge = getPreparedStmt(db, 'SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel);
     if (existingEdge) {
       let existingMeta = {};
       try { existingMeta = JSON.parse(existingEdge.meta_json || '{}'); } catch { existingMeta = {}; }
       if (existingMeta?.scanner_owned !== true) return parseAssetEdgeRow(existingEdge);
     }
   }
-  const edgeId = `ae_${sha256Hex(`${fromAssetId}:${toAssetId}:${cleanRel}`).slice(0, 12)}`;
+  writeAssetEdge(db, fromAssetId, toAssetId, cleanRel, JSON.stringify(meta && typeof meta === 'object' ? meta : {}));
+  return parseAssetEdgeRow(getPreparedStmt(db, 'SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel));
+}
+
+function writeAssetEdge(db, fromAssetId, toAssetId, relation, metaJson) {
+  const edgeId = `ae_${sha256Hex(`${fromAssetId}:${toAssetId}:${relation}`).slice(0, 12)}`;
   const now = new Date().toISOString();
-  db.prepare(`
+  getPreparedStmt(db, `
     INSERT INTO asset_edges (edge_id, from_asset_id, to_asset_id, relation, meta_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(from_asset_id, to_asset_id, relation) DO UPDATE SET meta_json = excluded.meta_json
-  `).run(edgeId, fromAssetId, toAssetId, cleanRel, JSON.stringify(meta && typeof meta === 'object' ? meta : {}), now);
-  return parseAssetEdgeRow(db.prepare('SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel));
+  `).run(edgeId, fromAssetId, toAssetId, relation, metaJson, now);
+}
+
+// The scanner only counts links. Check both endpoints and ownership in one
+// statement, and avoid fetching the just-written edge solely to discard it.
+function linkScannedAssets(db, fromAssetId, toAssetId, relation) {
+  const edge = getPreparedStmt(db, `
+    SELECT source.asset_id AS source_id, target.asset_id AS target_id, edge.from_asset_id AS existing, edge.meta_json
+    FROM (SELECT ? AS src, ? AS dst, ? AS rel) AS requested
+    LEFT JOIN asset_nodes AS source ON source.asset_id = requested.src
+    LEFT JOIN asset_nodes AS target ON target.asset_id = requested.dst
+    LEFT JOIN asset_edges AS edge ON edge.from_asset_id = requested.src
+      AND edge.to_asset_id = requested.dst AND edge.relation = requested.rel
+  `).get(fromAssetId, toAssetId, relation);
+  if (!edge.source_id) throw new Error(`Source asset not found: ${fromAssetId}`);
+  if (!edge.target_id) throw new Error(`Target asset not found: ${toAssetId}`);
+  if (edge.existing != null && parseJsonSafe(edge.meta_json, {}).scanner_owned !== true) return;
+  writeAssetEdge(db, fromAssetId, toAssetId, relation, '{"scanner_owned":true}');
 }
 
 export function listAssets(db, options = {}) {
@@ -659,6 +680,42 @@ function extractCodeAssets(content, fileExt = '') {
   };
 }
 
+// Only the built-in JS/TS extractor is a pure function of the decoded source.
+// Read the file under the normal containment checks every time. A fresh digest
+// also handles same-size edits that restore the original modification time.
+const jsExtractions = new WeakMap();
+const jsExtractionExtensions = new Set(['.js', '.mjs', '.ts', '.tsx', '.jsx']);
+const extractionBudgetBytes = 16 * 1024 * 1024;
+
+function extractScannedCode(db, text, ext) {
+  if (!jsExtractionExtensions.has(ext)) return extractCodeAssets(text, ext);
+  let cache = jsExtractions.get(db);
+  if (!cache) {
+    cache = { entries: new Map(), sourceBytes: 0 };
+    jsExtractions.set(db, cache);
+  }
+  const key = ext + ':' + sha256Hex(text);
+  const existing = cache.entries.get(key);
+  if (existing) {
+    cache.entries.delete(key);
+    cache.entries.set(key, existing);
+    return existing.value;
+  }
+  const value = extractCodeAssets(text, ext);
+  // Substrings can retain the backing source string. Bound the source size as
+  // well as the number of parsed files retained by each database connection.
+  const bytes = text.length * 2;
+  if (bytes > extractionBudgetBytes) return value;
+  while (cache.entries.size >= 1024 || cache.sourceBytes + bytes > extractionBudgetBytes) {
+    const oldest = cache.entries.keys().next().value;
+    cache.sourceBytes -= cache.entries.get(oldest).bytes;
+    cache.entries.delete(oldest);
+  }
+  cache.sourceBytes += bytes;
+  cache.entries.set(key, { value, bytes });
+  return value;
+}
+
 function resolveRelativeImportAsset(fromRelPosix, spec, scannedMap, goModulePath = null) {
   let cleanSpec = String(spec || '').trim().replaceAll('\\', '/');
   if (!cleanSpec) return null;
@@ -830,7 +887,7 @@ export function scanProjectAssets(db, {
       }
       wasTruncated = Boolean(readRes.truncated);
       if (wasTruncated) truncatedRelPaths.add(relPosix.toLowerCase());
-      extracted = extractCodeAssets(readRes.text, ext);
+      extracted = extractScannedCode(db, readRes.text, ext);
       if (extracted.providerDetached) truncatedRelPaths.add(relPosix.toLowerCase());
     }
     preparedItems.push({ item, extracted, wasTruncated });
@@ -857,10 +914,10 @@ export function scanProjectAssets(db, {
     bumpKind(kind);
     scannedMap.set(relPosix.toLowerCase(), fileAsset);
 
-    db.prepare(
+    getPreparedStmt(db,
       "DELETE FROM asset_edges WHERE to_asset_id = ? AND from_asset_id != ? AND relation = 'contains' AND json_extract(meta_json, '$.scanner_owned') = 1",
     ).run(fileAsset.asset_id, repoAsset.asset_id);
-    linkAssets(db, { fromAssetId: repoAsset.asset_id, toAssetId: fileAsset.asset_id, relation: 'contains', meta: { scanner_owned: true }, preserveManual: true });
+    linkScannedAssets(db, repoAsset.asset_id, fileAsset.asset_id, 'contains');
     edgesUpserted += 1;
 
     if (extracted) {
@@ -868,7 +925,7 @@ export function scanProjectAssets(db, {
         pendingImportLinks.push({ relPosix, fileAsset, relativeImports: extracted.relativeImports });
       }
       if (!wasTruncated) {
-        db.prepare(
+        getPreparedStmt(db,
           "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('exposes', 'reads_writes') AND json_extract(meta_json, '$.scanner_owned') = 1",
         ).run(fileAsset.asset_id);
       }
@@ -884,7 +941,7 @@ export function scanProjectAssets(db, {
           });
           assetsUpserted += 1;
           bumpKind('endpoint');
-          linkAssets(db, { fromAssetId: fileAsset.asset_id, toAssetId: epAsset.asset_id, relation: 'exposes', meta: { scanner_owned: true }, preserveManual: true });
+          linkScannedAssets(db, fileAsset.asset_id, epAsset.asset_id, 'exposes');
           edgesUpserted += 1;
         }
         for (const tbl of extracted.tables) {
@@ -898,24 +955,24 @@ export function scanProjectAssets(db, {
           });
           assetsUpserted += 1;
           bumpKind('table');
-          linkAssets(db, { fromAssetId: fileAsset.asset_id, toAssetId: tblAsset.asset_id, relation: 'reads_writes', meta: { scanner_owned: true }, preserveManual: true });
+          linkScannedAssets(db, fileAsset.asset_id, tblAsset.asset_id, 'reads_writes');
           edgesUpserted += 1;
         }
       }
     }
   }
 
-  const clearScannerDepEdgesStmt = db.prepare(
+  const clearScannerDepEdgesStmt = getPreparedStmt(db,
     "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('depends_on', 'verifies') AND json_extract(meta_json, '$.scanner_owned') = 1",
   );
-  const clearAbsentOutEdgesStmt = db.prepare(
+  const clearAbsentOutEdgesStmt = getPreparedStmt(db,
     "DELETE FROM asset_edges WHERE from_asset_id = ? AND relation IN ('depends_on', 'verifies', 'exposes', 'reads_writes') AND json_extract(meta_json, '$.scanner_owned') = 1",
   );
-  const clearAbsentContainsStmt = db.prepare(
+  const clearAbsentContainsStmt = getPreparedStmt(db,
     "DELETE FROM asset_edges WHERE to_asset_id = ? AND relation = 'contains' AND json_extract(meta_json, '$.scanner_owned') = 1",
   );
   const resolutionMap = new Map(scannedMap);
-  const existingProjectNodes = db.prepare(
+  const existingProjectNodes = getPreparedStmt(db,
     "SELECT asset_id, ref_path, kind, name FROM asset_nodes WHERE LOWER(project) = ? AND kind NOT IN ('repo', 'endpoint', 'table')",
   ).all(normalizeProjectKey(projName));
   for (const oldNode of existingProjectNodes) {
@@ -963,7 +1020,7 @@ export function scanProjectAssets(db, {
   }
   for (const { pending, targetAsset } of resolvedPendingLinks) {
     const relation = pending.fileAsset.kind === 'test' && targetAsset.kind === 'module' ? 'verifies' : 'depends_on';
-    linkAssets(db, { fromAssetId: pending.fileAsset.asset_id, toAssetId: targetAsset.asset_id, relation, meta: { scanner_owned: true }, preserveManual: true });
+    linkScannedAssets(db, pending.fileAsset.asset_id, targetAsset.asset_id, relation);
     edgesUpserted += 1;
     importEdgesLinked += 1;
   }

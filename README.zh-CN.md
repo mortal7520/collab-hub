@@ -45,6 +45,8 @@
 
 写代码时在关联工作树使用 `--intent implement` 并批准返回的请求。独立审核时，把含 `spec`、`diff`、`evidence` 三个字符串字段的 JSON 管道传给 `collab-hub session review --provider claude --dir .`。首次响应包含审查结论，随后可按请求 ID 查回执。桌面端已连接的 MCP 客户端可通过 `collab_dispatch` 的 `session_action` 发起相同操作。查看各家桌面侧栏本身的会话控制能力，用 `collab-hub session providers --surface desktop`。
 
+要接入另一个账号或兼容 CLI，在操作者的 `integrations.json` 的 `cliSessionProviders` 下添加条目。例如命名为 `review-team`，把 `protocol` 和 `command` 设为 `claude`，把 `profile_dir` 指向已登录 Claude 配置目录的绝对路径，然后使用 `--provider review-team`。本机 Codex 和 Claude 支持这种账号选择。兼容 ACP 的程序可用 `protocol: "acp"` 注册自己的命令。各引擎实际支持的模式可用 `session providers` 查看。
+
 ## 三步看懂 CollabHub
 
 CollabHub 是一个**本地优先的多 Agent 工程工作台与 MCP 控制平面**，后端仅用原生 Node.js（`>= 24.10.0`，零第三方 npm 运行时依赖）。不用换账号、不用迁 API Key，直接把你手头已有的编程助手管起来。
@@ -225,7 +227,11 @@ collab-hub session resume --provider codex --dir PROJECT --session-id ID --reque
 
 默认采用 `--intent review`。开发任务使用 `--intent implement`、已分配的 Git worktree 路径及支持范围写入的引擎。通过 MCP 发起或继续对话，每轮都需要对该项目的操作员审批。如果引擎在返回会话 ID 前退出，可用 `session get --provider ID --dir PROJECT --request-id REQUEST` 查询原请求。
 
-继续会话时使用上次返回的原生会话 ID。若返回待审批状态，通过现有审批界面批准后，以原参数和 `--approval APPROVAL_ID` 重试。默认使用宿主机 CLI，可用 `--runtime wsl` 指定 WSL。四种 MCP 工具配置均支持 `collab_dispatch` 的 `session_action=providers|list|get|create|resume`，其中 `member` 指定引擎，`project_dir` 指定项目。full 配置也可通过 `collab_agent_list` 查询会话。`session providers --surface desktop` 给出原生侧栏聊天所需的宿主操作。
+继续会话时使用上次返回的原生会话 ID。收到 `APPROVAL_REQUIRED` 时，运行 `collab-hub approvals approve APPROVAL_ID`，再按原样提交提示词或审核材料，并同时带上回执中的 `--request-id REQUEST_ID` 和 `--approval APPROVAL_ID`。一次性审核只保留审批摘要和回执，重提时需要原始材料。
+
+若回执有 `retryable_before_send: true`，修复提示的问题后，在原 CLI 命令中加 `--retry-before-send`，保留原请求编号以及当时使用的审批编号。若状态为 `uncertain`，先按请求编号查看原记录。操作员确认提供方已停止后，可执行 `collab-hub session reconcile --provider ID --dir PROJECT --request-id REQUEST_ID --outcome abandon --provider-stopped --note "已核对的停机证据"` 关闭该条记录。
+
+默认使用宿主机 CLI，可用 `--runtime wsl` 指定 WSL。四种 MCP 配置均支持 `collab_dispatch` 的 `session_action=providers|list|get|create|resume|review`，其中 `member` 指定引擎，`project_dir` 传项目绝对路径。full 配置也可通过 `collab_agent_list` 查询会话。`session providers --surface desktop` 列出各原生侧栏拥有的操作。
 
 - **完整更新日志**：[`CHANGELOG.md`](./CHANGELOG.md)
 - **视觉与设计契约**：[`DESIGN.md`](./DESIGN.md)

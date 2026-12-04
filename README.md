@@ -45,6 +45,8 @@ List available providers with `collab-hub session providers`. Use `session creat
 
 For implementation, add `--intent implement` in a linked worktree and approve the returned request. For an independent Codex or Claude review, pipe a JSON object containing `spec`, `diff` and `evidence` strings to `collab-hub session review --provider claude --dir .`. The first response contains the review. Later receipt lookups return metadata. Desktop clients can submit these same actions through `collab_dispatch` using `session_action`. Discover each app's own sidebar actions with `collab-hub session providers --surface desktop`.
 
+To add another account or a compatible CLI, add an entry under `cliSessionProviders` in the operator's `integrations.json`. For example, an entry named `review-team` can set `protocol` and `command` to `claude` and `profile_dir` to the absolute path of an existing Claude login directory. Select it with `--provider review-team`. Native Codex and Claude support this account selection. An ACP-compatible program can register its own command with `protocol` set to `acp`. Check the advertised capabilities with `session providers`.
+
 ## How It Works
 
 CollabHub is a **local-first engineering workbench and MCP control plane** built with native Node.js (`>= 24.10.0`, zero runtime npm packages). Keep your existing AI tools and accounts; CollabHub coordinates them from one place.
@@ -229,7 +231,11 @@ collab-hub session resume --provider codex --dir PROJECT --session-id ID --reque
 
 New turns default to `--intent review`. For implementation, use `--intent implement` with the path of the linked worktree and a provider that supports scoped writes. Every turn submitted through MCP needs operator approval for that project and turn. If a provider exits before returning a session ID, inspect the original request with `session get --provider ID --dir PROJECT --request-id REQUEST`.
 
-When a turn requires approval, approve the original request through the existing approvals interface and repeat the same command with `--approval APPROVAL_ID`. Use `--runtime wsl` to select an installed WSL provider explicitly. In every MCP profile, Desktop clients can use `collab_dispatch` with `session_action=providers|list|get|create|resume`. It takes the provider in `member` and the project in `project_dir`. The full profile also supports the three query actions through `collab_agent_list`. For a native sidebar chat, `session providers --surface desktop` lists the actions the connected host must perform.
+When a turn returns `APPROVAL_REQUIRED`, run `collab-hub approvals approve APPROVAL_ID`. Submit the original prompt or review packet again with both `--request-id REQUEST_ID` and `--approval APPROVAL_ID` from the receipt. A one-shot review needs the original packet because CollabHub stores only its approval hash and receipt.
+
+If the receipt has `retryable_before_send: true`, fix the reported problem and repeat the local CLI command with `--retry-before-send`, the same request ID and the original approval, if present. For an uncertain turn, inspect its request ID. After confirming the provider stopped, a local operator can close the record with `collab-hub session reconcile --provider ID --dir PROJECT --request-id REQUEST_ID --outcome abandon --provider-stopped --note "How the stop was verified"`.
+
+Use `--runtime wsl` for an installed WSL provider. All four MCP profiles support `collab_dispatch` with `session_action=providers|list|get|create|resume|review`, using `member` for the provider and an absolute `project_dir`. The full profile also supports queries through `collab_agent_list`. For native sidebar chats, `session providers --surface desktop` lists each host's actions.
 
 - **Full Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
 - **Design Tokens & Visual Contract**: [`DESIGN.md`](./DESIGN.md)

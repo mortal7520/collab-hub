@@ -516,148 +516,151 @@ function buildAgUiLiveSnapshot(db, baseUrl) {
 }
 
 // JSON query handlers use a separate demo projection so offline requests never touch the live database.
-const queryRoutes = new Map([
-  ['/api/v6/governance/overview', {
-    demo: data => data.governance_overview,
-    live: (db, query) => getGovernanceOverview(db, { riskLevel: query.get('risk_level') || 'low' }),
-  }],
-  ['/api/v6/escalations', {
-    demo: data => data.escalations,
-    live: (db, query) => listEscalationClusters(db, {
-      status: query.get('status') || 'open',
-      severity: query.get('severity') || null,
-      limit: Number(query.get('limit') || '100'),
-    }),
-  }],
-  ['/api/v6/institutions', {
-    demo: data => ({ institutions: data.institutions }),
-    live: (db, query) => ({ institutions: listInstitutions(db, {
-      status: query.get('status') || null,
-      tier: query.get('tier') || null,
-      limit: Number(query.get('limit') || '100'),
-    }) }),
-  }],
-  ['/api/v6/institutions/rot-audit', {
-    demo: data => data.rot_audit,
-    live: (db, query) => auditRuleRot(db, {
-      maxFpRate: Number(query.get('max_fp_rate') || '0.25'),
-      staleDays: Number(query.get('stale_days') || '30'),
-    }),
-  }],
-  ['/api/v6/fleet/overview', {
-    demo: data => data.fleet_overview,
-    live: db => getFleetOverview(db),
-  }],
-  ['/api/v6/fleet/workers', {
-    demo: data => data.fleet_workers,
-    live: (db, query) => listLogicalWorkers(db, {
-      clusterKey: query.get('cluster_key') || null,
-      poolTier: query.get('pool_tier') || null,
-      state: query.get('state') || null,
-      chiefId: query.get('chief_id') || null,
-      limit: Number(query.get('limit') || '100'),
-      offset: Number(query.get('offset') || '0'),
-    }),
-  }],
-  ['/api/v6/arena', {
-    demo: data => ({ runs: data.arena_runs, weights: TRUTH_LADDER_WEIGHTS }),
-    live: (db, query, req) => ({
-      runs: listArenaRuns(db, {
-        status: query.get('status') || null,
-        limit: Number(query.get('limit') || '50'),
-        revealBlind: query.get('reveal') === '1' && req.headers['x-collabhub-csrf'] === '1',
-      }),
-      weights: TRUTH_LADDER_WEIGHTS,
-    }),
-  }],
-  ['/api/v6/war-rooms', {
-    demo: data => ({ war_rooms: data.war_rooms }),
-    live: (db, query) => ({ war_rooms: listWarRooms(db, {
-      status: query.get('status') || null,
-      limit: Number(query.get('limit') || '50'),
-    }) }),
-  }],
-  ['/api/v6/routines', {
-    demo: data => ({ routines: data.routines }),
-    live: (db, query) => ({ routines: listRoutines(db, {
-      triggerMode: query.get('trigger_mode') || null,
-      limit: Number(query.get('limit') || '100'),
-    }) }),
-  }],
-  ['/api/v6/microapps', {
-    demo: data => ({ microapps: data.microapps }),
-    live: (db, query) => ({ microapps: listMicroapps(db, {
-      slug: query.get('slug') || null,
-      limit: Number(query.get('limit') || '50'),
-    }) }),
-  }],
-  ['/api/v6/finops/cache-flamegraph', {
-    demo: data => data.finops_flamegraph,
-    live: (db, query) => computePromptCacheFlamegraph(db, { includeLocalScan: query.get('local_scan') === '1' }),
-  }],
-]);
+const queryRoutes = new Map();
+const commandRoutes = new Map();
+const routes = {
+  get(pathname, handler) { queryRoutes.set(pathname, handler); },
+  post(pathname, handler) { commandRoutes.set(pathname, handler); },
+};
 
-const commandRoutes = new Map([
-  ['/api/v6/governance/charter', (db, body) => body?.mode === 'evaluate'
-    ? evaluateConstitutionalGate(db, body)
-    : { ok: true, rule: saveCharterRule(db, body) }],
-  ['/api/v6/governance/tier', (db, body) => body?.mode === 'evaluate'
-    ? evaluateGovernanceTier({
-      agentCount: body.agent_count ?? body.agentCount ?? 1,
-      riskLevel: body.risk_level ?? body.riskLevel ?? 'low',
-      overrideTier: body.override_tier ?? body.overrideTier ?? null,
-    })
-    : { ok: true, ...setGovernanceTierOverride(db, {
-      tier: body.tier ?? null,
-      reason: body.reason || '',
-      actor: body.actor || 'operator',
-    }) }],
-  ['/api/v6/governance/pause', (db, body) => ({ ok: true, ...toggleFleetPause(db, {
-    paused: body.paused,
+routes.get('/api/v6/governance/overview', {
+  demo: data => data.governance_overview,
+  live: (db, query) => getGovernanceOverview(db, { riskLevel: query.get('risk_level') || 'low' }),
+});
+routes.get('/api/v6/escalations', {
+  demo: data => data.escalations,
+  live: (db, query) => listEscalationClusters(db, {
+    status: query.get('status') || 'open',
+    severity: query.get('severity') || null,
+    limit: Number(query.get('limit') || '100'),
+  }),
+});
+routes.get('/api/v6/institutions', {
+  demo: data => ({ institutions: data.institutions }),
+  live: (db, query) => ({ institutions: listInstitutions(db, {
+    status: query.get('status') || null,
+    tier: query.get('tier') || null,
+    limit: Number(query.get('limit') || '100'),
+  }) }),
+});
+routes.get('/api/v6/institutions/rot-audit', {
+  demo: data => data.rot_audit,
+  live: (db, query) => auditRuleRot(db, {
+    maxFpRate: Number(query.get('max_fp_rate') || '0.25'),
+    staleDays: Number(query.get('stale_days') || '30'),
+  }),
+});
+routes.get('/api/v6/fleet/overview', {
+  demo: data => data.fleet_overview,
+  live: db => getFleetOverview(db),
+});
+routes.get('/api/v6/fleet/workers', {
+  demo: data => data.fleet_workers,
+  live: (db, query) => listLogicalWorkers(db, {
+    clusterKey: query.get('cluster_key') || null,
+    poolTier: query.get('pool_tier') || null,
+    state: query.get('state') || null,
+    chiefId: query.get('chief_id') || null,
+    limit: Number(query.get('limit') || '100'),
+    offset: Number(query.get('offset') || '0'),
+  }),
+});
+routes.get('/api/v6/arena', {
+  demo: data => ({ runs: data.arena_runs, weights: TRUTH_LADDER_WEIGHTS }),
+  live: (db, query, req) => ({
+    runs: listArenaRuns(db, {
+      status: query.get('status') || null,
+      limit: Number(query.get('limit') || '50'),
+      revealBlind: query.get('reveal') === '1' && req.headers['x-collabhub-csrf'] === '1',
+    }),
+    weights: TRUTH_LADDER_WEIGHTS,
+  }),
+});
+routes.get('/api/v6/war-rooms', {
+  demo: data => ({ war_rooms: data.war_rooms }),
+  live: (db, query) => ({ war_rooms: listWarRooms(db, {
+    status: query.get('status') || null,
+    limit: Number(query.get('limit') || '50'),
+  }) }),
+});
+routes.get('/api/v6/routines', {
+  demo: data => ({ routines: data.routines }),
+  live: (db, query) => ({ routines: listRoutines(db, {
+    triggerMode: query.get('trigger_mode') || null,
+    limit: Number(query.get('limit') || '100'),
+  }) }),
+});
+routes.get('/api/v6/microapps', {
+  demo: data => ({ microapps: data.microapps }),
+  live: (db, query) => ({ microapps: listMicroapps(db, {
+    slug: query.get('slug') || null,
+    limit: Number(query.get('limit') || '50'),
+  }) }),
+});
+routes.get('/api/v6/finops/cache-flamegraph', {
+  demo: data => data.finops_flamegraph,
+  live: (db, query) => computePromptCacheFlamegraph(db, { includeLocalScan: query.get('local_scan') === '1' }),
+});
+
+routes.post('/api/v6/governance/charter', (db, body) => body?.mode === 'evaluate'
+  ? evaluateConstitutionalGate(db, body)
+  : { ok: true, rule: saveCharterRule(db, body) });
+routes.post('/api/v6/governance/tier', (db, body) => body?.mode === 'evaluate'
+  ? evaluateGovernanceTier({
+    agentCount: body.agent_count ?? body.agentCount ?? 1,
+    riskLevel: body.risk_level ?? body.riskLevel ?? 'low',
+    overrideTier: body.override_tier ?? body.overrideTier ?? null,
+  })
+  : { ok: true, ...setGovernanceTierOverride(db, {
+    tier: body.tier ?? null,
     reason: body.reason || '',
     actor: body.actor || 'operator',
-    cascadeWorkers: Boolean(body.cascade_workers ?? body.cascadeWorkers),
-  }) })],
-  ['/api/v6/governance/worthiness', (_db, body) => evaluateProblemWorthiness(body)],
-  ['/api/v6/governance/taint-check', (_db, body) => tagDataTaint(body)],
-  ['/api/v6/governance/approval-bind', (db, body) => body?.mode === 'verify' || body?.binding
-    ? verifyRevisionApprovalBinding(body.binding, {
-      db,
-      currentPlanRevisionSha: body.current_plan_revision_sha ?? body.currentPlanRevisionSha ?? '',
-      approverActor: body.approver_actor ?? body.approverActor ?? '',
-      expectedActionType: body.expected_action_type ?? body.expectedActionType ?? null,
-      expectedPayload: body.expected_payload ?? body.expectedPayload,
-      consume: Boolean(body.consume),
-    })
-    : computeRevisionApprovalBinding(db, body)],
-  ['/api/v6/escalations/ingest', (db, body) => {
-    const items = Array.isArray(body) ? body : (Array.isArray(body?.items) ? body.items : [body]);
-    checkBatchLimit(items.length, 'Escalation');
-    return { ok: true, ...ingestEscalation(db, body) };
-  }],
-  ['/api/v6/escalations/decide', decideEscalationCluster],
-  ['/api/v6/institutions/compile', (db, body) => ({ ok: true, institution: compileJudgment(db, body) })],
-  ['/api/v6/institutions/falsify', (db, body) => ({ ok: true, institution: falsifyInstitution(db, body) })],
-  ['/api/v6/fleet/worker', (db, body) => ({ ok: true, worker: upsertLogicalWorker(db, body) })],
-  ['/api/v6/fleet/heartbeat-batch', (db, body) => {
-    const items = Array.isArray(body) ? body : (body.workers || body.items || []);
-    if (!Array.isArray(items)) throw new Error('workers or items must be an array');
-    checkBatchLimit(items.length, 'Heartbeat');
-    return { ok: true, ...heartbeatLogicalWorkersBatch(db, items) };
-  }],
-  ['/api/v6/fleet/checkout', checkoutLogicalTaskAtomic],
-  ['/api/v6/fleet/pause', (db, body) => ({ ok: true, worker: pauseLogicalWorker(db, body) })],
-  ['/api/v6/arena/create', (db, body) => ({ ok: true, arena: createArenaRun(db, body) })],
-  ['/api/v6/arena/candidate', (db, body) => ({ ok: true, ...submitBlindCandidate(db, body) })],
-  ['/api/v6/arena/verify', (db, body) => ({ ok: true, ...verifyTruthLadder(db, body) })],
-  ['/api/v6/arena/review-round', (db, body) => ({ ok: true, ...recordReviewRound(db, body) })],
-  ['/api/v6/arena/falsify', (db, body) => ({ ok: true, ...falsifyArenaConsensus(db, body) })],
-  ['/api/v6/war-rooms/create', (db, body) => ({ ok: true, war_room: createWarRoom(db, body) })],
-  ['/api/v6/war-rooms/artifact', (db, body) => ({ ok: true, ...postWarRoomArtifact(db, body) })],
-  ['/api/v6/routines/save', (db, body) => ({ ok: true, routine: saveRoutine(db, body) })],
-  ['/api/v6/routines/trigger', (db, body) => ({ ok: true, ...triggerRoutine(db, body) })],
-  ['/api/v6/microapps/save', (db, body) => ({ ok: true, microapp: saveMicroapp(db, body) })],
-]);
+  }) });
+routes.post('/api/v6/governance/pause', (db, body) => ({ ok: true, ...toggleFleetPause(db, {
+  paused: body.paused,
+  reason: body.reason || '',
+  actor: body.actor || 'operator',
+  cascadeWorkers: Boolean(body.cascade_workers ?? body.cascadeWorkers),
+}) }));
+routes.post('/api/v6/governance/worthiness', (_db, body) => evaluateProblemWorthiness(body));
+routes.post('/api/v6/governance/taint-check', (_db, body) => tagDataTaint(body));
+routes.post('/api/v6/governance/approval-bind', (db, body) => body?.mode === 'verify' || body?.binding
+  ? verifyRevisionApprovalBinding(body.binding, {
+    db,
+    currentPlanRevisionSha: body.current_plan_revision_sha ?? body.currentPlanRevisionSha ?? '',
+    approverActor: body.approver_actor ?? body.approverActor ?? '',
+    expectedActionType: body.expected_action_type ?? body.expectedActionType ?? null,
+    expectedPayload: body.expected_payload ?? body.expectedPayload,
+    consume: Boolean(body.consume),
+  })
+  : computeRevisionApprovalBinding(db, body));
+routes.post('/api/v6/escalations/ingest', (db, body) => {
+  const items = Array.isArray(body) ? body : (Array.isArray(body?.items) ? body.items : [body]);
+  checkBatchLimit(items.length, 'Escalation');
+  return { ok: true, ...ingestEscalation(db, body) };
+});
+routes.post('/api/v6/escalations/decide', decideEscalationCluster);
+routes.post('/api/v6/institutions/compile', (db, body) => ({ ok: true, institution: compileJudgment(db, body) }));
+routes.post('/api/v6/institutions/falsify', (db, body) => ({ ok: true, institution: falsifyInstitution(db, body) }));
+routes.post('/api/v6/fleet/worker', (db, body) => ({ ok: true, worker: upsertLogicalWorker(db, body) }));
+routes.post('/api/v6/fleet/heartbeat-batch', (db, body) => {
+  const items = Array.isArray(body) ? body : (body.workers || body.items || []);
+  if (!Array.isArray(items)) throw new Error('workers or items must be an array');
+  checkBatchLimit(items.length, 'Heartbeat');
+  return { ok: true, ...heartbeatLogicalWorkersBatch(db, items) };
+});
+routes.post('/api/v6/fleet/checkout', checkoutLogicalTaskAtomic);
+routes.post('/api/v6/fleet/pause', (db, body) => ({ ok: true, worker: pauseLogicalWorker(db, body) }));
+routes.post('/api/v6/arena/create', (db, body) => ({ ok: true, arena: createArenaRun(db, body) }));
+routes.post('/api/v6/arena/candidate', (db, body) => ({ ok: true, ...submitBlindCandidate(db, body) }));
+routes.post('/api/v6/arena/verify', (db, body) => ({ ok: true, ...verifyTruthLadder(db, body) }));
+routes.post('/api/v6/arena/review-round', (db, body) => ({ ok: true, ...recordReviewRound(db, body) }));
+routes.post('/api/v6/arena/falsify', (db, body) => ({ ok: true, ...falsifyArenaConsensus(db, body) }));
+routes.post('/api/v6/war-rooms/create', (db, body) => ({ ok: true, war_room: createWarRoom(db, body) }));
+routes.post('/api/v6/war-rooms/artifact', (db, body) => ({ ok: true, ...postWarRoomArtifact(db, body) }));
+routes.post('/api/v6/routines/save', (db, body) => ({ ok: true, routine: saveRoutine(db, body) }));
+routes.post('/api/v6/routines/trigger', (db, body) => ({ ok: true, ...triggerRoutine(db, body) }));
+routes.post('/api/v6/microapps/save', (db, body) => ({ ok: true, microapp: saveMicroapp(db, body) }));
 
 const largeBatchRoutes = new Set(['/api/v6/escalations/ingest', '/api/v6/fleet/heartbeat-batch']);
 

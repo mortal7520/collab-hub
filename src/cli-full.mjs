@@ -203,6 +203,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     },
     async session() {
       const { runSessionClient } = await import('./session-client.mjs');
+      const dir = flag('dir');
       let packet;
       if (positionals[0] === 'review') {
         if (process.stdin.isTTY) throw new Error('Pipe a JSON object with spec, diff and evidence into session review');
@@ -222,7 +223,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         provider_stopped: flags['provider-stopped'] === true,
         outcome: flag('outcome') ?? undefined, note: flag('note') ?? undefined,
         action: positionals[0] || 'providers',
-        provider: flag('provider') ?? undefined, project_dir: flag('dir'),
+        provider: flag('provider') ?? undefined, project_dir: dir && !path.isAbsolute(dir) ? path.resolve(dir) : dir,
         session_id: flag('session-id') ?? undefined, prompt: flag('prompt'),
         runtime: flag('runtime', 'native'), surface: flag('surface', 'cli'),
         request_id: flag('request-id'), approval_id: flag('approval'), intent: flag('intent', 'review'),
@@ -1041,7 +1042,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     await commands[name]();
   } catch (err) {
     console.error(JSON.stringify({ ok: false, error: String(err.message || err),
-      ...(cmd === 'session' && { code: err.code, approval_id: err.approval?.approval_id, request_id: err.request_id }) }, null, 2));
+      ...(cmd === 'session' && { code: err.code, approval_id: err.approval?.approval_id, request_id: err.request_id, session: err.session }) }, null, 2));
     process.exitCode = 1;
   } finally {
     db?.close();

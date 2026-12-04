@@ -37,7 +37,7 @@ import { runPlaybook } from './playbooks.mjs';
 import { planDispatch, probeAllMembers, probeMailHub } from './prober.mjs';
 import { deleteRecipe, listRecipes, saveRecipe } from './recipes.mjs';
 import { getAgent, probeCustomAgent, registerAgent, removeAgent } from './registry.mjs';
-import { handleStreamableMcpHttp, handleV3Routes } from './routes-v3.mjs';
+import { approvalRequiredBody, handleStreamableMcpHttp, handleV3Routes, isAllowedBrowserOrigin } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
 import { handleV5Routes } from './routes-v5.mjs';
 import { handleV6Routes } from './routes-v6.mjs';
@@ -1605,17 +1605,6 @@ export function createDashboardServer(db, {
     return h === `127.0.0.1:${actualPort}` || h === `localhost:${actualPort}` || h === `[::1]:${actualPort}`;
   };
 
-  const isAllowedBrowserOrigin = (req, actualPort) => {
-    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
-    const origin = req.headers.origin;
-    if (origin) {
-      const okOrigins = new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`, `http://[::1]:${actualPort}`]);
-      if (!okOrigins.has(String(origin).toLowerCase())) return false;
-    }
-    return true;
-  };
-
   const isAllowedPostOrigin = (req, actualPort) => {
     if (!isAllowedBrowserOrigin(req, actualPort)) return false;
     const ct = String(req.headers['content-type'] || '').toLowerCase();
@@ -2602,13 +2591,7 @@ export function createDashboardServer(db, {
             try { cleanupWorktree(db, { taskId: createdWt.task_id, force: true, deleteBranch: true }); } catch {}
           }
           if (err?.code === 'APPROVAL_REQUIRED') {
-            sendJson(res, 202, {
-              ok: false,
-              code: err.code,
-              error: String(err.message || err),
-              approval: err.approval || null,
-              gate: err.gate || null,
-            });
+            sendJson(res, 202, approvalRequiredBody(err));
           } else {
             const status = err?.code === 'BATCH_BUDGET_EXCEEDED' ? 409 : 400;
             sendJson(res, status, {
@@ -2726,13 +2709,7 @@ export function createDashboardServer(db, {
           sendJson(res, 200, merged);
         } catch (err) {
           if (err?.code === 'APPROVAL_REQUIRED') {
-            sendJson(res, 202, {
-              ok: false,
-              code: err.code,
-              error: String(err.message || err),
-              approval: err.approval || null,
-              gate: err.gate || null,
-            });
+            sendJson(res, 202, approvalRequiredBody(err));
           } else {
             sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
           }

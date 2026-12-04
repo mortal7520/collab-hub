@@ -2646,6 +2646,7 @@ export async function handleMcpJsonRpcMessage(db, msg, {
             error: errMsg,
             approval: toolErr.approval || null,
             ...(sessionError && toolErr.request_id && { request_id: toolErr.request_id }),
+            ...(sessionError && toolErr.session && { session: toolErr.session }),
             gate: toolErr.gate || null,
           }
           : null;

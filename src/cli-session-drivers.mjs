@@ -26,6 +26,9 @@ export function cliRegistry(file = INTEGRATIONS_PATH) {
     if (!/^[a-z][a-z0-9_-]{0,47}$/.test(id) || !config || typeof config !== 'object') throw failure('INVALID_CLI_REGISTRY','Invalid CLI provider');
     const provider = { ...entries.get(id), ...config };
     if (!['codex','claude','acp'].includes(provider.protocol) || !/^[a-zA-Z0-9_.-]+$/.test(provider.command)) throw failure('INVALID_CLI_REGISTRY','Invalid CLI protocol or command');
+    if (provider.timeout_s !== undefined && (!Number.isInteger(provider.timeout_s) || provider.timeout_s < 1 || provider.timeout_s > 3600)) {
+      throw failure('INVALID_CLI_REGISTRY','CLI timeout_s must be between 1 and 3600 seconds');
+    }
     entries.set(id,provider);
   }
   return entries;
@@ -53,6 +56,46 @@ function nativeExecutable(config) {
   return found;
 }
 
+const hostEnvironment = [
+  'PATH','HOME','USER','LOGNAME','USERPROFILE','USERNAME','USERDOMAIN','HOMEDRIVE','HOMEPATH',
+  'SystemRoot','windir','SystemDrive','COMSPEC','PATHEXT','ProgramFiles','ProgramFiles(x86)','ProgramW6432',
+  'ProgramData','APPDATA','LOCALAPPDATA','TEMP','TMP','TMPDIR','LANG','LC_ALL','LC_CTYPE','TZ',
+  'XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','XDG_RUNTIME_DIR',
+  'HTTP_PROXY','HTTPS_PROXY','NO_PROXY','http_proxy','https_proxy','no_proxy',
+  'SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS',
+];
+const accountEnvironment = {
+  codex: ['CODEX_HOME','OPENAI_API_KEY'],
+  claude: ['CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL'],
+};
+function childEnvironment(protocol) {
+  const env = {};
+  for (const key of [...hostEnvironment, ...(accountEnvironment[protocol] ?? [])]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function profileEnvironment(config,runtime) {
+  if (config.profile_dir === undefined) return null;
+  if (runtime !== 'native' || !['claude','codex'].includes(config.protocol)) {
+    throw failure('CLI_PROFILE_UNSUPPORTED','profile_dir supports native Codex and Claude account directories only');
+  }
+  const profile = config.profile_dir;
+  if (typeof profile !== 'string' || !path.isAbsolute(profile)) throw failure('INVALID_CLI_PROFILE','Expected an existing absolute profile directory');
+  try {
+    const directory = fs.realpathSync.native(profile);
+    if (path.relative(profile,directory) || !fs.statSync(directory).isDirectory()) throw new Error('Not a canonical directory');
+    return {[config.protocol==='codex'?'CODEX_HOME':'CLAUDE_CONFIG_DIR']:directory};
+  } catch { throw failure('INVALID_CLI_PROFILE','Configured CLI profile directory is unavailable'); }
+}
+
+export function cliIsolationTier(config,runtime,intent='review') {
+  if (config.protocol==='codex') return 'codex-'+runtime+'-'+(intent==='implement'?'workspace-write':'read-only');
+  if (config.protocol==='claude') return 'claude-restricted-file-tools';
+  return config.command==='agy'?'agy-plan-terminal-sandbox':'acp-client-permissions';
+}
+
 function launchSpec(config,runtime,dir) {
   if (runtime === 'native') return { exe:nativeExecutable(config), prefix:[], cwd:dir?.path };
   if (runtime !== 'wsl' || process.platform !== 'win32') throw failure('RUNTIME_UNAVAILABLE','WSL requires a Windows host');
@@ -60,31 +103,35 @@ function launchSpec(config,runtime,dir) {
   if (!distro || !user || user === 'root') throw failure('RUNTIME_UNAVAILABLE','Configure the WSL distribution and ordinary user');
   const command=config.wsl_path || `/home/${user}/.local/bin/${config.command}`;
   if (!path.posix.isAbsolute(command)) throw failure('INVALID_CLI_REGISTRY','Expected absolute wsl_path');
-  return {exe:path.join(process.env.SystemRoot,'System32','wsl.exe'),cwd:dir?.path,prefix:['-d',distro,'-u',user,...(dir?['--cd',dir.wsl]:[]),'--exec','/usr/bin/env',`PATH=/home/${user}/.local/bin:/usr/local/bin:/usr/bin:/bin`],wslCommand:command};
+  return {exe:path.join(process.env.SystemRoot,'System32','wsl.exe'),cwd:dir?.path,prefix:['-d',distro,'-u',user,...(dir?['--cd',dir.wsl]:[]),'--exec','/usr/bin/env','-i',
+    'HOME=/home/'+user,'USER='+user,'LOGNAME='+user,'LANG=C.UTF-8',`PATH=/home/${user}/.local/bin:/usr/local/bin:/usr/bin:/bin`],wslCommand:command};
 }
 
 // Framed stdout stays separate from diagnostics. Never store provider logs,
 // MCP environment, tool transcripts or unrelated local session history.
-function interact(spec, args, { timeout, begin, event, result, raw = false, cap = 8*1024*1024 }) {
+function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = false, cap = 8*1024*1024 }) {
   return new Promise((resolve,reject) => {
     const containment=spec.wslCommand?['/usr/bin/timeout','--kill-after=2s',String(Math.ceil(timeout/1000))+'s',spec.wslCommand]:[];
-    const scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent);
+    let scratch;
+    try { scratch = spec.scratchParent && privateTurnDirectory(spec.scratchParent); }
+    catch { throw failure('CLI_SCRATCH_UNAVAILABLE','Cannot create the private turn directory'); }
     const localTmp = scratch && { TEMP: scratch.directory, TMP: scratch.directory, TMPDIR: scratch.directory };
     const guestTmp = scratch && spec.wslCommand
       ? Object.keys(localTmp).map(key => key + '=' + toWslPath(scratch.directory)) : [];
     let child;
     try {
       child = spawn(spec.exe, [...spec.prefix, ...guestTmp, ...containment, ...args], {
-        cwd: spec.cwd, env: localTmp ? { ...process.env, ...localTmp } : process.env,
+        cwd: spec.cwd, env: { ...childEnvironment(spec.wslCommand || spec.profile ? null : spec.protocol), ...spec.profile, ...localTmp },
         stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32',
       });
-    } catch (error) {
+    } catch {
       scratch?.removeTemp();
-      throw error;
+      throw failure('CLI_SPAWN_FAILED','Unable to start provider CLI');
     }
     if (scratch) child.once('close', scratch.removeTemp);
     const decoder=new StringDecoder('utf8');
-    let buffer='',bytes=0,error=null,settled=false;
+    let buffer='',diagnostic='',bytes=0,error=null,settled=false;
+    const diagnosticDecoder=new StringDecoder('utf8');
     function finish(err,value) {
       if(settled) return;
       settled=true;clearTimeout(timer);
@@ -104,7 +151,7 @@ function interact(spec, args, { timeout, begin, event, result, raw = false, cap 
     }
     const timer=setTimeout(()=>stop(failure('CLI_TIMEOUT','CLI deadline exceeded; query the original request before retrying')),timeout);
     child.stdin.on('error',err=>{if(err.code!=='EPIPE') stop(err);});
-    child.stderr.on('data',part=>{bytes+=part.length;if(bytes>cap) stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));else if(raw) buffer+=part.toString('utf8');});
+    child.stderr.on('data',part=>{bytes+=part.length;if(bytes>cap) stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));else if(raw) diagnostic+=diagnosticDecoder.write(part);});
     child.stdout.on('data',part=>{
       bytes+=part.length;if(bytes>cap) {stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));return;}
       buffer+=decoder.write(part);
@@ -119,30 +166,38 @@ function interact(spec, args, { timeout, begin, event, result, raw = false, cap 
         buffer+=decoder.end();
         if(!raw) line(buffer);
         if(code!==0) throw failure('CLI_EXIT_FAILED',`Provider exited with code ${code ?? 'unknown'}`);
-        finish(null,raw?buffer:result());
+        // Some CLIs use stderr for help. Never mix diagnostics into framed stdout.
+        finish(null,raw?(buffer.trim()?buffer:diagnostic+diagnosticDecoder.end()):result());
       } catch(err) {finish(err);}
     });
-    child.on('spawn',()=>{try{begin(child.stdin);}catch(err){stop(err);}});
+    child.on('spawn',()=>{try{onSpawn?.({pid:child.pid});begin(child.stdin);}catch(err){stop(err);}});
   });
 }
 
 export async function probeCliProvider(provider,config,runtime) {
   try {
-    const spec=launchSpec(config,runtime);
+    const spec={...launchSpec(config,runtime),protocol:config.protocol,profile:profileEnvironment(config,runtime)};
     const probe=args=>interact(spec,args,{timeout:6000,begin:s=>s.end(),raw:true,cap:256*1024});
-    const [version,help]=await Promise.all([probe(['--version']),probe(config.protocol==='codex'?['exec','--help']:['--help'])]);
-    const supported=config.protocol==='acp'?/\bacp\b/.test(help):/--json|--output-format/.test(help);
+    const subcommand = config.protocol==='codex'?'exec':config.command==='agy'?'acp':null;
+    const [version,help]=await Promise.all([probe(['--version']),probe(subcommand?[subcommand,'--help']:['--help'])]);
+    const flags=config.protocol==='codex'?['--json','--ignore-user-config','--skip-git-repo-check']:
+      config.protocol==='claude'?['--output-format','--safe-mode','--restricted','--permission-prompts']:
+      config.command==='agy'?['--sandbox','--include-default-customizations']:['acp'];
+    const supported=flags.every(flag=>help.includes(flag));
     return {provider,runtime,protocol:config.protocol,available:supported,version:version.trim().slice(0,180),
       ephemeral_review:supported && Boolean(ephemeralFlags[config.protocol] && help.includes(ephemeralFlags[config.protocol])),
-      intents:supported?(config.protocol==='acp'?['review']:['review','implement']):[],authentication:'not_checked'};
+      intents:supported?(config.protocol==='acp'?['review']:['review','implement']):[],isolation_tier:cliIsolationTier(config,runtime),
+      ...(!supported?{error_code:'CLI_FLAGS_UNSUPPORTED'}:{}),authentication:'not_checked'};
   } catch(err){return {provider,runtime,protocol:config.protocol,available:false,intents:[],ephemeral_review:false,authentication:'not_checked',error_code:err.code||'PROBE_FAILED'};}
 }
 
-export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,intent='review',ephemeral=false,timeout=120000},resolveLaunch=launchSpec) {
+export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,onSpawn,intent='review',role,ephemeral=false,
+  timeout=(config.timeout_s ?? (ephemeral || role==='reviewer' ? 300 : 120))*1000},resolveLaunch=launchSpec) {
   if(ephemeral && (intent!=='review' || sessionId!=null)) throw failure('INVALID_EPHEMERAL_SESSION','One-shot review requires a fresh session');
   if(ephemeral && !ephemeralFlags[config.protocol]) throw failure('EPHEMERAL_UNSUPPORTED','Provider has no supported no-history mode');
   const persistenceArgs=ephemeral?[ephemeralFlags[config.protocol]]:[];
-  const spec = { ...resolveLaunch(config, runtime, dir), scratchParent: intent === 'implement' ? dir.path : os.tmpdir() };
+  const spec = { ...resolveLaunch(config, runtime, dir), protocol:config.protocol,profile:profileEnvironment(config,runtime),
+    scratchParent: intent === 'implement' ? dir.path : os.tmpdir() };
   let id=null,text='',completed=false;
   function remember(value) {
     if (!isSessionId(value) || (sessionId && sessionId!==value) || (id && value!==id)) throw failure('SESSION_ID_MISMATCH','Provider returned an unexpected session identity');
@@ -155,9 +210,9 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
   if(config.protocol==='acp') {
     const cwd=runtime==='wsl'?dir.wsl:dir.path;
     const request=(stream,id,method,params)=>stream.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
-    const args=config.command==='agy'?['--sandbox','--mode','plan','acp']:['acp'];
+    const args=config.command==='agy'?['--sandbox','--mode','plan','acp','--include-default-customizations=false']:['acp'];
     let expected=1;
-    return interact(spec,args,{timeout,result,begin:s=>request(s,1,'initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'CollabHub',version:'1'}}),
+    return interact(spec,args,{timeout,result,onSpawn,begin:s=>request(s,1,'initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'CollabHub',version:'1'}}),
       event(v,s){
         if(v.method) {
           if(v.method==='session/update' && v.params?.sessionId===id && v.params?.update?.sessionUpdate==='agent_message_chunk' && v.params.update.content?.type==='text') text+=v.params.update.content.text;
@@ -185,26 +240,34 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
   const codex=config.protocol==='codex';
   const implementing=intent==='implement';
   const args=codex?['-a','never','-s',implementing?'workspace-write':'read-only',
+    // Ignoring user customizations also removes the Windows sandbox setting.
+    // Select the native restricted runner explicitly on this host.
+    ...(runtime==='native' && process.platform==='win32'?['-c','windows.sandbox="elevated"']:[]),
     ...(implementing?['-c','sandbox_workspace_write.writable_roots=[]','-c','sandbox_workspace_write.network_access=false',
       '-c','sandbox_workspace_write.exclude_slash_tmp=true','-c','sandbox_workspace_write.exclude_tmpdir_env_var=true']:[]),
-    'exec','--json',...persistenceArgs,...(sessionId?['resume',sessionId]:[]),'-']:
+    'exec','--json','--ignore-user-config',...(implementing?[]:['--skip-git-repo-check']),...persistenceArgs,...(sessionId?['resume',sessionId]:[]),'-']:
     ['--print','--verbose','--output-format','stream-json',...persistenceArgs,'--permission-mode',implementing?'dontAsk':'plan',
-      '--strict-mcp-config','--setting-sources','','--settings','{"disableAllHooks":true}',
+      '--safe-mode','--restricted','--permission-prompts','none','--strict-mcp-config',
       '--tools',implementing?'Read,Glob,Grep,Edit,Write':'Read,Glob,Grep',
       ...(implementing?['--allowedTools','Read','Glob','Grep','Edit(./**)','Write(./**)']:[]),
       ...(sessionId?['--resume',sessionId]:[])];
-  return interact(spec,args,{timeout,result,begin:s=>s.end(prompt),event(v){
+  return interact(spec,args,{timeout,result,onSpawn,begin:s=>s.end(prompt),event(v){
     if(codex) {
       if(v.type==='thread.started') remember(v.thread_id);
-      if(v.type==='item.completed' && v.item?.type==='agent_message') text=v.item.text ?? '';
+      if(v.type==='item.completed' && v.item?.type==='agent_message' && v.item.text?.trim()) text=v.item.text;
       if(v.type==='turn.completed') completed=true;
       if(v.type==='turn.failed') throw failure('PROVIDER_TURN_FAILED','Codex turn failed');
     } else {
       if(v.type==='system' && v.subtype==='init') remember(v.session_id);
+      if(v.type==='assistant' && Array.isArray(v.message?.content)) {
+        const reply=v.message.content.filter(part=>part.type==='text').map(part=>part.text).join('');
+        if(reply.trim()) text=reply;
+      }
       if(v.type==='result') {
         remember(v.session_id);
         if(v.is_error || v.subtype!=='success') throw failure('PROVIDER_TURN_FAILED','Claude turn failed');
-        text=v.result ?? '';completed=true;
+        if(v.result?.trim()) text=v.result;
+        completed=true;
       }
     }
   }});

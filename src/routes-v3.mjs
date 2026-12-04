@@ -58,7 +58,11 @@ function pruneExpiredMcpSessions(now = Date.now()) {
   }
 }
 
-function isAllowedMcpHttpOrigin(req, actualPort) {
+export function approvalRequiredBody(err) {
+  return { ok: false, code: err.code, error: String(err.message || err), approval: err.approval || null, gate: err.gate || null };
+}
+
+export function isAllowedBrowserOrigin(req, actualPort) {
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
   const origin = req.headers.origin;
@@ -76,7 +80,7 @@ function isAllowedMcpHttpOrigin(req, actualPort) {
 export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, readBoundedJson, baseHeaders, sendJson }) {
   if (url.pathname !== '/mcp') return false;
 
-  if (!isAllowedMcpHttpOrigin(req, actualPort)) {
+  if (!isAllowedBrowserOrigin(req, actualPort)) {
     sendJson(res, 403, { error: 'Forbidden: cross-origin /mcp request rejected' });
     return true;
   }
@@ -362,13 +366,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }));
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
@@ -727,13 +725,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
@@ -1089,13 +1081,7 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
       }, dispatchDeps));
     } catch (err) {
       if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, {
-          ok: false,
-          code: err.code,
-          error: String(err.message || err),
-          approval: err.approval || null,
-          gate: err.gate || null,
-        });
+        sendJson(res, 202, approvalRequiredBody(err));
       } else {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
