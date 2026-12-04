@@ -2952,13 +2952,26 @@ export async function startDashboardProcess({ port = DASHBOARD_PORT, json = fals
     stopping = true;
     const runtime = await opening.catch(() => null);
     if (!runtime) return;
-    await runtime.close();
+    try {
+      await runtime.close();
+    } catch (error) {
+      console.error('Dashboard shutdown failed:', error);
+      process.exit(1);
+    }
     process.exit(0);
   };
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
-  const { db, url } = await opening;
+  let runtime;
+  try {
+    runtime = await opening;
+  } catch (error) {
+    process.off('SIGINT', gracefulExit);
+    process.off('SIGTERM', gracefulExit);
+    throw error;
+  }
   if (stopping) return;
+  const { db, url } = runtime;
   if (json || !process.stdout.isTTY) {
     console.log(JSON.stringify({
       event: 'dashboard.listening', version: APP_VERSION, url,

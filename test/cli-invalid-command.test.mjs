@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const bin = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 const dashboard = fileURLToPath(new URL('../src/dashboard.mjs', import.meta.url));
@@ -67,3 +67,52 @@ for (const [entry, args] of [['CLI dashboard', [bin, 'start', '--port=0', '--jso
     }
   });
 }
+
+for (const failClose of [false, true]) {
+  test('dashboard handles an early signal' + (failClose ? ' and reports shutdown failure' : ' without announcing readiness'), t => {
+    const { dir, env } = runtime(t);
+    const preload = path.join(dir, 'early-signal.mjs');
+    const fixture = [
+      "import net from 'node:net';",
+      "const listen = net.Server.prototype.listen;",
+      "net.Server.prototype.listen = function (...args) {",
+      "  queueMicrotask(() => process.emit('SIGTERM'));",
+      "  return listen.apply(this, args);",
+      "};",
+    ];
+    if (failClose) fixture.push("net.Server.prototype.close = () => { throw new Error('fixture close error'); };");
+    fs.writeFileSync(preload, fixture.join('\n'));
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, bin, 'start', '--port=0', '--json'], {
+      cwd: dir, env, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(result.status, failClose ? 1 : 0, result.error?.message || result.stderr);
+    assert.equal(result.stdout, '');
+    if (failClose) assert.match(result.stderr, /Dashboard shutdown failed: Error: fixture close error/);
+  });
+}
+
+test('failed dashboard startup removes its signal handlers', t => {
+  const { dir, env } = runtime(t);
+  const probe = path.join(dir, 'failed-start.mjs');
+  fs.writeFileSync(probe, [
+    "import assert from 'node:assert/strict';",
+    "import net from 'node:net';",
+    "import { pathToFileURL } from 'node:url';",
+    "const { startDashboardProcess } = await import(pathToFileURL(process.argv[2]));",
+    "const profiles = () => ['SIGINT', 'SIGTERM'].map(signal => process.listeners(signal));",
+    "const before = profiles();",
+    "net.Server.prototype.listen = function () {",
+    "  queueMicrotask(() => {",
+    "    process.emit('SIGTERM');",
+    "    this.emit('error', new Error('fixture startup error'));",
+    "  });",
+    "};",
+    "await assert.rejects(startDashboardProcess({ port: 0 }), /fixture startup error/);",
+    "assert.deepEqual(profiles(), before);",
+  ].join('\n'));
+  const result = spawnSync(process.execPath, [probe, dashboard], {
+    cwd: dir, env, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  assert.equal(result.stdout, '');
+});
