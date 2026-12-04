@@ -44,6 +44,8 @@ A missing own property can be inherited. A factory return value, computed key co
 
 ### Isolated task environments
 
+`env handoff --id UUID` takes a snapshot of a finished implementation turn while holding the source task lease. The new environment mounts this snapshot read-only and starts with an empty home and temporary directory. The task receipt records its source task ID and snapshot tree. Later changes to the implementation workspace cannot change what the reviewer sees.
+
 A bound MCP command has a five-minute default deadline. Cancellation targets the active request in its task. If the client disconnects, the guest command stops and releases its task lease. Closing the input stream after a complete request still allows the client to read the response. Operator commands launched directly through `env run` inherit the operator's stdin.
 
 `env create` imports one committed Git archive into private Linux storage. A task ID binds its revision, source, home, temporary files and immutable review or implementation role. Each guest command gets new mount, user, network, IPC, UTS and PID namespaces. It sees the mounted task workspace and a read-only system toolchain. A review command may write to its task home and temporary files. Its source mount is read-only. Independent task IDs can run concurrently. The original checkout changes only if an operator applies an exported patch.

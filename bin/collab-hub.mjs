@@ -135,7 +135,7 @@ function printFastHelp() {
     '  doctor [--backup] | backup         System health diagnostic & hot SQLite VACUUM INTO backup',
     '  usage [--audit|--traces]           Real-time cross-agent token, cost, cache & OTLP traces',
     '  plan | dispatch | poll | tasks | cancel | logs | resume | workflow',
-    '  env create|run|ask|mcp|export|status|list|remove   Work in an independent task environment (env help)',
+    '  env create|handoff|run|ask|mcp|export|status|list|remove   Work in an independent task environment (env help)',
     '  session providers [--provider ID] [--runtime native|wsl] [--check-login]',
     '  session list|get|create|resume|review|reconcile --provider ID --dir PATH [--session-id ID] [--prompt TEXT]',
     '  graph | quality | arch-health | compress | approvals | room | consensus | evolve | merge-queue',

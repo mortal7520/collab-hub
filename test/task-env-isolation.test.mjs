@@ -173,6 +173,23 @@ test('task env CLI isolates concurrent writers and a reviewer, resumes state and
   { cwd: root, env, expected: 17 });
   assert.equal(failed.stderr.trim(), 'still resumable');
   await testCancellation(cli,env,ids[0],ids[1]);
+  const review = JSON.parse((await hub('handoff', '--id', ids[0])).stdout).task;
+  created.push(review.id);
+  assert.equal(review.role, 'review');
+  assert.equal(review.source_task_id, ids[0]);
+  assert.match(review.snapshot_tree, /^[0-9a-f]{40}$/);
+  await hub('run', '--id', ids[0], '--', 'sh', '-c', 'printf later > tracked.txt');
+  const reviewSource = await hub('run', '--id', review.id, '--', 'cat', 'tracked.txt');
+  assert.equal(reviewSource.stdout.toString(), ids[0] + '\n');
+  await hub('run', '--id', ids[0], '--', 'sh', '-c', 'cat new.txt > tracked.txt');
+  const cleanHome = await hub('run', '--id', review.id, '--', 'sh', '-c',
+    'test -z "$(ls -A "$HOME")" && test -z "$(ls -A "$TMPDIR")"');
+  assert.equal(cleanHome.stdout.length, 0);
+  const refused = await execute(process.execPath, [cli, 'env', 'run', '--id', review.id, '--', 'touch', '/workspace/probe'],
+    {cwd:root, env, expected:1});
+  assert.match(refused.stderr, /Read-only file system/);
+  assert.equal((await hub('export','--id',review.id)).stdout.length, 0);
+  ids.push(review.id);
   for (const [i, id] of ids.slice(0, 2).entries()) {
     assert.deepEqual(JSON.parse((await run(id, 'resume')).stdout), Array(4).fill(id + '\n'));
     const exported = await hub('export', '--id', id);
