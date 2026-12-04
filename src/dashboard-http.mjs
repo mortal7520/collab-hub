@@ -7,6 +7,7 @@ import zlib, { brotliCompressSync, gzipSync } from 'node:zlib';
 import { buildA2AAgentCard } from './interop.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
 import { isAllowedBrowserOrigin } from './http-request-policy.mjs';
+import { STUDIO_ASSETS } from './studio-assets.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -22,6 +23,7 @@ const STATIC_ASSETS = new Map([
   ['app.js', 'text/javascript; charset=utf-8'],
   ['demo-fleet.js', 'text/javascript; charset=utf-8'],
   ['studios.js', 'text/javascript; charset=utf-8'],
+  ...STUDIO_ASSETS.map((file) => [file, 'text/javascript; charset=utf-8']),
   ['ops-studio.js', 'text/javascript; charset=utf-8'],
   ['graph-studio.js', 'text/javascript; charset=utf-8'],
   ['llms.txt', 'text/plain; charset=utf-8'],

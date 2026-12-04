@@ -740,3 +740,13 @@ test('overlapping telemetry windows share the ledger and obey authorization and 
     assert.deepEqual(computeAgentTelemetry(db), read().get(30));
   });
 });
+
+test('v3 autostart status resolves the dedicated provider route', async (t) => {
+  const db = openHubDb(':memory:');
+  const server = createDashboardServer(db, { host: '127.0.0.1', port: 0, enableWorktreeWatcher: false });
+  t.after(async () => { await server.shutdown(); db.close(); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const status = await fetch('http://127.0.0.1:' + server.address().port + '/api/autostart/status');
+  assert.equal(status.status, 200);
+  assert.equal(typeof (await status.json()).platform, 'string');
+});

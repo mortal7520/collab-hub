@@ -1,3 +1,4 @@
+import { STUDIO_ASSETS } from '../src/studio-assets.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -2376,9 +2377,11 @@ test('v1.5: Worktree inline diff comments, rework dispatch, speculative Merge Qu
     assert.equal(fs.readFileSync(path.join(env.proj, 'shared.txt'), 'utf8').replace(/\r\n/g, '\n'), 'line1-from-wt1\nline2\n');
     assert.equal(listMergeQueue(env.db).find((q) => q.task_id === 'wt-q1').status, 'merged');
 
-    // 5. Dashboard serves new `/assets/studios.js` and enforces strict boolean on `/api/merge-queue/process`
-    const studiosAsset = await rawHttpRequest({ port, pathName: '/assets/studios.js', headers: { Host: `127.0.0.1:${port}` } });
-    assert.equal(studiosAsset.status, 200);
+    // 5. Dashboard serves the studio entry and all its imports on the legacy asset path.
+    for (const asset of ['studios.js', ...STUDIO_ASSETS]) {
+      const response = await rawHttpRequest({ port, pathName: '/assets/' + asset, headers: { Host: '127.0.0.1:' + port } });
+      assert.equal(response.status, 200, asset);
+    }
     const badConfirm = await rawHttpRequest({
       port, method: 'POST', pathName: '/api/merge-queue/process', headers: hdrs,
       body: JSON.stringify({ confirmed: 'true' }),

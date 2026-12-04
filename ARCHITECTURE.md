@@ -27,3 +27,9 @@
 - MCP stdio in `src/mcp-server.mjs` and Dashboard's Streamable HTTP route share one JSON-RPC dispatcher. `src/mcp-catalog.mjs` owns discovery and profile scopes. Tool invocation owns session cancellation, accounting and result envelopes. Named domain handlers own the tool implementations. Every HTTP listener owns its session table and tool cancellation controllers. Closing one listener releases its sessions without affecting peers that share its database.
 - Dashboard and MCP share worktree comment and merge-queue operations. The transport adapters retain their own input aliases, status codes and authorization. Existing CLI signatures and Desktop MCP resource URIs are stable.
 - Task environments, the desktop bridge and provider authentication keep their existing boundaries. The dashboard router and MCP dispatcher do not launch new automations as part of discovery.
+
+## Versioned routes, task execution and legacy studios
+
+- `routes-v3.mjs` matches method and exact path. Its route groups own wire parameters and domain calls, and share the existing response helpers. Dashboard's version precedence and bounded body reader remain in the parent HTTP boundary.
+- `executors.mjs` exports the stable task API. Dispatch prepares a request, reserves its transaction and leases, and hands it to the delivery coordinator. Polling reads receipts and reconciles state. The task store owns task reads and compare-and-set updates, and the live-state module owns process-local cancellation and send ownership.
+- `public/studios.js` coordinates the legacy workbench. The overview, MCP, skills, merge queue and comments studios own their UI behavior. Local HTTP and the GitHub Pages build share the studio module file list.

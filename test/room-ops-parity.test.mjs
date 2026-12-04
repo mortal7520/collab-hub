@@ -75,11 +75,12 @@ function cli(args) {
 }
 
 test('Shared Rooms keep one contract across HTTP, MCP and CLI', async () => {
-  const routeSource = fs.readFileSync(new URL('../src/routes-v3.mjs', import.meta.url), 'utf8');
-  for (const literal of ['/api/rooms', '/api/rooms/create', '/api/rooms/stage', '/api/rooms/claim', '/api/rooms/renew',
-    '/api/rooms/release', '/api/rooms/log', '/api/rooms/promote', '/api/rooms/reconcile-stale']) {
-    assert.ok(routeSource.includes(`url.pathname === '${literal}'`), `literal route ${literal}`);
-  }
+  const { roomsRoutes } = await import('../src/routes-v3-rooms.mjs');
+  assert.deepEqual(Object.keys(roomsRoutes), [
+    'GET /api/rooms', 'POST /api/rooms/create', 'POST /api/rooms/stage', 'POST /api/rooms/claim',
+    'POST /api/rooms/renew', 'POST /api/rooms/release', 'POST /api/rooms/log', 'POST /api/rooms/promote',
+    'POST /api/rooms/reconcile-stale',
+  ]);
 
   const tool = TOOLS.find((entry) => entry.name === 'collab_room');
   assert.deepEqual(tool.inputSchema.properties.action.enum,
