@@ -31,6 +31,9 @@ export async function deliverDispatch(db, plan, leases, deps) {
     if (agent.driver === 'generic-cli' || agent.driver === 'openai-http') {
       return await sendLocalTask(db, plan, leases, deps);
     }
+    throw Object.assign(new Error('No background handler for ' + member + ' (' + agent.driver + ')'), {
+      code: 'TASK_DRIVER_UNAVAILABLE',
+    });
   } catch (err) {
     const msg = String(err.message || err);
     const code = err.code || 'DISPATCH_ERROR';

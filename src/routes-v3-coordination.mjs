@@ -8,9 +8,9 @@ export const coordinationRoutes = {
     const id = url.searchParams.get('id');
     if (id) {
       const artifact = getArtifact(db, id);
-      if (!artifact) { sendJson(res, 404, { error: 'Artifact not found or expired' }); return true; }
+      if (!artifact) { sendJson(res, 404, { error: 'Artifact not found or expired' }); return; }
       sendJson(res, 200, { artifact });
-      return true;
+      return;
     }
     sendJson(res, 200, {
       artifacts: listArtifacts(db, {
@@ -19,7 +19,6 @@ export const coordinationRoutes = {
         limit: Number(url.searchParams.get('limit')) || 30,
       }),
     });
-    return true;
   },
 
   "POST /api/artifacts/put": async function postArtifactsPut({ db, req, res, readBoundedJson, sendJson }) {
@@ -39,7 +38,6 @@ export const coordinationRoutes = {
         }),
       });
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
   },
 
   "POST /api/artifacts/delete": function postArtifactsDelete({ db, postJson }) {
@@ -65,14 +63,13 @@ export const coordinationRoutes = {
         limit: Number(url.searchParams.get('limit')) || 20,
       }),
     });
-    return true;
   },
 
   "POST /api/consensus/create": async function postConsensusCreate({ db, req, res, readBoundedJson, sendJson }) {
     const parsed = await readBoundedJson(req);
     if (parsed.auto_dispatch !== undefined && typeof parsed.auto_dispatch !== 'boolean') {
       sendJson(res, 400, { error: 'auto_dispatch must be a strict boolean' });
-      return true;
+      return;
     }
     try {
       sendJson(res, 200, await createConsensusRound(db, {
@@ -84,7 +81,6 @@ export const coordinationRoutes = {
         autoDispatch: parsed.auto_dispatch === true,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
   },
 
   "POST /api/consensus/vote": function postConsensusVote({ db, postJson }) {
@@ -120,7 +116,6 @@ export const coordinationRoutes = {
         projectDir: url.searchParams.get('project_dir') || null,
       }),
     });
-    return true;
   },
 
   "POST /api/budget/policy": function postBudgetPolicy({ db, postJson }) {

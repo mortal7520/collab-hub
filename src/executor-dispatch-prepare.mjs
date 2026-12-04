@@ -94,8 +94,10 @@ export function prepareDispatch(db, {
   if (!agent || !agent.enabled) {
     throw new Error(`Agent "${member}" is not registered or is disabled. Register it via collab_agent_register first.`);
   }
-  const bgDrivers = new Set(['dsh-baton', 'muse-tailnet', 'claude-dual', 'generic-cli', 'openai-http']);
-  if (!bgDrivers.has(agent.driver)) {
+  const remote = { dsh: 'dsh-baton', muse: 'muse-tailnet', claude: 'claude-dual' };
+  const expected = Object.hasOwn(remote, member) ? remote[member] : null;
+  const supported = expected ? agent.driver === expected : ['generic-cli', 'openai-http'].includes(agent.driver);
+  if (!supported) {
     throw new Error(`Agent "${member}" uses driver "${agent.driver}". Send via native desktop bridge and call collab_record_handoff.`);
   }
 

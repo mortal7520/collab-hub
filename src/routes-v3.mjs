@@ -29,7 +29,6 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
   async function postJson(action, errorStatus = 400) {
     const parsed = await readBoundedJson(req);
     await sendJsonResultAsync(res, sendJson, () => action(parsed), errorStatus);
-    return true;
   }
 
   const sendToonOrJson = (payload) => {
@@ -59,5 +58,6 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     return (url.searchParams.get('focus') || '').split(',').map(s => s.trim()).filter(Boolean);
   }
 
-  return handler({ db, req, url, res, dispatchDeps, readBoundedJson, sendJson, postJson, sendToonOrJson, graphQuery, graphFocus });
+  await handler({ db, req, url, res, dispatchDeps, readBoundedJson, sendJson, postJson, sendToonOrJson, graphQuery, graphFocus });
+  return true;
 }

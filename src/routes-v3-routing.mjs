@@ -19,7 +19,6 @@ export const routingRoutes = {
       summary: getEvolutionSummary(db),
       items: listImprovementItems(db, { status, category, limit }),
     });
-    return true;
   },
 
   "POST /api/system/evolve": async function postSystemEvolve({ db, req, res, dispatchDeps, readBoundedJson, sendJson }) {
@@ -64,19 +63,16 @@ export const routingRoutes = {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
     }
-    return true;
   },
 
   "GET /api/route/squad": function getRouteSquad({ db, url, res, sendJson }) {
     const goal = url.searchParams.get('goal') || url.searchParams.get('prompt') || '';
     sendJson(res, 200, decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal }));
-    return true;
   },
 
   "POST /api/route/squad": async function postRouteSquad({ db, req, res, readBoundedJson, sendJson }) {
     const parsed = await readBoundedJson(req);
     sendJson(res, 200, decomposeFirstPrinciplesSquad(getMemberStatuses(db), { goal: parsed.goal || parsed.prompt || '' }));
-    return true;
   },
 
   "GET /api/route/work-order": function getRouteWorkOrder({ db, url, sendToonOrJson }) {
@@ -87,7 +83,6 @@ export const routingRoutes = {
       strategy: q.get('strategy') || 'balanced',
       sharedCachePrefixSha: q.get('shared_cache_prefix_sha256') || null,
     }));
-    return true;
   },
 
   "POST /api/route/work-order": async function postRouteWorkOrder({ db, req, res, readBoundedJson, sendJson }) {
@@ -100,7 +95,6 @@ export const routingRoutes = {
         ? parsed.shared_cache_prefix_sha256.trim()
         : null,
     }));
-    return true;
   },
 
   "GET /api/route/matrix": function getRouteMatrix({ db, res, sendJson }) {
@@ -111,7 +105,6 @@ export const routingRoutes = {
       strategies: ['balanced', 'quality', 'cost', 'speed'],
       matrix: buildCapabilityMatrix(members, liveUsage),
     });
-    return true;
   },
 
   "GET /api/route/recommend": function getRouteRecommend({ db, url, res, sendJson }) {
@@ -130,7 +123,6 @@ export const routingRoutes = {
         projectDir: q.get('project_dir') || null,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
   },
 
   "POST /api/route/recommend": function postRouteRecommend({ db, postJson }) {
@@ -153,14 +145,13 @@ export const routingRoutes = {
   "GET /api/plugins/plan": function getPluginsPlan({ url, res, sendJson }) {
     const ides = url.searchParams.get('ides') ? url.searchParams.get('ides').split(',').map((s) => s.trim()).filter(Boolean) : null;
     sendJson(res, 200, planPluginInstall({ ides }));
-    return true;
   },
 
   "POST /api/plugins/install": async function postPluginsInstall({ req, res, readBoundedJson, sendJson }) {
     const parsed = await readBoundedJson(req);
     if (parsed.confirmed !== undefined && typeof parsed.confirmed !== 'boolean') {
       sendJson(res, 400, { error: 'confirmed must be a strict boolean' });
-      return true;
+      return;
     }
     try {
       sendJson(res, 200, installNativePlugins({
@@ -168,6 +159,5 @@ export const routingRoutes = {
         ides: Array.isArray(parsed.ides) ? parsed.ides : null,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
   },
 };

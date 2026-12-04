@@ -7,10 +7,9 @@ export const roomsRoutes = {
     if (roomId) {
       try { sendJson(res, 200, roomOps.status(db, roomId)); }
       catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
-      return true;
+      return;
     }
     sendJson(res, 200, roomOps.list(db));
-    return true;
   },
 
   "POST /api/rooms/create": function postRoomsCreate({ db, postJson }) {
@@ -29,7 +28,6 @@ export const roomsRoutes = {
       const msg = String(err.message || err);
       sendJson(res, msg.includes('CLAIM_CONFLICT') ? 409 : 400, { error: msg });
     }
-    return true;
   },
 
   "POST /api/rooms/renew": function postRoomsRenew({ db, postJson }) {
@@ -52,12 +50,10 @@ export const roomsRoutes = {
       if (err?.code === 'APPROVAL_REQUIRED') sendJson(res, 202, approvalRequiredBody(err));
       else sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
     }
-    return true;
   },
 
   "POST /api/rooms/reconcile-stale": async function postRoomsReconcileStale({ db, req, res, readBoundedJson, sendJson }) {
     await readBoundedJson(req);
     sendJson(res, 200, roomOps.reconcileStale(db));
-    return true;
   },
 };

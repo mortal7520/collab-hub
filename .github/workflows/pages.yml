@@ -12,6 +12,7 @@ on:
       - 'web/index.html'
       - 'web/scripts/build.mjs'
       - 'src/demo-fleet.mjs'
+      - 'src/studio-assets.mjs'
       - 'src/mcp-app-ui.mjs'
       - 'src/confirm-arm.mjs'
       - 'src/config.mjs'

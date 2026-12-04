@@ -14,7 +14,6 @@ export const governanceRoutes = {
       ...listApprovalRequests(db, { status, limit }),
       brakes: listExecutionBrakes(db, { enabledOnly: false }),
     });
-    return true;
   },
 
   "POST /api/approvals/brakes": function postApprovalsBrakes({ db, postJson }) {
@@ -69,7 +68,6 @@ export const governanceRoutes = {
         }),
       });
     } catch (err) { sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined }); }
-    return true;
   },
 
   "POST /api/approvals/resume": async function postApprovalsResume({ db, req, res, dispatchDeps, readBoundedJson, sendJson }) {
@@ -88,20 +86,18 @@ export const governanceRoutes = {
         sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
       }
     }
-    return true;
   },
 
   "POST /api/approvals/expire": async function postApprovalsExpire({ db, req, res, readBoundedJson, sendJson }) {
     await readBoundedJson(req);
     sendJson(res, 200, expireStaleApprovals(db));
-    return true;
   },
 
   "POST /api/worktrees/reconcile-merge": async function postWorktreesReconcileMerge({ db, req, res, readBoundedJson, sendJson }) {
     const parsed = await readBoundedJson(req);
     if (parsed.cleanup !== undefined && typeof parsed.cleanup !== 'boolean') {
       sendJson(res, 400, { error: 'cleanup must be a strict boolean' });
-      return true;
+      return;
     }
     try {
       sendJson(res, 200, reconcileWorktreeMerge(db, {
@@ -112,6 +108,5 @@ export const governanceRoutes = {
     } catch (err) {
       sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
     }
-    return true;
   },
 };

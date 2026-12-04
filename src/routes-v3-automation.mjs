@@ -8,7 +8,6 @@ export const automationRoutes = {
       triggers: listTriggers(db),
       allowed_actions: [...ALLOWED_TRIGGER_ACTIONS],
     });
-    return true;
   },
 
   "POST /api/triggers/save": function postTriggersSave({ db, postJson }) {
@@ -37,7 +36,7 @@ export const automationRoutes = {
     const parsed = await readBoundedJson(req);
     if (parsed.confirmed !== undefined && typeof parsed.confirmed !== 'boolean') {
       sendJson(res, 400, { error: 'confirmed must be a strict boolean' });
-      return true;
+      return;
     }
     try {
       sendJson(res, 200, reconcileStaleTasks(db, {
@@ -47,12 +46,10 @@ export const automationRoutes = {
         confirmed: parsed.confirmed === true,
       }));
     } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
   },
 
   "GET /api/webhooks": function getWebhooks({ db, res, sendJson }) {
     sendJson(res, 200, { webhooks: listWebhooks(db), formats: [...VALID_WEBHOOK_FORMATS] });
-    return true;
   },
 
   "POST /api/webhooks/save": async function postWebhooksSave({ db, dispatchDeps, postJson }) {
