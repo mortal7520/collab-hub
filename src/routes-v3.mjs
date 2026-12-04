@@ -35,10 +35,7 @@ import { applySetup, planSetup } from './setup.mjs';
 import { encodeToon, estimateToonSavings } from './toon.mjs';
 import { ALLOWED_TRIGGER_ACTIONS, deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './triggers.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
-import {
-  appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
-} from './workspace-room.mjs';
+import { roomOps } from './room-ops.mjs';
 import { reconcileWorktreeMerge } from './worktree.mjs';
 import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
 
@@ -271,113 +268,45 @@ export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoun
     }
     sendJson(res, 200, payload);
   };
-  // ---- Shared Rooms ----
+  // ---- Shared Rooms (wire->domain mapping lives in src/room-ops.mjs) ----
   if (req.method === 'GET' && url.pathname === '/api/rooms') {
     const roomId = url.searchParams.get('room_id');
     if (roomId) {
-      try { sendJson(res, 200, { room: getRoomStatus(db, roomId) }); }
+      try { sendJson(res, 200, roomOps.status(db, roomId)); }
       catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
       return true;
     }
-    sendJson(res, 200, { rooms: listCollabRooms(db) });
+    sendJson(res, 200, roomOps.list(db));
     return true;
   }
-  if (req.method === 'POST' && url.pathname === '/api/rooms/create') {
-    const parsed = await readBoundedJson(req);
-    if (parsed.confirmed !== undefined && typeof parsed.confirmed !== 'boolean') {
-      sendJson(res, 400, { error: 'confirmed must be a strict boolean' });
-      return true;
-    }
-    try {
-      sendJson(res, 200, await createCollabRoom(db, {
-        name: parsed.name,
-        goal: parsed.goal || '',
-        projectDir: parsed.project_dir || null,
-        writeAgentPointers: parsed.write_agent_pointers !== false,
-        agents: parsed.agents,
-        createGitRepo: parsed.create_git_repo !== false,
-        autoRegisterClis: parsed.auto_register_clis || [],
-        launchApps: parsed.launch_apps || [],
-        confirmed: parsed.confirmed === true,
-      }));
-    } catch (err) { sendJson(res, 400, { error: String(err.message || err) }); }
-    return true;
-  }
-  if (req.method === 'POST' && url.pathname === '/api/rooms/stage') {
-    return postJson(parsed => stageInboxFile(db, {
-      roomId: parsed.room_id || parsed.name || parsed.project_dir,
-      agent: parsed.agent || parsed.owner_agent,
-      relPath: parsed.rel_path,
-      content: parsed.content,
-      overwrite: parsed.overwrite !== false,
-    }));
-  }
+  if (req.method === 'POST' && url.pathname === '/api/rooms/create') return postJson(parsed => roomOps.create(db, parsed));
+  if (req.method === 'POST' && url.pathname === '/api/rooms/stage') return postJson(parsed => roomOps.stage(db, parsed));
   if (req.method === 'POST' && url.pathname === '/api/rooms/claim') {
     const parsed = await readBoundedJson(req);
     try {
-      sendJson(res, 200, {
-        claim: claimRoomPath(db, {
-          roomId: parsed.room_id || parsed.name,
-          pathGlob: parsed.path_glob,
-          ownerAgent: parsed.owner_agent,
-          ttlMinutes: parsed.ttl_minutes ?? 30,
-          notes: parsed.notes || '',
-        }),
-      });
+      sendJson(res, 200, roomOps.claim(db, parsed, { projectDir: false, alias: false, scope: false, spread: false }));
     } catch (err) {
       const msg = String(err.message || err);
       sendJson(res, msg.includes('CLAIM_CONFLICT') ? 409 : 400, { error: msg });
     }
     return true;
   }
-  if (req.method === 'POST' && url.pathname === '/api/rooms/renew') {
-    return postJson(parsed => ({
-      claim: renewRoomClaim(db, { claimId: parsed.claim_id, ownerAgent: parsed.owner_agent, ttlMinutes: parsed.ttl_minutes ?? 30 }),
-    }));
-  }
-  if (req.method === 'POST' && url.pathname === '/api/rooms/release') {
-    return postJson(parsed => ({
-      claim: releaseRoomClaim(db, {
-        claimId: parsed.claim_id || null,
-        roomId: parsed.room_id || parsed.name || null,
-        pathGlob: parsed.path_glob || null,
-        ownerAgent: parsed.owner_agent,
-      }),
-    }));
-  }
-  if (req.method === 'POST' && url.pathname === '/api/rooms/log') {
-    return postJson(parsed => ({
-      entry: appendRoomLog(db, { roomId: parsed.room_id || parsed.name, actor: parsed.actor || 'cockpit', kind: parsed.kind || 'note', message: parsed.message }),
-    }));
-  }
+  if (req.method === 'POST' && url.pathname === '/api/rooms/renew') return postJson(parsed => roomOps.renew(db, parsed, { alias: false, scope: false }));
+  if (req.method === 'POST' && url.pathname === '/api/rooms/release') return postJson(parsed => roomOps.release(db, parsed, { projectDir: false, alias: false, scope: false }));
+  if (req.method === 'POST' && url.pathname === '/api/rooms/log') return postJson(parsed => roomOps.log(db, parsed, { projectDir: false, actor: 'cockpit' }));
   if (req.method === 'POST' && url.pathname === '/api/rooms/promote') {
     const parsed = await readBoundedJson(req);
-    if (parsed.confirmed !== undefined && typeof parsed.confirmed !== 'boolean') {
-      sendJson(res, 400, { error: 'confirmed must be a strict boolean' });
-      return true;
-    }
     try {
-      sendJson(res, 200, promoteInboxFile(db, {
-        roomId: parsed.room_id || parsed.name,
-        agent: parsed.agent || parsed.owner_agent,
-        relPath: parsed.rel_path,
-        destRelPath: parsed.dest_rel_path || null,
-        taskScope: parsed.task_scope || '',
-        confirmed: parsed.confirmed === true,
-        approvalId: parsed.approval_id || null,
-      }));
+      sendJson(res, 200, roomOps.promote(db, parsed, { projectDir: false }));
     } catch (err) {
-      if (err?.code === 'APPROVAL_REQUIRED') {
-        sendJson(res, 202, approvalRequiredBody(err));
-      } else {
-        sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
-      }
+      if (err?.code === 'APPROVAL_REQUIRED') sendJson(res, 202, approvalRequiredBody(err));
+      else sendJson(res, 400, { error: String(err.message || err), code: err.code || undefined });
     }
     return true;
   }
   if (req.method === 'POST' && url.pathname === '/api/rooms/reconcile-stale') {
     await readBoundedJson(req);
-    sendJson(res, 200, reconcileStaleClaimsInAllRooms(db));
+    sendJson(res, 200, roomOps.reconcileStale(db));
     return true;
   }
 

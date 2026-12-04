@@ -64,10 +64,7 @@ import { applySetup, planSetup } from './setup.mjs';
 import { startInteractiveTui } from './tui.mjs';
 import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
-import {
-  appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
-  promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
-} from './workspace-room.mjs';
+import { roomOps } from './room-ops.mjs';
 import { verifyWorktree } from './worktree.mjs';
 import { auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
 
@@ -416,68 +413,58 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     },
     async room() {
       const sub = positionals[0] || 'list';
+      let result;
       if (sub === 'create') {
-        console.log(JSON.stringify(await createCollabRoom(db, {
-          name: positionals[1] || flag('name'),
-          goal: flag('goal', ''),
-          projectDir: flag('dir') || null,
-          writeAgentPointers: flags['no-pointers'] !== true,
+        result = await roomOps.create(db, {
+          name: positionals[1] || flag('name'), goal: flag('goal', ''), project_dir: flag('dir') || null,
+          write_agent_pointers: flags['no-pointers'] !== true,
           agents: flag('agents') ? String(flag('agents')).split(',').map((s) => s.trim()).filter(Boolean) : ['agy', 'codex', 'claude', 'dsh', 'muse'],
-          createGitRepo: flags['no-git'] !== true,
-          autoRegisterClis: flag('cli') ? String(flag('cli')).split(',').map((s) => s.trim()).filter(Boolean) : [],
-          launchApps: flag('launch') ? String(flag('launch')).split(',').map((s) => s.trim()).filter(Boolean) : [],
+          create_git_repo: flags['no-git'] !== true,
+          auto_register_clis: flag('cli') ? String(flag('cli')).split(',').map((s) => s.trim()).filter(Boolean) : [],
+          launch_apps: flag('launch') ? String(flag('launch')).split(',').map((s) => s.trim()).filter(Boolean) : [],
           confirmed: flags.confirm === true,
-          workspaceRoot: flag('root') || WORKSPACE_ROOT,
-        }), null, 2));
+        }, { workspaceRoot: flag('root') || WORKSPACE_ROOT });
       } else if (sub === 'list') {
-        console.log(JSON.stringify({ rooms: listCollabRooms(db) }, null, 2));
+        result = roomOps.list(db);
       } else if (sub === 'status') {
-        console.log(JSON.stringify({ room: getRoomStatus(db, positionals[1] || flag('room') || flag('id')) }, null, 2));
+        result = roomOps.status(db, positionals[1] || flag('room') || flag('id'));
       } else if (sub === 'claim') {
-        console.log(JSON.stringify({
-          claim: claimRoomPath(db, {
-            roomId: flag('room') || positionals[1],
-            pathGlob: flag('path') || positionals[2],
-            ownerAgent: flag('agent') || flag('owner') || positionals[3],
-            ttlMinutes: Number(flag('ttl', '30')),
-            notes: flag('notes', ''),
-          }),
-        }, null, 2));
+        result = roomOps.claim(db, {
+          room_id: flag('room') || positionals[1], path_glob: flag('path') || positionals[2],
+          owner_agent: flag('agent') || flag('owner') || positionals[3],
+          ttl_minutes: Number(flag('ttl', '30')), notes: flag('notes', ''),
+        }, { projectDir: false, alias: false, scope: false, spread: false });
       } else if (sub === 'renew') {
-        console.log(JSON.stringify({
-          claim: renewRoomClaim(db, { claimId: flag('claim') || positionals[1], ownerAgent: flag('agent') || null, ttlMinutes: Number(flag('ttl', '30')) }),
-        }, null, 2));
+        result = roomOps.renew(db, {
+          claim_id: flag('claim') || positionals[1], owner_agent: flag('agent') || null, ttl_minutes: Number(flag('ttl', '30')),
+        }, { alias: false, scope: false });
       } else if (sub === 'release') {
-        console.log(JSON.stringify({
-          claim: releaseRoomClaim(db, { claimId: flag('claim') || null, roomId: flag('room') || null, pathGlob: flag('path') || null, ownerAgent: flag('agent') || null }),
-        }, null, 2));
+        result = roomOps.release(db, {
+          claim_id: flag('claim') || null, room_id: flag('room') || null, path_glob: flag('path') || null, owner_agent: flag('agent') || null,
+        }, { projectDir: false, alias: false, scope: false });
       } else if (sub === 'log') {
-        console.log(JSON.stringify({
-          entry: appendRoomLog(db, { roomId: flag('room') || positionals[1], actor: flag('actor', 'cli'), kind: flag('kind', 'note'), message: flag('message') || positionals.slice(2).join(' ') }),
-        }, null, 2));
+        result = roomOps.log(db, {
+          room_id: flag('room') || positionals[1], actor: flag('actor', 'cli'), kind: flag('kind', 'note'),
+          message: flag('message') || positionals.slice(2).join(' '),
+        }, { projectDir: false });
       } else if (sub === 'stage') {
-        console.log(JSON.stringify(stageInboxFile(db, {
-          roomId: flag('room') || positionals[1],
-          agent: flag('agent') || positionals[2],
-          relPath: flag('file') || positionals[3],
+        result = roomOps.stage(db, {
+          room_id: flag('room') || positionals[1], agent: flag('agent') || positionals[2], rel_path: flag('file') || positionals[3],
           content: flag('content') || (flag('src-file') ? fs.readFileSync(flag('src-file'), 'utf8') : ''),
           overwrite: flags['no-overwrite'] !== true,
-        }), null, 2));
+        });
       } else if (sub === 'promote') {
-        console.log(JSON.stringify(promoteInboxFile(db, {
-          roomId: flag('room') || positionals[1],
-          agent: flag('agent') || positionals[2],
-          relPath: flag('file') || positionals[3],
-          destRelPath: flag('dest') || null,
-          taskScope: flag('scope', ''),
-          confirmed: flags.confirm === true,
-          approvalId: flag('approval') || null,
-        }), null, 2));
+        result = roomOps.promote(db, {
+          room_id: flag('room') || positionals[1], agent: flag('agent') || positionals[2], rel_path: flag('file') || positionals[3],
+          dest_rel_path: flag('dest') || null, task_scope: flag('scope', ''),
+          confirmed: flags.confirm === true, approval_id: flag('approval') || null,
+        }, { projectDir: false });
       } else if (sub === 'reconcile-stale') {
-        console.log(JSON.stringify(reconcileStaleClaimsInAllRooms(db), null, 2));
+        result = roomOps.reconcileStale(db);
       } else {
         throw new Error(`Unknown room subcommand "${sub}". Use: create | list | status | claim | renew | release | log | stage | promote | reconcile-stale`);
       }
+      console.log(JSON.stringify(result, null, 2));
     },
     handoff() {
       console.log(JSON.stringify(buildHandoffPack(db, {
