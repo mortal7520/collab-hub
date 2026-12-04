@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const cli = process.env.COLLAB_HUB_TEST_CLI || fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 const enabled = process.env.COLLAB_HUB_TEST_TASK_ENVS === '1';
 
-async function execute(command, args, { cwd, env = process.env, input = '', expected = 0 } = {}) {
+async function execute(command, args, { cwd, env = process.env, input = '', expected = 0, timeoutMs = 90000 } = {}) {
   const child = spawn(command, args, { cwd, env, windowsHide: true, stdio: 'pipe' });
   const stdout = [], stderr = [];
   child.stdout.on('data', data => stdout.push(data));
@@ -20,8 +20,8 @@ async function execute(command, args, { cwd, env = process.env, input = '', expe
     child.once('close', (code, signal) => resolve({ code, signal }));
   });
   child.stdin.on('error', err => { if (err.code !== 'EPIPE') child.destroy(err); });
-  child.stdin.end(input);
-  const timer = setTimeout(() => child.kill(), 90000);
+  if (input !== null) child.stdin.end(input);
+  const timer = setTimeout(() => child.kill(), timeoutMs);
   try {
     const { code, signal } = await finished;
     const result = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8') };
@@ -79,6 +79,31 @@ test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, ti
     assert.equal((await hub('run', '--id', receipt.id, '--', 'readlink', 'link')).stdout.toString().trim(), 'a.txt');
     await hub('run', '--id', receipt.id, '--', 'test', '-x', 'run.sh');
     assert.equal((await hub('export', '--id', receipt.id)).stdout.length, 0);
+    if (format === 'sha1') {
+      const unpack = `
+import subprocess, sys
+from pathlib import Path
+store, task_id = sys.argv[1:]
+store = Path(store) if store else Path.home() / '.local/state/collab-hub/task-envs'
+repo = store / task_id / 'baseline.git'
+packs = repo / 'objects' / 'pack'
+fixture = repo / 'old-packs'
+packs.rename(fixture)
+packs.mkdir()
+inputs = list(fixture.glob('*.pack'))
+assert inputs
+for source in inputs:
+    with source.open('rb') as stream:
+        subprocess.run(['/usr/bin/git', '--git-dir=' + str(repo), 'unpack-objects', '-q'], stdin=stream, check=True)
+`;
+      const python = ['python3', '-c', unpack, env.COLLAB_HUB_ENV_STORE || '', receipt.id];
+      const distro = env.COLLAB_HUB_ENV_DISTRO ? ['--distribution', env.COLLAB_HUB_ENV_DISTRO] : [];
+      if (process.platform === 'win32') await execute('wsl.exe', [...distro, '--exec', ...python]);
+      else await execute(python[0], python.slice(1));
+      const legacyExport = await execute(process.execPath, [cli, 'env', 'export', '--id', receipt.id],
+        {cwd:root, env, input:null, timeoutMs:10000});
+      assert.equal(legacyExport.stdout.length, 0);
+    }
   }
 });
 

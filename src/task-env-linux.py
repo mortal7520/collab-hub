@@ -132,7 +132,7 @@ def git_environment(repo, overlay):
 
 def git(repo, args, *, output=None, overlay=None):
     result = subprocess.run(["/usr/bin/git", "--git-dir=" + str(repo), *args], cwd="/", env=git_environment(repo, overlay),
-                            stdout=output or subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdin=subprocess.DEVNULL, stdout=output or subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise Failure("SNAPSHOT_ERROR", result.stderr.decode("utf-8", "replace").strip()[:400] or "Git plumbing failed")
     return (result.stdout or b"").strip()
@@ -153,6 +153,8 @@ def git_batch(repo, args, overlay):
                 if child.poll() is None:
                     child.kill()
                 child.wait()
+                with contextlib.suppress(BrokenPipeError):
+                    child.stdin.close()
                 if isinstance(err, (BrokenPipeError, Failure)) and child.returncode > 0:
                     errors.seek(0)
                     detail = errors.read(400).decode("utf-8", "replace").strip()
