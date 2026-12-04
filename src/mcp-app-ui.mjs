@@ -1327,30 +1327,34 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       await refreshState();
     } catch (err) { showToast(err.message); }
   });
-  let healArmed = false;
-  let healArmedAt = 0;
-  let healArmTimer = null;
+  const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}, CONFIRM_WINDOW_MS = ${CONFIRM_WINDOW_MS};
+  const armConfirm = ${armConfirm.toString()};
+  const confirmVerdict = ${confirmVerdict.toString()};
+  let healArm = null, healArmTimer = null;
+  function disarmHeal() {
+    clearTimeout(healArmTimer);
+    healArm = healArmTimer = null;
+    $('#btnHeal').textContent = '✚ Heal';
+  }
   $('#btnHeal').addEventListener('click', async () => {
+    const verdict = confirmVerdict(healArm, 'self-heal', Date.now());
+    if (verdict === 'early') return;
+    disarmHeal();
     try {
-      if (!healArmed) {
+      if (verdict !== 'ready') {
         const res = await callServer('collab_self_heal', { apply: false });
         const count = (res.actions_taken || res.actions || []).length;
         if (count === 0) {
           showToast('Health ' + (res.before_score ?? '?') + '/100 | No healable issues');
           return;
         }
-        healArmed = true;
-        healArmedAt = Date.now();
+        healArm = armConfirm('self-heal', Date.now(), 5000);
         $('#btnHeal').textContent = 'Confirm Heal?';
         clearTimeout(healArmTimer);
-        healArmTimer = setTimeout(() => { healArmed = false; $('#btnHeal').textContent = '✚ Heal'; }, 5000);
+        healArmTimer = setTimeout(disarmHeal, 5000);
         showToast('Preview: ' + (res.before_score ?? '?') + ' → ' + (res.after_score ?? '?') + ' (' + count + ' healable) | Click again within 5s to apply');
         return;
       }
-      if (Date.now() - healArmedAt < 400) return;
-      healArmed = false;
-      clearTimeout(healArmTimer);
-      $('#btnHeal').textContent = '✚ Heal';
       const applied = await callServer('collab_self_heal', { apply: true });
       showToast('Healed: ' + (applied.before_score ?? '?') + ' → ' + (applied.after_score ?? '?'));
       await refreshState();
@@ -1524,9 +1528,6 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   });
 
   ${formatTaskLogText.toString()}
-  const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}, CONFIRM_WINDOW_MS = ${CONFIRM_WINDOW_MS};
-  const armConfirm = ${armConfirm.toString()};
-  const confirmVerdict = ${confirmVerdict.toString()};
   let cancelArm = null, cancelArmTimer = null;
   function disarmCancel() {
     clearTimeout(cancelArmTimer);
@@ -1546,7 +1547,7 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
   }
 
-  $('#btnTdClose').addEventListener('click', () => { $('#taskDetailCard').hidden = true; });
+  $('#btnTdClose').addEventListener('click', () => { disarmCancel(); $('#taskDetailCard').hidden = true; });
   $('#btnTdLogs')?.addEventListener('click', async () => {
     const taskId = appState.selectedTask;
     if (!taskId) return;

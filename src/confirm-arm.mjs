@@ -3,7 +3,7 @@
  * throttled or slept timer can never confirm a stale arm. */
 export const CONFIRM_MIN_AGE_MS = 400;
 export const CONFIRM_WINDOW_MS = 4000;
-export const armConfirm = (key, now) => ({ key: String(key), armedAt: now, expiresAt: now + CONFIRM_WINDOW_MS });
+export const armConfirm = (key, now, windowMs = CONFIRM_WINDOW_MS) => ({ key: String(key), armedAt: now, expiresAt: now + windowMs });
 /** idle | other | expired | early | ready */
 export const confirmVerdict = (arm, key, now) => {
   if (!arm) return 'idle';

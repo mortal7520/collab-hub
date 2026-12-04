@@ -18,7 +18,7 @@ const T0 = 1_700_000_000_000;
 
 function inlineGate(html = buildCockpitAppHtml()) {
   const start = html.indexOf(`const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}`);
-  const end = html.indexOf('let cancelArm', start);
+  const end = html.indexOf('let healArm', start);
   assert.ok(start > 0 && end > start, 'Cockpit must inline the shared gate');
   return runInNewContext(
     html.slice(start, end) + ';({ armConfirm, confirmVerdict, CONFIRM_MIN_AGE_MS, CONFIRM_WINDOW_MS })',
@@ -81,4 +81,29 @@ test('Pages workflow rebuilds the static cockpit when only the shared gate chang
   const pagesYml = readFileSync(path.join(REPO_DIR, '.github', 'workflows', 'pages.yml'), 'utf8');
   assert.equal(pagesYml.includes("'src/confirm-arm.mjs'"), true);
   assert.equal(pagesYml.includes("'src/mcp-app-ui.mjs'"), true);
+});
+
+test('the Cockpit heal button still requires a fresh preview when its timer is delayed', async () => {
+  const html = buildCockpitAppHtml();
+  const start = html.indexOf('const CONFIRM_MIN_AGE_MS');
+  const end = html.indexOf("$('#btnAskHost').addEventListener", start);
+  assert.ok(start >= 0 && end > start);
+  let now = T0;
+  const applies = [];
+  const button = { addEventListener(_, handler) { this.click = handler; } };
+  runInNewContext(html.slice(start, end), {
+    $: () => button, Date: { now: () => now },
+    setTimeout: () => 1, clearTimeout() {}, showToast() {}, refreshState() {},
+    callServer: async (name, { apply }) => {
+      assert.equal(name, 'collab_self_heal');
+      applies.push(apply);
+      return { actions_taken: [1] };
+    },
+  });
+  await button.click();
+  now = T0 + 5000;
+  await button.click();
+  now += 400;
+  await button.click();
+  assert.deepEqual(applies, [false, false, true]);
 });

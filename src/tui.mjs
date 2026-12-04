@@ -1816,7 +1816,7 @@ export async function startInteractiveTui(db, {
         draw(true);
         return;
       }
-      setStatus(apply ? 'Applying safe self-heal…' : 'Running health diagnostics…', 'info', 0);
+      setStatus('Running health diagnostics…', 'info', 5000);
       draw(true);
       setTimeout(() => {
         if (closed) return;
