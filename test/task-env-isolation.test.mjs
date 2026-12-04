@@ -44,6 +44,32 @@ test('CLI and MCP both honor an explicit Linux store without WSLENV', {skip: !en
   assert.match(rpc.stderr, /Store must be an absolute native path/);
 });
 
+test('task backend ignores an inherited Python installation override', {skip: !enabled}, async () => {
+  const env = {...process.env, COLLAB_HUB_ENV_STORE:'relative-store-is-invalid',
+    PYTHONHOME:'/missing-collabhub-fixture-python', WSLENV:'PYTHONHOME'};
+  const rejected = await execute(process.execPath, [cli, 'env', 'list'], {env, expected:1});
+  assert.equal(JSON.parse(rejected.stderr).code, 'INVALID_STORE');
+});
+
+test('an empty committed tree produces an empty task snapshot', {skip: !enabled}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-empty-tree-'));
+  const id = randomUUID();
+  const env = {...process.env};
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'store');
+  const git = (...args) => execute('git', args, {cwd:root});
+  const hub = (action, ...args) => execute(process.execPath, [cli, 'env', action, '--id', id, ...args], {cwd:root,env});
+  t.after(async () => {
+    try { await hub('remove'); }
+    finally { await fs.rm(root, {recursive:true,force:true}); }
+  });
+  await git('init', '-q');
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '--allow-empty', '-qm', 'fixture');
+  const expected = (await git('rev-parse', 'HEAD^{tree}')).stdout.toString().trim();
+  const {task} = JSON.parse((await hub('create', '--dir', root)).stdout);
+  assert.equal(task.snapshot_tree,expected);
+  assert.equal((await hub('export')).stdout.length,0);
+});
+
 test('task snapshots match Git trees for SHA-1 and SHA-256', {skip: !enabled, timeout: 60000}, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-tree-'));
   const env = {...process.env};
@@ -432,7 +458,7 @@ test('an unconfirmed Git archive never publishes a task', {skip: !enabled, timeo
   const guestPath = win
     ? (await execute('wsl.exe',[...distro,'--cd','/','--exec','wslpath','-a','-u',python])).stdout.toString().trim()
     : python;
-  const args = ['python3',guestPath,'create','--id',id,'--revision',revision,'--role','review','--archive-trailer','a'.repeat(64)];
+  const args = ['python3','-ESB',guestPath,'create','--id',id,'--revision',revision,'--role','review','--archive-trailer','a'.repeat(64)];
   const rejected = win
     ? await execute('wsl.exe',[...distro,'--cd','/','--exec','/usr/bin/env','COLLAB_HUB_ENV_STORE='+store,...args],{env,input:archive,expected:1})
     : await execute(args[0],args.slice(1),{env,input:archive,expected:1});

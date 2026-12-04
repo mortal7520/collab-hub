@@ -5,7 +5,9 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { privateTurnDirectory } from './turn-directory.mjs';
+import { privateTurnDirectory, turnTemporaryEnvironment } from './turn-directory.mjs';
+import { killProcessTree } from './process-tree.mjs';
+export { killProcessTree } from './process-tree.mjs';
 import readline from 'node:readline';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -49,29 +51,6 @@ export function canonicalGoJson(value) {
 
 export function sha256Hex(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-export function killProcessTree(child) {
-  if (!child || child.exitCode !== null) return;
-  if (process.platform === 'win32' && child.pid) {
-    try {
-      const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore', windowsHide: true,
-      });
-      killer.unref();
-    } catch { /* fallback below */ }
-    try { child.kill(); } catch {}
-    return;
-  }
-  if (child.pid) {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-    setTimeout(() => {
-      if (child.exitCode === null) {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-      }
-    }, 800).unref();
-  }
-  try { child.kill('SIGKILL'); } catch {}
 }
 
 /**
@@ -314,7 +293,7 @@ export async function runGenericCliDriver(agent, { cwd, prompt, taskId = null, r
 
   return new Promise((resolve, reject) => {
     const {directory,removeTemp,registerChild} = privateTurnDirectory(cwd ?? '.',{recoverable:true});
-    const env={...childEnv,TEMP:directory,TMP:directory,TMPDIR:directory};
+    const env={...childEnv,...turnTemporaryEnvironment(directory)};
     if(process.platform==='win32' && /^wsl(?:\.exe)?$/i.test(path.win32.basename(command))) {
       const forwarded=String(env.WSLENV??'').split(':').filter(key=>key && !/^(?:temp|tmp|tmpdir)(?:\/|$)/i.test(key));
       env.WSLENV=[...forwarded,'TEMP/up','TMP/up','TMPDIR/up'].join(':');

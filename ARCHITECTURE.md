@@ -28,6 +28,7 @@
 - Dashboard and MCP share worktree comment and merge-queue operations. The transport adapters retain their own input aliases, status codes and authorization. Existing CLI signatures and Desktop MCP resource URIs are stable.
 - Legacy Ops and Graph studios route tabs to renderers. The browser asset registry supplies the imported modules to both the HTTP server and the Pages build.
 - Task environments, the desktop bridge and provider authentication keep their existing boundaries. The dashboard router and MCP dispatcher do not launch new automations as part of discovery.
+- Task environments keep catalog and task leases in the backend entry point, Git archive and snapshot operations in `src/task_env_snapshot.py`, and namespace launch and cancellation in `src/task_env_guest.py`. The bound task MCP and provider launcher share the process-tree helper with the dispatch drivers.
 
 ## CLI commands, playbooks and task execution
 

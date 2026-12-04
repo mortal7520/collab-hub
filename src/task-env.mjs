@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const helper = fileURLToPath(new URL('./task-env-linux.py', import.meta.url));
+// Ignore ambient Python configuration and user site hooks. The backend reads
+// its packaged siblings without creating bytecode in the checkout.
+const backendPython = ['python3', '-ESB'];
 const mcpServer = fileURLToPath(new URL('./task-env-mcp.mjs', import.meta.url));
 export const defaultCliPath = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
 export const isTaskId = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
@@ -24,7 +27,7 @@ const usage = [
 ].join('\n');
 
 function guestLauncher() {
-  if (process.platform === 'linux') return ['python3', helper];
+  if (process.platform === 'linux') return [...backendPython, helper];
   if (process.platform !== 'win32') throw new Error('Task environments require Linux or Windows with WSL2.');
   const args = process.env.COLLAB_HUB_ENV_DISTRO ? ['--distribution', process.env.COLLAB_HUB_ENV_DISTRO] : [];
   const probe = spawnSync('wsl.exe', [...args, '--cd', '/', '--exec', 'wslpath', '-a', '-u', helper], {encoding:'utf8',windowsHide:true,timeout:15000});
@@ -33,7 +36,7 @@ function guestLauncher() {
   }
   const store = process.env.COLLAB_HUB_ENV_STORE;
   const backend = store === undefined ? [] : ['/usr/bin/env', 'COLLAB_HUB_ENV_STORE=' + store];
-  return ['wsl.exe', ...args, '--cd', '/', '--exec', ...backend, 'python3', probe.stdout.trim()];
+  return ['wsl.exe', ...args, '--cd', '/', '--exec', ...backend, ...backendPython, probe.stdout.trim()];
 }
 
 function finished(child) {
@@ -129,7 +132,7 @@ export async function taskEnvCli(args) {
     const sha = gitRevision(values.dir, values.revision ?? 'HEAD', env);
     const trailer = randomBytes(32).toString('hex');
     const receiver = start(['create','--id',id,'--revision',sha,'--role',role,'--archive-trailer',trailer], ['pipe','inherit','inherit']);
-    const archive = spawn('git', ['-C',values.dir,'archive','--format=tar',sha], {stdio:['ignore','pipe','inherit'],windowsHide:true,env});
+    const archive = spawn('git', ['-C',values.dir,'archive','--format=tar','--prefix=./',sha], {stdio:['ignore','pipe','inherit'],windowsHide:true,env});
     receiver.stdin.on('error', err => { if (err.code !== 'EPIPE') archive.kill(); });
     archive.stdout.pipe(receiver.stdin, {end:false});
     receiver.once('close', code => { if (code !== 0 && archive.exitCode === null) archive.kill(); });

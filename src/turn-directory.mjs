@@ -255,3 +255,7 @@ export function privateTurnDirectory(parent, {recoverable=false,writableRoot=par
   }
   return {directory,removeTemp,registerChild};
 }
+
+export function turnTemporaryEnvironment(directory) {
+  return { TEMP: directory, TMP: directory, TMPDIR: directory };
+}
