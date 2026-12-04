@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import zlib, { brotliCompressSync, gzipSync } from 'node:zlib';
 import { expireStaleApprovals, listApprovalRequests } from './approval-gates.mjs';
 import {
-  APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DATA_DIR, DB_PATH,
+  APP_ROOT, APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, DATA_DIR, DB_PATH, WORKSPACE_ROOT,
   assertValidAgentId, assertValidTaskId, ensureRuntimeDirs,
 } from './config.mjs';
 import { canonicalFilePath, clearMemberCooldown, getBusStreamKey, getCommittedMemorySnapshot, getDbSnapshotKey, getMemberStatuses, getPreparedStmt, isRegisteredAgent, logEvent, onDbTransactionSettled, openCommittedReadDb, openHubDb, parseTaskRow, pruneRetentionTables, publishRemoteBusEvents, upsertMemberStatus } from './db.mjs';
@@ -2892,44 +2892,82 @@ function startPeriodicCassRefresh() {
   }, CASS_REFRESH_INTERVAL_MS).unref();
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+export async function createCollabHub({
+  dbPath,
+  host = '127.0.0.1',
+  port = 5290,
+  autoPoll = true,
+  triggers = true,
+  webhooks = true,
+} = {}, { cassRefresh = false } = {}) {
   ensureRuntimeDirs();
-  const db = openHubDb();
-  pruneRetentionTables(db);
-  sweepOrphanTasks(db);
-  const server = createDashboardServer(db);
-  let poller = null;
-  let triggerSched = null;
-  let webhookDisp = null;
-  let cassTimer = null;
+  const db = openHubDb(dbPath);
+  let server;
+  const workers = [];
+  let closing;
+  async function shutdown() {
+    try {
+      for (const worker of workers) worker.stop();
+      await server?.shutdown();
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  }
+  try {
+    pruneRetentionTables(db);
+    sweepOrphanTasks(db);
+    server = createDashboardServer(db, { host, port });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    if (autoPoll) workers.push(startReadOnlyAutoPoller(db));
+    if (triggers) workers.push(startTriggerScheduler(db));
+    if (webhooks) workers.push(startWebhookDispatcher(db));
+    if (cassRefresh) {
+      const timer = startPeriodicCassRefresh();
+      workers.push({ stop: () => clearInterval(timer) });
+    }
+    const boundPort = server.address().port;
+    const urlHost = host.includes(':') ? `[${host}]` : host;
+    return { db, server, port: boundPort, url: `http://${urlHost}:${boundPort}`, close: () => closing ??= shutdown() };
+  } catch (error) {
+    await shutdown();
+    throw error;
+  }
+}
+
+export async function startDashboardProcess({ port = DASHBOARD_PORT, json = false, cli = false } = {}) {
+  const { db, url, close } = await createCollabHub({ host: DASHBOARD_HOST, port }, { cassRefresh: !cli });
+  let stopping = false;
   const gracefulExit = async () => {
-    poller?.stop();
-    triggerSched?.stop();
-    webhookDisp?.stop();
-    if (cassTimer) clearInterval(cassTimer);
-    await server.shutdown();
-    try { db.close(); } catch {}
+    if (stopping) return;
+    stopping = true;
+    await close();
     process.exit(0);
   };
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
-  server.listen(DASHBOARD_PORT, DASHBOARD_HOST, () => {
-    const baseUrl = `http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`;
-    const wantsJson = process.argv.includes('--json') || !process.stdout.isTTY;
-    if (wantsJson) {
-      console.log(JSON.stringify({ event: 'dashboard.listening', version: APP_VERSION, url: baseUrl, pid: process.pid }));
-    } else {
-      console.log([
-        `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
-        `  Web Workbench:    ${baseUrl}`,
-        `  Interactive Demo: ${baseUrl}/?demo=1`,
-        `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
-      ].join('\n'));
-    }
-    probeAllMembers(db).catch(() => {});
-    poller = startReadOnlyAutoPoller(db);
-    triggerSched = startTriggerScheduler(db);
-    webhookDisp = startWebhookDispatcher(db);
-    cassTimer = startPeriodicCassRefresh();
-  });
+  if (json || !process.stdout.isTTY) {
+    console.log(JSON.stringify({
+      event: 'dashboard.listening', version: APP_VERSION, url,
+      ...(cli ? { app_root: APP_ROOT, workspace_root: WORKSPACE_ROOT } : {}),
+      pid: process.pid,
+    }));
+  } else {
+    console.log([
+      `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
+      `  Web Workbench:    ${url}`,
+      `  Interactive Demo: ${url}/?demo=1`,
+      `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
+    ].join('\n'));
+  }
+  probeAllMembers(db).catch(() => {});
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  await startDashboardProcess({ json: process.argv.includes('--json') });
 }
