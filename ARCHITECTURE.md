@@ -20,3 +20,10 @@
   - `perf-optimizer` (Native `perf_hooks` `burnRate(0.99)` + `statement.stat` + **CPVP / PCMA / TEFI** Token-ROI ledger + domain-partitioned dirty epochs).
 - **L4 Private Local Overlay (`<APP_ROOT>/local/`)**:
   - Stores machine-specific workspace allowlists (`config.json`), runtime module/slot overrides (`module-overrides.json`), and custom probes outside the tracked MIT repository.
+
+## Dashboard and MCP entry points
+
+- Dashboard keeps HTTP ingress checks, route order and runtime lifecycle in `src/dashboard.mjs`. Exact method/path handlers are registered by domain. Asset negotiation, overview probes, event replay and the committed database reader each own their associated state. Existing versioned routes run after the exact and task-detail routes.
+- MCP stdio in `src/mcp-server.mjs` and Dashboard's Streamable HTTP route share one JSON-RPC dispatcher. `src/mcp-catalog.mjs` owns discovery and profile scopes. Tool invocation owns session cancellation, accounting and result envelopes. Named domain handlers own the tool implementations.
+- Dashboard and MCP share worktree comment and merge-queue operations. The transport adapters retain their own input aliases, status codes and authorization. Existing CLI signatures and Desktop MCP resource URIs are stable.
+- Task environments, the desktop bridge and provider authentication keep their existing boundaries. The dashboard router and MCP dispatcher do not launch new automations as part of discovery.
