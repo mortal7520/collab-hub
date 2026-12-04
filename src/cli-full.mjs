@@ -13,7 +13,7 @@ import {
   computeSteeringIdempotencyKey, detectWorktreeCollisions, listHandoffContracts,
 } from './collab-v4.mjs';
 import { createDashboardServer, startReadOnlyAutoPoller } from './dashboard.mjs';
-import { getMemberStatuses, openHubDb, openHubDbReadOnly, parseTaskRow, pruneRetentionTables } from './db.mjs';
+import { getMemberStatuses, openHubDb, openHubDbReadOnly, openTerminalDbReadOnly, parseTaskRow, pruneRetentionTables } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
@@ -442,7 +442,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         width: flag('width') ? Number(flag('width')) : undefined,
         height: flag('height') ? Number(flag('height')) : undefined,
         projectDir: flag('dir') || WORKSPACE_ROOT,
-        reopenDb: () => openHubDbReadOnly(),
+        reopenDb: openTerminalDbReadOnly,
       });
     },
     async hud() {
@@ -451,7 +451,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
         watch: Boolean(flags.watch),
         intervalMs: Number(flag('interval', '250')),
         width: flag('width') ? Number(flag('width')) : undefined,
-        reopenDb: () => openHubDbReadOnly(),
+        reopenDb: openTerminalDbReadOnly,
       });
     },
     async room() {
@@ -1043,7 +1043,8 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       throw new Error(`Unknown command "${cmd}". Run collab-hub --help for usage.`);
     }
     if (!isReadOnlyCmd) ensureRuntimeDirs();
-    db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
+    if (name === 'tui' || name === 'hud') db = await openTerminalDbReadOnly();
+    else db = isReadOnlyCmd ? openHubDbReadOnly() : (useWslHttpBridge ? null : openHubDb());
     if (readSession && !db) db = openHubDb(':memory:');
     await commands[name]();
   } catch (err) {

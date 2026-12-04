@@ -1381,53 +1381,85 @@ export function createWalMicroBatcher(db, { flushMs = 35, maxBatch = 256, onFlus
 
 const READONLY_FALLBACK_CODES = new Set([5, 8, 10, 14]); // SQLITE_BUSY, SQLITE_READONLY, SQLITE_IOERR, SQLITE_CANTOPEN
 
-/**
- * Fast read-only handle for HUD / TUI renderers.
- * - Returns `null` when the DB does not exist yet (never silently creates or migrates a DB!).
- * - When WSL cannot lock a Windows database, reads a private native SQLite backup.
- *   The backup includes committed WAL state and is tagged `__collabHubSnapshot`.
- */
-export function openHubDbReadOnly(dbPath = DB_PATH) {
-  assertNoActiveRestoreLock(dbPath);
-  const parsed = parseSqliteTarget(dbPath);
-  const isMem = parsed.isMemory;
-  if (!isMem && (!parsed.backingPath || !fs.existsSync(parsed.backingPath))) return null;
-  let db;
+function openReadOnlyHandle(spec, dbPath) {
+  const db = new DatabaseSync(spec, { readOnly: true });
   try {
-    db = new DatabaseSync(parsed.openSpec, { readOnly: true });
     db.__collabHubPath = dbPath;
     db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
     db.exec('PRAGMA query_only = ON;');
-    db.exec('PRAGMA busy_timeout = 2000;');
     db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
-    db.__collabHubSnapshot = false;
+    db.exec('PRAGMA busy_timeout = 2000;');
     return enableQueryCache(db);
   } catch (err) {
-    if (db?.isOpen) db.close();
+    db.close();
+    throw err;
+  }
+}
+
+function openCheckpointDb(dbPath, backingPath) {
+  const snapshotAt = fs.statSync(backingPath).mtime.toISOString();
+  const db = openReadOnlyHandle(pathToFileURL(backingPath).href + '?immutable=1', dbPath);
+  db.__collabHubSnapshot = true;
+  db.__collabHubSnapshotMode = 'checkpoint';
+  db.__collabHubSnapshotAt = snapshotAt;
+  return db;
+}
+
+function openReadOnlyDb(dbPath, onLock) {
+  assertNoActiveRestoreLock(dbPath);
+  const { openSpec, backingPath, isMemory } = parseSqliteTarget(dbPath);
+  if (!isMemory && (!backingPath || !fs.existsSync(backingPath))) return null;
+  try {
+    const db = openReadOnlyHandle(openSpec, dbPath);
+    db.__collabHubSnapshot = false;
+    return db;
+  } catch (err) {
     const primaryCode = Number(err?.errcode || 0) & 0xff;
-    if (isMem || !parsed.backingPath || err?.code !== 'ERR_SQLITE_ERROR' || !READONLY_FALLBACK_CODES.has(primaryCode)) throw err;
-    const snapshot = createWslNativeDbSnapshot(parsed.backingPath);
-    if (!snapshot) throw err;
+    if (isMemory || err?.code !== 'ERR_SQLITE_ERROR' || !READONLY_FALLBACK_CODES.has(primaryCode)) throw err;
+    return onLock(dbPath, backingPath);
+  }
+}
+
+export function openHubDbReadOnly(dbPath = DB_PATH) {
+  return openReadOnlyDb(dbPath, openCheckpointDb);
+}
+
+async function openNativeTerminalSnapshot(dbPath, backingPath) {
+  let backupError;
+  try {
+    const snapshot = await createWslNativeDbSnapshot(backingPath);
+    if (!snapshot) return openCheckpointDb(dbPath, backingPath);
+    let db;
     try {
-      db = new DatabaseSync(pathToFileURL(snapshot.file).href + '?immutable=1', { readOnly: true });
-      db.__collabHubPath = dbPath;
-      db.__collabHubCanonicalPath = canonicalFilePath(dbPath);
-      db.exec('PRAGMA query_only = ON;');
-      db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+      db = openReadOnlyHandle(pathToFileURL(snapshot.file).href + '?immutable=1', dbPath);
       db.__collabHubSnapshot = true;
+      db.__collabHubSnapshotMode = 'windows-backup';
       db.__collabHubSnapshotAt = new Date().toISOString();
       const close = db.close.bind(db);
       db.close = () => {
-        close();
+        if (db.isOpen) close();
         snapshot.dispose();
       };
-      return enableQueryCache(db);
+      return db;
     } catch (error) {
       if (db?.isOpen) db.close();
       snapshot.dispose();
       throw error;
     }
+  } catch (error) {
+    backupError = error;
   }
+  try {
+    const checkpoint = openCheckpointDb(dbPath, backingPath);
+    checkpoint.__collabHubSnapshotError = backupError.message;
+    return checkpoint;
+  } catch (error) {
+    throw new AggregateError([backupError, error], 'Could not open the Windows backup or the checkpoint view: ' + error.message);
+  }
+}
+
+export async function openTerminalDbReadOnly(dbPath = DB_PATH) {
+  return openReadOnlyDb(dbPath, openNativeTerminalSnapshot);
 }
 
 /**

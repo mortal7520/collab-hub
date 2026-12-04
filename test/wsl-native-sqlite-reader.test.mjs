@@ -27,17 +27,22 @@ test('a WSL read-only fallback includes committed Windows WAL rows in a private 
   }).trim();
   const workspace = wsl('--exec', 'wslpath', '-u', process.cwd());
   const source = wsl('--exec', 'wslpath', '-u', file);
-  const receipt = wsl('--cd', workspace, '--exec', node, '--input-type=module', '-e', [
-    "import { openHubDbReadOnly } from './src/db.mjs';",
+  const probe = [
+    "import { openTerminalDbReadOnly } from './src/db.mjs';",
     "import { existsSync } from 'node:fs';",
-    "const db = openHubDbReadOnly(process.argv[1]);",
+    "const db = await openTerminalDbReadOnly(process.argv[1]);",
     "const snapshot = db.__collabHubSnapshot;",
+    "const mode = db.__collabHubSnapshotMode;",
     "const copy = db.prepare('PRAGMA database_list').get().file;",
     "const count = db.prepare('SELECT COUNT(*) AS n FROM rows').get().n;",
     "const queryOnly = db.prepare('PRAGMA query_only').get().query_only;",
     "db.close();",
-    "console.log(JSON.stringify({ snapshot, count, queryOnly, removed: !existsSync(copy) }));",
-  ].join('\n'), source);
-  assert.deepEqual(JSON.parse(receipt), { snapshot: true, count: 2, queryOnly: 1, removed: true });
+    "console.log(JSON.stringify({ snapshot, mode, count, queryOnly, removed: !existsSync(copy) }));",
+  ].join('\n');
+  const receipt = wsl('--cd', workspace, '--exec', node, '--input-type=module', '-e', probe, source);
+  assert.deepEqual(JSON.parse(receipt), { snapshot: true, mode: 'windows-backup', count: 2, queryOnly: 1, removed: true });
+  const checkpoint = wsl('--cd', workspace, '--exec', '/usr/bin/env',
+    'COLLAB_HUB_WINDOWS_NODE=/nonexistent-node.exe', node, '--input-type=module', '-e', probe, source);
+  assert.deepEqual(JSON.parse(checkpoint), { snapshot: true, mode: 'checkpoint', count: 1, queryOnly: 1, removed: false });
   assert.equal(writer.prepare('SELECT COUNT(*) AS n FROM rows').get().n, 2);
 });

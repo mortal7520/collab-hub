@@ -949,7 +949,8 @@ export function renderTuiFrame(data, uiState = {}) {
 
   const titleLeft = ` ${s(pulse, P.emerald, { bold: true })} ${gradientText('COLLAB HUB', P.indigo, P.cyan, level, { bold: true })} ${s('·', P.slate)} ${s('MISSION CONTROL', P.white, { bold: true })}`;
   const indicatorColor = d.snapshot_at ? P.amber : P.emerald;
-  const indicator = d.snapshot_at ? 'SNAPSHOT ' + timeOf(d.snapshot_at) : 'LIVE';
+  const snapshotLabel = d.snapshot_mode === 'checkpoint' ? 'CHECKPOINT ' : 'SNAPSHOT ';
+  const indicator = d.snapshot_at ? snapshotLabel + timeOf(d.snapshot_at) : 'LIVE';
   const live = `${s('●', indicatorColor, { bold: true })} ${s(indicator, indicatorColor, { bold: true })}`;
   const scoreLabel = score === null ? '—' : String(score);
   const gauge = `${s('♥', hcolor)}${s(scoreLabel, hcolor, { bold: true })} ${healthMeter(score, 10, s)}`;
@@ -1261,7 +1262,7 @@ export function collectTuiData(db, { demo = false, colorLevel = 0, width = 100, 
 
   return {
     generated_at: generatedAt,
-    ...(db.__collabHubSnapshotAt ? { snapshot_at: db.__collabHubSnapshotAt } : {}),
+    ...(db.__collabHubSnapshotAt ? { snapshot_at: db.__collabHubSnapshotAt, snapshot_mode: db.__collabHubSnapshotMode } : {}),
     project_name: path.basename(projectDir || 'workspace'),
     color_level: colorLevel,
     hud,
@@ -1540,6 +1541,7 @@ export async function startInteractiveTui(db, {
   let lastFrame = '';
   let lastRefresh = Date.now();
   let loadedTail;
+  let reopenPending = false;
 
   await new Promise((resolve) => {
     let statusTimer = null;
@@ -1601,15 +1603,12 @@ export async function startInteractiveTui(db, {
      */
     const canReopen = () => typeof reopenDb === 'function' && db?.__collabHubSnapshot === true;
 
-    const reopen = () => {
-      if (!canReopen()) return false;
-      let next = null;
-      try {
-        next = reopenDb();
-      } catch {
+    const replaceDb = (next) => {
+      if (currentDb?.__collabHubSnapshotMode === 'windows-backup' && next?.__collabHubSnapshotMode === 'checkpoint') {
+        closeHandle(next);
         return false;
       }
-      if (!next || typeof next.prepare !== 'function' || next === currentDb) {
+      if (closed || !next || typeof next.prepare !== 'function' || next === currentDb) {
         if (next && next !== currentDb) closeHandle(next);
         return false;
       }
@@ -1623,10 +1622,9 @@ export async function startInteractiveTui(db, {
       return true;
     };
 
-    const refresh = (force = false) => {
+    const refreshFrame = (force = false) => {
       if (closed) return;
       const previousTaskId = state.drawer?.task_id ?? selectedTask()?.task_id;
-      reopen();
       try {
         data = collect();
       } catch { /* keep the last good frame */ }
@@ -1643,6 +1641,23 @@ export async function startInteractiveTui(db, {
       }
       lastRefresh = Date.now();
       if (force) draw(true);
+    };
+
+    const refresh = (force = false) => {
+      if (canReopen() && !reopenPending) {
+        try {
+          const next = reopenDb();
+          if (next?.then) {
+            reopenPending = true;
+            void Promise.resolve(next).then((handle) => {
+              if (replaceDb(handle)) refreshFrame(true);
+            }).catch(() => { /* keep the last readable handle */ }).finally(() => { reopenPending = false; });
+          } else {
+            replaceDb(next);
+          }
+        } catch { /* keep the last readable handle */ }
+      }
+      refreshFrame(force);
     };
 
     const cleanup = () => {
