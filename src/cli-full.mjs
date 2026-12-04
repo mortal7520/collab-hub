@@ -6,14 +6,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAutostartStatus, installAutostart, removeAutostart } from './autostart.mjs';
 import {
-  APP_ROOT, APP_VERSION, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, ensureRuntimeDirs,
+  APP_ROOT, DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT, ensureRuntimeDirs,
 } from './config.mjs';
 import {
   addSteeringNote, auditRuleParity, buildReviewInbox, buildTraceReplay,
   computeSteeringIdempotencyKey, detectWorktreeCollisions, listHandoffContracts,
 } from './collab-v4.mjs';
-import { createDashboardServer, startReadOnlyAutoPoller } from './dashboard.mjs';
-import { getMemberStatuses, openHubDb, openHubDbReadOnly, openTerminalDbReadOnly, parseTaskRow, pruneRetentionTables } from './db.mjs';
+import { startDashboardProcess } from './dashboard-process.mjs';
+import { createCollabHub } from './dashboard.mjs';
+import { getMemberStatuses, openHubDb, openHubDbReadOnly, openTerminalDbReadOnly, parseTaskRow } from './db.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
 import { createHotBackup, listWorkspaceProjects, runSystemDoctor } from './doctor.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
@@ -27,7 +28,7 @@ import {
   analyzeArchitectureHealth, computeAssetCoverage, computeBlastRadius, distillGraphContext, rankAssetsPageRank, scanProjectAssets,
 } from './dual-graph.mjs';
 import { compressContextPayload } from './context-compressor.mjs';
-import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks, sweepOrphanTasks } from './executors.mjs';
+import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, pollBatchTasks } from './executors.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
 import { buildGlanceState, runHudCli } from './hud.mjs';
 import { buildA2AAgentCard, exportOtlpGenAiTraces } from './interop.mjs';
@@ -56,12 +57,12 @@ import {
   convertDocToMd, getCassStats, getToolkitStatus, packRepoRepomix,
   reindexSessionsCass, runBeads, searchAstGrep, searchSessionsCass,
 } from './toolkit.mjs';
-import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger, startTriggerScheduler } from './triggers.mjs';
+import { deleteTrigger, listTriggers, runTriggerNow, saveTrigger } from './triggers.mjs';
 import { bootstrapWorkspace } from './bootstrap.mjs';
 import { buildSessionBrief } from './session-hooks.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 import { startInteractiveTui } from './tui.mjs';
-import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook, startWebhookDispatcher } from './webhooks.mjs';
+import { VALID_WEBHOOK_FORMATS, deleteWebhook, deliverWebhook, listWebhooks, saveWebhook } from './webhooks.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import {
   appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
@@ -81,49 +82,7 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
     console.error('Invalid --port. Expected an integer from 0 to 65535.');
     process.exit(1);
   }
-  ensureRuntimeDirs();
-  const db = openHubDb();
-  pruneRetentionTables(db);
-  sweepOrphanTasks(db);
-  const server = createDashboardServer(db, { host: DASHBOARD_HOST, port });
-  let poller = null;
-  let triggerSched = null;
-  let webhookDisp = null;
-  const gracefulExit = async () => {
-    poller?.stop();
-    triggerSched?.stop();
-    webhookDisp?.stop();
-    await server.shutdown();
-    try { db.close(); } catch {}
-    process.exit(0);
-  };
-  process.on('SIGINT', gracefulExit);
-  process.on('SIGTERM', gracefulExit);
-  server.listen(port, DASHBOARD_HOST, () => {
-    const baseUrl = `http://${DASHBOARD_HOST}:${server.address().port}`;
-    const wantsJson = rawArgs.includes('--json') || !process.stdout.isTTY;
-    if (wantsJson) {
-      console.log(JSON.stringify({
-        event: 'dashboard.listening',
-        version: APP_VERSION,
-        url: baseUrl,
-        app_root: APP_ROOT,
-        workspace_root: WORKSPACE_ROOT,
-        pid: process.pid,
-      }));
-    } else {
-      console.log([
-        `CollabHub v${APP_VERSION} Mission Control is live (pid ${process.pid})`,
-        `  Web Workbench:    ${baseUrl}`,
-        `  Interactive Demo: ${baseUrl}/?demo=1`,
-        `  Quick Setup:      npm run setup  (or: collab-hub setup --confirm)`,
-      ].join('\n'));
-    }
-    probeAllMembers(db).catch(() => {});
-    poller = startReadOnlyAutoPoller(db);
-    triggerSched = startTriggerScheduler(db);
-    webhookDisp = startWebhookDispatcher(db);
-  });
+  await startDashboardProcess(createCollabHub, { port, json: rawArgs.includes('--json'), cli: true });
 } else {
   const RAW_RO_CMDS = new Set([
     'hud', 'tui', 'glance', 'brief', 'arch-health', 'compress', 'a2a-card', 'workspaces',
