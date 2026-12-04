@@ -171,7 +171,7 @@ def make_tree(repo, directory, overlay=None):
         os.close(fd)
 
 
-def create(store, key, revision, role):
+def create(store, key, revision, role, populate, source_task_id=None):
     if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", revision):
         raise Failure("INVALID_REVISION", "Expected a full Git object name")
     revision = revision.lower()
@@ -181,13 +181,15 @@ def create(store, key, revision, role):
     try:
         for name in ("workspace", "home", "tmp"):
             (staging / name).mkdir(mode=0o700)
-        unpack(staging / "workspace", revision)
+        populate(staging / "workspace")
         repo = staging / "baseline.git"
         git(repo, ["init", "--quiet", "--bare", "--template=", "--object-format=" + ("sha256" if len(revision) == 64 else "sha1"), str(repo)])
         base = make_tree(repo, staging / "workspace")
         git(repo, ["update-ref", "refs/task/source", base])
         metadata = dict(id=key, role=role, revision=revision, snapshot_tree=base,
                         created_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        if source_task_id is not None:
+            metadata["source_task_id"] = source_task_id
         (staging / "task.json").write_text(json.dumps(metadata), encoding="utf-8")
         with catalog(store):
             if (store / key).exists():
@@ -196,7 +198,19 @@ def create(store, key, revision, role):
         return metadata
     finally:
         if staging.exists():
-            shutil.rmtree(staging)
+            delete_tomb(staging)
+
+
+def handoff(store, source, destination):
+    path = store / source
+    with exclusive(path):
+        info = metadata(path)
+        if info["role"] != "implement":
+            raise Failure("INVALID_HANDOFF_SOURCE", "A review handoff requires an implementation environment")
+        def copy_workspace(workspace):
+            shutil.copytree(path / "workspace", workspace, symlinks=True, dirs_exist_ok=True,
+                            ignore=lambda _dir, names: [name for name in names if name.lower() == ".git"])
+        return create(store, destination, info["revision"], "review", copy_workspace, source)
 
 
 def metadata(path, report_state=False):
@@ -335,13 +349,15 @@ def main():
     os.umask(0o077)
     parser = Parser()
     subs = parser.add_subparsers(dest="action", required=True)
-    for name in ("create", "status", "list", "run", "export", "remove"):
+    for name in ("create", "handoff", "status", "list", "run", "export", "remove"):
         sub = subs.add_parser(name)
         if name != "list":
             sub.add_argument("--id", required=True, type=task_id)
         if name == "create":
             sub.add_argument("--revision", required=True)
             sub.add_argument("--role", required=True, choices=("implement", "review"))
+        if name == "handoff":
+            sub.add_argument("--destination", required=True, type=task_id)
         if name == "run":
             sub.add_argument("--mcp-control-stdin", action="store_true")
             sub.add_argument("command", nargs=argparse.REMAINDER)
@@ -358,7 +374,11 @@ def main():
         emit(dict(ok=True, task=metadata(target, report_state=True)))
         return 0
     if options.action == "create":
-        emit(dict(ok=True, task=create(store, key, options.revision, options.role)))
+        emit(dict(ok=True, task=create(store, key, options.revision, options.role,
+                                      lambda workspace: unpack(workspace, options.revision.lower()))))
+        return 0
+    if options.action == "handoff":
+        emit(dict(ok=True, task=handoff(store, key, options.destination)))
         return 0
     if options.action == "remove":
         emit(remove(store, key))

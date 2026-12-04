@@ -238,6 +238,8 @@ Windows 使用本机 CLI 协调，隔离命令在 WSL2 中运行。Linux 直接�
 
 要使用本机提供商自己的会话，运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
 
+实现完成后，运行 `collab-hub env handoff --id IMPLEMENTATION_UUID` 生成只读快照。把返回的新 ID 交给 `env ask`，审核会话会在独立的 HOME 和临时目录中启动。回执含来源任务 ID 和快照树哈希，后续实现者的编辑不会改变这份审核输入。
+
 ```sh
 collab-hub session create --provider codex --dir PROJECT --request-id turn-1 --prompt "检查这个项目"
 collab-hub session list --dir PROJECT
