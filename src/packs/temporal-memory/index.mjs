@@ -226,50 +226,94 @@ export function queryTemporalFactsRrf({
   const txIso = tx_as_of == null ? null : utcTimestamp(db, tx_as_of, 'tx_as_of');
   const source = temporalSource(db, project_scope);
   const qTokens = tokenizeMixedCjk(query);
+  const matchesTerm = "(instr(' ' || cjk_tokens || ' ', ?) > 0)";
+  const terms = qTokens.map(term => ' ' + term + ' ');
 
   // Rank a bounded current-time search in SQLite. A row can contribute once per
   // exact query token. Padding retains punctuation and CJK token boundaries.
   if (source === 'p_temporal_edges' && !txIso && qTokens.length && qTokens.length <= 64 &&
       Number.isSafeInteger(limit) && limit >= 0) {
-    const score = qTokens.map(() => "(instr(' ' || cjk_tokens || ' ', ?) > 0)").join(' + ');
+    // The best possible hit matches every term and has verified trust. If
+    // the earliest bounded prefix contains a full page of those, no later
+    // row can outrank it, even when many subsequent rows have the same score.
+    if (limit > 0 && limit <= 32) {
+      const best = db.prepare(`
+        SELECT * FROM p_temporal_edges
+        WHERE rowid IN (
+          SELECT rowid FROM p_temporal_edges
+          WHERE project_scope=? AND expired_at IS NULL AND valid_at<=?
+          ORDER BY valid_at, rowid LIMIT ?
+        ) AND (invalid_at IS NULL OR invalid_at>?) AND trust_tier='verified'
+          AND ${qTokens.map(() => matchesTerm).join(' AND ')}
+        ORDER BY valid_at, rowid LIMIT ?
+      `).all(project_scope, asOfIso, limit * 8, asOfIso, ...terms, limit);
+      // A custom schema can shadow SQLite's rowid or our score alias.
+      if (best.length === limit && !Object.keys(best[0]).some(name => /^(?:rowid|rrf_score)$/i.test(name))) {
+        return { ok: true, results: best.map(row => ({ ...row, rrf_score: qTokens.length + 0.25 })) };
+      }
+    }
+    const score = qTokens.map(() => matchesTerm).join(' + ');
     const rows = db.prepare(`
       SELECT *, (${score}) + CASE trust_tier WHEN 'verified' THEN 0.25 WHEN 'observed' THEN 0.1 ELSE 0 END AS rrf_score
       FROM p_temporal_edges
       WHERE project_scope=? AND expired_at IS NULL AND valid_at<=? AND (invalid_at IS NULL OR invalid_at>?)
         AND rrf_score >= 1
       ORDER BY rrf_score DESC, valid_at, rowid LIMIT ?
-    `).all(...qTokens.map(term => ' ' + term + ' '), project_scope, asOfIso, asOfIso, limit);
+    `).all(...terms, project_scope, asOfIso, asOfIso, limit);
     return { ok: true, results: rows.map(row => ({ ...row })) };
   }
 
-  const rows = txIso
-    ? db.prepare(`
+  const visible = txIso
+    ? `
         SELECT * FROM ${source}
         WHERE project_scope = ?
           AND created_at <= ?
           AND (expired_at IS NULL OR expired_at > ?)
           AND valid_at <= ?
           AND (invalid_at IS NULL OR invalid_at > ?)
-      `).all(project_scope, txIso, txIso, asOfIso, asOfIso)
-    : db.prepare(`
+      `
+    : `
         SELECT * FROM ${source}
         WHERE project_scope = ?
           AND expired_at IS NULL
           AND valid_at <= ?
           AND (invalid_at IS NULL OR invalid_at > ?)
-      `).all(project_scope, asOfIso, asOfIso);
+      `;
 
+  // Match the ranked SQL path for current facts even if ANALYZE changes the
+  // access plan. Historical replay keeps its transaction-time scan order.
+  const ordered = !txIso && source === 'p_temporal_edges'
+    ? visible + ' ORDER BY valid_at, rowid' : visible;
   const hasQuery = Boolean(String(query ?? '').trim());
+  const args = txIso ? [project_scope, txIso, txIso, asOfIso, asOfIso] : [project_scope, asOfIso, asOfIso];
+  // OFFSET prevents SQLite from flattening the inner scan. Keep its existing
+  // order for tied rows while avoiding transfer of nonmatching text to JS.
+  const filterTerms = qTokens.length > 0 && qTokens.length <= 64;
+  const statement = db.prepare(filterTerms
+    ? `SELECT * FROM (${ordered} LIMIT -1 OFFSET 0)
+       WHERE typeof(cjk_tokens) != 'text' OR ${qTokens.map(() => matchesTerm).join(' OR ')}`
+    : ordered);
+  if (filterTerms) args.push(...terms);
+  if ((hasQuery && !qTokens.length) || limit === 0) return { ok: true, results: [] };
+  // Use the original scan order for equal scores, including legacy dates.
+  // Negative and noninteger limits retain Array.slice semantics below.
+  const bounded = Number.isSafeInteger(limit) && limit > 0;
+  const best = [];
   const scored = [];
-  for (const r of rows) {
-    const docSet = new Set(String(r.cjk_tokens || '').split(' ').filter(Boolean));
+  for (const r of statement.iterate(...args)) {
     let overlap = 0;
-    for (const qt of qTokens) {
-      if (docSet.has(qt)) overlap += 1;
+    if (qTokens.length) {
+      const docSet = new Set(String(r.cjk_tokens || '').split(' ').filter(Boolean));
+      for (const qt of qTokens) if (docSet.has(qt)) overlap += 1;
     }
     if (hasQuery && overlap === 0) continue;
     const trustBoost = r.trust_tier === 'verified' ? 0.25 : r.trust_tier === 'observed' ? 0.1 : 0;
-    scored.push({ ...r, rrf_score: Number((overlap + trustBoost).toFixed(4)) });
+    const result = { ...r, rrf_score: Number((overlap + trustBoost).toFixed(4)) };
+    scored.push(result);
+    if (bounded && overlap === qTokens.length && r.trust_tier === 'verified') {
+      best.push(result);
+      if (best.length === limit) return { ok: true, results: best };
+    }
   }
   scored.sort((a, b) => b.rrf_score - a.rrf_score);
 

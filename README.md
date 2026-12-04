@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
-  <img src="./docs/assets/logo-light.svg" alt="CollabHub v7.0" width="320" />
+  <img src="./docs/assets/logo-light.svg" alt="CollabHub v8.0" width="320" />
 </picture>
 
 <p><strong>Run Claude Code, Codex, Gemini, and Cursor side by side. Modular detachable micro-kernel, isolated diffs, hard budgets, zero npm dependencies.</strong></p>
@@ -41,7 +41,7 @@
 
 ## Native CLI sessions
 
-List available providers with `collab-hub session providers`. Use `session create --provider agy --dir . --prompt "Inspect the release notes"` to start a native CLI conversation. Continue it with `session resume --provider agy --dir . --session-id ID --prompt "Check the CLI example"`. A stable `--request-id` identifies a single turn across retries. Windows uses Windows executables by default. Select `--runtime wsl` for an explicitly configured Linux account.
+Run `collab-hub session providers` to check installed commands and supported flags. The `authentication` field reports whether login was checked. A real turn verifies account access. Use `session create --provider agy --dir . --prompt "Inspect the release notes"` to start a native CLI conversation. Continue it with `session resume --provider agy --dir . --session-id ID --prompt "Check the CLI example"`. A stable `--request-id` identifies a single turn across retries. Windows uses Windows executables by default. Select `--runtime wsl` for an explicitly configured Linux account.
 
 For implementation, add `--intent implement` in a linked worktree and approve the returned request. For an independent Codex or Claude review, pipe a JSON object containing `spec`, `diff` and `evidence` strings to `collab-hub session review --provider claude --dir .`. The first response contains the review. Later receipt lookups return metadata. Desktop clients can submit these same actions through `collab_dispatch` using `session_action`. Discover each app's own sidebar actions with `collab-hub session providers --surface desktop`.
 
@@ -142,7 +142,7 @@ Process overhead should match team size, not slow down small tasks:
 - **24-bit TrueColor Terminal UI & `<3 ms` HUD**: `node bin/collab-hub.mjs tui` and Claude Code / shell statusline shim (`bin/collab-hub-hud.cmd`).
 - **IDE Sidebar & Browser Companion**: Native companion plugins in [`extensions/`](./extensions/).
 
-### 6. Modular, Detachable & 5-Pillar Auditable Micro-Kernel (`v7.0`)
+### 6. Modular, Detachable & 5-Pillar Auditable Micro-Kernel
 Every feature pack and external capability slot is declared in one immutable manifest ([`modules.json`](./modules.json)) with zero circular dependencies (`circular_count = 0`), `<= 400` LOC per kernel/pack module, and strict **Spec vs Status separation**:
 - **One-Command Detach & Hot-Swap**: Run `node bin/collab-hub.mjs module disable|enable|swap` (or set `COLLAB_HUB_DISABLE_MODULES` / `COLLAB_SLOT_*` env overrides) without touching tracked `modules.json`; disabled modules degrade cleanly to `DETACHED` with zero false-positive red alerts.
 - **5 Built-In Governance Pillars**: Tamper-evident RFC-8785 + Ed25519 `audit-ledger` (`Agent Trace v0.1.0`), 5-chapter topological `review-lens`, `node:sqlite` `setAuthorizer` + seeded DST `doctor-dst`, `VACUUM INTO` shadow `canary-upgrader` with stale `-wal` quarantine, and `CPVP / PCMA / TEFI` Token-ROI `perf-optimizer`.
@@ -230,6 +230,8 @@ collab-hub session resume --provider codex --dir PROJECT --session-id ID --reque
 ```
 
 New turns default to `--intent review`. For implementation, use `--intent implement` with the path of the linked worktree and a provider that supports scoped writes. Every turn submitted through MCP needs operator approval for that project and turn. If a provider exits before returning a session ID, inspect the original request with `session get --provider ID --dir PROJECT --request-id REQUEST`.
+
+For a persistent CLI conversation, pipe `{"stable":"Preserve the public API.","dynamic":"Review the current diff."}` into `session create` or `session resume` with `--context-stdin` alongside the usual `--prompt`. Supply both current strings on each structured turn. An empty string clears that section. Set `"reanchor":true` after provider compaction or an out-of-band change. MCP accepts the same object in `collab_dispatch.turn_context`. For an approved structured turn, resubmit the original object and prompt. The receipt reports `sent_bytes` and the size of the full reminder in `full_bytes`.
 
 When a turn returns `APPROVAL_REQUIRED`, run `collab-hub approvals approve APPROVAL_ID`. Submit the original prompt or review packet again with both `--request-id REQUEST_ID` and `--approval APPROVAL_ID` from the receipt. A one-shot review needs the original packet because CollabHub stores only its approval hash and receipt.
 

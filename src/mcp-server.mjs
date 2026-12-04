@@ -287,6 +287,8 @@ export const TOOLS = Object.freeze([
     description: 'Idempotently dispatch a bounded background task (supports depends_on, context/graph injection, file leases, worktrees).',
     inputSchema: {
       type: 'object',
+      if: { required: ['turn_context'] },
+      then: { required: ['session_action'], properties: { session_action: {enum:['create','resume']}, surface: {const:'cli'} } },
       anyOf: [
         { not: { required: ['session_action'] }, required: ['member', 'project_dir', 'prompt'] },
         { required: ['session_action', 'member', 'project_dir', 'review_packet'], properties: { session_action: { const: 'review' } } },
@@ -298,6 +300,9 @@ export const TOOLS = Object.freeze([
       ],
       properties: {
         session_action: { type: 'string', enum: ['providers', 'list', 'get', 'create', 'resume', 'review'], description: 'Discover or inspect CLI sessions, start a session, or send a turn to its exact ID. Submitted turns use the session approval contract.' },
+        turn_context: { type: 'object', required: ['stable','dynamic'], additionalProperties: false, properties: {
+          stable: {type:'string'}, dynamic: {type:'string'}, reanchor: {type:'boolean'},
+        }, description: 'Persistent CLI create/resume. Send both current sections each turn. Empty strings clear sections. reanchor forces a full reminder.' },
         review_packet: { type: 'object', required: ['spec', 'diff', 'evidence'], properties: {
           spec: { type: 'string' }, diff: { type: 'string' }, evidence: { type: 'string' },
         } },
@@ -1427,10 +1432,13 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
     case 'collab_agent_remove':
       return removeAgent(db, args.agent_id);
     case 'collab_dispatch':
+      if (args.turn_context !== undefined && !['create','resume'].includes(args.session_action)) {
+        throw Object.assign(new Error('Turn context requires session_action create or resume'),{code:'INVALID_TURN_CONTEXT'});
+      }
       if (args.session_action !== undefined) {
         const { runSessionClient } = await import('./session-client.mjs');
         return runSessionClient(db, { action: args.session_action, provider: args.member, project_dir: args.project_dir,
-          session_id: args.session_id, prompt: args.prompt, review_packet: args.review_packet, runtime: args.runtime, surface: args.surface,
+          session_id: args.session_id, prompt: args.prompt, turn_context: args.turn_context, review_packet: args.review_packet, runtime: args.runtime, surface: args.surface,
           request_id: args.request_id, approval_id: args.approval_id, intent: args.intent || 'review' }, 'dispatch');
       }
       return dispatchBackgroundTask(db, {
@@ -2638,7 +2646,7 @@ export async function handleMcpJsonRpcMessage(db, msg, {
             }, { fallback: null });
           } catch (recErr) { void recErr; }
         }
-        const sessionError = rawCallArgs.session_action !== undefined && ['collab_dispatch', 'collab_agent_list'].includes(params?.name);
+        const sessionError = (rawCallArgs.session_action !== undefined || toolErr.code === 'INVALID_TURN_CONTEXT') && ['collab_dispatch', 'collab_agent_list'].includes(params?.name);
         const structuredErr = isGateInterrupt || sessionError
           ? {
             ok: false,

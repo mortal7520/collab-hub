@@ -48,7 +48,7 @@ test('legacy path migration requires complete sibling directory metadata', (t) =
     const object = stage === 'lstat' ? fs : fs.realpathSync;
     const method = stage === 'lstat' ? 'lstatSync' : 'native';
     const original = object[method];
-    const hiddenDir = path.dirname(path.join(projectDir,hidden));
+    const hiddenDir = fs.realpathSync.native(path.dirname(path.join(projectDir,hidden)));
     let failures = 0;
     const mock = t.mock.method(object,method,function (name,...args) {
       if (path.resolve(String(name)) === hiddenDir) {

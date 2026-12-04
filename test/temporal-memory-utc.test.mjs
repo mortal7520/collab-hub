@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { queryTemporalFactsRrf, upsertTemporalFact } from '../src/packs/temporal-memory/index.mjs';
+import { ensureTemporalMemorySchema, queryTemporalFactsRrf, upsertTemporalFact } from '../src/packs/temporal-memory/index.mjs';
 
 function fixture(t) {
   const db = new DatabaseSync(':memory:');
@@ -65,4 +68,86 @@ test('trust ranks matching facts and empty searches still browse all facts', (t)
   assert.deepEqual(query(time, { query: '!' }), []);
   assert.deepEqual(query(time, { query: 'schedule' }).map(r => r.dst_entity), ['nightly', 'second']);
   assert.equal(query(time).length, 2);
+});
+
+test('a partial page must consider later, higher-ranked facts and preserve exact mixed tokens', (t) => {
+  const { db, query } = fixture(t);
+  ensureTemporalMemorySchema(db);
+  const start = '2026-01-01T00:00:00.000Z';
+  const end = '2026-06-01T00:00:00.000Z';
+  const insert = db.prepare('INSERT INTO p_temporal_edges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)');
+  for (let i = 0; i < 40; i++) {
+    const best = i === 39;
+    const tokens = best ? 'src/foo-bar 数据 据库' : 'src/foo-barbaz 数据';
+    insert.run('f' + i, 'workspace', 'src', 'rel', 'dst', 'fact', tokens,
+      best ? 'verified' : 'observed', start, null, start);
+  }
+  insert.run('other', 'elsewhere', 'src', 'rel', 'dst', 'fact', 'src/foo-bar 数据 据库', 'verified', start, null, start);
+  insert.run('expired', 'workspace', 'src', 'rel', 'dst', 'fact', 'src/foo-bar 数据 据库', 'verified', start, end, start);
+  const top = query(end, { query: 'src/foo-bar 数据库', limit: 1 });
+  assert.deepEqual(top.map(row => [row.edge_id, row.rrf_score]), [['f39', 3.25]]);
+  assert.deepEqual(query(end, { query: 'src/foo-ba', limit: 1 }), []);
+  db.exec('PRAGMA reverse_unordered_selects=ON');
+  for (const tx_as_of of [null, end]) {
+    assert.equal(query(end, { query: '数据库', tx_as_of, limit: 1 })[0].edge_id, 'f39');
+    // Fractional limits follow Array.slice's truncation of the end index.
+    assert.equal(query(end, { query: '数据', tx_as_of, limit: 2.5 }).length, 2);
+  }
+});
+
+test('the same search observes clock movement, legacy writes, rollback and replacement schema', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'temporal-rank-'));
+  const file = path.join(root, 'facts.db');
+  const db = new DatabaseSync(file);
+  const writer = new DatabaseSync(file);
+  t.after(() => {
+    writer.close();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  ensureTemporalMemorySchema(db);
+  const before = '2026-01-01T00:00:00.000Z';
+  const after = '2026-02-01T00:00:00.000Z';
+  const insert = "INSERT INTO p_temporal_edges VALUES (?, 'workspace', 's', 'r', 'd', 'fact', 'marker', 'verified', ?, ?, ?, NULL)";
+  writer.prepare(insert).run('jan', before, after, before);
+  writer.prepare(insert).run('feb', after, null, before);
+  const ids = (query = 'marker') => queryTemporalFactsRrf({ db, query, limit: 1 }).results.map(row => row.edge_id);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(before) });
+  assert.deepEqual(ids(), ['jan']);
+  t.mock.timers.setTime(Date.parse(after));
+  assert.deepEqual(ids(), ['feb']);
+  t.mock.timers.setTime(Date.parse(before));
+  assert.deepEqual(ids(''), ['jan']);
+
+  db.exec("BEGIN; UPDATE p_temporal_edges SET cjk_tokens='changed' WHERE edge_id='jan'");
+  assert.deepEqual(ids(), []);
+  db.exec('ROLLBACK');
+  assert.deepEqual(ids(), ['jan']);
+  writer.exec("UPDATE p_temporal_edges SET valid_at='2025-12-31T19:00:00-05:00', cjk_tokens='legacy' WHERE edge_id='jan'");
+  assert.deepEqual(ids('legacy'), ['jan']);
+  assert.deepEqual(ids(), []);
+
+  writer.exec('DROP TABLE p_temporal_edges');
+  assert.deepEqual(ids('legacy'), []);
+  writer.prepare(insert).run('replacement', before, null, before);
+  assert.deepEqual(ids(), ['replacement']);
+  writer.exec('ALTER TABLE p_temporal_edges ADD COLUMN rrf_score REAL NOT NULL DEFAULT 0');
+  assert.deepEqual(ids(), []);
+  writer.exec('UPDATE p_temporal_edges SET rrf_score=1');
+  assert.deepEqual(ids(), ['replacement']);
+});
+
+test('SQL and fallback choose the same tied current facts after ANALYZE', (t) => {
+  const { db, query } = fixture(t);
+  ensureTemporalMemorySchema(db);
+  const insert = db.prepare("INSERT INTO p_temporal_edges VALUES (?, 'workspace', 's', 'r', 'd', 'fact', 'test', 'verified', ?, NULL, ?, NULL)");
+  for (const [id, day] of [['B', '02'], ['A', '01']]) {
+    const date = '2026-01-' + day + 'T00:00:00.000Z';
+    insert.run(id, date, date);
+  }
+  db.exec('ANALYZE');
+  const manyTerms = ['test', ...Array.from({ length: 64 }, (_, i) => 'absent' + i)].join(' ');
+  for (const search of ['test', manyTerms]) {
+    assert.equal(query('2026-02-01', { query: search, limit: 1 })[0].edge_id, 'A');
+  }
 });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { cliRegistry, cliIsolationTier, runProviderTurn } from '../src/cli-session-drivers.mjs';
+import { cliRegistry, cliIsolationTier, probeCliProvider, runProviderTurn } from '../src/cli-session-drivers.mjs';
 
 test('native review preserves account inputs and hides unrelated environment and diagnostic output', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-driver-'));
@@ -110,4 +110,64 @@ test('two configured aliases retain independent account state and an empty profi
     await assert.rejects(runProviderTurn({command:protocol,protocol,profile_dir:profiles[0]},
       {runtime,dir:{path:root},prompt:'',onId:()=>{}},resolver),{code:'CLI_PROFILE_UNSUPPORTED'});
   }
+});
+
+test('provider endpoints and explicitly selected cloud profiles stay with their owning CLI', async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hub-routing-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const sample={OPENAI_BASE_URL:'https://codex.invalid',CLAUDE_CODE_GIT_BASH_PATH:'fixture-bash',
+    AWS_PROFILE:'fixture-aws',ANTHROPIC_VERTEX_PROJECT_ID:'fixture-project',
+    CLAUDE_CODE_USE_BEDROCK:'0',CLAUDE_CODE_USE_VERTEX:'0'};
+  const original=Object.fromEntries(Object.keys(sample).map(key=>[key,process.env[key]]));
+  Object.assign(process.env,sample);
+  t.after(()=>{for(const [k,v] of Object.entries(original)) { if(v===undefined) delete process.env[k]; else process.env[k]=v; }});
+  const script=path.join(root,'route.mjs');
+  fs.writeFileSync(script,`
+    for await (const part of process.stdin) {}
+    const exposed=${JSON.stringify(Object.keys(sample))}.filter(key=>process.env[key]!==undefined);
+    const text=JSON.stringify(exposed.sort());
+    const id='fixture';
+    const rows=process.argv.includes('--json')?[{type:'thread.started',thread_id:id},{type:'item.completed',item:{type:'agent_message',text}},{type:'turn.completed'}]:
+      [{type:'result',subtype:'success',session_id:id,result:text}];
+    for (const row of rows) console.log(JSON.stringify(row));
+  `);
+  async function keys(protocol,profile_dir){
+    const result=await runProviderTurn({command:protocol,protocol,profile_dir},{runtime:'native',dir:{path:root},prompt:'',onId:()=>{}},
+      ()=>({exe:process.execPath,prefix:[script],cwd:root}));
+    return JSON.parse(result.text);
+  }
+  assert.deepEqual(await keys('codex'),['OPENAI_BASE_URL']);
+  assert.deepEqual(await keys('claude'),['CLAUDE_CODE_GIT_BASH_PATH']);
+  process.env.CLAUDE_CODE_USE_BEDROCK='1';
+  assert.deepEqual(await keys('claude'),['AWS_PROFILE','CLAUDE_CODE_GIT_BASH_PATH','CLAUDE_CODE_USE_BEDROCK']);
+  process.env.CLAUDE_CODE_USE_BEDROCK='0';
+  process.env.CLAUDE_CODE_USE_VERTEX='true';
+  assert.deepEqual(await keys('claude'),['ANTHROPIC_VERTEX_PROJECT_ID','CLAUDE_CODE_GIT_BASH_PATH','CLAUDE_CODE_USE_VERTEX']);
+  assert.deepEqual(await keys('claude',fs.realpathSync.native(root)),['CLAUDE_CODE_GIT_BASH_PATH']);
+  assert.deepEqual(await keys('codex',fs.realpathSync.native(root)),[]);
+});
+
+test('AGY needs plan and sandbox in top-level help and customization control in ACP help',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hub-agy-help-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const script=path.join(dir,'help.mjs');
+  fs.writeFileSync(script,`
+    const [missing,...args]=process.argv.slice(2);
+    let help=args.includes('--version')?'1.5.24':args.includes('acp')?'--include-default-customizations':'acp  Start ACP\\n--sandbox\\n--mode\\n--model';
+    console.error(help.replace(missing,''));
+  `);
+  for(const missing of ['nothing','--mode','--include-default-customizations']){
+    const result=await probeCliProvider('agy',{protocol:'acp',command:'agy'},'native',
+      ()=>({exe:process.execPath,prefix:[script,missing],cwd:dir}));
+    assert.equal(result.available,missing==='nothing');
+  }
+});
+
+test('unavailable native Windows sandbox has an actionable provider error', {skip:process.platform!=='win32'},async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hub-sandbox-error-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const script=path.join(dir,'fail.mjs');
+  fs.writeFileSync(script,'process.stderr.write("Windows sandbox setup failed"); process.exitCode=1;');
+  await assert.rejects(runProviderTurn({command:'codex',protocol:'codex'},{runtime:'native',dir:{path:dir},prompt:'x',onId:()=>{}},
+    ()=>({exe:process.execPath,prefix:[script],cwd:dir})),{code:'CLI_WINDOWS_SANDBOX_SETUP_REQUIRED',message:/Windows account/});
 });

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { cachedGraphQuery } from '../src/graph-query-cache.mjs';
 import { DatabaseSync, constants } from 'node:sqlite';
 import { openHubDb, openHubDbReadOnly } from '../src/db.mjs';
 import { analyzeArchitectureHealth, computeBlastRadius, linkAssets, upsertAsset } from '../src/dual-graph.mjs';
@@ -72,4 +73,26 @@ test('a write between graph SELECTs cannot populate the cache with a stale resul
   const query = () => computeBlastRadius(db, { project, targetAssets: [asset.asset_id] });
   assert.equal(query().targets[0].name, 'before');
   assert.equal(query().targets[0].name, 'after');
+});
+
+
+test('graph snapshots preserve aliases and user-defined property names across independent reads', t => {
+  const db = openHubDb(':memory:');
+  t.after(() => db.close());
+  let calls = 0;
+  const read = () => cachedGraphQuery(db, 'aliases', () => {
+    calls++;
+    const asset = JSON.parse('{"__proto__":{"name":"original"}}');
+    return { targets: [asset], related: asset };
+  });
+  const first = read();
+  first.related.__proto__.name = 'changed';
+  first.targets.push({});
+  const next = read();
+  assert.equal(calls, 1);
+  assert.equal(next.targets.length, 1);
+  assert.equal(next.targets[0], next.related);
+  assert.equal(next.related.__proto__.name, 'original');
+  assert.equal(Object.getPrototypeOf(next.related), Object.prototype);
+  assert.notEqual(next.related, read().related);
 });

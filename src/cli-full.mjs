@@ -205,20 +205,22 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       const { runSessionClient } = await import('./session-client.mjs');
       const dir = flag('dir');
       let packet;
-      if (positionals[0] === 'review') {
-        if (process.stdin.isTTY) throw new Error('Pipe a JSON object with spec, diff and evidence into session review');
+      const withContext = flags['context-stdin'] === true;
+      if (withContext && !['create','resume','continue'].includes(positionals[0])) throw new Error('--context-stdin requires session create or resume');
+      if (positionals[0] === 'review' || withContext) {
+        if (process.stdin.isTTY) throw new Error(withContext ? 'Pipe a JSON object with stable and dynamic strings into stdin' : 'Pipe a JSON object with spec, diff and evidence into session review');
         const { MAX_PROMPT_BYTES } = await import('./config.mjs');
         const chunks = [];
         let bytes = 0;
         for await (const chunk of process.stdin) {
           bytes += chunk.length;
-          if (bytes > MAX_PROMPT_BYTES) throw new Error('Review packet exceeds the prompt limit');
+          if (bytes > MAX_PROMPT_BYTES) throw new Error('Session input exceeds the prompt limit');
           chunks.push(chunk);
         }
-        packet = JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
+        packet = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
       }
       const result = await runSessionClient(db, {
-        review_packet: packet,
+        review_packet: withContext ? undefined : packet, turn_context: withContext ? packet : undefined,
         retry_before_send: flags['retry-before-send'] === true,
         provider_stopped: flags['provider-stopped'] === true,
         outcome: flag('outcome') ?? undefined, note: flag('note') ?? undefined,

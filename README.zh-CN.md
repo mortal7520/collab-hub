@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo-light.svg" />
-  <img src="./docs/assets/logo-light.svg" alt="CollabHub v7.0" width="320" />
+  <img src="./docs/assets/logo-light.svg" alt="CollabHub v8.0" width="320" />
 </picture>
 
 <p><strong>同时指挥 Claude Code、Codex、Gemini 和 Cursor 写代码 —— 模块化可拆卸微内核、独立分支审 Diff、硬上限防烧钱、零运行时 npm 依赖。</strong></p>
@@ -41,7 +41,7 @@
 
 ## 从 CLI 和桌面端发起会话
 
-先用 `collab-hub session providers` 查看可用引擎。在项目内运行 `collab-hub session create --provider agy --dir . --prompt "检查发布说明"`，返回引擎自己的会话 ID。用 `session resume --provider agy --dir . --session-id ID --prompt "再检查命令示例"` 可以接着工作。重试同一轮时使用相同的 `--request-id`。Windows 默认启动本机程序，需要指定 Linux 账号时使用 `--runtime wsl`。
+用 `collab-hub session providers` 查看已安装的命令和支持的参数。`authentication` 字段说明是否检查了登录，实际发起一轮对话可以验证账号可用。在项目内运行 `collab-hub session create --provider agy --dir . --prompt "检查发布说明"`，返回引擎自己的会话 ID。用 `session resume --provider agy --dir . --session-id ID --prompt "再检查命令示例"` 可以接着工作。重试同一轮时使用相同的 `--request-id`。Windows 默认启动本机程序，需要指定 Linux 账号时使用 `--runtime wsl`。
 
 写代码时在关联工作树使用 `--intent implement` 并批准返回的请求。独立审核时，把含 `spec`、`diff`、`evidence` 三个字符串字段的 JSON 管道传给 `collab-hub session review --provider claude --dir .`。首次响应包含审查结论，随后可按请求 ID 查回执。桌面端已连接的 MCP 客户端可通过 `collab_dispatch` 的 `session_action` 发起相同操作。查看各家桌面侧栏本身的会话控制能力，用 `collab-hub session providers --surface desktop`。
 
@@ -138,7 +138,7 @@ npm start
 - **24-bit 真彩终端 TUI 与 `<3 ms` 状态条**：`node bin/collab-hub.mjs tui` 与零 Node 开销终端状态条（`bin/collab-hub-hud.cmd`）。
 - **IDE 侧栏与浏览器伴侣**：开箱即用的轻量扩展位于 [`extensions/`](./extensions/)。
 
-### 6. 模块化、可拆卸与五维可审计微内核（`v7.0`）
+### 6. 模块化、可拆卸与五维可审计微内核
 16 个核心与治理能力包及 11 个外部能力插槽统一声明在不可变清单 [`modules.json`](./modules.json) 中，全仓 `0` 循环依赖、内核/模块单文件严格 `<= 400` 行，并强制执行 **静态配置与动态状态读写分离（Spec vs Status）**：
 - **一键拔插与无损热替换**：通过 `node bin/collab-hub.mjs module disable|enable|swap` 或环境变量 `COLLAB_HUB_DISABLE_MODULES` / `COLLAB_SLOT_*` 即可停用或替换任意组件，不污染受 Git 跟踪的 `modules.json`，巡检与构建自动降级为 `DETACHED` 且零误报红灯。
 - **五大治理支柱开箱即用**：防篡改 RFC-8785 + Ed25519 哈希链审计账本（`audit-ledger`，兼容 `Agent Trace v0.1.0`）、五章拓扑故事线审查（`review-lens`）、`node:sqlite` `setAuthorizer` 表级权限校验与确定性种子仿真（`doctor-dst`）、`VACUUM INTO` 影子金丝雀与陈旧 `-wal` 隔离回滚（`canary-upgrader`），以及 `CPVP / PCMA / TEFI` 效能核算（`perf-optimizer`）。
@@ -226,6 +226,8 @@ collab-hub session resume --provider codex --dir PROJECT --session-id ID --reque
 ```
 
 默认采用 `--intent review`。开发任务使用 `--intent implement`、已分配的 Git worktree 路径及支持范围写入的引擎。通过 MCP 发起或继续对话，每轮都需要对该项目的操作员审批。如果引擎在返回会话 ID 前退出，可用 `session get --provider ID --dir PROJECT --request-id REQUEST` 查询原请求。
+
+持久会话可将 `{"stable":"保留公开 API","dynamic":"本轮审查暂存区改动"}` 通过管道传给 `session create` 或 `session resume`，同时传 `--context-stdin` 和原有的 `--prompt`。每次都填写两段的当前值；空字符串会清空对应段。提供方压缩历史或会话在其他客户端发生变动后，传 `"reanchor":true` 重发完整指令。MCP 的 `collab_dispatch.turn_context` 接收相同对象。审批通过后，原样重提两段和任务。回执中的 `sent_bytes`、`full_bytes` 分别记录本次发送字节与完整提醒字节。
 
 继续会话时使用上次返回的原生会话 ID。收到 `APPROVAL_REQUIRED` 时，运行 `collab-hub approvals approve APPROVAL_ID`，再按原样提交提示词或审核材料，并同时带上回执中的 `--request-id REQUEST_ID` 和 `--approval APPROVAL_ID`。一次性审核只保留审批摘要和回执，重提时需要原始材料。
 

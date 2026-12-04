@@ -140,7 +140,9 @@ test('v5 Wave 3: BG-6 speculative git merge-tree preflight, uncommitted overlap,
     assert.equal(st.enabled, true);
     assert.ok(st.watched_count >= 2);
 
-    // Edits inside node_modules/ or *.tmp should be ignored by worktree-watcher
+    // Private CLI intermediates and dependency caches are outside the project inventory.
+    const scratch = fs.mkdtempSync(path.join(wtA.worktree_path, 'src', '.collabhub-tmp-'));
+    fs.writeFileSync(path.join(scratch, 'generated.ts'), 'export const temporary = true;');
     fs.mkdirSync(path.join(wtA.worktree_path, 'node_modules', 'pkg'), { recursive: true });
     fs.writeFileSync(path.join(wtA.worktree_path, 'node_modules', 'pkg', 'ignored.js'), 'ignored\n');
     fs.writeFileSync(path.join(wtA.worktree_path, 'src', 'scratch.tmp'), 'ignored\n');

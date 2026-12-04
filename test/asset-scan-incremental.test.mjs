@@ -27,6 +27,8 @@ test('repeated scans observe limited inventories, same-size edits, and independe
   fs.mkdirSync(path.dirname(sameName));
   fs.writeFileSync(file, 'export const alpha=1;');
   fs.writeFileSync(sameName, 'export const alpha=1;');
+  const scratch = fs.mkdtempSync(path.join(dir, '.collabhub-tmp-'));
+  fs.writeFileSync(path.join(scratch, 'generated.ts'), 'export const temporary = true;');
   const first = scan();
   assert.equal(first.scanned_files, 2);
   const counts = [first.assets_upserted,first.edges_upserted,first.import_edges_linked];

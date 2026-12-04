@@ -2,8 +2,53 @@ import { parseTypedModule } from '../../kernel/ecmascript.mjs';
 const primitive = new Set(['StringLiteral', 'BooleanLiteral', 'NumericLiteral', 'BigIntLiteral', 'NullLiteral']);
 const erased = new Set(['TSInterfaceDeclaration', 'TSTypeAliasDeclaration']);
 
-function inspect(source, plugins) {
+function* patternNames(node) {
+  if (!node) return;
+  if (node.type === 'Identifier') yield node.name;
+  else if (node.type === 'RestElement') yield* patternNames(node.argument);
+  else if (node.type === 'AssignmentPattern') yield* patternNames(node.left);
+  else if (node.type === 'ArrayPattern') {
+    for (const item of node.elements) yield* patternNames(item);
+  } else if (node.type === 'ObjectPattern') {
+    for (const property of node.properties) yield* patternNames(property.value ?? property.argument);
+  }
+}
+
+// Babel accepts repeated exports in the TS grammar to accommodate overloads
+// and declaration merging. Check the names that survive at runtime.
+function validateRuntimeExports(program) {
+  const names = new Map();
+  function add(name, kind) {
+    const previous = names.get(name);
+    // Multiple enum declarations emit a single binding. A namespace can
+    // augment an earlier namespace, enum, class or function of the same name.
+    if (previous && !(previous === kind && kind === 'TSEnumDeclaration') &&
+        !(kind === 'TSModuleDeclaration' && ['TSModuleDeclaration','TSEnumDeclaration','ClassDeclaration','FunctionDeclaration'].includes(previous))) {
+      const error = new SyntaxError('Duplicate runtime export: '+name);
+      error.code = 'DUPLICATE_RUNTIME_EXPORT';
+      throw error;
+    }
+    names.set(name, kind);
+  }
+  for (const node of program.body) {
+    if (node.exportKind === 'type') continue;
+    const decl = node.declaration;
+    if (decl?.declare || erased.has(decl?.type) || decl?.type === 'TSDeclareFunction') continue;
+    if (node.type === 'ExportDefaultDeclaration') add('default', 'default');
+    else if (node.type === 'ExportNamedDeclaration') {
+      if (decl?.type === 'VariableDeclaration') {
+        for (const binding of decl.declarations) for (const name of patternNames(binding.id)) add(name,decl.type);
+      } else if (decl?.id?.type === 'Identifier') add(decl.id.name,decl.type);
+      for (const spec of node.specifiers) if (spec.exportKind !== 'type') {
+        add(spec.exported.name ?? spec.exported.value, spec.type);
+      }
+    }
+  }
+}
+
+function inspect(source, plugins, validateExports = false) {
   const program = parseTypedModule(source, plugins);
+  if (validateExports && !plugins.some(plugin => Array.isArray(plugin) && plugin[1].dts)) validateRuntimeExports(program);
   let extended = false, dynamicScope = false;
   const units = [], named = new Map();
   for (const node of program.body) {
@@ -109,7 +154,7 @@ function replay(base, edit, carrier, plugins) {
   parts.push(carrier.source.slice(from), tail);
   for (const unit of additions) expected.push(unit.text);
   const merged = parts.join('');
-  const actual = inspect(merged, plugins).units;
+  const actual = inspect(merged, plugins, true).units;
   return actual.length === expected.length && actual.every((unit, i) => unit.text === expected[i]) ? merged : null;
 }
 
@@ -125,7 +170,7 @@ export function typedMerge(file, ...sources) {
     if (text !== null) return { clean: true, merged_text: text, strategy: 'entity-3way', conflicts: [] };
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    reason = 'typed_module_syntax_invalid';
+    reason = error.code === 'DUPLICATE_RUNTIME_EXPORT' ? 'duplicate_runtime_export' : 'typed_module_syntax_invalid';
   }
   return { clean: false, merged_text: null, strategy: 'entity-3way', conflicts: [{ entity: 'module', reason }] };
 }

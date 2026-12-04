@@ -19,7 +19,7 @@ function shouldIgnoreRelPath(rawName) {
   if (!rel) return false;
   const segments = rel.split('/');
   for (const seg of segments) {
-    if (IGNORED_DIRS.has(seg)) return true;
+    if (IGNORED_DIRS.has(seg) || seg.startsWith('.collabhub-tmp-')) return true;
   }
   const base = segments[segments.length - 1] || '';
   if (

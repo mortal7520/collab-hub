@@ -85,3 +85,13 @@ test('installed CLI exposes its version and all MCP profiles over stdio', async 
     });
   }
 });
+
+test('installed typed merge can parse a TypeScript module using the packaged parser', async () => {
+  const { semanticThreeWayMerge } = await import(pathToFileURL(path.join(root, 'src/packs/semantic-merge/index.mjs')));
+  const base = 'export const a: number = 1;\nexport const b: number = 2;\n';
+  const result = semanticThreeWayMerge({ file_path: 'sample.ts', base_text: base,
+    ours_text: base.replace('= 1', '= 3'), theirs_text: base.replace('= 2', '= 4') });
+  assert.equal(result.clean, true);
+  assert.match(result.merged_text, /a: number = 3/);
+  assert.match(result.merged_text, /b: number = 4/);
+});

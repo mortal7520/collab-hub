@@ -65,12 +65,26 @@ const hostEnvironment = [
   'SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS',
 ];
 const accountEnvironment = {
-  codex: ['CODEX_HOME','OPENAI_API_KEY'],
+  codex: ['CODEX_HOME','OPENAI_API_KEY','OPENAI_BASE_URL'],
   claude: ['CLAUDE_CONFIG_DIR','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL'],
 };
-function childEnvironment(protocol) {
+const cloudRoutes = {
+  CLAUDE_CODE_USE_BEDROCK: ['AWS_PROFILE','AWS_REGION','AWS_DEFAULT_REGION','AWS_CONFIG_FILE','AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_WEB_IDENTITY_TOKEN_FILE','AWS_ROLE_ARN','ANTHROPIC_BEDROCK_BASE_URL','ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
+    'ANTHROPIC_BEDROCK_REGION_PREFIX','ANTHROPIC_BEDROCK_SERVICE_TIER'],
+  CLAUDE_CODE_USE_VERTEX: ['CLOUD_ML_REGION','GOOGLE_CLOUD_PROJECT','GOOGLE_APPLICATION_CREDENTIALS',
+    'ANTHROPIC_VERTEX_PROJECT_ID','ANTHROPIC_VERTEX_BASE_URL'],
+};
+function childEnvironment(protocol,profile) {
   const env = {};
-  for (const key of [...hostEnvironment, ...(accountEnvironment[protocol] ?? [])]) {
+  const keys = [...hostEnvironment, ...(profile ? [] : accountEnvironment[protocol] ?? [])];
+  if (protocol === 'claude') keys.push('CLAUDE_CODE_GIT_BASH_PATH');
+  if (protocol === 'claude' && !profile) {
+    for (const [selector, settings] of Object.entries(cloudRoutes)) {
+      if (/^(?:1|true)$/i.test(process.env[selector] ?? '')) keys.push(selector,...settings);
+    }
+  }
+  for (const key of keys) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
   return env;
@@ -121,7 +135,7 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     let child;
     try {
       child = spawn(spec.exe, [...spec.prefix, ...guestTmp, ...containment, ...args], {
-        cwd: spec.cwd, env: { ...childEnvironment(spec.wslCommand || spec.profile ? null : spec.protocol), ...spec.profile, ...localTmp },
+        cwd: spec.cwd, env: { ...childEnvironment(spec.wslCommand ? null : spec.protocol,spec.profile), ...spec.profile, ...localTmp },
         stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32',
       });
     } catch {
@@ -132,10 +146,13 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     const decoder=new StringDecoder('utf8');
     let buffer='',diagnostic='',bytes=0,error=null,settled=false;
     const diagnosticDecoder=new StringDecoder('utf8');
+    let sandboxSetupFailed=false, tail='';
     function finish(err,value) {
       if(settled) return;
       settled=true;clearTimeout(timer);
-      if(err) reject(err); else resolve(value);
+      if(err && sandboxSetupFailed && ['CLI_EXIT_FAILED','PROVIDER_TURN_FAILED'].includes(err.code)) {
+        reject(failure('CLI_WINDOWS_SANDBOX_SETUP_REQUIRED',windowsSandboxHelp));
+      } else if(err) reject(err); else resolve(value);
     }
     function stop(err) {
       if(error) return;
@@ -151,7 +168,16 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
     }
     const timer=setTimeout(()=>stop(failure('CLI_TIMEOUT','CLI deadline exceeded; query the original request before retrying')),timeout);
     child.stdin.on('error',err=>{if(err.code!=='EPIPE') stop(err);});
-    child.stderr.on('data',part=>{bytes+=part.length;if(bytes>cap) stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));else if(raw) diagnostic+=diagnosticDecoder.write(part);});
+    child.stderr.on('data',part=>{
+      bytes+=part.length;
+      if(bytes>cap) return stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));
+      if(raw) diagnostic+=diagnosticDecoder.write(part);
+      else if(spec.windowsCodex && !sandboxSetupFailed) {
+        const line=tail+part.toString('utf8');
+        sandboxSetupFailed=missingWindowsSandbox.test(line);
+        tail=line.slice(-220);
+      }
+    });
     child.stdout.on('data',part=>{
       bytes+=part.length;if(bytes>cap) {stop(failure('CLI_OUTPUT_LIMIT','CLI output exceeded its limit'));return;}
       buffer+=decoder.write(part);
@@ -174,19 +200,26 @@ function interact(spec, args, { timeout, begin, event, result, onSpawn, raw = fa
   });
 }
 
-export async function probeCliProvider(provider,config,runtime) {
+const windowsSandboxHelp = 'The elevated native Codex sandbox must be provisioned for this Windows account. Open Codex on Windows and complete its sandbox setup, or ask your administrator.';
+const missingWindowsSandbox = /(?:windows sandbox|elevated sandbox)[^\r\n]{0,140}(?:not (?:installed|configured|provisioned)|setup (?:failed|required)|requires? (?:setup|provisioning))|sandbox setup (?:failed|required)|(?:CreateProcessAsUserW|LogonUserW)[^\r\n]{0,90}\b(?:1314|1385)\b/i;
+const windowsCodex = (config,runtime) => process.platform==='win32' && runtime==='native' && config.protocol==='codex';
+
+export async function probeCliProvider(provider,config,runtime,resolveLaunch=launchSpec) {
   try {
-    const spec={...launchSpec(config,runtime),protocol:config.protocol,profile:profileEnvironment(config,runtime)};
+    const spec={...resolveLaunch(config,runtime),protocol:config.protocol,profile:profileEnvironment(config,runtime)};
     const probe=args=>interact(spec,args,{timeout:6000,begin:s=>s.end(),raw:true,cap:256*1024});
     const subcommand = config.protocol==='codex'?'exec':config.command==='agy'?'acp':null;
-    const [version,help]=await Promise.all([probe(['--version']),probe(subcommand?[subcommand,'--help']:['--help'])]);
+    const [version,help,topHelp]=await Promise.all([probe(['--version']),probe(subcommand?[subcommand,'--help']:['--help']),
+      config.command==='agy'?probe(['--help']):null]);
     const flags=config.protocol==='codex'?['--json','--ignore-user-config','--skip-git-repo-check']:
       config.protocol==='claude'?['--output-format','--safe-mode','--restricted','--permission-prompts']:
-      config.command==='agy'?['--sandbox','--include-default-customizations']:['acp'];
-    const supported=flags.every(flag=>help.includes(flag));
+      config.command==='agy'?['--include-default-customizations']:['acp'];
+    const supported=flags.every(flag=>help.includes(flag)) && (topHelp === null ||
+      /^\s*(?:-\w,\s*)?--mode\b/m.test(topHelp) && /^\s*--sandbox\b/m.test(topHelp) && /^\s*acp\s+\S/m.test(topHelp));
     return {provider,runtime,protocol:config.protocol,available:supported,version:version.trim().slice(0,180),
       ephemeral_review:supported && Boolean(ephemeralFlags[config.protocol] && help.includes(ephemeralFlags[config.protocol])),
       intents:supported?(config.protocol==='acp'?['review']:['review','implement']):[],isolation_tier:cliIsolationTier(config,runtime),
+      ...(windowsCodex(config,runtime)?{runtime_requirement:windowsSandboxHelp}:{}),
       ...(!supported?{error_code:'CLI_FLAGS_UNSUPPORTED'}:{}),authentication:'not_checked'};
   } catch(err){return {provider,runtime,protocol:config.protocol,available:false,intents:[],ephemeral_review:false,authentication:'not_checked',error_code:err.code||'PROBE_FAILED'};}
 }
@@ -196,7 +229,7 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
   if(ephemeral && (intent!=='review' || sessionId!=null)) throw failure('INVALID_EPHEMERAL_SESSION','One-shot review requires a fresh session');
   if(ephemeral && !ephemeralFlags[config.protocol]) throw failure('EPHEMERAL_UNSUPPORTED','Provider has no supported no-history mode');
   const persistenceArgs=ephemeral?[ephemeralFlags[config.protocol]]:[];
-  const spec = { ...resolveLaunch(config, runtime, dir), protocol:config.protocol,profile:profileEnvironment(config,runtime),
+  const spec = { ...resolveLaunch(config, runtime, dir), protocol:config.protocol,profile:profileEnvironment(config,runtime),windowsCodex:windowsCodex(config,runtime),
     scratchParent: intent === 'implement' ? dir.path : os.tmpdir() };
   let id=null,text='',completed=false;
   function remember(value) {
@@ -256,7 +289,10 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
       if(v.type==='thread.started') remember(v.thread_id);
       if(v.type==='item.completed' && v.item?.type==='agent_message' && v.item.text?.trim()) text=v.item.text;
       if(v.type==='turn.completed') completed=true;
-      if(v.type==='turn.failed') throw failure('PROVIDER_TURN_FAILED','Codex turn failed');
+      if(v.type==='turn.failed') {
+        if(spec.windowsCodex && missingWindowsSandbox.test(v.error?.message ?? '')) throw failure('CLI_WINDOWS_SANDBOX_SETUP_REQUIRED',windowsSandboxHelp);
+        throw failure('PROVIDER_TURN_FAILED','Codex turn failed');
+      }
     } else {
       if(v.type==='system' && v.subtype==='init') remember(v.session_id);
       if(v.type==='assistant' && Array.isArray(v.message?.content)) {

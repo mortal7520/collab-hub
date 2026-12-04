@@ -11,6 +11,8 @@ import { redactArtifactSecrets } from './artifacts.mjs';
 import { assertFleetNotPaused } from './executors.mjs';
 import { cliRegistry, isSessionId, probeCliProvider, runProviderTurn } from './cli-session-drivers.mjs';
 
+import { readTurnContext, frameTurnContext } from './session-context.mjs';
+
 const fail = (code,message,extra={}) => Object.assign(new Error(message),{code,...extra});
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const channelPrefix = 'cli-session/';
@@ -91,10 +93,10 @@ function linkedWorktree(dir) {
 }
 
 function receipt(row) {
-  const {request_id,intent,ephemeral=false,retryable_before_send} = JSON.parse(row.meta_json);
+  const {request_id,intent,ephemeral=false,retryable_before_send,turn_context} = JSON.parse(row.meta_json);
   return {request_id, intent:intent??'review', role:row.role, ephemeral, resumable:!ephemeral && Boolean(row.session_id) && !['running','uncertain'].includes(row.state), provider:row.member, runtime:row.channel.slice(channelPrefix.length), project_dir:row.project_dir,
     session_id:row.session_id, state:row.state, created_at:row.session_created_at ?? row.created_at, updated_at:row.updated_at,
-    ...(row.error_code ? {error_code:row.error_code,retryable_before_send:Boolean(retryable_before_send)} : {})};
+    ...(turn_context ? {turn_context} : {}), ...(row.error_code ? {error_code:row.error_code,retryable_before_send:Boolean(retryable_before_send)} : {})};
 }
 
 function respond(action,row) {
@@ -115,7 +117,7 @@ function checkActor(db,provider,dir,approvalId,gateInput,needsApproval) {
     const approval=createApprovalRequest(db,{actionType:'task_dispatch',riskLevel:gate.matched_brake?.risk_level || 'high',
       member:provider,projectDir:dir.path,summary:gateInput.title,payloadSha256:gate.payload_sha256,
       payloadPreview:{provider,project_dir:dir.path,...gateInput.extra},matchedBrakeId:gate.matched_brake?.brake_id,
-      resumePayload:gateInput.extra.ephemeral ? null : {cliSession:{action:gateInput.extra.action,provider,runtime:gateInput.extra.runtime,intent:gateInput.extra.intent,project_dir:dir.path,
+      resumePayload:(gateInput.extra.ephemeral || gateInput.extra.turn_context) ? null : {cliSession:{action:gateInput.extra.action,provider,runtime:gateInput.extra.runtime,intent:gateInput.extra.intent,project_dir:dir.path,
         ...(gateInput.extra.ephemeral?{ephemeral:true}:{}), ...(gateInput.extra.role?{role:gateInput.extra.role}:{}),
         ...(gateInput.extra.session_id?{session_id:gateInput.extra.session_id}:{}),request_id:gateInput.extra.request_id,prompt:gateInput.prompt}}});
     return fail('APPROVAL_REQUIRED','Operator approval required for this exact CLI turn',{approval,request_id:gateInput.extra.request_id});
@@ -139,6 +141,7 @@ export async function runCliSession(db,input={},deps={}) {
     throw fail('INVALID_EPHEMERAL_SESSION','One-shot review requires a fresh review session without a cursor');
   }
   if(role!==(intent==='review'?'reviewer':'implementer')) throw fail('INVALID_SESSION_ROLE','Expected a role compatible with the session intent');
+  const context=readTurnContext(input.turn_context,action,ephemeral);
   const registry=deps.registry ?? cliRegistry();
   if((provider!==undefined || !['list','providers'].includes(action)) && !registry.has(provider)) throw fail('UNKNOWN_CLI_PROVIDER','Unregistered CLI provider');
   if(action==='providers') {
@@ -190,9 +193,10 @@ export async function runCliSession(db,input={},deps={}) {
   const extra={channel,runtime,action,intent,worktree_key:worktreeKey,session_id:sessionId??null,request_id:requestId,driver_sha256:driverIdentity(config,runtime)};
   if(role!=='implementer') extra.role=role;
   if(ephemeral) extra.ephemeral=true;
+  if(context) extra.turn_context=context.identity;
   const fingerprint=digest([extra,prompt]);
   const title=`${provider} CLI session ${action}`;
-  let pending;
+  let pending, frame;
   db.exec('BEGIN IMMEDIATE');
   try {
     const existing=byRequest();
@@ -212,11 +216,24 @@ export async function runCliSession(db,input={},deps={}) {
     } else if(input.retry_before_send) {
       throw fail('UNKNOWN_SESSION_REQUEST','No pre-send receipt for this request');
     }
+    let previousContext, anchorId;
     if(action==='resume') {
       const prior=bySession();
       if(!prior) throw fail('UNKNOWN_SESSION','Session does not belong to this project and runtime');
       if(input.retry_before_send && prior.task_id!==taskId) throw fail('SESSION_NOT_RETRYABLE','A later turn already exists for this session');
       const previous=JSON.parse(prior.meta_json);
+      if(context) {
+        // A proven pre-send failure cannot change the provider's conversation.
+        // Any other incomplete turn or intervening ordinary turn invalidates the anchor.
+        let anchor=prior;
+        if(prior.state==='failed' && previous.retryable_before_send) {
+          anchor=db.prepare(`SELECT task_id,state,meta_json FROM tasks WHERE project_dir=? AND channel=? AND member=? AND session_id=?
+            AND NOT(state='failed' AND COALESCE(json_extract(meta_json,'$.retryable_before_send'),0)=1)
+            ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(dir.path,channel,provider,sessionId);
+        }
+        anchorId=anchor?.task_id;
+        if(anchor?.state==='completed') previousContext=JSON.parse(anchor.meta_json).turn_context;
+      }
       if(previous.ephemeral) throw fail('EPHEMERAL_SESSION','One-shot reviews cannot be resumed');
       const legacy=matchesLegacyDriver(previous,config,runtime);
       if(previous.driver_sha256!==extra.driver_sha256 && !legacy) throw fail('SESSION_PROVIDER_CHANGED','Cannot verify the original provider profile; inspect the original request or start a fresh conversation');
@@ -224,7 +241,9 @@ export async function runCliSession(db,input={},deps={}) {
       if((previous.intent??'review')!==intent || (previous.worktree_key??null)!==worktreeKey) throw fail('SESSION_SCOPE_CHANGED','Session intent or worktree ownership changed');
       if(['running','uncertain'].includes(prior.state)) throw fail('SESSION_BUSY','Inspect the original request before continuing this session');
     }
-    const gateInput={actionType:'task_dispatch',member:provider,role,projectDir:dir.path,title,prompt,extra};
+    if(context) frame=frameTurnContext(context,prompt,previousContext);
+    const gateInput={actionType:'task_dispatch',member:provider,role,projectDir:dir.path,title,prompt:frame?.full ?? prompt,
+      extra:frame ? {...extra,context_predecessor:anchorId??null,wire_sha256:digest(frame.wire)} : extra};
     pending=checkActor(db,provider,dir,approvalId,gateInput,intent==='implement'||deps.requireApproval===true);
     if(!pending) {
       const now=new Date().toISOString();
@@ -258,12 +277,13 @@ export async function runCliSession(db,input={},deps={}) {
       const updated=db.prepare("UPDATE tasks SET meta_json=json_set(meta_json,'$.provider_pid',?) WHERE task_id=? AND state='running'").run(pid,taskId);
       if(!updated.changes) throw fail('SESSION_NOT_RUNNING','Original request is no longer active');
     };
-    const result=await (deps.turn ?? runProviderTurn)(config,{runtime,dir,sessionId,prompt,onId,onSpawn,intent,role,ephemeral});
+    const result=await (deps.turn ?? runProviderTurn)(config,{runtime,dir,sessionId,prompt:frame?.wire ?? prompt,onId,onSpawn,intent,role,ephemeral});
     if(!nativeId || nativeId!==result.session_id) throw fail('INCOMPLETE_CLI_TURN','Missing provider session receipt');
     const now=new Date().toISOString();
     const output=redactArtifactSecrets(String(result.text??'')).text;
     atomic(db,()=>{
       if(!db.prepare("UPDATE tasks SET state='completed',result_text=?,updated_at=?,completed_at=? WHERE task_id=? AND state='running'").run(ephemeral?null:output,now,now,taskId).changes) throw fail('SESSION_NOT_RUNNING','Original request is no longer active');
+      if(frame) db.prepare("UPDATE tasks SET meta_json=json_set(meta_json,'$.turn_context',json(?)) WHERE task_id=?").run(JSON.stringify(frame.receipt),taskId);
       if(approvalId) finalizeApprovalExecutionTx(db,{approvalId});
     });
     return {...respond(action,byRequest()),result:output};

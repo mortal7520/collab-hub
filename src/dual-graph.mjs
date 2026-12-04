@@ -833,7 +833,7 @@ export function scanProjectAssets(db, {
       if (ent.isSymbolicLink()) continue;
 
       if (ent.isDirectory()) {
-        if (SKIP_SCAN_DIRS.has(ent.name)) continue;
+        if (SKIP_SCAN_DIRS.has(ent.name) || ent.name.startsWith('.collabhub-tmp-')) continue;
         try {
           const subStat = fs.lstatSync(fullPath);
           if (subStat.isSymbolicLink() || !subStat.isDirectory()) continue;

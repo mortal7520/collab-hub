@@ -32,6 +32,7 @@ export async function runSessionClient(db, input, access = 'cli') {
   const allowed = operatorAction || queryActions.has(action) || (dispatchActions.has(action) && access !== 'query');
   if (!allowed) throw Object.assign(new Error('Unsupported session action for this entry point'), { code: 'INVALID_SESSION_ACTION' });
   const { surface = 'cli', ...turn } = input;
+  if (surface === 'desktop' && input.turn_context !== undefined) throw new Error('Structured turn context requires a persistent CLI conversation');
   if (surface === 'desktop') {
     if (action === 'providers') return { ok: true, surface, hosts: desktop };
     if (!Object.hasOwn(desktop,input.provider)) throw new Error('Select a native desktop provider: codex, agy, or claude');

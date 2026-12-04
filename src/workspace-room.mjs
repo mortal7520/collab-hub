@@ -4663,10 +4663,10 @@ export async function createCollabRoom(db, {
   if (!fs.existsSync(resolvedRoot)) {
     throw new Error(`Workspace root does not exist: ${resolvedRoot}`);
   }
-  const rootAbs = fs.realpathSync(resolvedRoot);
+  const rootAbs = fs.realpathSync.native(resolvedRoot);
   let roomDir;
   if (projectDir && String(projectDir).trim()) {
-    const resolvedProj = resolveProjectDir(String(projectDir).trim(), { requireSubdir: false, workspaceRoot: rootAbs });
+    const resolvedProj = resolveProjectDir(String(projectDir).trim(), { requireSubdir: false, workspaceRoot: resolvedRoot, extraRoots: [] });
     roomDir = path.resolve(resolvedProj.windows);
     const relProj = path.relative(rootAbs, roomDir);
     if (relProj.startsWith('..') || path.isAbsolute(relProj)) {
