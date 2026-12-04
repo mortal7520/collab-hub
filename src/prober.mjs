@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { evaluateBudget } from './budget.mjs';
-import { INTEGRATIONS, MAIL_BASE_URL, VALID_ROLES, isOptionalIntegrationConfigured, normalizeRole } from './config.mjs';
+import { INTEGRATIONS, MAIL_BASE_URL, MAIL_PORT, VALID_ROLES, isOptionalIntegrationConfigured, normalizeRole } from './config.mjs';
 import { getMemberStatuses, isChannelProjectAuthDenied, logEvent, upsertMemberStatus } from './db.mjs';
 import { listAgents, probeCustomAgent } from './registry.mjs';
 import { getAgentCapabilityProfile, resolveTaskLane, scoreAgentForTask } from './router.mjs';
@@ -121,6 +121,7 @@ export async function probeClaudeCliProcess(runner = runQuiet) {
  * Verify genuine mcp-agent-mail MCP endpoint via JSON-RPC initialize (cached 15s to prevent overview polling stalls).
  */
 export async function probeMailHub({ force = false } = {}) {
+  if (MAIL_PORT === 0) return { ok: false, error: 'disabled' };
   const now = Date.now();
   if (!force && cachedMailHealth && (now - cachedMailAt) < MAIL_CACHE_TTL_MS) {
     return cachedMailHealth;

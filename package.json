@@ -59,6 +59,6 @@
     "mail-proxy": "node src/mail-mcp-proxy.mjs",
     "cli": "node bin/collab-hub.mjs",
     "doctor": "node bin/collab-hub.mjs doctor",
-    "test": "node --test test/*.test.mjs"
+    "test": "node test/run-tests.mjs"
   }
 }
