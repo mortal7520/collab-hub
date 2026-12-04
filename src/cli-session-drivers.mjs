@@ -89,7 +89,7 @@ function childEnvironment(protocol,profile) {
   return env;
 }
 
-function profileEnvironment(config,runtime) {
+export function profileEnvironment(config,runtime) {
   if (config.profile_dir === undefined) return null;
   if (runtime !== 'native' || !['claude','codex'].includes(config.protocol)) {
     throw failure('CLI_PROFILE_UNSUPPORTED','profile_dir supports native Codex and Claude account directories only');

@@ -227,6 +227,8 @@ Use `collab-hub env create --dir . --role implement` to give a task its own work
 
 Tasks have separate workspaces, homes and temporary directories. Each command gets its own Linux mount, PID and network namespaces. Windows invokes the backend through WSL2. Linux runs it directly. The backend needs Python 3.12+, Git, bubblewrap and unprivileged user namespaces. The guest has no external network or host account credentials. The model client authenticates on the host. Uncommitted edits stay in the source checkout.
 
+To use a configured native Claude account, pass `--provider review-team` to `env ask` after registering that Claude provider and its `profile_dir` in `integrations.json`. The receipt identifies the selected provider and task. Clients using `env mcp` manage their own tool approval.
+
 For independent review, run `collab-hub env handoff --id IMPLEMENTATION_UUID` after the implementation turn. Use the returned ID with `env ask` to open a fresh session in a read-only copy of its final workspace. The reviewer gets fresh home and temporary directories. The receipt identifies the source task and exact workspace tree.
 
 `collab-hub session providers` discovers local CLI providers. Use an explicit project directory and a stable request ID for each submitted turn. Keep the returned provider session ID for continuation.

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { killProcessTree } from './executor-drivers.mjs';
-import { nativeExecutable, childEnvironment } from './cli-session-drivers.mjs';
+import { nativeExecutable, childEnvironment, cliRegistry, profileEnvironment } from './cli-session-drivers.mjs';
 import { privateTurnDirectory } from './turn-directory.mjs';
 import { defaultCliPath, isTaskId } from './task-env-mcp.mjs';
 
@@ -65,18 +65,25 @@ function parseEvent(event,receipt,calls) {
 
 // The caller binds the ID and CLI once. Claude receives its normal account
 // environment. Its MCP server receives arguments, never account materials.
-export async function runClaudeTaskEnvironment({id,prompt,executable,cliPath=defaultCliPath,timeoutMs=300000}) {
+export async function runClaudeTaskEnvironment({id,prompt,provider='claude',executable,cliPath=defaultCliPath,timeoutMs}) {
+  const config=cliRegistry().get(provider);
+  if (!config) throw failure('TASK_PROVIDER_UNKNOWN','Unknown task environment provider. Check session providers.');
+  if (config.protocol!=='claude') {
+    throw failure('TASK_PROVIDER_UNSUPPORTED','This provider has no verified env ask driver. Attach env mcp through the client with its native approval settings.');
+  }
+  const timeout=timeoutMs ?? (config.timeout_s ?? 300)*1000;
   if (!isTaskId(id) || !path.isAbsolute(cliPath) || typeof prompt!=='string' || !prompt.trim() ||
-      !Number.isSafeInteger(timeoutMs) || timeoutMs<=0) throw failure('INVALID_TASK_ASK','Expected a task UUID, prompt and positive timeout.');
-  const exe=nativeExecutable({command:'claude',native_path:executable});
+      !Number.isSafeInteger(timeout) || timeout<=0 || timeout>2147483647) throw failure('INVALID_TASK_ASK','Expected a task UUID, prompt and positive timeout.');
+  const profile=profileEnvironment(config,'native');
+  const exe=nativeExecutable({...config,native_path:executable ?? config.native_path});
   const scratch=privateTurnDirectory(os.tmpdir(),{hostManaged:true,writableRoot:path.dirname(path.dirname(cliPath)),recoverable:true});
-  const receipt={session_id:null,tools:null,text:null}, calls=new Map();
+  const receipt={task_id:id,provider,runtime:'native',session_id:null,tools:null,text:null}, calls=new Map();
   let child, abnormal=false;
   try {
     const cwd=path.join(scratch.directory,'cwd');
     fs.mkdirSync(cwd,{mode:0o700});
     child=spawn(exe,buildArguments(id,cliPath),{cwd,stdio:['pipe','pipe','ignore'],windowsHide:true,
-      detached:process.platform!=='win32',env:{...childEnvironment('claude'),ENABLE_TOOL_SEARCH:'false'}});
+      detached:process.platform!=='win32',env:{...childEnvironment('claude',profile),...profile,ENABLE_TOOL_SEARCH:'false'}});
     await new Promise((resolve,reject)=>{
       let error=null, pending='', bytes=0;
       const decoder=new StringDecoder('utf8');
@@ -87,7 +94,7 @@ export async function runClaudeTaskEnvironment({id,prompt,executable,cliPath=def
         child.stdin.destroy();
         child.stdout.destroy();
       }
-      const timer=setTimeout(()=>stop(failure('TASK_CLAUDE_TIMEOUT','Claude task turn exceeded its deadline. Inspect the original task before retrying.')),timeoutMs);
+      const timer=setTimeout(()=>stop(failure('TASK_CLAUDE_TIMEOUT','Claude task turn exceeded its deadline. Inspect the original task before retrying.')),timeout);
       const consume=line=>{if(line.trim()) parseEvent(JSON.parse(line),receipt,calls);};
       child.once('spawn',()=>{try{scratch.registerChild(child.pid);child.stdin.end(prompt);}catch(err){stop(err);}});
       child.stdin.on('error',err=>{if(err.code!=='EPIPE') stop(err);});

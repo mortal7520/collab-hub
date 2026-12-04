@@ -10,7 +10,7 @@ const usage = [
   'collab-hub env create --dir PROJECT [--role review|implement] [--revision GIT_COMMIT]',
   'collab-hub env handoff --id IMPLEMENTATION_UUID',
   'collab-hub env run --id UUID -- PROGRAM [ARG...]',
-  'collab-hub env ask --id UUID --prompt TEXT',
+  'collab-hub env ask --id UUID --prompt TEXT [--provider CLAUDE_PROVIDER]',
   'collab-hub env mcp --id UUID',
   'collab-hub env export --id UUID [--output NEW_PATCH]',
   'collab-hub env list | status --id UUID',
@@ -50,7 +50,7 @@ export async function taskEnvCli(args) {
   if (!action || action === 'help') { console.log(usage); return 0; }
   const separator = rest.indexOf('--');
   const guest = separator === -1 ? [] : rest.slice(separator + 1);
-  const definitions = {create:['id','dir','role','revision'],handoff:['id'],run:['id'],ask:['id','prompt'],mcp:['id'],status:['id'],list:[],export:['id','output'],remove:['id']};
+  const definitions = {create:['id','dir','role','revision'],handoff:['id'],run:['id'],ask:['id','prompt','provider'],mcp:['id'],status:['id'],list:[],export:['id','output'],remove:['id']};
   if (!Object.hasOwn(definitions, action)) throw new Error(usage);
   const options = Object.fromEntries(definitions[action].map(name => [name, {type:'string'}]));
   if (action === 'run') options['mcp-control-stdin'] = {type:'boolean'};
@@ -61,7 +61,7 @@ export async function taskEnvCli(args) {
   if (action === 'ask') {
     if (!values.prompt) throw new Error('Supply a task with --prompt.');
     const { runClaudeTaskEnvironment } = await import('./session-task-environment.mjs');
-    console.log(JSON.stringify(await runClaudeTaskEnvironment({id,prompt:values.prompt})));
+    console.log(JSON.stringify(await runClaudeTaskEnvironment({id,prompt:values.prompt,provider:values.provider})));
     return 0;
   }
   if (action === 'mcp') {

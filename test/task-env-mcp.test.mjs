@@ -63,3 +63,23 @@ test('streams are drained independently within the display limit and exclude pro
     env:{...process.env,ANTHROPIC_API_KEY:'dummy-test-only'}});
   assert.equal(JSON.parse(replies[0].result.content[0].text).stdout.trim(),'absent');
 });
+
+test('env ask selects the named native provider and checks its profile before launch',()=>{
+  const cli=fileURLToPath(new URL('../bin/collab-hub.mjs',import.meta.url));
+  const integrations=path.join(directory,'providers.json');
+  fs.writeFileSync(integrations,JSON.stringify({cliSessionProviders:{
+    'review-team':{protocol:'claude',command:'claude',profile_dir:'relative-profile'},
+  }}));
+  const env={...process.env,COLLAB_HUB_INTEGRATIONS_PATH:integrations};
+  for (const [provider, message] of [
+    ['review-team',/Expected an existing absolute profile directory/],
+    ['unknown',/Unknown task environment provider/],
+    ['codex',/no verified env ask driver/],
+  ]) {
+    const child=spawnSync(process.execPath,[cli,'env','ask','--id',id,'--provider',provider,'--prompt','Read a fixture'],
+      {encoding:'utf8',env,timeout:5000});
+    assert.equal(child.status,1,child.stderr);
+    assert.match(child.stderr,message);
+    assert.equal(child.stdout,'');
+  }
+});
