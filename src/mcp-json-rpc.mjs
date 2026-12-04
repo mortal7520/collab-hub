@@ -38,20 +38,11 @@ export async function handleMcpJsonRpcMessage(db, msg, {
   }
   const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
   const { id, method, params } = msg;
-  const cancelledIds = sessionState.cancelledIds || (sessionState.cancelledIds = new Set());
 
   if (!hasId) {
     if (method === 'notifications/cancelled' && params?.requestId !== undefined) {
-      const key = String(params.requestId);
-      cancelledIds.add(key);
-      const ctrl = activeControllers?.get(key);
-      if (ctrl) {
-        try { ctrl.abort(params.reason || 'client_cancelled'); } catch {}
-      }
-      if (cancelledIds.size > 200) {
-        const oldest = cancelledIds.values().next().value;
-        if (oldest !== undefined) cancelledIds.delete(oldest);
-      }
+      const controller = activeControllers?.get(String(params.requestId));
+      controller?.abort(params.reason || 'client_cancelled');
     }
     return null;
   }
@@ -122,7 +113,7 @@ export async function handleMcpJsonRpcMessage(db, msg, {
     }
     if (method === 'tools/call') {
       return await invokeMcpTool(db, id, params, {
-        profile, allowlist, transport, signal, sessionState, cancelledIds,
+        profile, allowlist, transport, signal, sessionState,
         activeControllers, allowOperatorMutations, operatorPrincipal,
       });
     }

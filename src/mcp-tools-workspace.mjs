@@ -1,3 +1,4 @@
+import { resolveToolAuthor } from './mcp-tool-policy.mjs';
 import { WORKSPACE_ROOT } from './config.mjs';
 import { cancelTask } from './executors.mjs';
 import { discoverLocalAgents } from './discovery.mjs';
@@ -49,16 +50,16 @@ export const workspaceTools = {
     return { ...cleaned, mail_release };
   },
 
-  async collab_memory_write(db, args) {
+  async collab_memory_write(db, args, opts) {
     const note = writeMemoryNote(db, {
       project: args.project, slug: args.slug, title: args.title, content: args.content,
-      tags: args.tags || [], author: args.author || 'coordinator',
+      tags: args.tags || [], author: resolveToolAuthor(opts, args.author, 'coordinator'),
       trustTier: args.trust_tier || 'observed',
       supersedesSlug: args.supersedes_slug || null,
     });
     const mail_notice = await postMailUpdate({
       projectDir: WORKSPACE_ROOT,
-      fromMember: args.author || 'agy',
+      fromMember: resolveToolAuthor(opts, args.author, 'agy'),
       threadId: `memory-${note.project}`,
       subject: `[Memory] ${note.title}`,
       bodyMd: `Shared memory updated (${note.project}/${note.slug}, trust=${note.trust_tier}):\n\n${String(args.content).slice(0, 1200)}`,

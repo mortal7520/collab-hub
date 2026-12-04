@@ -18,7 +18,7 @@ function pruneExpiredMcpSessions(sessions, now = Date.now()) {
   }
 }
 
-export function createStreamableMcpHttp(db) {
+export function createStreamableMcpHttp(db, dispatch = handleMcpJsonRpcMessage) {
   const sessions = new Map();
   let closed = false;
   return {
@@ -28,7 +28,7 @@ export function createStreamableMcpHttp(db) {
         options.sendJson(res, 503, { error: 'Server shutting down' });
         return true;
       }
-      return handleRequest(req, res, url, db, sessions, options, () => closed);
+      return handleRequest(req, res, url, db, sessions, options, () => closed, dispatch);
     },
     close() {
       closed = true;
@@ -39,9 +39,10 @@ export function createStreamableMcpHttp(db) {
 
 // Preserve the direct adapter used by embedding callers. Dashboard instances own their gateway.
 const directGateways = new WeakMap();
+const discoveryGateway = createStreamableMcpHttp(null);
 export function handleStreamableMcpHttp(req, res, url, db, options) {
   if (url.pathname !== '/mcp') return Promise.resolve(false);
-  if (!db) return Promise.resolve(createStreamableMcpHttp(db).handle(req, res, url, options));
+  if (!db) return Promise.resolve(discoveryGateway.handle(req, res, url, options));
   if (!directGateways.has(db)) directGateways.set(db, createStreamableMcpHttp(db));
   return Promise.resolve(directGateways.get(db).handle(req, res, url, options));
 }
@@ -50,7 +51,7 @@ export function handleStreamableMcpHttp(req, res, url, db, options) {
  * Streamable HTTP MCP endpoint (`/mcp`) reusing the exact shared JSON-RPC 2.0 dispatcher
  * as stdio MCP, with loopback-only Origin verification and optional `?profile=core|cockpit|full`.
  */
-async function handleRequest(req, res, url, db, sessions, { actualPort, readBoundedJson, baseHeaders, sendJson }, isClosing) {
+async function handleRequest(req, res, url, db, sessions, { actualPort, readBoundedJson, baseHeaders, sendJson }, isClosing, dispatch) {
   if (!isAllowedBrowserOrigin(req, actualPort)) {
     sendJson(res, 403, { error: 'Forbidden: cross-origin /mcp request rejected' });
     return true;
@@ -151,7 +152,6 @@ async function handleRequest(req, res, url, db, sessions, { actualPort, readBoun
       allowlist: reqAllowlist,
       detectedHostMember: null,
       detectedClientName: '',
-      cancelledIds: new Set(),
       activeControllers: new Map(),
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
@@ -173,7 +173,6 @@ async function handleRequest(req, res, url, db, sessions, { actualPort, readBoun
       allowlist: reqAllowlist,
       detectedHostMember: null,
       detectedClientName: '',
-      cancelledIds: new Set(),
       activeControllers: new Map(),
     };
   }
@@ -181,6 +180,7 @@ async function handleRequest(req, res, url, db, sessions, { actualPort, readBoun
   const profile = sessState.profile || serverMaxProfile;
   const allowlist = sessState.allowlist !== undefined ? sessState.allowlist : reqAllowlist;
 
+  const sessionEnded = () => Boolean(sessState.id && sessions.get(sessState.id) !== sessState);
   const ac = new AbortController();
   const handleClose = () => {
     if (!res.writableEnded) ac.abort('http_client_disconnected');
@@ -190,8 +190,8 @@ async function handleRequest(req, res, url, db, sessions, { actualPort, readBoun
   const responses = [];
   try {
     for (const m of messages) {
-      if (ac.signal.aborted) break;
-      const out = await handleMcpJsonRpcMessage(db, m, {
+      if (ac.signal.aborted || isClosing() || sessionEnded()) break;
+      const out = await dispatch(db, m, {
         profile,
         allowlist,
         transport: 'http',
@@ -206,6 +206,14 @@ async function handleRequest(req, res, url, db, sessions, { actualPort, readBoun
     res.off('close', handleClose);
   }
   if (res.destroyed) return true;
+  if (isClosing()) {
+    sendJson(res, 503, { error: 'Server shutting down' });
+    return true;
+  }
+  if (sessionEnded()) {
+    sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
+    return true;
+  }
 
   const headers = {
     ...baseHeaders,

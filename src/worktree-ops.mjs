@@ -6,9 +6,9 @@ import { assertStrictBoolean } from './room-ops.mjs';
 
 export const worktreeCommentOps = {
   list: (db, taskId) => ({ comments: listWorktreeComments(db, taskId || null) }),
-  add: (db, args) => ({ comment: addWorktreeComment(db, {
+  add: (db, args, { author = args.author || 'reviewer' } = {}) => ({ comment: addWorktreeComment(db, {
     taskId: args.task_id, filePath: args.file_path, lineNo: args.line_no ?? null,
-    side: args.side || 'new', author: args.author || 'reviewer', body: args.body,
+    side: args.side || 'new', author, body: args.body,
   }) }),
   resolve: (db, args) => ({ comment: resolveWorktreeComment(db, { commentId: args.comment_id, status: args.status || 'resolved' }) }),
 };

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { createDashboardServer } from '../src/dashboard.mjs';
 import { openHubDb } from '../src/db.mjs';
 import { buildCockpitAppHtml, COCKPIT_RESOURCE_URI } from '../src/mcp-app-ui.mjs';
 import { handleMcpJsonRpcMessage } from '../src/mcp-server.mjs';
+import { createStreamableMcpHttp } from '../src/mcp-http.mjs';
 
 function cockpitLogButton(mode, transport) {
   const html = buildCockpitAppHtml();
@@ -206,10 +208,72 @@ test('MCP request IDs are reusable after cancellation and belong to the active c
     assert.equal(cancelled, null);
     assert.equal(current.signal.aborted, true);
     activeControllers.delete('1');
-    assert.equal(await handleMcpJsonRpcMessage(db, message, context), null);
+    await handleMcpJsonRpcMessage(db, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } }, context);
     const reused = await handleMcpJsonRpcMessage(db, message, context);
     assert.ok(reused.result.structuredContent);
     assert.equal(activeControllers.size, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('Closing a Streamable HTTP session stops the remaining batch calls', async () => {
+  for (const closingListener of [false, true]) {
+    const started = Promise.withResolvers();
+    const calls = [];
+    const gateway = createStreamableMcpHttp(null, async (_db, message, { activeControllers }) => {
+      if (message.method === 'initialize') return { jsonrpc: '2.0', id: message.id, result: {} };
+      calls.push(message.id);
+      const controller = new AbortController();
+      activeControllers.set(String(message.id), controller);
+      started.resolve();
+      await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+      activeControllers.delete(String(message.id));
+      return null;
+    });
+    const url = new URL('http://127.0.0.1:5290/mcp');
+    const send = async (method, body, sessionId) => {
+      const req = { method, headers: { 'content-type': 'application/json', 'mcp-session-id': sessionId } };
+      const res = Object.assign(new EventEmitter(), {
+        writeHead(status, headers) { this.status = status; this.headers = headers; },
+        end() { this.writableEnded = true; },
+      });
+      await gateway.handle(req, res, url, {
+        actualPort: 5290,
+        readBoundedJson: async () => body,
+        baseHeaders: {},
+        sendJson(response, status, payload) {
+          response.writeHead(status, {});
+          response.json = payload;
+          response.end();
+        },
+      });
+      return res;
+    };
+    const init = await send('POST', { jsonrpc: '2.0', id: 1, method: 'initialize' });
+    const session = init.headers['Mcp-Session-Id'];
+    const batch = send('POST', [2, 3].map((id) => ({ jsonrpc: '2.0', id, method: 'tools/call' })), session);
+    await started.promise;
+    if (closingListener) gateway.close();
+    else assert.equal((await send('DELETE', undefined, session)).status, 204);
+    const stopped = await batch;
+    assert.equal(stopped.status, closingListener ? 503 : 404);
+    assert.equal(stopped.headers['Mcp-Session-Id'], undefined);
+    assert.deepEqual(calls, [2]);
+    gateway.close();
+  }
+});
+
+test('MCP artifact writes record the server session actor', async () => {
+  const db = openHubDb(':memory:');
+  try {
+    const { result } = await handleMcpJsonRpcMessage(db, {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+        name: 'collab_artifacts',
+        arguments: { action: 'put', name: 'Fixture artifact', content: 'test', author: 'client label', persist_scan: false },
+      },
+    }, { profile: 'cockpit', operatorPrincipal: 'review-fixture' });
+    assert.equal(result.structuredContent.artifact.author, 'server:stdio:review-fixture');
   } finally {
     db.close();
   }

@@ -1,4 +1,4 @@
-import { resolveToolOperator } from './mcp-tool-policy.mjs';
+import { resolveToolAuthor, resolveToolOperator } from './mcp-tool-policy.mjs';
 import { DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT } from './config.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
@@ -16,9 +16,9 @@ import * as v6Core from './collab-v6.mjs';
 import { getProtocolConvergenceInfo } from './acp-bridge.mjs';
 
 export const collaborationTools = {
-  collab_worktree_comments(db, args) {
+  collab_worktree_comments(db, args, opts) {
     if (args.action === 'list') return worktreeCommentOps.list(db, args.task_id);
-    if (args.action === 'add') return worktreeCommentOps.add(db, args);
+    if (args.action === 'add') return worktreeCommentOps.add(db, args, { author: resolveToolAuthor(opts, args.author, 'reviewer') });
     if (args.action === 'resolve') return worktreeCommentOps.resolve(db, args);
     if (args.action === 'dispatch_rework') return dispatchWorktreeRework(db, { taskId: args.task_id, member: args.member || null, extraNote: args.extra_note || '' });
     throw new Error(`Unsupported collab_worktree_comments action: ${args.action}`);
@@ -105,7 +105,7 @@ export const collaborationTools = {
     throw new Error(`Unsupported collab_consensus action: ${act}`);
   },
 
-  collab_artifacts(db, args) {
+  collab_artifacts(db, args, opts) {
     const act = args.action;
     if (act === 'list') return { artifacts: listArtifacts(db, { roomId: args.room_id || null, project: args.project || null, limit: args.limit ?? 30 }) };
     if (act === 'get') {
@@ -122,7 +122,7 @@ export const collaborationTools = {
           name: args.name,
           content: args.content,
           mimeType: args.mime_type || 'text/markdown',
-          author: args.author || 'collab-hub',
+          author: resolveToolAuthor(opts, args.author, 'collab-hub'),
           tags: args.tags || [],
           ttlHours: args.ttl_hours ?? 72,
         }),

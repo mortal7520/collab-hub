@@ -49,7 +49,7 @@ export function startMcpStdioServer({ profile = null, allowlist = null, allowOpe
 
   ensureRuntimeDirs();
   const db = openHubDb();
-  const sessionState = { detectedHostMember: null, detectedClientName: '', cancelledIds: new Set() };
+  const sessionState = { detectedHostMember: null, detectedClientName: '' };
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const activeControllers = new Map();

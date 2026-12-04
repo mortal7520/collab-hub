@@ -45,7 +45,7 @@ function recordToolTurn(db, sessionState, transport, profile, toolName, bytesIn,
 }
 
 export async function invokeMcpTool(db, id, params, {
-  profile, allowlist, transport, signal, sessionState, cancelledIds,
+  profile, allowlist, transport, signal, sessionState,
   activeControllers, allowOperatorMutations, operatorPrincipal,
 }) {
   const reqKey = String(id);
@@ -68,7 +68,7 @@ export async function invokeMcpTool(db, id, params, {
   const onOuterAbort = () => ac.abort('outer_signal_aborted');
   signal?.addEventListener?.('abort', onOuterAbort, { once: true });
   try {
-    if (cancelledIds.delete(reqKey)) return null;
+    if (ac.signal.aborted) return null;
     if (!suppressWriteTelemetry && sessionState.detectedHostMember) {
       try { touchPassiveDesktopHeartbeat(db, sessionState.detectedHostMember, sessionState.detectedClientName); } catch {}
     }
@@ -95,7 +95,7 @@ export async function invokeMcpTool(db, id, params, {
       allowOperatorMutations: operatorAuthorized,
       trustedSessionActor: trustedActor,
     });
-    if (cancelledIds.delete(reqKey) || ac.signal.aborted) return null;
+    if (ac.signal.aborted) return null;
     const compactJson = process.env.COLLAB_HUB_MCP_PRETTY !== '1';
     const wantToon = params?.arguments?._format === 'toon' || process.env.COLLAB_HUB_MCP_FORMAT === 'toon';
     const textContent = params?.name === 'collab_cockpit'
@@ -118,7 +118,7 @@ export async function invokeMcpTool(db, id, params, {
       },
     };
   } catch (toolErr) {
-    if (cancelledIds.delete(reqKey) || ac.signal.aborted) return null;
+    if (ac.signal.aborted) return null;
     const errMsg = String(toolErr.message || toolErr);
     const isGateInterrupt = toolErr?.code === 'APPROVAL_REQUIRED'
       || Boolean(toolErr?.gate)

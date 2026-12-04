@@ -66,3 +66,7 @@ export function resolveToolOperator(opts, args, decision = false) {
   }
   return (decision && args.decided_by) || args.actor || 'operator';
 }
+
+export function resolveToolAuthor(opts, suppliedAuthor, fallback) {
+  return opts?.fromMcpProtocol === true ? resolveToolOperator(opts, {}) : suppliedAuthor || fallback;
+}
