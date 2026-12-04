@@ -11,6 +11,7 @@ on:
       - 'web/vite.config.ts'
       - 'web/index.html'
       - 'web/scripts/build.mjs'
+      - 'src/demo-fleet.mjs'
       - 'src/mcp-app-ui.mjs'
       - 'src/confirm-arm.mjs'
       - 'src/config.mjs'
@@ -52,6 +53,7 @@ jobs:
             if (f === 'manifest.webmanifest') content = content.replace('./cockpit?mode=dock', './cockpit.html?mode=dock');
             fs.writeFileSync(path.join('_site', f), content, 'utf8');
           }
+          fs.copyFileSync('src/demo-fleet.mjs', path.join('_site', 'demo-fleet.js'));
           let html = fs.readFileSync(path.join('public', 'index.html'), 'utf8');
           html = html
             .replaceAll('href=\"/assets/styles.css\"', 'href=\"./styles.css\"')

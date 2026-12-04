@@ -1,5 +1,6 @@
 // CollabHub v2.2 — Extracted Bilingual (EN / ZH) i18n Dictionary (zero dependencies)
 'use strict';
+import { DEMO_FLEET_MESSAGES } from './demo-fleet.js';
 
 /* I18N-TABLE-BEGIN — every CJK literal in this file lives inside this block. */
 export const I18N = { en: {}, zh: {} };
@@ -760,27 +761,7 @@ for (const [key, en, zh = en] of [
   ['sim.logDone', 'step completed in {d} | exit 0', '步骤完成，耗时 {d} | exit 0'],
   ['sim.logVerdict', 'synthesizing final verdict from {n} upstream steps…', '正在综合 {n} 个上游步骤的最终结论…'],
 
-  ['demo.task.queue01', 'Scaffold release notes generator', '搭建发版说明生成器'],
-  ['demo.task.run01', 'Audit worktree merge gate', '审计 Worktree 合并闸门'],
-  ['demo.task.stall01', 'Reconcile flaky SSE reconnect test', '复现并核对 SSE 重连偶发失败'],
-  ['demo.task.review01', 'Verify Kanban drag affordances', '核对 Kanban 拖拽可用性'],
-  ['demo.task.done01', 'Ship FTS5 memory search', '交付 FTS5 记忆检索'],
-  ['demo.task.done02', 'Prototype zero-dependency chart renderer', '零依赖图表渲染原型'],
-  ['demo.prompt.queue01', 'Generate release notes from the CHANGELOG sections and write them to docs/release-notes.md.', '从 CHANGELOG 各章节生成发版说明并写入 docs/release-notes.md。'],
-  ['demo.prompt.run01', 'Review the merge gate path for missing branch checks and report findings.', '审查合并闸门路径，检查缺失的分支校验并汇报结论。'],
-  ['demo.prompt.stall01', 'Reproduce the flaky reconnect test and reconcile the failing assertions.', '复现偶发的重连测试并核对失败断言。'],
-  ['demo.prompt.review01', 'Verify keyboard and pointer affordances for moving cards between Kanban columns.', '核对在 Kanban 列之间移动卡片的键盘与指针交互。'],
-  ['demo.prompt.done01', 'Implement ranked full-text search over memory notes with highlight snippets.', '为记忆笔记实现带高亮片段的排序全文检索。'],
-  ['demo.prompt.done02', 'Prototype a canvas chart renderer with no third-party dependencies.', '原型一个不依赖任何第三方库的 canvas 图表渲染器。'],
-  ['demo.result.done01', 'Implemented ranked FTS5 search with highlight snippets.', '已实现带高亮片段的 FTS5 排序检索。'],
-  ['demo.err.harness', 'No heartbeat for 180s', '180 秒内未收到心跳'],
-  ['demo.err.receipt', ''],
-  ['demo.err.scope', 'Scope exceeded: the chart engine is outside the v1.2 range', '范围超限：图表引擎超出 v1.2 边界'],
-  ['demo.member.atlas', 'Responding (demo fixture)', '响应正常（演示样本）'],
-  ['demo.member.beacon', 'Idle (demo fixture)', '空闲（演示样本）'],
-  ['demo.member.cipher', 'Baton attached (demo fixture)', 'Baton 已挂载（演示样本）'],
-  ['demo.member.delta', 'Cooling down after harness timeouts (demo fixture)', '因 harness 超时冷却中（演示样本）'],
-  ['demo.member.deltaReason', 'Repeated harness timeouts (demo fixture)', 'harness 反复超时（演示样本）'],
+  ...DEMO_FLEET_MESSAGES,
   ['demo.note1.title', 'v1.2 release checklist', 'v1.2 发版检查清单'],
   ['demo.note1.preview', '- Verify the asset allowlist | Confirm CSP has no unsafe-inline scripts', '- 核对静态资源白名单 | 确认 CSP 无 unsafe-inline 脚本'],
   ['demo.note2.title', 'DAG authoring conventions', 'DAG 编写约定'],
