@@ -35,7 +35,8 @@ try {
   });
   const args = process.argv.slice(2);
   // A file can come first, or follow -- when passing Node test options.
-  const hasFiles = args.includes('--') || (args.length > 0 && !args[0].startsWith('-'));
+  const separator = args.indexOf('--');
+  const hasFiles = (separator >= 0 && separator < args.length - 1) || (args.length > 0 && !args[0].startsWith('-'));
   const testArgs = hasFiles ? args : [...args, 'test/*.test.mjs'];
   const { status, error } = spawnSync(process.execPath, ['--test', ...testArgs], { env, stdio: 'inherit' });
   if (error) throw error;
