@@ -12,6 +12,7 @@ on:
       - 'web/index.html'
       - 'web/scripts/build.mjs'
       - 'src/mcp-app-ui.mjs'
+      - 'src/confirm-arm.mjs'
       - 'src/config.mjs'
       - 'src/taint-classifier.mjs'
       - 'package.json'

@@ -29,6 +29,7 @@
 
 import path from 'node:path';
 
+import { CONFIRM_WINDOW_MS, armConfirm, confirmVerdict } from './confirm-arm.mjs';
 import { canReplaceTerminalReader } from './db.mjs';
 import { cancelTask } from './executors.mjs';
 import {
@@ -82,10 +83,6 @@ export const TUI_KEYBINDINGS = Object.freeze([
   Object.freeze({ key: 'q / Ctrl+C', action: 'quit', description: 'Leave the cockpit and restore the terminal' }),
 ]);
 
-/** How long the two-step cancel/heal arms stay active. */
-const CANCEL_CONFIRM_MS = 4000;
-/** Minimum dwell time before a 2nd key/click confirms an armed destructive action (blocks key-repeat & paste). */
-const ARM_MIN_AGE_MS = 400;
 /** Hard cap on the drawer overlay height (rows). */
 const DRAWER_MAX_LINES = 16;
 const PREVIEW_LOG_LINES = 8;
@@ -1581,9 +1578,29 @@ export async function startInteractiveTui(db, {
 
     const clearArm = () => {
       if (armTimer) { clearTimeout(armTimer); armTimer = null; }
-      state.cancelArm = null;
-      state.forceArm = null;
-      state.healArm = null;
+      Object.assign(state, { cancelArm: null, forceArm: null, healArm: null });
+    };
+
+    /** Arm one slot for the shared 4 s window; expiry is clock-checked, the timer only repaints. */
+    const setArm = (slot, key, now) => {
+      state[slot] = armConfirm(key, now);
+      armTimer = setTimeout(() => {
+        armTimer = null;
+        state[slot] = null;
+        if (!closed) draw(true);
+      }, CONFIRM_WINDOW_MS);
+    };
+
+    /** The one confirmation gate: first ready/early slot wins, otherwise re-arm the last slot. */
+    const pressSlot = (slots, key, now) => {
+      for (const slot of slots) {
+        const verdict = confirmVerdict(state[slot], key, now);
+        if (verdict === 'early') return { early: true };
+        if (verdict === 'ready') { clearArm(); return { slot }; }
+      }
+      clearArm();
+      setArm(slots.at(-1), key, now);
+      return null;
     };
 
     const taskList = () => orderedTasks(Array.isArray(data.tasks) ? data.tasks : []);
@@ -1758,15 +1775,9 @@ export async function startInteractiveTui(db, {
           }
           const unconfirmed = /Cannot confirm cancellation/i.test(String(err?.message || err));
           if (!force && unconfirmed) {
-            state.forceArm = { task_id: id, until: Date.now() + CANCEL_CONFIRM_MS, armedAt: Date.now() };
-            if (armTimer) clearTimeout(armTimer);
-            armTimer = setTimeout(() => {
-              armTimer = null;
-              state.forceArm = null;
-              if (closed) return;
-              draw(true);
-            }, CANCEL_CONFIRM_MS);
-            setStatus(`Cancel unconfirmed for ${id} — press x again within 4s to force`, 'error', CANCEL_CONFIRM_MS);
+            clearArm();
+            setArm('forceArm', id, Date.now());
+            setStatus(`Cancel unconfirmed for ${id} — press x again within 4s to force`, 'error', CONFIRM_WINDOW_MS);
           } else {
             setStatus(`Cancel failed: ${shortError(err)}`, 'error', 8000);
           }
@@ -1774,7 +1785,7 @@ export async function startInteractiveTui(db, {
         });
     };
 
-    /** x — two-step cancel. 1st press arms for 4 s, 2nd press executes. */
+    /** x — two-step cancel. 1st press arms for 4 s, 2nd press executes; forcing needs its own window. */
     const handleCancel = () => {
       const task = state.drawer ? resolveDrawerTask(data, state.drawer, state.selected) : selectedTask();
       if (!hasDb()) {
@@ -1794,49 +1805,23 @@ export async function startInteractiveTui(db, {
         draw(true);
         return;
       }
-      const now = Date.now();
-      const forcedMatch = Boolean(state.forceArm)
-        && state.forceArm.task_id === id
-        && now < state.forceArm.until;
-      const armedMatch = Boolean(state.cancelArm)
-        && state.cancelArm.task_id === id
-        && now < state.cancelArm.until;
-      const armStamp = forcedMatch ? state.forceArm.armedAt : (armedMatch ? state.cancelArm.armedAt : 0);
-      if ((forcedMatch || armedMatch) && now - armStamp < ARM_MIN_AGE_MS) {
-        return; // ignore key-repeat / fast double-tap within 400ms
-      }
-      const forced = forcedMatch;
-      const armed = armedMatch;
-
-      if (!forced && !armed) {
+      if (isReadOnlyDb(currentDb)) {
         // A read-only handle can never honour the confirm, so answer immediately
         // instead of arming a window that would fail on the second press.
-        if (isReadOnlyDb(currentDb)) {
-          clearArm();
-          setStatus(readOnlyMessage(), 'error', 6000);
-          draw(true);
-          return;
-        }
-        state.cancelArm = { task_id: id, until: now + CANCEL_CONFIRM_MS, armedAt: now };
-        if (armTimer) clearTimeout(armTimer);
-        armTimer = setTimeout(() => {
-          armTimer = null;
-          state.cancelArm = null;
-          if (closed) return;
-          draw(true);
-        }, CANCEL_CONFIRM_MS);
-        setStatus(`Confirm cancel ${id}? Press x again within 4s`, 'warn', CANCEL_CONFIRM_MS);
-        draw(true);
-        return;
-      }
-
-      clearArm();
-      if (isReadOnlyDb(currentDb)) {
+        clearArm();
         setStatus(readOnlyMessage(), 'error', 6000);
         draw(true);
         return;
       }
-      runCancel(id, forced);
+      const now = Date.now();
+      const press = pressSlot(['forceArm', 'cancelArm'], id, now);
+      if (press?.early) return; // ignore key-repeat / fast double-tap within 400 ms
+      if (!press) {
+        setStatus(`Confirm cancel ${id}? Press x again within 4s`, 'warn', CONFIRM_WINDOW_MS);
+        draw(true);
+        return;
+      }
+      runCancel(id, press.slot === 'forceArm');
     };
 
     /** h / Shift+H — diagnose + dry-run preview, then optional real self-heal. */
@@ -1846,7 +1831,7 @@ export async function startInteractiveTui(db, {
         draw(true);
         return;
       }
-      setStatus(apply ? 'Applying safe self-heal…' : 'Running health diagnostics…', 'info', 0);
+      setStatus('Running health diagnostics…', 'info', 5000);
       draw(true);
       setTimeout(() => {
         if (closed) return;
@@ -1887,20 +1872,13 @@ export async function startInteractiveTui(db, {
           draw(true);
           return;
         }
-        const now = Date.now();
-        const healArmed = Boolean(state.healArm) && now < state.healArm.until;
-        if (!healArmed) {
-          state.healArm = { until: now + CANCEL_CONFIRM_MS, armedAt: now };
-          if (armTimer) clearTimeout(armTimer);
-          armTimer = setTimeout(() => { armTimer = null; state.healArm = null; if (!closed) draw(true); }, CANCEL_CONFIRM_MS);
-          setStatus(`Confirm apply self-heal (${healable} healable)? Press Shift+H again within 4s`, 'warn', CANCEL_CONFIRM_MS);
+        const press = pressSlot(['healArm'], 'self-heal', Date.now());
+        if (press?.early) return;
+        if (!press) {
+          setStatus(`Confirm apply self-heal (${healable} healable)? Press Shift+H again within 4s`, 'warn', CONFIRM_WINDOW_MS);
           draw(true);
           return;
         }
-        if (now - (state.healArm.armedAt || 0) < ARM_MIN_AGE_MS) {
-          return;
-        }
-        clearArm();
         try {
           const res = applySelfHeal(currentDb, { apply: true });
           const healed = Number.isFinite(res?.healed_count) ? res.healed_count : 0;

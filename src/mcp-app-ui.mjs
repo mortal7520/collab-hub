@@ -11,6 +11,7 @@
  * Zero external runtime dependencies, zero CDN calls, CSP-safe (`default-src 'none'` + inline script/style),
  * bidirectional JSON-RPC 2.0 `postMessage` bridge implementing SEP-1865 (`2026-01-26` / `modelcontextprotocol/ext-apps`).
  */
+import { CONFIRM_MIN_AGE_MS, CONFIRM_WINDOW_MS, armConfirm, confirmVerdict } from './confirm-arm.mjs';
 import { APP_VERSION, checkVersionDrift } from './config.mjs';
 
 export const COCKPIT_RESOURCE_URI = 'ui://collab-hub/cockpit.html';
@@ -1326,30 +1327,34 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       await refreshState();
     } catch (err) { showToast(err.message); }
   });
-  let healArmed = false;
-  let healArmedAt = 0;
-  let healArmTimer = null;
+  const CONFIRM_MIN_AGE_MS = ${CONFIRM_MIN_AGE_MS}, CONFIRM_WINDOW_MS = ${CONFIRM_WINDOW_MS};
+  const armConfirm = ${armConfirm.toString()};
+  const confirmVerdict = ${confirmVerdict.toString()};
+  let healArm = null, healArmTimer = null;
+  function disarmHeal() {
+    clearTimeout(healArmTimer);
+    healArm = healArmTimer = null;
+    $('#btnHeal').textContent = '✚ Heal';
+  }
   $('#btnHeal').addEventListener('click', async () => {
+    const verdict = confirmVerdict(healArm, 'self-heal', Date.now());
+    if (verdict === 'early') return;
+    disarmHeal();
     try {
-      if (!healArmed) {
+      if (verdict !== 'ready') {
         const res = await callServer('collab_self_heal', { apply: false });
         const count = (res.actions_taken || res.actions || []).length;
         if (count === 0) {
           showToast('Health ' + (res.before_score ?? '?') + '/100 | No healable issues');
           return;
         }
-        healArmed = true;
-        healArmedAt = Date.now();
+        healArm = armConfirm('self-heal', Date.now(), 5000);
         $('#btnHeal').textContent = 'Confirm Heal?';
         clearTimeout(healArmTimer);
-        healArmTimer = setTimeout(() => { healArmed = false; $('#btnHeal').textContent = '✚ Heal'; }, 5000);
+        healArmTimer = setTimeout(disarmHeal, 5000);
         showToast('Preview: ' + (res.before_score ?? '?') + ' → ' + (res.after_score ?? '?') + ' (' + count + ' healable) | Click again within 5s to apply');
         return;
       }
-      if (Date.now() - healArmedAt < 400) return;
-      healArmed = false;
-      clearTimeout(healArmTimer);
-      $('#btnHeal').textContent = '✚ Heal';
       const applied = await callServer('collab_self_heal', { apply: true });
       showToast('Healed: ' + (applied.before_score ?? '?') + ' → ' + (applied.after_score ?? '?'));
       await refreshState();
@@ -1523,17 +1528,26 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   });
 
   ${formatTaskLogText.toString()}
+  let cancelArm = null, cancelArmTimer = null;
+  function disarmCancel() {
+    clearTimeout(cancelArmTimer);
+    cancelArm = cancelArmTimer = null;
+    $('#btnTdCancel').textContent = 'Cancel';
+  }
   let logRequest = 0;
   function showTaskDetail(id, row = (appState.data.tasks || []).find((task) => task.task_id === id)) {
     logRequest++;
     appState.selectedTask = id;
+    // Switching tasks drops the previous arm: a pending confirm can only ever act on
+    // the task it was armed for, and going back to it needs a fresh two-step press.
+    if (cancelArm && cancelArm.key !== String(id)) disarmCancel();
     $('#taskDetailCard').hidden = false;
     $('#tdTitle').textContent = row?.title || id;
     $('#tdMeta').textContent = id + ' | ' + (row?.member || '') + ' | ' + (row?.state || '');
     $('#tdBody').textContent = row?.result_text || row?.error_message || row?.prompt || '(no output yet)';
   }
 
-  $('#btnTdClose').addEventListener('click', () => { $('#taskDetailCard').hidden = true; });
+  $('#btnTdClose').addEventListener('click', () => { disarmCancel(); $('#taskDetailCard').hidden = true; });
   $('#btnTdLogs')?.addEventListener('click', async () => {
     const taskId = appState.selectedTask;
     if (!taskId) return;
@@ -1556,26 +1570,22 @@ body.dock-mode .kanban { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       await refreshState();
     } catch (err) { showToast(err.message); }
   });
-  let cancelArmedId = null;
-  let cancelArmedAt = 0;
-  let cancelArmTimer = null;
   $('#btnTdCancel').addEventListener('click', async () => {
-    if (!appState.selectedTask) return;
-    if (cancelArmedId !== appState.selectedTask) {
-      cancelArmedId = appState.selectedTask;
-      cancelArmedAt = Date.now();
-      clearTimeout(cancelArmTimer);
+    const now = Date.now(), taskId = appState.selectedTask;
+    if (!taskId) return;
+    const verdict = confirmVerdict(cancelArm, taskId, now);
+    if (verdict === 'early') return;
+    if (verdict !== 'ready') {
+      disarmCancel();
+      cancelArm = armConfirm(taskId, now);
       $('#btnTdCancel').textContent = 'Confirm Cancel?';
-      cancelArmTimer = setTimeout(() => { cancelArmedId = null; $('#btnTdCancel').textContent = 'Cancel'; }, 4000);
+      cancelArmTimer = setTimeout(disarmCancel, CONFIRM_WINDOW_MS);
       showToast('Click "Confirm Cancel?" within 4s to abort this task');
       return;
     }
-    if (Date.now() - cancelArmedAt < 400) return;
-    cancelArmedId = null;
-    clearTimeout(cancelArmTimer);
-    $('#btnTdCancel').textContent = 'Cancel';
+    disarmCancel();
     try {
-      await callServer('collab_cancel', { task_id: appState.selectedTask, reason: 'Cancelled from MCP App Cockpit' });
+      await callServer('collab_cancel', { task_id: taskId, reason: 'Cancelled from MCP App Cockpit' });
       showToast('Cancel requested');
       await refreshState();
     } catch (err) { showToast(err.message); }
