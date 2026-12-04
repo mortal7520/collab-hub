@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { isStaticDemoMode, seedInitialDemoWorkbenchStore } from './api';
+import { normalizeTaskLog, taskLogsFor } from './taskLogFeed';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
 
 export interface WorkbenchDebugApi {
@@ -24,7 +25,7 @@ export function attachWorkbenchDebugApi() {
     getOverviewInvalidationCount: () => useWorkbenchStore.getState().overviewInvalidationCount,
     getSseCursor: () => useWorkbenchStore.getState().sseCursor,
     getSseStatus: () => useWorkbenchStore.getState().sseStatus,
-    getLogCount: (taskId: string) => (useWorkbenchStore.getState().logsByTask[taskId] || []).length,
+    getLogCount: (taskId: string) => taskLogsFor(useWorkbenchStore.getState().logsByTask, taskId).length,
     isHydrated: () => useWorkbenchStore.getState().hydratedAfterHello,
   };
 }
@@ -124,18 +125,7 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     const at = String(data.at || data.created_at || new Date().toISOString());
 
     if (evtType === 'task.log') {
-      const logId = typeof data.log_id === 'number' ? data.log_id : undefined;
-      const entryId = logId != null
-        ? `log:${logId}`
-        : `log:${taskId}:${at}:${String(data.text || '').slice(0, 48)}`;
-      useWorkbenchStore.getState().pushTaskLog({
-        id: entryId,
-        log_id: logId,
-        task_id: taskId || 'global',
-        stream: String(data.stream || 'stdout'),
-        text: String(data.text || ''),
-        at,
-      });
+      useWorkbenchStore.getState().pushTaskLog(normalizeTaskLog(taskId || 'global', data));
       if (taskId) scheduleStepInvalidate(taskId);
       // Critical Wave 1 invariant: NEVER invalidate /api/overview on task.log bursts.
       return;
@@ -144,6 +134,7 @@ export function startWorkbenchSse(queryClient: QueryClient): () => void {
     if (evtType === 'sync.reset') {
       scheduleStructuralInvalidate();
       scheduleGraphInvalidate();
+      queryClient.invalidateQueries({ queryKey: ['task-logs'] });
       return;
     }
 

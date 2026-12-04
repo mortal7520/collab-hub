@@ -16,7 +16,9 @@ import { ConfirmModal } from './ConfirmModal';
 import { DetailDrawer } from './DetailDrawer';
 import { apiGet, apiPost } from '../lib/api';
 import { formatRelativeTime, formatStateLabel, Lang, tr } from '../lib/i18n';
+import { TASK_LOG_TAIL } from '../lib/taskLogFeed';
 import type { TaskRow } from '../lib/types';
+import { useTaskLogs } from '../lib/useTaskLogs';
 
 interface TaskDrawerProps {
   taskId: string | null;
@@ -70,14 +72,8 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
   const task = tasks.find((t) => t.task_id === taskId) || null;
   const open = Boolean(taskId);
 
-  const logsQuery = useQuery({
-    queryKey: ['task-logs', taskId],
-    queryFn: () =>
-      apiGet<{ logs?: Array<{ id: number; ts?: string; stream: string; text: string }> }>(
-        `/api/tasks/logs?task_id=${encodeURIComponent(taskId!)}`,
-      ),
-    enabled: open,
-  });
+  const { logs: logFeed } = useTaskLogs(taskId);
+  const logs = logFeed.slice(-TASK_LOG_TAIL);
 
   const steerQuery = useQuery({
     queryKey: ['task-steering', taskId],
@@ -202,7 +198,6 @@ export function TaskDrawer({ taskId, tasks, lang, onClose, onRefresh }: TaskDraw
     }
   };
 
-  const logs = logsQuery.data?.logs || [];
   const resolvable = task && ['needs_input', 'stalled', 'failed', 'uncertain'].includes(task.state);
   const cancellable = task && ['running', 'dispatching', 'dispatched', 'created'].includes(task.state);
   const steerNotes = steerQuery.data?.notes || [];

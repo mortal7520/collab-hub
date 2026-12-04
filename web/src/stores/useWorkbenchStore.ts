@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { seedTaskLogFeed, taskLogsFor, TASK_LOG_BUFFER } from '../lib/taskLogFeed';
 import type { LiveEventEntry, LiveLogEntry } from '../lib/types';
 
 export type StageMode = 'workbench' | 'canvas';
@@ -33,7 +34,6 @@ function readInitialStageMode(): StageMode {
   }
 }
 
-const MAX_LOGS_PER_TASK = 500;
 const MAX_RECENT_EVENTS = 120;
 
 interface WorkbenchState {
@@ -159,34 +159,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   pushTaskLog: (entry) =>
     set((s) => {
       if (!entry.task_id) return s;
-      const existing = s.logsByTask[entry.task_id] || [];
+      const existing = taskLogsFor(s.logsByTask, entry.task_id);
       if (existing.some((item) => item.id === entry.id)) return s;
-      const nextList = [...existing, entry];
-      const trimmed = nextList.length > MAX_LOGS_PER_TASK ? nextList.slice(nextList.length - MAX_LOGS_PER_TASK) : nextList;
       return {
         logsByTask: {
           ...s.logsByTask,
-          [entry.task_id]: trimmed,
+          [entry.task_id]: [...existing, entry].slice(-TASK_LOG_BUFFER),
         },
       };
     }),
   seedTaskLogs: (taskId, entries) =>
     set((s) => {
       if (!taskId || entries.length === 0) return s;
-      const existing = s.logsByTask[taskId] || [];
-      const seen = new Set(existing.map((e) => e.id));
-      const merged = [...existing];
-      for (const e of entries) {
-        if (!seen.has(e.id)) {
-          seen.add(e.id);
-          merged.push(e);
-        }
-      }
-      const trimmed = merged.length > MAX_LOGS_PER_TASK ? merged.slice(merged.length - MAX_LOGS_PER_TASK) : merged;
+      const current = taskLogsFor(s.logsByTask, taskId);
+      const next = seedTaskLogFeed(current, entries);
+      if (next === current) return s;
       return {
         logsByTask: {
           ...s.logsByTask,
-          [taskId]: trimmed,
+          [taskId]: next,
         },
       };
     }),

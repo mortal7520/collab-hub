@@ -19,6 +19,7 @@ import {
   type DemoSandboxState,
 } from './demoSandboxSeed';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
+import { normalizeTaskLog } from './taskLogFeed';
 import type {
   AttentionItem,
   LiveLogEntry,
@@ -44,14 +45,7 @@ function getDemoSandbox(): DemoSandboxState {
 export function getDemoTaskLogs(taskId: string): LiveLogEntry[] {
   const sb = getDemoSandbox();
   const rows = sb.logsByTask[taskId] || [];
-  return rows.map((row) => ({
-    id: `log:${row.id}`,
-    log_id: row.id,
-    task_id: taskId,
-    stream: row.stream,
-    text: row.text,
-    at: row.ts,
-  }));
+  return rows.map((row) => normalizeTaskLog(taskId, row));
 }
 
 export function seedInitialDemoWorkbenchStore() {
@@ -153,14 +147,7 @@ function appendDemoLog(sb: DemoSandboxState, taskId: string, text: string, strea
   const row = { id: sb.seq, ts, stream, text };
   if (!sb.logsByTask[taskId]) sb.logsByTask[taskId] = [];
   sb.logsByTask[taskId].push(row);
-  useWorkbenchStore.getState().pushTaskLog({
-    id: `log:${row.id}`,
-    log_id: row.id,
-    task_id: taskId,
-    stream,
-    text,
-    at: ts,
-  });
+  useWorkbenchStore.getState().pushTaskLog(normalizeTaskLog(taskId, row));
 }
 
 export function resolveDemoPut(url: string, body: Record<string, unknown>): unknown {
