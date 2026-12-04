@@ -33,6 +33,17 @@ async function execute(command, args, { cwd, env = process.env, input = '', expe
   }
 }
 
+test('CLI and MCP both honor an explicit Linux store without WSLENV', {skip: !enabled}, async () => {
+  const env = {...process.env, COLLAB_HUB_ENV_STORE:'relative-store-is-invalid', WSLENV:''};
+  const list = await execute(process.execPath, [cli, 'env', 'list'], {env, expected:1});
+  assert.equal(JSON.parse(list.stderr).code, 'INVALID_STORE');
+  const request = JSON.stringify({jsonrpc:'2.0', id:1, method:'tools/call', params:{name:'run', arguments:{argv:['/bin/pwd']}}});
+  const rpc = await execute(process.execPath, [cli,'env','mcp','--id',randomUUID()], {env, input:request + '\n'});
+  const result = JSON.parse(rpc.stdout).result;
+  assert.equal(result.isError, true);
+  assert.equal(JSON.parse(JSON.parse(result.content[0].text).stderr).code, 'INVALID_STORE');
+});
+
 const probe = `import errno, json, os, socket, sys, time
 from pathlib import Path
 

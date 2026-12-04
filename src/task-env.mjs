@@ -24,7 +24,9 @@ function guestLauncher() {
   if (probe.status !== 0 || !probe.stdout?.trim().startsWith('/')) {
     throw new Error('Could not resolve the environment backend in the configured WSL distribution.');
   }
-  return ['wsl.exe', ...args, '--cd', '/', '--exec', 'python3', probe.stdout.trim()];
+  const store = process.env.COLLAB_HUB_ENV_STORE;
+  const backend = store === undefined ? [] : ['/usr/bin/env', 'COLLAB_HUB_ENV_STORE=' + store];
+  return ['wsl.exe', ...args, '--cd', '/', '--exec', ...backend, 'python3', probe.stdout.trim()];
 }
 
 function finished(child) {
