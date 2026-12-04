@@ -1219,37 +1219,41 @@ function readFdExact(fd, offset, length) {
   return totalRead === length ? buf : buf.subarray(0, totalRead);
 }
 
-function readSavedRoomLogAnchor(rawPrepare, roomId) {
-  const raw = rawPrepare('SELECT value FROM hub_meta WHERE key = ?').get(`room_log_anchor:${roomId}`)?.value;
+function readSavedRoomLogCheckpoint(rawPrepare, roomId, verifiedScan) {
+  const key = verifiedScan ? 'room_log_verified_scan:' : 'room_log_anchor:';
+  const raw = rawPrepare('SELECT value FROM hub_meta WHERE key = ?').get(key + roomId)?.value;
   if (typeof raw !== 'string' || !raw) return null;
+  // A malformed watermark is ignored, while a malformed anchor invalidates the log.
+  const malformed = verifiedScan ? null : { malformed: true };
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { malformed: true };
+    if (!parsed || typeof parsed !== 'object') return malformed;
     const size = Number(parsed.size);
-    const headLen = Number(parsed.headLen);
     const tailOffset = Number(parsed.tailOffset);
     const tailLen = Number(parsed.tailLen);
+    const { tailSha256 } = parsed;
     if (
       !Number.isSafeInteger(size) || size <= 0
-      || !Number.isSafeInteger(headLen) || headLen <= 0 || headLen > ROOM_LOG_ANCHOR_BYTES || headLen > size
-      || typeof parsed.headSha256 !== 'string' || parsed.headSha256.length !== 64
       || !Number.isSafeInteger(tailOffset) || tailOffset < 0 || tailOffset > size
       || !Number.isSafeInteger(tailLen) || tailLen <= 0 || tailLen > ROOM_LOG_ANCHOR_BYTES || tailOffset + tailLen > size
-      || typeof parsed.tailSha256 !== 'string' || parsed.tailSha256.length !== 64
-    ) {
-      return { malformed: true };
+      || typeof tailSha256 !== 'string' || tailSha256.length !== 64
+    ) return malformed;
+
+    if (verifiedScan) {
+      const anchorSize = Number(parsed.anchorSize);
+      const { fileGen, anchorTailSha256 } = parsed;
+      if (typeof fileGen !== 'string' || !Number.isSafeInteger(anchorSize) || anchorSize <= 0
+        || typeof anchorTailSha256 !== 'string' || anchorTailSha256.length !== 64) return null;
+      return { size, fileGen, anchorSize, anchorTailSha256, tailOffset, tailLen, tailSha256 };
     }
-    return {
-      malformed: false,
-      size,
-      headLen,
-      headSha256: parsed.headSha256,
-      tailOffset,
-      tailLen,
-      tailSha256: parsed.tailSha256,
-    };
+
+    const headLen = Number(parsed.headLen);
+    const { headSha256 } = parsed;
+    if (!Number.isSafeInteger(headLen) || headLen <= 0 || headLen > ROOM_LOG_ANCHOR_BYTES || headLen > size
+      || typeof headSha256 !== 'string' || headSha256.length !== 64) return malformed;
+    return { malformed: false, size, headLen, headSha256, tailOffset, tailLen, tailSha256 };
   } catch {
-    return { malformed: true };
+    return malformed;
   }
 }
 
@@ -1323,41 +1327,6 @@ function computeUpdatedAnchorInMemory({ logPath, prevHeadBuf, prevTailBuf, prevS
   };
 }
 
-function readSavedRoomLogVerifiedScan(rawPrepare, roomId) {
-  const raw = rawPrepare('SELECT value FROM hub_meta WHERE key = ?').get(`room_log_verified_scan:${roomId}`)?.value;
-  if (typeof raw !== 'string' || !raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const size = Number(parsed.size);
-    const anchorSize = Number(parsed.anchorSize);
-    const tailOffset = Number(parsed.tailOffset);
-    const tailLen = Number(parsed.tailLen);
-    if (
-      !Number.isSafeInteger(size) || size <= 0
-      || typeof parsed.fileGen !== 'string'
-      || !Number.isSafeInteger(anchorSize) || anchorSize <= 0
-      || typeof parsed.anchorTailSha256 !== 'string' || parsed.anchorTailSha256.length !== 64
-      || !Number.isSafeInteger(tailOffset) || tailOffset < 0 || tailOffset > size
-      || !Number.isSafeInteger(tailLen) || tailLen <= 0 || tailLen > ROOM_LOG_ANCHOR_BYTES || tailOffset + tailLen > size
-      || typeof parsed.tailSha256 !== 'string' || parsed.tailSha256.length !== 64
-    ) {
-      return null;
-    }
-    return {
-      size,
-      fileGen: parsed.fileGen,
-      anchorSize,
-      anchorTailSha256: parsed.anchorTailSha256,
-      tailOffset,
-      tailLen,
-      tailSha256: parsed.tailSha256,
-    };
-  } catch {
-    return null;
-  }
-}
-
 /** Read atomic generation marker and bounded head/tail anchor (plus optional scan watermark) in one openSync. */
 function inspectRoomLogHeaderAndAnchor(rawPrepare, roomId, logPath, { includeVerifiedScan = false } = {}) {
   let fd = null;
@@ -1377,7 +1346,7 @@ function inspectRoomLogHeaderAndAnchor(rawPrepare, roomId, logPath, { includeVer
         }
       }
     }
-    const savedAnchor = roomId ? readSavedRoomLogAnchor(rawPrepare, roomId) : null;
+    const savedAnchor = roomId ? readSavedRoomLogCheckpoint(rawPrepare, roomId, false) : null;
     let anchorMatches = true;
     if (savedAnchor) {
       if (savedAnchor.malformed || currentSize < savedAnchor.size || headBuf.length < savedAnchor.headLen) {
@@ -1396,7 +1365,7 @@ function inspectRoomLogHeaderAndAnchor(rawPrepare, roomId, logPath, { includeVer
     }
     let verifiedScanSize = 0;
     if (includeVerifiedScan && roomId && anchorMatches && savedAnchor && !savedAnchor.malformed) {
-      const savedScan = readSavedRoomLogVerifiedScan(rawPrepare, roomId);
+      const savedScan = readSavedRoomLogCheckpoint(rawPrepare, roomId, true);
       if (
         savedScan
         && savedScan.fileGen === fileGen
@@ -1934,22 +1903,13 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
 }
 
 function readExactSliceUtf8(fd, offset, length) {
-  if (length <= 0) return { text: '', rawBuf: Buffer.alloc(0), lastByte: null, firstByte: null, bytesRead: 0 };
-  const buf = Buffer.allocUnsafe(length);
-  let totalRead = 0;
-  while (totalRead < length) {
-    const n = fs.readSync(fd, buf, totalRead, length - totalRead, offset + totalRead);
-    if (!n || n <= 0) break;
-    totalRead += n;
-  }
-  if (totalRead <= 0) return { text: '', rawBuf: Buffer.alloc(0), lastByte: null, firstByte: null, bytesRead: 0 };
-  const rawBuf = buf.subarray(0, totalRead);
+  const rawBuf = readFdExact(fd, offset, length);
   return {
     text: rawBuf.toString('utf8'),
     rawBuf,
-    firstByte: rawBuf[0],
-    lastByte: rawBuf[totalRead - 1],
-    bytesRead: totalRead,
+    firstByte: rawBuf[0] ?? null,
+    lastByte: rawBuf[rawBuf.length - 1] ?? null,
+    bytesRead: rawBuf.length,
   };
 }
 
