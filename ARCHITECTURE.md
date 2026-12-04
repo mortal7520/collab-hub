@@ -23,16 +23,19 @@
 
 ## Dashboard and MCP entry points
 
-- Dashboard keeps HTTP ingress checks, route order and runtime lifecycle in `src/dashboard.mjs`. Exact method/path handlers are registered by domain. Asset negotiation, overview probes, event replay and the committed database reader each own their associated state. Existing versioned routes run after the exact and task-detail routes.
+- `src/dashboard.mjs` owns startup and background workers. The HTTP server composes the request policy, exact route table, versioned routes and per-listener state. Asset negotiation, overview probes, event replay and committed database reads each own their associated state. Versioned routes run after exact and task-detail routes.
 - MCP stdio in `src/mcp-server.mjs` and Dashboard's Streamable HTTP route share one JSON-RPC dispatcher. `src/mcp-catalog.mjs` owns discovery and profile scopes. Tool invocation owns session cancellation, accounting and result envelopes. Named domain handlers own the tool implementations. Every HTTP listener owns its session table and tool cancellation controllers. Closing one listener releases its sessions without affecting peers that share its database.
 - Dashboard and MCP share worktree comment and merge-queue operations. The transport adapters retain their own input aliases, status codes and authorization. Existing CLI signatures and Desktop MCP resource URIs are stable.
 - Legacy Ops and Graph studios route tabs to renderers. The browser asset registry supplies the imported modules to both the HTTP server and the Pages build.
 - Task environments, the desktop bridge and provider authentication keep their existing boundaries. The dashboard router and MCP dispatcher do not launch new automations as part of discovery.
 
-## Versioned routes, task execution and legacy studios
+## CLI commands, playbooks and task execution
+
+- `src/cli-full.mjs` resolves arguments, aliases and SQLite access mode before loading the selected command domain. The domain owns command behavior and output. `bin/collab-hub.mjs` serves help and package-only commands.
+- Playbooks keep their task-specific dependencies together. The trigger scheduler owns timing, re-entrancy and persisted results. Trigger action modules own maintenance and analysis operations.
 
 - `routes-v3.mjs` matches method and exact path. Its route groups own wire parameters and domain calls, and share the existing response helpers. Dashboard's version precedence and bounded body reader remain in the parent HTTP boundary.
-- `executors.mjs` exports the stable task API. Dispatch prepares a request, reserves its transaction and leases, and hands it to the delivery coordinator. Polling reads receipts and reconciles state. The task store owns task reads and compare-and-set updates, and the live-state module owns process-local cancellation and send ownership.
+- `executors.mjs` exports the stable task API. Dispatch prepares a request, commits the reservation, acquires external leases and verifies ownership before handing it to the delivery coordinator. Polling reads receipts and reconciles state. The task store owns task reads and compare-and-set updates, and the live-state module owns process-local cancellation and send ownership.
 - `public/studios.js` coordinates the legacy workbench. The overview, MCP, skills, merge queue and comments studios own their UI behavior. Local HTTP and the GitHub Pages build share the studio module file list.
 
 ## Deploying changes to capability packs

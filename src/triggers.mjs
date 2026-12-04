@@ -1,24 +1,17 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
+import { clearChannelProjectAuthDenials, getBusStreamKey, logEvent } from './db.mjs';
+import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
+
+import { maintenanceActions } from './trigger-maintenance-actions.mjs';
+import { analysisActions } from './trigger-analysis-actions.mjs';
+
 /**
  * CollabHub v2.2 — Lightweight Local Inspection & Self-Heal Trigger Engine (`automation_triggers`)
  *
  * Security invariant: ONLY strictly allowlisted built-in safe operations can run — never arbitrary shell!
  * Enforces a per-trigger cooldown floor (min 60s on scheduled runs) to prevent event/disk storms.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { expireStaleApprovals } from './approval-gates.mjs';
-import { pruneExpiredArtifacts } from './artifacts.mjs';
-import { WORKSPACE_ROOT, WORKTREE_DIR } from './config.mjs';
-import { syncAllOpenConsensusRounds } from './consensus.mjs';
-import { clearChannelProjectAuthDenials, getBusStreamKey, logEvent } from './db.mjs';
-import { createHotBackup } from './doctor.mjs';
-import { expireStaleIntentLeases } from './dual-graph.mjs';
-import { DB_STREAM_KEY_SYM, hubBus } from './event-bus.mjs';
-import { validateMergeQueue } from './merge-queue.mjs';
-import { analyzeEvolutionOpportunities, recordImprovementItem } from './evolution-api.mjs';
-import { applySelfHeal, diagnoseSystem } from './self-improve.mjs';
-import { buildSkillsRulesSnapshot } from './skills-hub.mjs';
-import { detectStuckPatterns } from './stuck-detector.mjs';
-import { reconcileStaleClaimsInAllRooms } from './workspace-room.mjs';
 
 export const ALLOWED_TRIGGER_ACTIONS = new Set([
   'self_check',
@@ -166,6 +159,8 @@ export function checkExpiredCooldowns(db, { nowIso = new Date().toISOString() } 
   return ready;
 }
 
+const triggerActions = { __proto__: null, ...maintenanceActions, ...analysisActions };
+
 export function runTriggerNow(db, triggerId, deps = {}) {
   const row = db.prepare('SELECT * FROM automation_triggers WHERE trigger_id = ?').get(String(triggerId || ''));
   if (!row) throw new Error(`Trigger not found: ${triggerId}`);
@@ -193,75 +188,8 @@ export function runTriggerNow(db, triggerId, deps = {}) {
   try {
     try {
       checkExpiredCooldowns(db, { nowIso: now });
-      if (row.action === 'self_check') {
-        const res = diagnoseSystem(db, { worktreeDir });
-        summary = `Health ${res.health_score}/100 (${res.findings.length} findings)`;
-        detail = { health_score: res.health_score, findings: res.findings.length };
-      } else if (row.action === 'self_heal_preview') {
-        const res = applySelfHeal(db, { apply: false, worktreeDir });
-        summary = res.summary;
-        detail = { before_score: res.before_score, actions: res.actions_taken.length };
-      } else if (row.action === 'hot_backup') {
-        const res = createHotBackup(db, deps.backupDir ? { backupDir: deps.backupDir } : {});
-        summary = `Backup OK (${res.size_bytes} bytes)`;
-        detail = { backup_path: res.backup_path, size_bytes: res.size_bytes };
-      } else if (row.action === 'skills_drift_check') {
-        const snap = buildSkillsRulesSnapshot({ projectDir: workspaceRoot, workspaceRoot });
-        summary = `${snap.summary.skills_total} skills | ${snap.summary.skill_drift_count} skill drift | ${snap.summary.rules_drifted} rule drift`;
-        detail = snap.summary;
-      } else if (row.action === 'prune_artifacts') {
-        const res = pruneExpiredArtifacts(db);
-        summary = `Pruned ${res.pruned} expired artifact(s)`;
-        detail = res;
-      } else if (row.action === 'reconcile_stale_claims') {
-        const res = reconcileStaleClaimsInAllRooms(db);
-        summary = `Expired ${res.expired} stale room claim(s) across ${res.rooms_updated} room(s)`;
-        detail = res;
-      } else if (row.action === 'validate_merge_queue') {
-        const res = validateMergeQueue(db);
-        const ready = res.results.filter((r) => r.status === 'ready').length;
-        const conflict = res.results.filter((r) => r.status === 'conflict').length;
-        summary = `Validated ${res.results.length} queued worktree(s): ${ready} ready, ${conflict} conflict`;
-        detail = { total: res.results.length, ready, conflict };
-      } else if (row.action === 'sync_open_consensus') {
-        const res = syncAllOpenConsensusRounds(db);
-        summary = `Checked ${res.checked} open consensus round(s), ingested ${res.ingested_votes} vote(s)`;
-        detail = res;
-      } else if (row.action === 'evolve_analyze') {
-        const res = { note: 'Queued evolution analysis', ts: now };
-        Promise.resolve().then(() => analyzeEvolutionOpportunities(db, { projectDir: workspaceRoot })).catch(() => {});
-        summary = 'Triggered evolution telemetry analysis';
-        detail = res;
-      } else if (row.action === 'expire_stale_approvals') {
-        const expApr = expireStaleApprovals(db, now);
-        const expInt = expireStaleIntentLeases(db, now);
-        summary = `Expired ${expApr.expired_count} approval(s) and ${expInt.expired_count} stale intent lease(s)`;
-        detail = { approvals_expired: expApr.expired_count, intent_leases_expired: expInt.expired_count };
-      } else if (row.action === 'stuck_loop_scan') {
-        const stuck = detectStuckPatterns(db);
-        let recorded = 0;
-        for (const p of stuck.patterns) {
-          if (!['critical', 'high'].includes(p.severity)) continue;
-          try {
-            recordImprovementItem(db, {
-              source: 'stuck_detector',
-              category: 'reliability',
-              severity: p.severity,
-              project: p.project_dir ? p.project_dir.split(/[\\/]/).pop() || '*' : '*',
-              component: p.member || p.type,
-              title: p.summary,
-              evidenceSummary: JSON.stringify({ type: p.type, count: p.count, task_ids: p.task_ids || [] }),
-              proposedFix: `Apply stuck_brake or execute recommended action: ${p.recommended_action}`,
-            });
-            recorded += 1;
-          } catch { /* best-effort */ }
-        }
-        if (stuck.count > 0) {
-          logEvent(db, { eventType: 'system.stuck_detected', actor: 'collab-hub', payload: { count: stuck.count, recorded, types: stuck.patterns.map((p) => p.type) } });
-        }
-        summary = `Stuck scan: ${stuck.count} pattern(s) (${recorded} logged to evolution backlog)`;
-        detail = { count: stuck.count, critical_count: stuck.critical_count, high_count: stuck.high_count, recorded };
-      }
+      const action = triggerActions[row.action];
+      if (action) ({ summary, detail } = action(db, { worktreeDir, workspaceRoot, deps, now }));
     } catch (err) {
       status = 'error';
       summary = String(err.message || err).slice(0, 200);
