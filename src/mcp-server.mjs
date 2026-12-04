@@ -1961,20 +1961,22 @@ export async function handleToolCall(db, name, args = {}, opts = {}) {
       if (act === 'microapp_list') return { microapps: v6Core.listMicroapps(db, { limit: args.limit ?? 50 }) };
       if (act === 'list') return { triggers: listTriggers(db) };
       if (act === 'save') {
+        const action = args.trigger_action || args.operation;
+        if (!action) throw new Error('trigger_action is required when saving a trigger');
         return {
           trigger: saveTrigger(db, {
             triggerId: args.trigger_id || null,
             name: args.name,
             kind: args.kind || 'interval',
-            action: args.trigger_action || args.operation,
+            action,
             intervalSec: args.interval_sec ?? 900,
             eventMatch: args.event_match || null,
             enabled: args.enabled !== false,
           }),
         };
       }
-      if (act === 'delete') return deleteTrigger(db, args.trigger_id);
-      if (act === 'run') return runTriggerNow(db, args.trigger_id);
+      if (act === 'delete') return deleteTrigger(db, args.trigger_id || args.id);
+      if (act === 'run') return runTriggerNow(db, args.trigger_id || args.id);
       throw new Error(`Unsupported collab_triggers action: ${act}`);
     }
     case 'collab_webhooks': {
