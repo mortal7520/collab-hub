@@ -1252,7 +1252,7 @@ test('v1.1: static assets served from jailed public allowlist with strict CSP', 
   const host = `127.0.0.1:${port}`;
   try {
     // Every allowlisted asset: exact MIME, strict CSP (no script-src unsafe-inline).
-    for (const [pathName, expectedType] of [['/assets/styles.css', 'text/css'], ['/assets/app.js', 'text/javascript']]) {
+    for (const [pathName, expectedType] of [['/assets/styles.css', 'text/css'], ['/assets/app.js', 'text/javascript'], ['/assets/demo-fleet.js', 'text/javascript']]) {
       const res = await rawHttpRequest({ port, pathName, headers: { Host: host } });
       assert.equal(res.status, 200, `${pathName} must be served`);
       assert.match(String(res.headers['content-type']), new RegExp(expectedType));
