@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync, constants } from 'node:sqlite';
 import { planAutostart } from '../src/autostart.mjs';
 import { isOptionalIntegrationConfigured } from '../src/config.mjs';
 import { createDashboardServer } from '../src/dashboard.mjs';
@@ -18,6 +19,7 @@ import { TASK_CATEGORIES, buildCapabilityMatrix, classifyTaskIntent, getAgentCap
 import { getIdeExtensionTargets, installNativePlugins, planPluginInstall } from '../src/plugin-installer.mjs';
 import { diagnoseSystem } from '../src/self-improve.mjs';
 import { applySetup, planSetup } from '../src/setup.mjs';
+import { computeAgentTelemetry, computeTelemetryWindows } from '../src/telemetry.mjs';
 import { deleteWebhook, deliverWebhook, formatWebhookPayload, listWebhooks, saveWebhook } from '../src/webhooks.mjs';
 
 function makeTempDir(prefix = 'collabhub-v3-') {
@@ -668,4 +670,51 @@ test('v3.0 chat-adjacent embedding: inline chat-strip MCP App, GET /api/route/re
     await hub.close();
     tmp.cleanup();
   }
+});
+
+test('overlapping telemetry windows share the ledger and obey authorization and writer changes', async t => {
+  const tmp = makeTempDir();
+  const dbPath = path.join(tmp.dir, 'hub.db');
+  const db = openHubDb(dbPath);
+  const writer = new DatabaseSync(dbPath);
+  t.after(() => { writer.close(); db.close(); tmp.cleanup(); });
+  const insert = writer.prepare(`
+    INSERT INTO tasks (task_id, project_dir, member, role, channel, title, prompt, state, created_at, updated_at, evidence_json)
+    VALUES (?, '.', 'claude', 'tester', 'claude-cli', 'test', '', ?, ?, ?, ?)
+  `);
+  function add(id, daysAgo, state, evidence) {
+    const at = new Date(Date.now() - daysAgo * 86400000).toISOString();
+    insert.run(id, state, at, at, JSON.stringify(evidence));
+  }
+  add('today', 0, 'completed', { model: '__proto__', usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 5 } });
+  add('week', 2, 'stalled', { usage: { prompt_tokens: 9, completion_tokens: 1 } });
+  add('month', 20, 'failed', { usage: { total_tokens: 3 } });
+  const read = () => computeTelemetryWindows(db, [30, 14, 7, 1]);
+  const windows = read();
+  const report = computeAgentTelemetry(db);
+  report.agents.claude.total_tokens = 0;
+  assert.equal(read().get(30).agents.claude.total_tokens, 25);
+  assert.throws(() => { windows.get(30).agents.claude.total_tokens = 0; }, TypeError);
+  assert.deepEqual([...windows.values()].map(x => [x.total_tasks, x.total_tokens]), [[3, 25], [2, 22], [2, 22], [1, 12]]);
+  assert.equal(windows.get(1).agents.claude.models.__proto__.runs, 1);
+  assert.equal(Object.prototype.runs, undefined);
+  assert.equal(getLiveAgentUsage(db, { includeLocalScan: false }, windows).totals.today_tokens, 12);
+  assert.equal(getLiveAgentUsage(db, { includeLocalScan: false }, new Map()).totals.today_tokens, 12);
+  assert.deepEqual([...computeTelemetryWindows(writer, [30, 14, 7, 1])], [...windows]);
+  add('another', 0, 'running', { usage: { input_tokens: 'invalid', cached_tokens: 6, output_tokens: 2 } });
+  assert.equal(read().get(1).agents.claude.active, 1);
+  assert.equal(read().get(1).agents.claude.total_tokens, 20);
+  db.exec('BEGIN');
+  db.exec("DELETE FROM tasks WHERE task_id = 'month'");
+  assert.equal(read().get(30).total_tasks, 3);
+  db.exec('ROLLBACK');
+  assert.equal(read().get(30).total_tasks, 4);
+  await t.test('a changed authorizer bypasses cached telemetry', { skip: typeof db.setAuthorizer !== 'function' }, () => {
+    db.setAuthorizer((op, table) => op === constants.SQLITE_READ && table === 'tasks'
+      ? constants.SQLITE_DENY : constants.SQLITE_OK);
+    assert.throws(() => read(), /prohibited|authorized/i);
+    assert.throws(() => computeAgentTelemetry(db), /prohibited|authorized/i);
+    db.setAuthorizer(null);
+    assert.deepEqual(computeAgentTelemetry(db), read().get(30));
+  });
 });

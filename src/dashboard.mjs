@@ -49,7 +49,7 @@ import {
 import { getEvolutionSummary } from './evolution-api.mjs';
 import { buildSkillsRulesSnapshot, recommendSkillsAndGuides, syncRuleAcrossTargets, syncSkillAcrossClients } from './skills-hub.mjs';
 import { detectStuckPatterns } from './stuck-detector.mjs';
-import { computeAgentTelemetry } from './telemetry.mjs';
+import { computeTelemetryWindows } from './telemetry.mjs';
 import {
   convertDocToMd, getCassStats, getToolkitStatus, packRepoRepomix,
   reindexSessionsCass, runBeads, searchAstGrep, searchSessionsCass,
@@ -2044,13 +2044,14 @@ export function createDashboardServer(db, {
         const notes = listMemoryNotes(db, { limit: 12 });
         const notesCount = Number(getPreparedStmt(db, 'SELECT COUNT(*) AS c FROM memory_notes').get()?.c || notes.length);
         const metrics = buildMetrics(members, rawTasks, worktrees, notesCount, cassStats);
-        const telemetry = computeAgentTelemetry(db, { days: 30 });
-        const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot });
+        const telemetryWindows = computeTelemetryWindows(db, [30, 14, 7, 1]);
+        const telemetry = telemetryWindows.get(30);
+        const selfImprove = getSelfImproveSummary(db, { worktreeDir: dispatchDeps.worktreeRoot, taskTelemetry: telemetryWindows.get(14) });
         const evolution = getEvolutionSummary(db);
         const mcpHubSummary = getCachedMcpSummary();
         const mergeQueue = listMergeQueue(db);
         const openComments = Number(getPreparedStmt(db, "SELECT COUNT(*) AS c FROM worktree_comments WHERE status = 'open'").get()?.c || 0);
-        const liveUsage = getLiveAgentUsage(db, { includeLocalScan: true });
+        const liveUsage = getLiveAgentUsage(db, { includeLocalScan: true }, telemetryWindows);
         const dualGraph = computeAssetCoverage(db);
         const approvalSummary = listApprovalRequests(db, { limit: 10, skipExpire: true }).counts;
         const stuckLoops = detectStuckPatterns(db);

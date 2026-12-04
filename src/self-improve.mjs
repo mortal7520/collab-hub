@@ -218,7 +218,7 @@ function listRecentRuns(db, limit = 10) {
 /**
  * Run 7 concrete runtime anomaly detectors and compute an operational health score (0..100).
  */
-export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false } = {}) {
+export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false, taskTelemetry = null } = {}) {
   const findings = [];
   let score = 100;
 
@@ -348,7 +348,7 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
   }
 
   // 6. Circuit-breaker / degraded agent reliability from telemetry
-  const telemetry = computeAgentTelemetry(db, { days: 14 });
+  const telemetry = taskTelemetry ?? computeAgentTelemetry(db, { days: 14 });
   const degradedAgents = Object.values(telemetry.agents).filter((a) => a.circuit_state === 'open' || (a.effective_attempts >= 3 && a.success_rate !== null && a.success_rate < 0.5));
   if (degradedAgents.length > 0) {
     score -= Math.min(15, degradedAgents.length * 6);
@@ -454,8 +454,8 @@ export function diagnoseSystem(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DI
 /**
  * Compact overview badge payload (fast, zero disk writes).
  */
-export function getSelfImproveSummary(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false } = {}) {
-  const diag = diagnoseSystem(db, { dbPath, worktreeDir, sqlOnly });
+export function getSelfImproveSummary(db, { dbPath = DB_PATH, worktreeDir = WORKTREE_DIR, sqlOnly = false, taskTelemetry = null } = {}) {
+  const diag = diagnoseSystem(db, { dbPath, worktreeDir, sqlOnly, taskTelemetry });
   return {
     health_score: diag.health_score,
     overall: diag.overall,

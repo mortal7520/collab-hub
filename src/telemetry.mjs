@@ -13,6 +13,8 @@
  *   naturally bounded in `[-4..+4]` (preserving the 10-point `online` vs `idle` routing margin)
  *   and zero on cold-start!
  */
+import { getGraphReadVersion, getPreparedStmt } from './db.mjs';
+
 const HALF_LIFE_MS = 7 * 86400 * 1000;
 const CIRCUIT_WINDOW_MS = 6 * 3600 * 1000;
 const MAX_SAMPLES_PER_BUCKET = 100;
@@ -42,72 +44,76 @@ function makeBucket(member, channel = null) {
     recent_streak_bad: 0,
     streak_broken: false,
     samples_counted: 0,
-    models: {},
+    models: Object.create(null),
   };
 }
 
-function accumulateRow(bucket, r, nowMs) {
-  bucket.total += 1;
-  const createdMs = Date.parse(r.created_at);
+function tokenCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function freezeReport(object) {
+  for (const value of Object.values(object)) {
+    if (value && typeof value === 'object') freezeReport(value);
+  }
+  return Object.freeze(object);
+}
+
+function parseTaskMetrics(row, nowMs) {
+  const createdMs = Date.parse(row.created_at);
   const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
   const decayWeight = Math.pow(0.5, ageMs / HALF_LIFE_MS);
+  const is429 = Boolean(row.error_code && /429|RATE_LIMIT|QUOTA/i.test(row.error_code));
+  const metrics = { row, createdMs, ageMs, decayWeight, is429 };
+  if (!row.evidence_json) return metrics;
+  try {
+    const ev = JSON.parse(row.evidence_json);
+    const usage = ev?.usage;
+    if (!usage || typeof usage !== 'object') return metrics;
+    const prompt = tokenCount(usage.prompt_tokens || usage.input_tokens);
+    const completion = tokenCount(usage.completion_tokens || usage.output_tokens);
+    const cached = tokenCount(usage.cache_read_input_tokens ?? usage.cached_tokens
+      ?? usage.cached_input_tokens ?? usage.prompt_tokens_details?.cached_tokens);
+    const cacheCreation = tokenCount(usage.cache_creation_input_tokens);
+    const anthropicCache = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
+    const input = anthropicCache ? prompt + cached + cacheCreation : Math.max(prompt, cached);
+    const total = tokenCount(usage.total_tokens) || input + completion;
+    metrics.model = String(ev.model || usage.model || '').trim().slice(0, 64) || '__default__';
+    metrics.tokens = {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      cached_tokens: cached,
+      cache_creation_tokens: cacheCreation,
+      total_input_tokens: input,
+      total_tokens: total,
+    };
+  } catch { /* ignore malformed evidence */ }
+  return metrics;
+}
 
-  if (r.evidence_json) {
-    try {
-      const ev = JSON.parse(r.evidence_json);
-      const u = ev?.usage;
-      if (u && typeof u === 'object') {
-        const pt = Number(u.prompt_tokens || u.input_tokens || 0);
-        const ct = Number(u.completion_tokens || u.output_tokens || 0);
-        const hasAnthropicCache = u.cache_read_input_tokens != null || u.cache_creation_input_tokens != null;
-        const cRead = Math.max(0, Number(u.cache_read_input_tokens ?? u.cached_tokens ?? u.cached_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0) || 0);
-        const cCreate = Math.max(0, Number(u.cache_creation_input_tokens || 0) || 0);
-        const inTotal = hasAnthropicCache
-          ? (Math.max(0, pt) + cRead + cCreate)
-          : Math.max(0, pt, cRead);
-        const tt = Number(u.total_tokens || (inTotal + Math.max(0, ct)));
-        const rawModel = String(ev?.model || u?.model || '').trim().slice(0, 64);
-        const modelKey = rawModel || '__default__';
-        const mBucket = bucket.models[modelKey] || (bucket.models[modelKey] = {
-          prompt_tokens: 0,
-          completion_tokens: 0,
-          cached_tokens: 0,
-          cache_creation_tokens: 0,
-          total_input_tokens: 0,
-          total_tokens: 0,
-          runs: 0,
-        });
-        mBucket.runs += 1;
-        const cReadClamped = hasAnthropicCache ? cRead : Math.min(inTotal, cRead);
-        if (Number.isFinite(pt) && pt > 0) {
-          bucket.prompt_tokens += pt;
-          mBucket.prompt_tokens += pt;
-        }
-        if (Number.isFinite(ct) && ct > 0) {
-          bucket.completion_tokens += ct;
-          mBucket.completion_tokens += ct;
-        }
-        if (Number.isFinite(cRead) && cRead > 0) {
-          bucket.cached_tokens += cReadClamped;
-          mBucket.cached_tokens += cReadClamped;
-        }
-        if (Number.isFinite(cCreate) && cCreate > 0) {
-          bucket.cache_creation_tokens += cCreate;
-          mBucket.cache_creation_tokens += cCreate;
-        }
-        if (Number.isFinite(inTotal) && inTotal > 0) {
-          bucket.total_input_tokens += inTotal;
-          mBucket.total_input_tokens += inTotal;
-        }
-        if (Number.isFinite(tt) && tt > 0) {
-          bucket.total_tokens += tt;
-          mBucket.total_tokens += tt;
-        }
+function accumulateRow(bucket, { row: r, createdMs, ageMs, decayWeight, is429, model, tokens }) {
+  bucket.total += 1;
+  if (tokens) {
+    const m = bucket.models[model] ??= {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cached_tokens: 0,
+      cache_creation_tokens: 0,
+      total_input_tokens: 0,
+      total_tokens: 0,
+      runs: 0,
+    };
+    m.runs += 1;
+    for (const key of Object.keys(tokens)) {
+      const value = tokens[key];
+      if (Number.isFinite(value) && value > 0) {
+        bucket[key] += value;
+        m[key] += value;
       }
-    } catch { /* ignore malformed evidence */ }
+    }
   }
 
-  const is429 = Boolean(r.error_code && /429|RATE_LIMIT|QUOTA/i.test(r.error_code));
   if (is429) bucket.rate_limited += 1;
 
   const withinCap = bucket.samples_counted < MAX_SAMPLES_PER_BUCKET;
@@ -203,42 +209,57 @@ function finalizeBucket(m) {
     reliability_delta: reliabilityDelta,
     circuit_state: circuitState,
     recent_streak_bad: m.recent_streak_bad,
-    models: m.models || {},
+    models: Object.fromEntries(Object.entries(m.models)),
   };
 }
 
-function readTelemetryCacheSig(db, nowMs) {
-  try {
-    if (!db || db.isOpen === false || db.isTransaction) return null;
-    const prep = db.__origPrepare || db.prepare.bind(db);
-    const dv = Number(prep('PRAGMA data_version').get()?.data_version ?? 0);
-    const tc = Number(prep('SELECT total_changes() AS c').get()?.c ?? 0);
-    return `${dv}:${tc}:${Math.floor(nowMs / 10000)}`;
-  } catch {
-    return null;
-  }
-}
+const READ_TASK_TELEMETRY = `
+  SELECT member, channel, state, error_code, evidence_json, created_at, completed_at, updated_at
+  FROM tasks
+  WHERE created_at >= ?
+  ORDER BY created_at DESC
+`;
+const MS_PER_DAY = 86400000;
 
 export function computeAgentTelemetry(db, { days = 30 } = {}) {
-  const nowMs = Date.now();
-  const windowDays = Math.max(1, Math.min(365, Number(days) || 30));
-  const sig = readTelemetryCacheSig(db, nowMs);
-  if (sig) {
-    let byWin = TELEMETRY_CACHE.get(db);
-    const hit = byWin?.get(windowDays);
-    if (hit && hit.sig === sig) {
-      return hit.result;
+  return structuredClone(computeTelemetryWindows(db, [days]).values().next().value);
+}
+
+// Report keys use the normalized day count, and the report values are read-only.
+export function computeTelemetryWindows(db, daysList) {
+  const now = Date.now();
+  const version = getGraphReadVersion(db);
+  const sig = version && version + ':' + Math.floor(now / 10000);
+  let cached = TELEMETRY_CACHE.get(db);
+  if (sig && cached?.sig !== sig) {
+    cached = { sig, windows: new Map() };
+    TELEMETRY_CACHE.set(db, cached);
+  }
+  const days = [...new Set(daysList.map(day => Math.max(1, Math.min(365, Number(day) || 30))))];
+  const windows = new Map();
+  const missing = days.filter(day => !sig || !cached.windows.has(day));
+  if (missing.length) {
+    const cutoff = day => new Date(now - day * MS_PER_DAY).toISOString();
+    const cutoffs = missing.map(cutoff);
+    const columns = missing.map((_, index) => `created_at >= ? AS window_${index}`).join(', ');
+    // Let SQLite retain the ledger's comparison rules for every window.
+    const prepare = sql => sig ? getPreparedStmt(db, sql) : db.prepare(sql);
+    const shared = missing.length > 1
+      ? prepare(READ_TASK_TELEMETRY.replace('updated_at', 'updated_at, ' + columns))
+        .all(...cutoffs, cutoff(Math.max(...missing))).map(row => parseTaskMetrics(row, now))
+      : null;
+    for (const [index, day] of missing.entries()) {
+      const rows = shared ? shared.filter(metrics => metrics.row['window_' + index])
+        : prepare(READ_TASK_TELEMETRY).all(cutoffs[index]).map(row => parseTaskMetrics(row, now));
+      const result = freezeReport(summarizeTelemetry(rows, day));
+      if (sig && cached.windows.size < 32) cached.windows.set(day, result);
+      windows.set(day, result);
     }
   }
+  return new Map(days.map(day => [day, windows.get(day) ?? cached.windows.get(day)]));
+}
 
-  const sinceIso = new Date(nowMs - windowDays * 86400 * 1000).toISOString();
-  const rows = db.prepare(`
-    SELECT member, channel, state, error_code, evidence_json, created_at, completed_at, updated_at
-    FROM tasks
-    WHERE created_at >= ?
-    ORDER BY created_at DESC
-  `).all(sinceIso);
-
+function summarizeTelemetry(rows, windowDays) {
   const byMember = new Map();
   const byChannel = new Map();
   let totalTokensAll = 0;
@@ -246,14 +267,15 @@ export function computeAgentTelemetry(db, { days = 30 } = {}) {
   let totalCacheCreateAll = 0;
   let totalInputAll = 0;
 
-  for (const r of rows) {
+  for (const metrics of rows) {
+    const r = metrics.row;
     if (!byMember.has(r.member)) byMember.set(r.member, makeBucket(r.member));
     const mb = byMember.get(r.member);
     const prevTok = mb.total_tokens;
     const prevCached = mb.cached_tokens;
     const prevCreate = mb.cache_creation_tokens;
     const prevIn = mb.total_input_tokens;
-    accumulateRow(mb, r, nowMs);
+    accumulateRow(mb, metrics);
     totalTokensAll += (mb.total_tokens - prevTok);
     totalCachedAll += (mb.cached_tokens - prevCached);
     totalCacheCreateAll += (mb.cache_creation_tokens - prevCreate);
@@ -261,24 +283,19 @@ export function computeAgentTelemetry(db, { days = 30 } = {}) {
 
     const chanKey = `${r.member}::${r.channel || 'default'}`;
     if (!byChannel.has(chanKey)) byChannel.set(chanKey, makeBucket(r.member, r.channel || 'default'));
-    accumulateRow(byChannel.get(chanKey), r, nowMs);
+    accumulateRow(byChannel.get(chanKey), metrics);
   }
 
-  const agents = {};
+  const agents = [];
   let totalAll = 0;
   let completedAll = 0;
   for (const [member, m] of byMember.entries()) {
     totalAll += m.total;
     completedAll += m.completed;
-    agents[member] = finalizeBucket(m);
+    agents.push([member, finalizeBucket(m)]);
   }
 
-  const channels = {};
-  for (const [chanKey, b] of byChannel.entries()) {
-    channels[chanKey] = finalizeBucket(b);
-  }
-
-  const result = {
+  return {
     window_days: windowDays,
     total_tasks: totalAll,
     completed_tasks: completedAll,
@@ -288,16 +305,7 @@ export function computeAgentTelemetry(db, { days = 30 } = {}) {
     total_input_tokens: totalInputAll,
     cache_hit_rate_pct: totalInputAll > 0 ? Number(Math.min(100, (totalCachedAll / totalInputAll) * 100).toFixed(1)) : 0,
     overall_success_rate: totalAll > 0 ? Number((completedAll / totalAll).toFixed(3)) : null,
-    agents,
-    channels,
+    agents: Object.fromEntries(agents),
+    channels: Object.fromEntries(Array.from(byChannel, ([key, bucket]) => [key, finalizeBucket(bucket)])),
   };
-  if (sig) {
-    let byWin = TELEMETRY_CACHE.get(db);
-    if (!byWin) {
-      byWin = new Map();
-      TELEMETRY_CACHE.set(db, byWin);
-    }
-    byWin.set(windowDays, { sig, result });
-  }
-  return result;
 }

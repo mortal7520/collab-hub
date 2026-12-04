@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { computeAgentTelemetry } from './telemetry.mjs';
+import { computeTelemetryWindows } from './telemetry.mjs';
 
 const DEFAULT_CACHE_TTL_MS = 15000;
 const SEVEN_DAYS_MS = 7 * 86400 * 1000;
@@ -510,7 +510,7 @@ export function getLiveAgentUsage(db, {
   includeLocalScan = true,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
   extraOllamaModels = [],
-} = {}) {
+} = {}, telemetry = null) {
   const nowMs = Date.now();
   const activeCutoffMs = nowMs - 5 * 60 * 1000;
   const recentCutoffMs = nowMs - ONE_DAY_MS;
@@ -609,10 +609,10 @@ export function getLiveAgentUsage(db, {
     }
   }
 
-  // 3. Task ledger telemetry (`tasks` table — computeAgentTelemetry returns `{ agents: { [member]: bucket } }`)
-  const taskTel = computeAgentTelemetry(db, { days: 7 });
-  const taskTelToday = computeAgentTelemetry(db, { days: 1 });
-  const todayAgents = taskTelToday?.agents || {};
+  // 3. Task ledger telemetry for overlapping windows.
+  const windows = telemetry?.has(7) && telemetry.has(1) ? telemetry : computeTelemetryWindows(db, [7, 1]);
+  const taskTel = windows.get(7);
+  const todayAgents = windows.get(1).agents;
   for (const m of Object.values(taskTel?.agents || {})) {
     const row = ensureRow(m.member, m.member);
     if (!row.sources.includes('tasks')) row.sources.push('tasks');
