@@ -24,7 +24,7 @@ import {
 } from './toolkit.mjs';
 import { readBoundedJson } from './dashboard-http.mjs';
 
-const PROBE_MIN_INTERVAL_MS = 15000;
+import { PROBE_MIN_INTERVAL_MS } from './dashboard-read-model.mjs';
 
 export function createDashboardOperationsRoutes(db, { dispatchDeps, sendJson, getCachedCass }) {
   let lastProbeAt = 0;

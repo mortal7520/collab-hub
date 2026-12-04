@@ -1,3 +1,4 @@
+import { resolveToolOperator } from './mcp-tool-policy.mjs';
 import { WORKSPACE_ROOT } from './config.mjs';
 import { analyzeArchitectureHealth, getEvidenceReceipt, listAssets, scanProjectAssets } from './dual-graph.mjs';
 import { evidenceActions, graphActions } from './graph-actions.mjs';
@@ -18,9 +19,7 @@ import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs'
 export const qualityTools = {
   collab_evolve(db, args, opts) {
     const act = args.action;
-    const trustedOperator = opts?.fromMcpProtocol === true
-      ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
-      : (args.actor || 'operator');
+    const trustedOperator = resolveToolOperator(opts, args);
     if (
       (act === 'compile_institution' || act === 'falsify_institution')
       && opts?.fromMcpProtocol === true

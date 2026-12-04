@@ -5,7 +5,7 @@ import { cancelTask, dispatchBackgroundTask, getTaskLogs, pollBackgroundTask, re
 import { buildGlanceState } from './hud.mjs';
 import { runPlaybook } from './playbooks.mjs';
 import { planDispatch } from './prober.mjs';
-import { approvalRequiredBody } from './routes-v3.mjs';
+import { approvalRequiredBody } from './http-json-result.mjs';
 import { buildBatchMarkdownReport, resumeDagWorkflow, runDagWorkflow } from './workflows.mjs';
 import { cleanupWorktree, createWorktree } from './worktree.mjs';
 import { readBoundedJson } from './dashboard-http.mjs';
@@ -268,13 +268,13 @@ export function createDashboardTasksRoutes(db, { sendJson, readCommitted, dispat
 
 export function handleDashboardTaskRead(req, res, url, db, { sendJson, readCommitted }) {
   if (req.method !== 'GET') return false;
-  if (req.method === 'GET' && url.pathname.startsWith('/api/batches/') && url.pathname.endsWith('/report')) {
+  if (url.pathname.startsWith('/api/batches/') && url.pathname.endsWith('/report')) {
     const rawBatch = decodeURIComponent(url.pathname.slice('/api/batches/'.length, -'/report'.length));
     try { sendJson(res, 200, buildBatchMarkdownReport(db, rawBatch)); }
     catch (err) { sendJson(res, 404, { error: String(err.message || err) }); }
     return true;
   }
-  if (req.method === 'GET' && url.pathname.startsWith('/api/tasks/')) {
+  if (url.pathname.startsWith('/api/tasks/')) {
     const rawId = decodeURIComponent(url.pathname.slice('/api/tasks/'.length));
     const safeId = assertValidTaskId(rawId, 'task_id');
     const respond = (rawTask, getEvents, reader) => {

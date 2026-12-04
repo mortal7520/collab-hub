@@ -8,7 +8,9 @@ import { canonicalFilePath, getMemberStatuses, getPreparedStmt, openHubDb, prune
 import { startDashboardProcess } from './dashboard-process.mjs';
 import { awaitActiveRuns, pollBackgroundTask, sweepOrphanTasks } from './executors.mjs';
 import { ensureKernelPacksInitialized } from './kernel/index.mjs';
-import { handleStreamableMcpHttp, handleV3Routes, isAllowedBrowserOrigin } from './routes-v3.mjs';
+import { isAllowedBrowserOrigin } from './http-request-policy.mjs';
+import { createStreamableMcpHttp } from './mcp-http.mjs';
+import { handleV3Routes } from './routes-v3.mjs';
 import { handleV4Routes } from './routes-v4.mjs';
 import { handleV5Routes } from './routes-v5.mjs';
 import { handleV6Routes } from './routes-v6.mjs';
@@ -56,6 +58,7 @@ export function createDashboardServer(db, {
     'GET /api/events': stream.recentEvents,
   }));
   const apiHttp = { readBoundedJson, sendJson, baseHeaders };
+  const mcpHttp = createStreamableMcpHttp(db);
 
   const writeMaterializedStatusline = () => {
     if (isShuttingDown || !db || db.isOpen === false) return;
@@ -103,7 +106,7 @@ export function createDashboardServer(db, {
       const url = new URL(req.url || '/', `http://${host}:${actualPort}`);
 
       if (url.pathname === '/mcp') {
-        if (await handleStreamableMcpHttp(req, res, url, db, { actualPort, readBoundedJson, baseHeaders, sendJson })) return;
+        if (await mcpHttp.handle(req, res, url, { actualPort, ...apiHttp })) return;
       }
 
       if (url.pathname.startsWith('/api/') && !isAllowedBrowserOrigin(req, actualPort)) {
@@ -157,6 +160,7 @@ export function createDashboardServer(db, {
     isShuttingDown = true;
     try { clearInterval(maintenanceSweepTimer); } catch {}
     try { worktreeWatcher?.close(); } catch {}
+    mcpHttp.close();
     stream.close(committed.close);
   };
 

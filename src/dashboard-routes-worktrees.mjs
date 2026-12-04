@@ -2,7 +2,7 @@ import { sendJsonResult, sendJsonResultAsync } from './http-json-result.mjs';
 import { releaseMailPaths } from './mail-sync.mjs';
 import { dispatchWorktreeRework } from './merge-queue.mjs';
 import { mergeQueueOps, worktreeCommentOps } from './worktree-ops.mjs';
-import { approvalRequiredBody } from './routes-v3.mjs';
+import { approvalRequiredBody } from './http-json-result.mjs';
 import { cleanupWorktree, mergeWorktree, reviewWorktree, verifyWorktree } from './worktree.mjs';
 import { readBoundedJson } from './dashboard-http.mjs';
 

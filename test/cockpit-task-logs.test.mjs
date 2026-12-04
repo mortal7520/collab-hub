@@ -129,3 +129,88 @@ test('Cockpit does not render a log response into another task or a closed card'
   await closing;
   assert.equal(dom['#tdBody'].textContent, 'task detail');
 });
+
+test('Dashboard MCP sessions belong to one listener even when the database is shared', async (t) => {
+  const db = openHubDb(':memory:');
+  const listeners = [0, 1].map(() => createDashboardServer(db, {
+    host: '127.0.0.1', port: 0, enableWorktreeWatcher: false,
+  }));
+  t.after(async () => {
+    await Promise.all(listeners.map((server) => server.shutdown()));
+    db.close();
+  });
+
+  const [first, second] = await Promise.all(listeners.map(async (server) => {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    return 'http://127.0.0.1:' + server.address().port + '/mcp';
+  }));
+  const send = (url, method, { sessionId, params, httpMethod = 'POST' } = {}) => fetch(url, {
+    method: httpMethod,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+    },
+    body: httpMethod === 'POST' ? JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) : undefined,
+  });
+
+  const initialize = (url, profile) => send(url + '?profile=' + profile, 'initialize', {
+    params: { protocolVersion: '2025-06-18', clientInfo: { name: 'fixture-client', version: '1.0.0' } },
+  });
+  const initA = await initialize(first, 'micro');
+  const initB = await initialize(second, 'core');
+  assert.equal(initA.status, 200);
+  assert.equal(initB.status, 200);
+  await Promise.all([initA.json(), initB.json()]);
+  const sessionA = initA.headers.get('Mcp-Session-Id');
+  const sessionB = initB.headers.get('Mcp-Session-Id');
+  assert.ok(sessionA && sessionB && sessionA !== sessionB);
+
+  const wrongListener = await send(second, 'tools/list', { sessionId: sessionA });
+  assert.equal(wrongListener.status, 404);
+  await wrongListener.json();
+
+  const a = await send(first, 'tools/list', { sessionId: sessionA });
+  const b = await send(second, 'tools/list', { sessionId: sessionB });
+  assert.equal((await a.json()).result.tools.length, 6);
+  assert.equal((await b.json()).result.tools.length, 16);
+
+  const closeA = await send(first, undefined, { httpMethod: 'DELETE', sessionId: sessionA });
+  assert.equal(closeA.status, 204);
+  const closed = await send(first, 'ping', { sessionId: sessionA });
+  assert.equal(closed.status, 404);
+  await closed.json();
+  const peer = await send(second, 'ping', { sessionId: sessionB });
+  assert.deepEqual((await peer.json()).result, {});
+});
+
+test('MCP request IDs are reusable after cancellation and belong to the active call', async () => {
+  const db = openHubDb(':memory:');
+  try {
+    const sessionState = {};
+    const current = new AbortController();
+    const activeControllers = new Map([['1', current]]);
+    const context = { profile: 'core', sessionState, activeControllers };
+    const message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: 'collab_tasks', arguments: { limit: 1, persist_scan: false },
+    } };
+    const duplicate = await handleMcpJsonRpcMessage(db, message, context);
+    assert.equal(duplicate.error.code, -32600);
+    assert.equal(activeControllers.get('1'), current);
+
+    const cancelled = await handleMcpJsonRpcMessage(db, {
+      jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 },
+    }, context);
+    assert.equal(cancelled, null);
+    assert.equal(current.signal.aborted, true);
+    activeControllers.delete('1');
+    assert.equal(await handleMcpJsonRpcMessage(db, message, context), null);
+    const reused = await handleMcpJsonRpcMessage(db, message, context);
+    assert.ok(reused.result.structuredContent);
+    assert.equal(activeControllers.size, 0);
+  } finally {
+    db.close();
+  }
+});

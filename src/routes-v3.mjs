@@ -2,7 +2,6 @@
  * CollabHub v3.0 — Modular HTTP Routes (Rooms, Artifacts, Handoff, Consensus, Budget, Triggers,
  * Outbound Webhooks, Setup Wizard, Stale Task Reconcile) & Streamable HTTP MCP Endpoint (`/mcp`)
  */
-import { randomUUID } from 'node:crypto';
 import { deleteArtifact, getArtifact, listArtifacts, putArtifact } from './artifacts.mjs';
 import {
   createApprovalRequest, decideApprovalRequest, deleteExecutionBrake,
@@ -10,13 +9,13 @@ import {
 } from './approval-gates.mjs';
 import { approveAndResumeWithRuntime } from './approval-resume.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
-import { APP_VERSION, normalizeRole } from './config.mjs';
+import { normalizeRole } from './config.mjs';
 import { createConsensusRound, listConsensusRounds, recordConsensusVote, syncConsensusVotesFromTasks, synthesizeConsensus } from './consensus.mjs';
 import { analyzeArchitectureHealth, scanProjectAssets } from './dual-graph.mjs';
 import { evidenceActions, graphActions } from './graph-actions.mjs';
 import { compressContextPayload } from './context-compressor.mjs';
 import { buildHandoffPack } from './handoff-pack.mjs';
-import { MCP_PROFILE_NAMES, handleMcpJsonRpcMessage, resolveEffectiveMcpScope } from './mcp-server.mjs';
+import { approvalRequiredBody } from './http-json-result.mjs';
 import { getAutostartStatus, installAutostart } from './autostart.mjs';
 import { getMemberStatuses } from './db.mjs';
 import { getLiveAgentUsageAsync, auditTokenEfficiency, getLiveAgentUsage } from './live-usage.mjs';
@@ -39,205 +38,16 @@ import { roomOps } from './room-ops.mjs';
 import { reconcileWorktreeMerge } from './worktree.mjs';
 import { DESIGN_PRESETS, auditDeliverableQuality, scaffoldDesignSystemMd, scaffoldVibeSpecMd } from './quality-gate.mjs';
 
+export { approvalRequiredBody } from './http-json-result.mjs';
+export { isAllowedBrowserOrigin } from './http-request-policy.mjs';
+export { handleStreamableMcpHttp } from './mcp-http.mjs';
+
 const graphNodeMutations = new Map([
   ['link', graphActions.link_nodes],
   ['anchor', graphActions.anchor],
   ['claim_intent', graphActions.claim_intent],
   ['complete_intent', graphActions.complete_intent],
 ]);
-
-const HTTP_MCP_SESSIONS = new Map();
-const HTTP_MCP_SESSION_TTL_MS = 30 * 60 * 1000;
-
-function pruneExpiredMcpSessions(now = Date.now()) {
-  for (const [id, sess] of HTTP_MCP_SESSIONS.entries()) {
-    if ((now - (sess.lastUsedAt || 0)) > HTTP_MCP_SESSION_TTL_MS) {
-      HTTP_MCP_SESSIONS.delete(id);
-    }
-  }
-}
-
-export function approvalRequiredBody(err) {
-  return { ok: false, code: err.code, error: String(err.message || err), approval: err.approval || null, gate: err.gate || null };
-}
-
-export function isAllowedBrowserOrigin(req, actualPort) {
-  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) return false;
-  const origin = req.headers.origin;
-  if (origin) {
-    const okOrigins = new Set([`http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`, `http://[::1]:${actualPort}`]);
-    if (!okOrigins.has(String(origin).toLowerCase())) return false;
-  }
-  return true;
-}
-
-/**
- * Streamable HTTP MCP endpoint (`/mcp`) reusing the exact shared JSON-RPC 2.0 dispatcher
- * as stdio MCP, with loopback-only Origin verification and optional `?profile=core|cockpit|full`.
- */
-export async function handleStreamableMcpHttp(req, res, url, db, { actualPort, readBoundedJson, baseHeaders, sendJson }) {
-  if (url.pathname !== '/mcp') return false;
-
-  if (!isAllowedBrowserOrigin(req, actualPort)) {
-    sendJson(res, 403, { error: 'Forbidden: cross-origin /mcp request rejected' });
-    return true;
-  }
-
-  pruneExpiredMcpSessions();
-  const incomingSessionId = String(req.headers['mcp-session-id'] || '').trim();
-
-  if (req.method === 'DELETE') {
-    if (!incomingSessionId || !HTTP_MCP_SESSIONS.has(incomingSessionId)) {
-      sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
-      return true;
-    }
-    HTTP_MCP_SESSIONS.delete(incomingSessionId);
-    res.writeHead(204, baseHeaders);
-    res.end();
-    return true;
-  }
-
-  if (req.method === 'GET') {
-    const accept = String(req.headers.accept || '').toLowerCase();
-    if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
-      sendJson(res, 405, { error: 'SSE stream on GET /mcp is not supported; use POST /mcp with application/json' });
-      return true;
-    }
-    sendJson(res, 200, {
-      name: 'collab-hub',
-      version: APP_VERSION,
-      transport: 'streamable-http',
-      endpoint: '/mcp',
-      profiles: [...MCP_PROFILE_NAMES],
-    });
-    return true;
-  }
-
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Method Not Allowed for /mcp (use POST, GET, or DELETE)' });
-    return true;
-  }
-
-  const ct = String(req.headers['content-type'] || '').toLowerCase();
-  if (!ct.includes('application/json')) {
-    sendJson(res, 415, { error: 'Unsupported Media Type: /mcp requires application/json' });
-    return true;
-  }
-
-  let parsed;
-  try {
-    parsed = await readBoundedJson(req);
-  } catch (err) {
-    sendJson(res, 400, { error: String(err.message || 'Invalid JSON body') });
-    return true;
-  }
-  const messages = Array.isArray(parsed) ? parsed : [parsed];
-  const hasInitialize = messages.some((m) => m && m.method === 'initialize');
-
-  const serverMaxTools = process.env.COLLAB_HUB_MCP_TOOLS !== undefined
-    ? process.env.COLLAB_HUB_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
-  const toolsParam = url.searchParams.get('tools');
-  const parsedReqTools = toolsParam !== null
-    ? toolsParam.split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
-  let scope;
-  try {
-    scope = resolveEffectiveMcpScope({
-      serverMaxProfile: process.env.COLLAB_HUB_MCP_PROFILE,
-      reqProfile: url.searchParams.get('profile'),
-      serverAllowlist: serverMaxTools,
-      reqAllowlist: parsedReqTools,
-    });
-  } catch (scopeErr) {
-    const status = scopeErr?.code === 'INVALID_MCP_PROFILE' ? 400 : 500;
-    sendJson(res, status, { error: String(scopeErr.message || scopeErr), code: scopeErr?.code || 'INVALID_MCP_SERVER_PROFILE' });
-    return true;
-  }
-  const serverMaxProfile = scope.server_max_profile;
-  const reqProfile = scope.profile;
-  const reqAllowlist = scope.allowlist;
-
-  let sessState;
-  if (incomingSessionId) {
-    sessState = HTTP_MCP_SESSIONS.get(incomingSessionId);
-    if (!sessState) {
-      sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
-      return true;
-    }
-    sessState.lastUsedAt = Date.now();
-  } else if (hasInitialize) {
-    const newId = randomUUID();
-    sessState = {
-      id: newId,
-      profile: reqProfile,
-      allowlist: reqAllowlist,
-      detectedHostMember: null,
-      detectedClientName: '',
-      cancelledIds: new Set(),
-      createdAt: Date.now(),
-      lastUsedAt: Date.now(),
-    };
-    if (HTTP_MCP_SESSIONS.size >= 100) {
-      const oldest = HTTP_MCP_SESSIONS.keys().next().value;
-      if (oldest) HTTP_MCP_SESSIONS.delete(oldest);
-    }
-    HTTP_MCP_SESSIONS.set(newId, sessState);
-  } else {
-    const requiresSession = messages.some((m) => m && m.method === 'tools/call');
-    if (requiresSession) {
-      sendJson(res, 400, { error: 'Missing Mcp-Session-Id header; initialize a session first.' });
-      return true;
-    }
-    sessState = {
-      id: null,
-      profile: reqProfile,
-      allowlist: reqAllowlist,
-      detectedHostMember: null,
-      detectedClientName: '',
-      cancelledIds: new Set(),
-    };
-  }
-
-  const profile = sessState.profile || serverMaxProfile;
-  const allowlist = sessState.allowlist !== undefined ? sessState.allowlist : reqAllowlist;
-
-  const ac = new AbortController();
-  req.on('close', () => {
-    if (!res.writableEnded) {
-      try { ac.abort('http_client_disconnected'); } catch {}
-    }
-  });
-
-  const responses = [];
-  for (const m of messages) {
-    const out = await handleMcpJsonRpcMessage(db, m, {
-      profile,
-      allowlist,
-      transport: 'http',
-      signal: ac.signal,
-      sessionState: sessState,
-      allowOperatorMutations: false,
-    });
-    if (out !== null && out !== undefined) responses.push(out);
-  }
-
-  const headers = {
-    ...baseHeaders,
-    'Content-Type': 'application/json; charset=utf-8',
-    ...(sessState.id ? { 'Mcp-Session-Id': sessState.id } : {}),
-  };
-  if (responses.length === 0) {
-    res.writeHead(202, headers);
-    res.end();
-    return true;
-  }
-  const body = Array.isArray(parsed) ? responses : responses[0];
-  res.writeHead(200, headers);
-  res.end(JSON.stringify(body));
-  return true;
-}
 
 export async function handleV3Routes(req, res, url, db, dispatchDeps, { readBoundedJson, sendJson, baseHeaders = {} }) {
   async function postJson(action, errorStatus = 400) {

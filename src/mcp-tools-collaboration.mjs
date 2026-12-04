@@ -1,3 +1,4 @@
+import { resolveToolOperator } from './mcp-tool-policy.mjs';
 import { DASHBOARD_HOST, DASHBOARD_PORT, WORKSPACE_ROOT } from './config.mjs';
 import { deleteArtifact, getArtifact, listArtifacts, pruneExpiredArtifacts, putArtifact } from './artifacts.mjs';
 import { deleteBudgetPolicy, evaluateBudget, listBudgetPolicies, setBudgetPolicy } from './budget.mjs';
@@ -50,9 +51,7 @@ export const collaborationTools = {
 
   collab_consensus(db, args, opts) {
     const act = args.action;
-    const trustedOperator = opts?.fromMcpProtocol === true
-      ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
-      : (args.actor || 'operator');
+    const trustedOperator = resolveToolOperator(opts, args);
     if (
       (act === 'arena_falsify' || (act === 'arena_list' && Boolean(args.reveal_blind)))
       && opts?.fromMcpProtocol === true

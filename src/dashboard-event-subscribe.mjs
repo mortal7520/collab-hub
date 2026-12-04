@@ -1,7 +1,11 @@
 import { getCommittedMemorySnapshot, onDbTransactionSettled, openCommittedReadDb } from './db.mjs';
 import { eventStreamPayload, logStreamPayload, MAX_SSE_CLIENTS, readStreamRange, streamFrame } from './dashboard-event-frames.mjs';
 
-export function subscribeDashboardEvents(req, res, { db, sendJson, baseHeaders, sseClients, onFirstReadyClient, startDbRelay }) {
+export function subscribeDashboardEvents(req, res, { db, isClosing, sendJson, baseHeaders, sseClients, onFirstReadyClient, startDbRelay }) {
+  if (isClosing()) {
+    sendJson(res, 503, { error: 'Server shutting down' });
+    return;
+  }
   if (sseClients.size >= MAX_SSE_CLIENTS) {
     sendJson(res, 503, { error: 'Too many SSE subscribers' });
     return;

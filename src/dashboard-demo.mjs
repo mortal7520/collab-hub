@@ -1,5 +1,11 @@
 import { buildDemoFleet } from './demo-fleet.mjs';
 
+// ---------------------------------------------------------------------------
+// Read-only demo overview
+// ---------------------------------------------------------------------------
+// Pure in-memory fixture: no DB handle, no probe, no cass, no filesystem.
+// Every string is fictional and path-neutral (/workspace/...) — no personal
+// paths, no RFC1918/loopback addresses, no hostnames, no os.homedir().
 export function buildDemoOverview() {
   const nowMs = Date.now();
   const at = (minutesAgo) => new Date(nowMs - minutesAgo * 60000).toISOString();

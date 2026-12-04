@@ -1,3 +1,4 @@
+import { sanitizeMcpActor } from './mcp-tool-policy.mjs';
 import os from 'node:os';
 import { touchPassiveDesktopHeartbeat } from './db.mjs';
 import { COCKPIT_RESOURCE_URI, formatCyberHudCard } from './mcp-app-ui.mjs';
@@ -48,12 +49,9 @@ export async function invokeMcpTool(db, id, params, {
   activeControllers, allowOperatorMutations, operatorPrincipal,
 }) {
   const reqKey = String(id);
-  const ac = new AbortController();
-  activeControllers?.set(reqKey, ac);
-  const onOuterAbort = () => {
-    try { ac.abort('outer_signal_aborted'); } catch {}
-  };
-  signal?.addEventListener?.('abort', onOuterAbort, { once: true });
+  if (activeControllers?.has(reqKey)) {
+    return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Request ID is already in use in this session' } };
+  }
   const rawCallArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
   const proxiedLocalArgs = (
     params?.name === 'collab_mcp_call_tool'
@@ -65,6 +63,10 @@ export async function invokeMcpTool(db, id, params, {
   const suppressWriteTelemetry = rawCallArgs.persist_scan === false
     || proxiedLocalArgs?.persist_scan === false
     || Boolean(db?.__collabHubSnapshot);
+  const ac = new AbortController();
+  activeControllers?.set(reqKey, ac);
+  const onOuterAbort = () => ac.abort('outer_signal_aborted');
+  signal?.addEventListener?.('abort', onOuterAbort, { once: true });
   try {
     if (cancelledIds.delete(reqKey)) return null;
     if (!suppressWriteTelemetry && sessionState.detectedHostMember) {
@@ -83,7 +85,7 @@ export async function invokeMcpTool(db, id, params, {
       || process.env.COLLAB_HUB_MCP_OPERATOR_PRINCIPAL
       || (() => { try { return os.userInfo().username; } catch { return ''; } })()
       || 'local-operator';
-    const cleanPrincipal = String(rawPrincipal).replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 48) || 'local-operator';
+    const cleanPrincipal = sanitizeMcpActor(rawPrincipal, 48, 'local-operator');
     const trustedActor = `${transport}:${cleanPrincipal}`;
     const result = await handleToolCall(db, params?.name, params?.arguments || {}, {
       signal: effectiveSignal,
@@ -93,7 +95,7 @@ export async function invokeMcpTool(db, id, params, {
       allowOperatorMutations: operatorAuthorized,
       trustedSessionActor: trustedActor,
     });
-    if (ac.signal.aborted || cancelledIds.delete(reqKey)) return null;
+    if (cancelledIds.delete(reqKey) || ac.signal.aborted) return null;
     const compactJson = process.env.COLLAB_HUB_MCP_PRETTY !== '1';
     const wantToon = params?.arguments?._format === 'toon' || process.env.COLLAB_HUB_MCP_FORMAT === 'toon';
     const textContent = params?.name === 'collab_cockpit'
@@ -116,7 +118,7 @@ export async function invokeMcpTool(db, id, params, {
       },
     };
   } catch (toolErr) {
-    if (ac.signal.aborted || cancelledIds.delete(reqKey)) return null;
+    if (cancelledIds.delete(reqKey) || ac.signal.aborted) return null;
     const errMsg = String(toolErr.message || toolErr);
     const isGateInterrupt = toolErr?.code === 'APPROVAL_REQUIRED'
       || Boolean(toolErr?.gate)

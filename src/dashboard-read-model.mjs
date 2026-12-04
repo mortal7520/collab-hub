@@ -19,7 +19,7 @@ import { checkExpiredCooldowns } from './triggers.mjs';
 import { listWorktrees } from './worktree.mjs';
 import { buildDemoOverview } from './dashboard-demo.mjs';
 
-const PROBE_MIN_INTERVAL_MS = 15000;
+export const PROBE_MIN_INTERVAL_MS = 15000;
 const CASS_STATS_TTL_MS = 60000;
 
 const TERMINAL_STATES = new Set(['completed', 'failed', 'rerouted', 'cancelled']);
@@ -71,12 +71,6 @@ function buildMetrics(members, tasks, worktrees, notesCount, cassStats) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Read-only demo overview
-// ---------------------------------------------------------------------------
-// Pure in-memory fixture: no DB handle, no probe, no cass, no filesystem.
-// Every string is fictional and path-neutral (/workspace/...) — no personal
-// paths, no RFC1918/loopback addresses, no hostnames, no os.homedir().
 function createStaleProbe(fetch, { ttlMs, fallback, pending, onProbeChange }) {
   let value = null;
   let fetchedAt = 0;

@@ -307,7 +307,7 @@ export function createDashboardEventStream(db, { sendJson, baseHeaders, isClosin
   };
 
   const startDbRelay = () => {
-    if (dbTailTimer) return;
+    if (isClosing() || dbTailTimer) return;
     let lastTickMs = 0;
     dbTailTimer = setInterval(() => {
       if (drainingTail) return;
@@ -388,7 +388,7 @@ export function createDashboardEventStream(db, { sendJson, baseHeaders, isClosin
     cursorsInitialized = true;
   }
 
-  const subscriber = { db, sendJson, baseHeaders, sseClients, onFirstReadyClient, startDbRelay };
+  const subscriber = { db, isClosing, sendJson, baseHeaders, sseClients, onFirstReadyClient, startDbRelay };
   const subscribe = (req, res) => subscribeDashboardEvents(req, res, subscriber);
 
   function recentEvents(req, res, url) {

@@ -55,3 +55,14 @@ export function isMutatingToolCall(toolName, toolArgs = {}) {
   }
   return true;
 }
+
+export function sanitizeMcpActor(value, maxLength, fallback) {
+  return String(value).replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, maxLength) || fallback;
+}
+
+export function resolveToolOperator(opts, args, decision = false) {
+  if (opts?.fromMcpProtocol === true) {
+    return 'server:' + sanitizeMcpActor(opts.trustedSessionActor || 'mcp-operator', 56, 'mcp-operator');
+  }
+  return (decision && args.decided_by) || args.actor || 'operator';
+}

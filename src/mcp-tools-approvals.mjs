@@ -1,3 +1,4 @@
+import { resolveToolOperator } from './mcp-tool-policy.mjs';
 import {
   createApprovalRequest,
   decideApprovalRequest,
@@ -25,9 +26,7 @@ export const approvalsTools = {
         { code: 'OPERATOR_AUTHORITY_REQUIRED' },
       );
     }
-    const trustedDecider = opts?.fromMcpProtocol === true
-      ? `server:${String(opts.trustedSessionActor || 'mcp-operator').replace(/[^a-zA-Z0-9._:@/-]/g, '').slice(0, 56) || 'mcp-operator'}`
-      : (args.decided_by || args.actor || 'operator');
+    const trustedDecider = resolveToolOperator(opts, args, true);
     if (act === 'governance_overview') return v6Core.getGovernanceOverview(db, { riskLevel: args.risk_level || 'low' });
     if (act === 'worthiness_check') return v6Core.evaluateProblemWorthiness(args);
     if (act === 'taint_check') return v6Core.tagDataTaint(args);

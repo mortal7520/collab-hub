@@ -18,3 +18,6 @@ export async function sendJsonResultAsync(res, sendJson, action) {
   }
 }
 
+export function approvalRequiredBody(err) {
+  return { ok: false, code: err.code, error: String(err.message || err), approval: err.approval || null, gate: err.gate || null };
+}

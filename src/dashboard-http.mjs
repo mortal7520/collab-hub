@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import zlib, { brotliCompressSync, gzipSync } from 'node:zlib';
 import { buildA2AAgentCard } from './interop.mjs';
 import { buildChatStripAppHtml, buildCockpitAppHtml } from './mcp-app-ui.mjs';
-import { isAllowedBrowserOrigin } from './routes-v3.mjs';
+import { isAllowedBrowserOrigin } from './http-request-policy.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 
