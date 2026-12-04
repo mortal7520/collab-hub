@@ -6,7 +6,7 @@ const BOOLEAN_FLAGS = new Set([
   'auto-synthesize', 'no-hud', 'no-hooks', 'bootstrap', 'no-clis', 'autostart',
   'no-start', 'no-launch', 'audit', 'no-scan', 'traces', 'bg', 'squad',
   'work-order', 'beads', 'no-enqueue', 'allow-approved', 'arch-health',
-  'record', 'write', 'overwrite', 'stdin',
+  'record', 'write', 'overwrite', 'stdin', 'provider-stopped', 'retry-before-send',
 ]);
 
 export function parseArgs(argv) {

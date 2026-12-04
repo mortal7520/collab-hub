@@ -39,6 +39,12 @@
 
 ---
 
+## Native CLI sessions
+
+List available providers with `collab-hub session providers`. Use `session create --provider agy --dir . --prompt "Inspect the release notes"` to start a native CLI conversation. Continue it with `session resume --provider agy --dir . --session-id ID --prompt "Check the CLI example"`. A stable `--request-id` identifies a single turn across retries. Windows uses Windows executables by default. Select `--runtime wsl` for an explicitly configured Linux account.
+
+For implementation, add `--intent implement` in a linked worktree and approve the returned request. For an independent Codex or Claude review, pipe a JSON object containing `spec`, `diff` and `evidence` strings to `collab-hub session review --provider claude --dir .`. The first response contains the review. Later receipt lookups return metadata. Desktop clients can submit these same actions through `collab_dispatch` using `session_action`. Discover each app's own sidebar actions with `collab-hub session providers --surface desktop`.
+
 ## How It Works
 
 CollabHub is a **local-first engineering workbench and MCP control plane** built with native Node.js (`>= 24.10.0`, zero runtime npm packages). Keep your existing AI tools and accounts; CollabHub coordinates them from one place.

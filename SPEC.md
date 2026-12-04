@@ -19,6 +19,8 @@ Upgrade CollabHub from an accreted monolith into a **Zero-Dependency Micro-Kerne
 - `node bin/collab-hub.mjs quality --strict --dir .`: Grade A (`0` critical/high/medium, `0` silent `catch {}`, `0` middle dots).
 - `collab_graph(action="arch_health")`: `circular_count === 0`.
 
+Repeated blast-radius and indexed architecture-health queries may reuse results while the SQLite connection observes the same data and schema versions. Each caller receives its own result. Transactions and active SQL authorization guards read the graph directly. Architecture checks with a project directory always inspect the working tree.
+
 ## 4. Interrupted SQLite restore
 
 The manifest lists the local recovery CLI in the canary pack's optional `required_files` inventory. Archive verification checks the manifest digest and generation, declared files, and statically named local imports. Pack files come from the archive and kernel dependencies come from the installed kernel. Computed runtime filenames require a declaration when the file is mandatory.

@@ -28,7 +28,8 @@ export async function runSessionClient(db, input, access = 'cli') {
     input = { ...input, action: 'create', intent: 'review', ephemeral: true, prompt };
   }
   const action = aliases.get(input.action) || input.action;
-  const allowed = queryActions.has(action) || (dispatchActions.has(action) && access !== 'query');
+  const operatorAction = action === 'reconcile' && access === 'cli' && (input.surface ?? 'cli') === 'cli';
+  const allowed = operatorAction || queryActions.has(action) || (dispatchActions.has(action) && access !== 'query');
   if (!allowed) throw Object.assign(new Error('Unsupported session action for this entry point'), { code: 'INVALID_SESSION_ACTION' });
   const { surface = 'cli', ...turn } = input;
   if (surface === 'desktop') {
@@ -42,5 +43,5 @@ export async function runSessionClient(db, input, access = 'cli') {
   }
   if (surface !== 'cli') throw new Error('Expected session surface cli or desktop');
   const { runCliSession } = await import('./cli-sessions.mjs');
-  return runCliSession(db, { ...turn, action }, { requireApproval: access === 'dispatch' && dispatchActions.has(action) });
+  return runCliSession(db, { ...turn, action }, { operator: access === 'cli', requireApproval: access === 'dispatch' && dispatchActions.has(action) });
 }

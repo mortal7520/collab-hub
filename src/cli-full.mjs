@@ -218,6 +218,9 @@ if (cmd === 'start' || cmd === 'dashboard' || cmd === 'serve' || cmd === 'web') 
       }
       const result = await runSessionClient(db, {
         review_packet: packet,
+        retry_before_send: flags['retry-before-send'] === true,
+        provider_stopped: flags['provider-stopped'] === true,
+        outcome: flag('outcome') ?? undefined, note: flag('note') ?? undefined,
         action: positionals[0] || 'providers',
         provider: flag('provider') ?? undefined, project_dir: flag('dir'),
         session_id: flag('session-id') ?? undefined, prompt: flag('prompt'),

@@ -11,6 +11,7 @@ import { canonicalCasePath, isSqliteMemoryTarget, listRestoreJournalEntries, par
 const PENDING_TX_EVENTS = new WeakMap();
 const PENDING_TX_LOGS = new WeakMap();
 const DB_TX_SETTLED_LISTENERS = new WeakMap();
+const QUERY_CACHE_CONTEXTS = new WeakMap();
 // Per-persistent-DB-stream serialized bus state (shared across connections to the same SQLite file;
 // isolated per handle for :memory: DBs). Holds ONLY verified committed events and task logs.
 const STREAM_BUS_STATE = new Map();
@@ -109,6 +110,7 @@ function isTxControlSql(sql) {
 
 function isDefinitelyReadOnlySql(sql) {
   const raw = String(sql || '');
+  if (raw === 'PRAGMA temp.schema_version') return true;
   const stmts = raw.includes(';') ? splitSqlStatements(raw, { requireTxKeyword: false }) : [raw];
   const nonEmpty = stmts.filter((s) => hasNonTriviaSql(s));
   if (nonEmpty.length === 0) return true;
@@ -945,6 +947,7 @@ export function openHubDb(dbPath = DB_PATH) {
   PENDING_TX_LOGS.set(db, pendingBusLogs);
   const origExec = db.exec.bind(db);
   const origPrepare = db.prepare.bind(db);
+  let activeWriteStatements = 0;
   db.__origExec = origExec;
   db.__origPrepare = origPrepare;
 
@@ -986,10 +989,12 @@ export function openHubDb(dbPath = DB_PATH) {
     } else if (maybeWrite) {
       ensureMemorySnapshotBeforeWrite();
     }
+    if (maybeWrite || txCtrl) activeWriteStatements++;
     try {
       return origExec(stmtSql);
     } finally {
       if (maybeWrite || txCtrl) {
+        activeWriteStatements--;
         db.__writeEpoch = (db.__writeEpoch || 1) + 1;
       }
       settleAfterStatement();
@@ -1025,8 +1030,10 @@ export function openHubDb(dbPath = DB_PATH) {
       } else if (markMemDirtyOnWrite) {
         ensureMemorySnapshotBeforeWrite();
       }
+      activeWriteStatements++;
     };
     const afterRun = () => {
+      activeWriteStatements--;
       db.__writeEpoch = (db.__writeEpoch || 1) + 1;
       if (txCtrl) {
         settleAfterStatement();
@@ -1054,31 +1061,36 @@ export function openHubDb(dbPath = DB_PATH) {
         const iter = origIterate(...args);
         if (!iter || typeof iter.next !== 'function') return iter;
         let started = false;
+        let finished = false;
+        const finish = () => {
+          if (started && !finished) afterRun();
+          finished = true;
+        };
         const origNext = iter.next.bind(iter);
         iter.next = (...stepArgs) => {
-          if (!started) {
+          if (!started && !finished) {
             beforeRun();
             started = true;
           }
           try {
             const res = origNext(...stepArgs);
-            if (res?.done) afterRun();
+            if (res?.done) finish();
             return res;
           } catch (err) {
-            afterRun();
+            finish();
             throw err;
           }
         };
         if (typeof iter.return === 'function') {
           const origReturn = iter.return.bind(iter);
           iter.return = (...rArgs) => {
-            try { return origReturn(...rArgs); } finally { afterRun(); }
+            try { return origReturn(...rArgs); } finally { finish(); }
           };
         }
         if (typeof iter.throw === 'function') {
           const origThrow = iter.throw.bind(iter);
           iter.throw = (...tArgs) => {
-            try { return origThrow(...tArgs); } finally { afterRun(); }
+            try { return origThrow(...tArgs); } finally { finish(); }
           };
         }
         return iter;
@@ -1128,7 +1140,46 @@ export function openHubDb(dbPath = DB_PATH) {
     try { db.close(); } catch {}
     throw initErr;
   }
+  return enableQueryCache(db, () => activeWriteStatements !== 0);
+}
+
+// Only handles opened here have a known authorization history. A cache hit
+// must never replay unrestricted data under a subsequently installed guard.
+function enableQueryCache(db, writing = null) {
+  const context = { guarded: false, epoch: 0, writing };
+  QUERY_CACHE_CONTEXTS.set(db, context);
+  if (typeof db.setAuthorizer === 'function') {
+    const set = db.setAuthorizer.bind(db);
+    db.setAuthorizer = fn => {
+      const result = set(fn);
+      context.guarded = fn != null;
+      context.epoch++;
+      return result;
+    };
+  }
+  const close = db.close.bind(db);
+  db.close = () => {
+    QUERY_CACHE_CONTEXTS.delete(db);
+    return close();
+  };
   return db;
+}
+
+export function getGraphReadVersion(db) {
+  const context = QUERY_CACHE_CONTEXTS.get(db);
+  if (!context || context.guarded || db.isTransaction || context.writing?.()) return null;
+  // DDL on this connection does not increment total_changes(). A temp table
+  // can shadow a main-schema table, so both schema cookies matter.
+  try {
+    const row = getPreparedStmt(db, `SELECT total_changes() AS changes, d.data_version, s.schema_version, q.query_only
+      FROM main.pragma_data_version AS d, main.pragma_schema_version AS s, main.pragma_query_only AS q`).get();
+    if (!row || (!context.writing && !row.query_only)) return null;
+    const temp = getPreparedStmt(db, 'PRAGMA temp.schema_version').get().schema_version;
+    return `${row.changes}:${row.data_version}:${row.schema_version}:${temp}:${context.epoch}:${db.__manualEpoch || 0}`;
+  } catch {
+    // The counters are an optimization. Run the original queries if unavailable.
+    return null;
+  }
 }
 
 /**
@@ -1356,7 +1407,7 @@ export function openHubDbReadOnly(dbPath = DB_PATH) {
     db.exec('PRAGMA busy_timeout = 2000;');
     db.prepare('SELECT 1').get();
     db.__collabHubSnapshot = false;
-    return db;
+    return enableQueryCache(db);
   } catch (err) {
     const primaryCode = Number(err?.errcode || 0) & 0xff;
     if (!isMem && parsed.backingPath && err?.code === 'ERR_SQLITE_ERROR' && READONLY_FALLBACK_CODES.has(primaryCode)) {
@@ -1368,7 +1419,7 @@ export function openHubDbReadOnly(dbPath = DB_PATH) {
       db.exec('PRAGMA query_only = ON;');
       db.prepare('SELECT 1').get();
       db.__collabHubSnapshot = true;
-      return db;
+      return enableQueryCache(db);
     }
     throw err;
   }

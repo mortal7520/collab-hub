@@ -3,7 +3,7 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getToolsForProfile, handleMcpJsonRpcMessage, handleToolCall } from '../src/mcp-server.mjs';
-import { runSessionClient } from '../src/session-client.mjs';
+import { runSessionClient, reviewPrompt } from '../src/session-client.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -80,4 +80,19 @@ test('dispatch requests approval before a CLI turn and the CLI can inspect the o
   const get = cli('get', '--provider', 'fixture', '--dir', root, '--request-id', 'absent');
   assert.equal(get.status, 1);
   assert.equal(JSON.parse(get.stderr).code, 'UNKNOWN_SESSION_REQUEST');
+});
+
+
+test('independent review serializes only the evidence packet and cannot reuse a producer session', async () => {
+  const packet = { spec: 'Keep order', diff: '+ example', evidence: '2 tests passed', history: 'other-thread' };
+  const first = reviewPrompt(packet);
+  const second = reviewPrompt({ ...packet, diff: '+ different' });
+  assert.equal(first.split('\n\n')[0], second.split('\n\n')[0]);
+  assert.deepEqual(JSON.parse(first.slice(first.indexOf('\n\n') + 2)), {
+    spec: packet.spec, diff: packet.diff, evidence: packet.evidence,
+  });
+  assert.throws(() => reviewPrompt({ ...packet, diff: '' }), /diff/);
+  await assert.rejects(runSessionClient(null, { action: 'review', review_packet: packet, session_id: 'prior' }), /fresh/);
+  await assert.rejects(runSessionClient(null, { action: 'review', review_packet: packet, intent: 'implement' }), /read-only/);
+  await assert.rejects(runSessionClient(null, { action: 'review', review_packet: packet }, 'query'), { code: 'INVALID_SESSION_ACTION' });
 });

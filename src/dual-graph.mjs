@@ -15,6 +15,7 @@ import path from 'node:path';
 import { redactArtifactSecrets } from './artifacts.mjs';
 import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';
 import { logEvent } from './db.mjs';
+import { cachedGraphQuery } from './graph-query-cache.mjs';
 import { callCapabilitySync, ensureKernelPacksBooted } from './kernel/index.mjs';
 
 export const ASSET_KINDS = Object.freeze(['repo', 'module', 'service', 'endpoint', 'table', 'test', 'doc', 'config', 'workflow']);
@@ -384,7 +385,11 @@ export function linkAssets(db, { fromAssetId, toAssetId, relation = 'contains', 
   return parseAssetEdgeRow(db.prepare('SELECT * FROM asset_edges WHERE from_asset_id = ? AND to_asset_id = ? AND relation = ?').get(fromAssetId, toAssetId, cleanRel));
 }
 
-export function listAssets(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 } = {}) {
+export function listAssets(db, options = {}) {
+  return readAssetGraph(db, options, false);
+}
+
+function readAssetGraph(db, { project = null, kind = null, limit = 200, edgeLimit = 10000 }, linksOnly) {
   const cap = Math.max(1, Math.min(5000, Math.trunc(Number(limit) || 200)));
   const edgeCap = Math.max(1, Math.min(100000, Math.trunc(Number(edgeLimit) || 10000)));
   const conds = [];
@@ -412,14 +417,16 @@ export function listAssets(db, { project = null, kind = null, limit = 200, edgeL
       JOIN asset_nodes a2 ON a2.asset_id = e.to_asset_id
       WHERE LOWER(a1.project) = ? AND LOWER(a2.project) = ?` : 'FROM asset_edges e';
   const edgeParams = projLow ? [projLow, projLow] : [];
-  const rawEdges = db.prepare(`SELECT e.* ${edgeFrom}
+  const columns = linksOnly ? 'e.from_asset_id, e.to_asset_id, e.relation' : 'e.*';
+  const rawEdges = db.prepare(`SELECT ${columns} ${edgeFrom}
     ORDER BY e.created_at DESC, e.rowid ASC LIMIT ?`).all(...edgeParams, edgeCap + 1);
   const edgesTruncated = rawEdges.length > edgeCap;
   if (edgesTruncated) rawEdges.pop();
   const totalEdges = edgesTruncated
     ? Number(db.prepare(`SELECT COUNT(*) AS c ${edgeFrom}`).get(...edgeParams).c)
     : rawEdges.length;
-  const edges = rawEdges.filter((e) => idSet.has(e.from_asset_id) && idSet.has(e.to_asset_id)).map(parseAssetEdgeRow);
+  const visibleEdges = rawEdges.filter((e) => idSet.has(e.from_asset_id) && idSet.has(e.to_asset_id));
+  const edges = linksOnly ? visibleEdges : visibleEdges.map(parseAssetEdgeRow);
   return {
     assets,
     edges,
@@ -2009,7 +2016,14 @@ export function computeBlastRadius(db, { project = null, targetAssets = [], maxD
     throw new Error('target_assets must contain at least one asset_id, ref_path, or name');
   }
 
-  const { assets, edges, assets_truncated, edges_truncated, truncated } = listAssets(db, { project, limit: 5000, edgeLimit: 100000 });
+  const depthCap = Math.max(1, Math.min(8, Math.round(Number(maxDepth) || 4)));
+  const compute = () => traverseBlastRadius(db, project, queries, depthCap);
+  if ((project !== null && typeof project !== 'string') || !queries.every(q => typeof q === 'string')) return compute();
+  return cachedGraphQuery(db, JSON.stringify(['blast', project, queries, depthCap]), compute);
+}
+
+function traverseBlastRadius(db, project, queries, depthCap) {
+  const { assets, edges, assets_truncated, edges_truncated, truncated } = readAssetGraph(db, { project, limit: 5000, edgeLimit: 100000 }, true);
   const assetById = new Map(assets.map((a) => [a.asset_id, a]));
   const targets = assets.filter((a) => matchAssetTokens(a, queries));
   if (targets.length === 0) {
@@ -2032,14 +2046,13 @@ export function computeBlastRadius(db, { project = null, targetAssets = [], maxD
     }
   }
 
-  const depthCap = Math.max(1, Math.min(8, Math.round(Number(maxDepth) || 4)));
   const visited = new Set(targets.map((t) => t.asset_id));
   const bfsQueue = targets.map((t) => ({ id: t.asset_id, depth: 0 }));
   const directDependents = [];
   const transitiveDependents = [];
 
-  while (bfsQueue.length > 0) {
-    const cur = bfsQueue.shift();
+  for (let i = 0; i < bfsQueue.length; i++) {
+    const cur = bfsQueue[i];
     if (cur.depth >= depthCap) continue;
     const callers = reverseDepends.get(cur.id) || [];
     for (const cid of callers) {
@@ -2470,7 +2483,14 @@ function detectDuplicateBlocks(files, dupBlockLines = 8) {
  * Analyze structural codebase health (circular imports, cyclomatic complexity hotspots,
  * duplicated code blocks, and high fan-out god modules) with zero runtime dependencies.
  */
-export function analyzeArchitectureHealth(db = null, {
+export function analyzeArchitectureHealth(db = null, options = {}) {
+  if (!db || options.projectDir) return computeArchitectureHealth(db, options);
+  // Indexed-only health uses the project and no filesystem inputs.
+  const project = normalizeProjectKey(options.project || 'workspace');
+  return cachedGraphQuery(db, JSON.stringify(['health', project]), () => computeArchitectureHealth(db, options));
+}
+
+function computeArchitectureHealth(db, {
   project = null,
   projectDir = null,
   workspaceRoot = WORKSPACE_ROOT,
@@ -2517,7 +2537,7 @@ export function analyzeArchitectureHealth(db = null, {
       adjMap.set(relPosix, dependencies);
     }
   } else if (db) {
-    const graph = listAssets(db, { project: projName, limit: 500 });
+    const graph = readAssetGraph(db, { project: projName, limit: 500 }, true);
     dependencyGraphTruncated = graph.truncated;
     for (const asset of graph.assets) {
       nodesMap.set(asset.asset_id, asset.ref_path || asset.name);
