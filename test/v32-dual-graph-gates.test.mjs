@@ -9220,6 +9220,41 @@ test('v3.2 Codex Round 24/25 Adversarial Remediations (3 P2 Fixes)', async () =>
     appendRoomLog(db2A, { roomId: room2Id, actor: 'claude', kind: 'note', message: 'r25_reclaims_released_barrier' });
     assert.ok(Date.now() - tNext < 2000);
     assert.equal(fs.existsSync(legacyLock2), false);
+
+    for (const suffix of ['', '.reap']) {
+      const target = legacyLock2 + suffix;
+      fs.writeFileSync(legacyLock2, JSON.stringify({ pid: 0, token: 'released-main', released: true }));
+      if (suffix) fs.writeFileSync(target, JSON.stringify({ pid: 0, token: 'released-reap', released: true }));
+      const readOriginal = fs.readFileSync;
+      let blockedUnlink = false;
+      let blockedVerification = false;
+      fs.unlinkSync = (candidate, ...args) => {
+        if (candidate === target && !blockedUnlink) {
+          blockedUnlink = true;
+          throw Object.assign(new Error('Simulated sharing denial during stale-lock removal'), { code: 'EPERM' });
+        }
+        return origUnlinkSync.call(fs, candidate, ...args);
+      };
+      fs.readFileSync = (candidate, ...args) => {
+        const body = readOriginal.call(fs, candidate, ...args);
+        if (candidate === target && blockedUnlink && !blockedVerification && String(body).includes('"pid":' + process.pid + ',')) {
+          blockedVerification = true;
+          throw Object.assign(new Error('Simulated temporary verification read failure'), { code: 'EBUSY' });
+        }
+        return body;
+      };
+      const marker = 'r25_recovery_after_busy_verification_' + (suffix ? 'reap' : 'main');
+      try {
+        appendRoomLog(db2A, { roomId: room2Id, actor: 'codex', kind: 'note', message: marker });
+      } finally {
+        fs.unlinkSync = origUnlinkSync;
+        fs.readFileSync = readOriginal;
+      }
+      assert.ok(blockedUnlink && blockedVerification);
+      assert.equal(fs.existsSync(legacyLock2), false);
+      assert.equal(fs.existsSync(legacyLock2 + '.reap'), false);
+      assert.equal(fs.readFileSync(log2Path, 'utf8').split(marker).length - 1, 1);
+    }
     db2A.close();
     openHubDbs.pop();
 

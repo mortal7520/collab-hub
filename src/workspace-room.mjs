@@ -1715,8 +1715,11 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') return false;
         throw err;
       }
+      let installed = false;
+      let verified = false;
       try {
         const fst = fs.fstatSync(fd);
+        if (!fst.isFile() || fst.dev !== preSt.dev || fst.ino !== preSt.ino) return false;
         const readCap = Math.min(Math.max(Number(fst.size || 0), 1), 65536);
         const readBuf = Buffer.allocUnsafe(readCap);
         let totalRead = 0;
@@ -1736,9 +1739,13 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         while (written < writeBuf.length) {
           written += fs.writeSync(fd, writeBuf, written, writeBuf.length - written, written);
         }
+        installed = true;
         fs.closeSync(fd);
         fd = null;
         if (fdObs.lockToken) clearUnreleasedBarrierToken(fdObs.lockToken);
+        const current = inspectLegacyLockFile(guardPath);
+        verified = current.exists && !current.busy && current.lockToken === guardToken;
+        return verified;
       } catch (err) {
         if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') return false;
         throw err;
@@ -1746,9 +1753,8 @@ function withRoomFileLock(realDir, lockName, fn, { timeoutMs = 8000 } = {}) {
         if (fd !== null) {
           try { fs.closeSync(fd); } catch {}
         }
+        if (installed && !verified) releaseBarrierTokenFile(guardPath, guardToken);
       }
-      const verify = inspectLegacyLockFile(guardPath);
-      return Boolean(verify.exists && !verify.busy && verify.lockToken === guardToken);
     };
 
     const reapStaleLock = (lockPath, expected, token, body) => {
