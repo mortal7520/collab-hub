@@ -135,6 +135,7 @@ function printFastHelp() {
     '  doctor [--backup] | backup         System health diagnostic & hot SQLite VACUUM INTO backup',
     '  usage [--audit|--traces]           Real-time cross-agent token, cost, cache & OTLP traces',
     '  plan | dispatch | poll | tasks | cancel | logs | resume | workflow',
+    '  env create|run|ask|mcp|export|status|list|remove   Work in an independent task environment (env help)',
     '  session providers [--provider ID] [--runtime native|wsl] [--check-login]',
     '  session list|get|create|resume|review|reconcile --provider ID --dir PATH [--session-id ID] [--prompt TEXT]',
     '  graph | quality | arch-health | compress | approvals | room | consensus | evolve | merge-queue',
@@ -146,6 +147,9 @@ function printFastHelp() {
 const optionEnd = rawArgs.indexOf('--');
 const options = optionEnd < 0 ? rawArgs : rawArgs.slice(0, optionEnd);
 const shortHelp = options.includes('-h') && (await import('../src/cli-args.mjs')).parseArgs(options).positionals.includes('-h');
+if (cmd === 'env' && (options.includes('--help') || shortHelp)) {
+  process.exit(await (await import('../src/task-env.mjs')).taskEnvCli(['help']));
+}
 if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help' || options.includes('--help') || shortHelp) {
   printFastHelp();
   process.exit(0);
@@ -238,6 +242,13 @@ if (cmd === 'mcp') {
     console.log('{}');
   } finally {
     try { db?.close(); } catch {}
+  }
+} else if (cmd === 'env') {
+  try {
+    process.exitCode = await (await import('../src/task-env.mjs')).taskEnvCli(rawArgs);
+  } catch (error) {
+    console.error(JSON.stringify({ok:false,error:error.message}));
+    process.exitCode = 1;
   }
 } else if (cmd === 'module' || cmd === 'modules') {
   const { runModuleCli } = await import('../src/cli-module.mjs');

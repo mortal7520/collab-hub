@@ -353,3 +353,4 @@ export async function runProviderTurn(config,{runtime,dir,sessionId,prompt,onId,
     }
   }});
 }
+export { nativeExecutable, childEnvironment };

@@ -222,6 +222,10 @@ To review uncommitted dependency changes, run `collab-hub arch-health --dir .` f
 
 ### Provider CLI sessions
 
+Use `collab-hub env create --dir . --role implement` to give a task its own working copy of a Git commit. The default role, `review`, mounts the source read-only. Use the returned ID with `env run --id UUID -- /bin/pwd`, or use `env ask --id UUID --prompt "Inspect the project entry point"` to give native Claude the task's command tool. Other stdio MCP clients can attach to `env mcp --id UUID`. Inspect changes with `env export --id UUID --output task.patch`. Use `env remove --id UUID` to release the environment.
+
+Tasks have separate workspaces, homes and temporary directories. Each command gets its own Linux mount, PID and network namespaces. Windows invokes the backend through WSL2. Linux runs it directly. The backend needs Python 3.12+, Git, bubblewrap and unprivileged user namespaces. The guest has no external network or host account credentials. The model client authenticates on the host. Uncommitted edits stay in the source checkout.
+
 `collab-hub session providers` discovers local CLI providers. Use an explicit project directory and a stable request ID for each submitted turn. Keep the returned provider session ID for continuation.
 
 ```sh

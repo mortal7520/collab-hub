@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const cli = process.env.COLLAB_HUB_TEST_CLI || fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
+const enabled = process.env.COLLAB_HUB_TEST_TASK_ENVS === '1';
+
+async function execute(command, args, { cwd, env = process.env, input = '', expected = 0 } = {}) {
+  const child = spawn(command, args, { cwd, env, windowsHide: true, stdio: 'pipe' });
+  const stdout = [], stderr = [];
+  child.stdout.on('data', data => stdout.push(data));
+  child.stderr.on('data', data => stderr.push(data));
+  const finished = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  child.stdin.on('error', err => { if (err.code !== 'EPIPE') child.destroy(err); });
+  child.stdin.end(input);
+  const timer = setTimeout(() => child.kill(), 90000);
+  try {
+    const { code, signal } = await finished;
+    const result = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8') };
+    assert.equal(signal, null, `${command} interrupted by ${signal}`);
+    assert.equal(code, expected, `${command} ${args[0]}: ${(result.stderr || result.stdout.toString()).slice(-3000)}`);
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const probe = `import errno, json, os, socket, sys, time
+from pathlib import Path
+
+action, label, host_path = sys.argv[1:]
+workspace = Path.cwd()
+home = Path.home()
+tmp = Path(os.environ["TMPDIR"])
+canary = Path(host_path)
+assert workspace == Path("/workspace"), workspace
+assert home == Path("/home/agent"), home
+assert tmp == Path("/tmp"), tmp
+assert canary.is_absolute() and not canary.exists(), canary
+markers = [workspace / "new.txt", home / "state.txt", tmp / "state.txt"]
+tracked = workspace / "tracked.txt"
+
+if action == "write":
+    assert tracked.read_text() == "original\\n"
+    assert all(not p.exists() for p in markers)
+    for p in [tracked, *markers]:
+        p.write_text(label + "\\n")
+    (workspace / "added.bin").write_bytes(bytes([0, 255]) + label.encode())
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 41639))
+        listener.listen()
+        start = time.monotonic_ns()
+        with socket.create_connection(listener.getsockname(), timeout=3) as client:
+            peer, _ = listener.accept()
+            with peer:
+                peer.sendall(label.encode())
+            assert client.makefile("rb").read() == label.encode()
+        time.sleep(6)
+        end = time.monotonic_ns()
+    ns = {k: os.readlink("/proc/self/ns/" + k) for k in ["pid", "mnt", "net"]}
+    print(json.dumps({"start":start,"end":end,"ns":ns}))
+    print("stderr:" + label, file=sys.stderr)
+elif action == "resume":
+    print(json.dumps([p.read_text() for p in [tracked, *markers]]))
+elif action == "review":
+    assert tracked.read_text() == "original\\n"
+    assert all(not p.exists() for p in markers)
+    for p in [tracked, markers[0]]:
+        try:
+            p.write_text("review change")
+        except OSError as err:
+            assert err.errno in [errno.EACCES, errno.EPERM, errno.EROFS], err
+        else:
+            raise AssertionError("review write succeeded: " + str(p))
+    assert tracked.read_text() == "original\\n" and not markers[0].exists()
+    print("read-only")
+else:
+    raise ValueError(action)
+`;
+
+test('task env CLI isolates concurrent writers and a reviewer, resumes state and exports changes', {
+  skip: enabled ? false : 'Set COLLAB_HUB_TEST_TASK_ENVS=1 to run with the Linux or Windows/WSL backend',
+  timeout: 240000,
+}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'collabhub-task-env-'));
+  const repo = path.join(root, 'source');
+  const hostMarker = path.join(root, 'host-canary.txt');
+  const ids = Array.from({ length: 3 }, () => randomUUID());
+  const created = [];
+  const env = { ...process.env, COLLAB_HUB_APP_ROOT: path.join(root, 'app'),
+    COLLAB_HUB_HOME: path.join(root, 'app'), COLLAB_HUB_DATA_DIR: path.join(root, 'app', 'data') };
+  if (process.platform !== 'win32') env.COLLAB_HUB_ENV_STORE = path.join(root, 'env-store');
+  const hub = (...args) => execute(process.execPath, [cli, 'env', ...args], { cwd: root, env });
+  t.after(async () => {
+    try {
+      const removals = await Promise.allSettled(created.map(id => hub('remove', '--id', id)));
+      const failures = removals.flatMap((result, i) => result.status === 'rejected' ? [created[i] + ': ' + result.reason.message] : []);
+      assert.deepEqual(failures, [], 'task cleanup must succeed');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  await fs.mkdir(repo);
+  await fs.writeFile(hostMarker, 'host-only\n');
+  const git = (...args) => execute('git', args, { cwd: repo });
+  await git('init', '-q');
+  await git('config', 'core.autocrlf', 'false');
+  await fs.writeFile(path.join(repo, 'tracked.txt'), 'original\n');
+  await fs.writeFile(path.join(repo, 'probe.py'), probe);
+  await git('add', '.');
+  await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'fixture');
+  const head = (await git('rev-parse', 'HEAD')).stdout;
+  const wsl = env.COLLAB_HUB_ENV_DISTRO ? ['--distribution', env.COLLAB_HUB_ENV_DISTRO] : [];
+  const guestHostPath = process.platform === 'win32'
+    ? (await execute('wsl.exe', [...wsl, '--exec', 'wslpath', '-u', hostMarker])).stdout.toString('utf8').trim()
+    : hostMarker;
+  assert.ok(guestHostPath.startsWith('/'));
+  if (process.platform === 'win32') {
+    assert.equal((await execute('wsl.exe', [...wsl, '--exec', 'cat', guestHostPath])).stdout.toString(), 'host-only\n');
+  }
+
+  for (const [i, id] of ids.entries()) {
+    const receipt = await hub('create', '--id', id, '--dir', repo, '--role', i === 2 ? 'review' : 'implement');
+    created.push(id);
+    assert.equal(JSON.parse(receipt.stdout).task.id, id);
+  }
+  const { tasks } = JSON.parse((await hub('list')).stdout);
+  for (const [i, id] of ids.entries()) {
+    assert.ok(tasks.some(task => task.id === id));
+    const { task } = JSON.parse((await hub('status', '--id', id)).stdout);
+    assert.equal(task.id, id);
+    assert.equal(task.role, i === 2 ? 'review' : 'implement');
+  }
+
+  const run = (id, action) => hub('run', '--id', id, '--', 'python3', 'probe.py', action, id, guestHostPath);
+  const reads = await Promise.allSettled([run(ids[0], 'write'), run(ids[1], 'write'), run(ids[2], 'review')]);
+  const [a, b, reviewer] = reads.map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+  const left = JSON.parse(a.stdout), right = JSON.parse(b.stdout);
+  for (const key of ['pid', 'mnt', 'net']) {
+    assert.match(left.ns[key], new RegExp('^' + key + ':\\[\\d+\\]$'));
+    assert.match(right.ns[key], new RegExp('^' + key + ':\\[\\d+\\]$'));
+    assert.notEqual(left.ns[key], right.ns[key], key);
+  }
+  assert.ok(Math.max(left.start, right.start) < Math.min(left.end, right.end), 'same-port listeners must overlap');
+  assert.equal(a.stderr.trim(), 'stderr:' + ids[0]);
+  assert.equal(b.stderr.trim(), 'stderr:' + ids[1]);
+  assert.equal(reviewer.stdout.toString().trim(), 'read-only');
+  const failed = await execute(process.execPath, [cli, 'env', 'run', '--id', ids[0], '--',
+    'python3', '-c', 'import sys; print("still resumable", file=sys.stderr); sys.exit(17)'],
+  { cwd: root, env, expected: 17 });
+  assert.equal(failed.stderr.trim(), 'still resumable');
+  for (const [i, id] of ids.slice(0, 2).entries()) {
+    assert.deepEqual(JSON.parse((await run(id, 'resume')).stdout), Array(4).fill(id + '\n'));
+    const exported = await hub('export', '--id', id);
+    const checkout = path.join(root, 'apply-' + i);
+    await git('clone', '--quiet', '--no-hardlinks', repo, checkout);
+    await execute('git', ['-c', 'core.autocrlf=false', 'apply', '--binary', '-'], { cwd: checkout, input: exported.stdout });
+    for (const f of ['tracked.txt', 'new.txt']) assert.equal(await fs.readFile(path.join(checkout, f), 'utf8'), id + '\n');
+    assert.deepEqual(await fs.readFile(path.join(checkout, 'added.bin')), Buffer.concat([Buffer.from([0, 255]), Buffer.from(id)]));
+    const changed = (await execute('git', ['status', '--porcelain'], { cwd: checkout })).stdout.toString().trimEnd();
+    assert.deepEqual(changed.split(/\r?\n/).sort(), [' M tracked.txt', '?? added.bin', '?? new.txt']);
+  }
+  for (const id of ids) {
+    const removed = JSON.parse((await hub('remove', '--id', id)).stdout);
+    assert.equal(removed.removed, true);
+    assert.equal(removed.id, id);
+    created.splice(created.indexOf(id), 1);
+  }
+  const remaining = JSON.parse((await hub('list')).stdout).tasks;
+  assert.ok(remaining.every(task => !ids.includes(task.id)));
+  assert.equal((await git('status', '--porcelain')).stdout.length, 0);
+  assert.deepEqual((await git('rev-parse', 'HEAD')).stdout, head);
+  assert.equal(await fs.readFile(hostMarker, 'utf8'), 'host-only\n');
+  assert.equal(await fs.readFile(path.join(repo, 'tracked.txt'), 'utf8'), 'original\n');
+});
+

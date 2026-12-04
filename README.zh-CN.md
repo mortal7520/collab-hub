@@ -224,7 +224,19 @@ npm start
 
 ### 从 CLI 或 Desktop 继续同一会话
 
-先运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
+要给每个任务一套独立环境，用 `env create` 从指定 Git 提交创建私有源码副本。默认角色 `review` 以只读方式挂载源码。下面的 PowerShell 示例创建可写环境，在里面执行命令，并导出补丁。
+
+```powershell
+$task = (collab-hub env create --dir . --role implement | ConvertFrom-Json).task
+collab-hub env run --id $task.id -- /bin/pwd
+collab-hub env ask --id $task.id --prompt "检查项目入口，并说明你在环境中读了哪些文件"
+collab-hub env export --id $task.id --output task.patch
+git apply --check task.patch
+```
+
+Windows 使用本机 CLI 协调，隔离命令在 WSL2 中运行。Linux 直接使用本机内核。后端需要 Python 3.12+、Git、bubblewrap 和普通用户命名空间。每个任务有自己的工作目录、HOME 和临时目录；每次命令运行在独立的挂载、进程与网络命名空间中。项目快照来自提交，未提交的编辑保留在原工作区。任务内没有宿主账号，也没有外网。Claude 的 Windows 登录留在宿主，模型通过绑定这一个任务的 MCP 工具执行命令。其他支持 stdio MCP 的客户端可连接 `collab-hub env mcp --id UUID`。结束时可用 `env remove --id UUID` 释放文件。
+
+要使用本机提供商自己的会话，运行 `collab-hub session providers` 查看本机 CLI。发起对话时指定项目目录、引擎和本次请求编号。
 
 ```sh
 collab-hub session create --provider codex --dir PROJECT --request-id turn-1 --prompt "检查这个项目"

@@ -42,6 +42,12 @@ A missing own property can be inherited. A factory return value, computed key co
 
 ## Provider sessions and independent review
 
+### Isolated task environments
+
+`env create` imports one committed Git archive into private Linux storage. A task ID binds its revision, source, home, temporary files and immutable review or implementation role. Each guest command gets new mount, user, network, IPC, UTS and PID namespaces. It sees the mounted task workspace and a read-only system toolchain. A review command may write to its task home and temporary files. Its source mount is read-only. Independent task IDs can run concurrently. The original checkout changes only if an operator applies an exported patch.
+
+On Windows the coordinator invokes the guest through WSL2. A native Claude task turn authenticates in the host and receives one stdio MCP tool bound to the assigned environment. Its receipt records the observed tool names, argument vectors and exit codes. Other desktop clients may attach that same single-environment MCP server. Each host controls the other tools it exposes. A missing guest backend causes a failed command. Regular provider sessions below continue to use the selected provider's own execution policy.
+
 The CLI and MCP share one turn dispatcher. A request ID identifies one attempted turn. A provider session ID identifies an ongoing conversation. Repeating a request with identical inputs returns its existing receipt. Resuming requires the original project, provider, runtime and intent. A producer writes in its assigned linked Git worktree. Each live CLI turn uses its own temporary directory. The provider continues to use the operator's existing login.
 
 Read-only review may allocate its private TEMP on a different volume from the project. Implementation and generic CLI turns keep their TEMP inside the project and need host-private staging on the same volume. Windows WSL registrations receive translated TEMP, TMP and TMPDIR. During cleanup CollabHub moves the original scratch directory outside the project, then checks the directory identity and ownership marker. It uses app data, an operator-selected `COLLAB_HUB_TURN_STAGING_ROOT`, or the host user's private CollabHub directory. Host Windows ACLs or POSIX ownership and modes protect staging. A process with unrestricted host-user permissions can access the same files as its operator.
