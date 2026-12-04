@@ -9,7 +9,6 @@ import {
   assertPathNotManifestAlias,
   canonicalCasePath,
   fsyncParentDirBestEffort,
-  isDirectoryCaseInsensitive,
   isPidAlive,
   jcsStringify,
   loadLocalModuleOverrides,

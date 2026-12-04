@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import {
-  claimApprovalForExecutionTx, consumeApprovalTx, createApprovalRequest,
+  claimApprovalForExecutionTx, createApprovalRequest,
   evaluateExecutionGates, finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
 } from './approval-gates.mjs';
 import { WORKSPACE_ROOT, loadPolicy, resolveProjectDir } from './config.mjs';

@@ -304,15 +304,6 @@ function insertPreSendLeaseCleanupsTx(db, { taskId, dispatchToken = '', roomClai
   }
 }
 
-function persistPreSendLeaseCleanups(db, payload) {
-  try {
-    insertPreSendLeaseCleanupsTx(db, payload);
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err };
-  }
-}
-
 function hasActiveOverlappingMailLease(db, { dispatchToken, projectDir, member, paths = [] }) {
   let rows = [];
   try {

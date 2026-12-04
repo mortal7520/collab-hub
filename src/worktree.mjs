@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
-  claimApprovalForExecutionTx, computeApprovalPayloadHash, consumeApprovalTx, createApprovalRequest,
+  claimApprovalForExecutionTx, computeApprovalPayloadHash, createApprovalRequest,
   evaluateExecutionGates, finalizeApprovalExecutionTx, releaseClaimedApprovalTx,
 } from './approval-gates.mjs';
-import { APP_ROOT, WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
+import { WORKTREE_DIR, assertValidAgentId, assertValidGitRef, assertValidTaskId, resolveProjectDir, toWslPath } from './config.mjs';
 import { isProcessAlive, isRegisteredAgent, logEvent } from './db.mjs';
 import { TEST_FILE_RE, scanDiffForTestTampering } from './diff-guards.mjs';
 import { recordEvidenceReceipt } from './dual-graph.mjs';

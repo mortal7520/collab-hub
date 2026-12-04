@@ -49,7 +49,7 @@ import { listAgents, registerAgent, removeAgent } from './registry.mjs';
 import { decomposeFirstPrinciplesSquad, selectAdversarialReviewer, buildFirstPrinciplesBrief, planWorkOrder } from './router.mjs';
 import {
   analyzeEvolutionOpportunities, applyEvolutionTuning, dispatchUpgradeTask,
-  getEvolutionSummary, listImprovementItems, recordImprovementItem, resolveImprovementItem, verifyUpgradeTask,
+  getEvolutionSummary, listImprovementItems, resolveImprovementItem, verifyUpgradeTask,
 } from './evolution-api.mjs';
 import {
   applySelfHeal, diagnoseSystem, getSelfImproveSummary, listIncidentLessons, reconcileStaleTasks, saveIncidentLesson, toggleIncidentLesson,

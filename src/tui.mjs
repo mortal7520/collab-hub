@@ -37,7 +37,6 @@ import {
   formatAge,
   gradientText,
   makePainter,
-  padAnsi,
   sanitizeTerminalText,
   truncateAnsi,
 } from './hud.mjs';

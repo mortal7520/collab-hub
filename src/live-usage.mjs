@@ -57,10 +57,6 @@ export function estimateCostUsd(model, opts = {}) {
   return Number(computeRawCostUsd(model, opts).toFixed(4));
 }
 
-function estimateCacheSavingsUsd(model, cachedTokens = 0) {
-  return Number(computeRawCacheSavingsUsd(model, cachedTokens).toFixed(4));
-}
-
 function sumTaskLedgerModelMetrics(bucket, fallbackModel) {
   const modelEntries = Object.entries(bucket?.models || {});
   if (modelEntries.length > 0) {
