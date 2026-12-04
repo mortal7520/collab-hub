@@ -2892,14 +2892,14 @@ function startPeriodicCassRefresh() {
   }, CASS_REFRESH_INTERVAL_MS).unref();
 }
 
-export async function createCollabHub({
+async function openDashboardRuntime({
   dbPath,
   host = '127.0.0.1',
   port = 5290,
   autoPoll = true,
   triggers = true,
   webhooks = true,
-} = {}, { cassRefresh = false } = {}) {
+} = {}, cassRefresh = false) {
   ensureRuntimeDirs();
   const db = openHubDb(dbPath);
   let server;
@@ -2940,17 +2940,25 @@ export async function createCollabHub({
   }
 }
 
+export async function createCollabHub(options = {}) {
+  return openDashboardRuntime(options);
+}
+
 export async function startDashboardProcess({ port = DASHBOARD_PORT, json = false, cli = false } = {}) {
-  const { db, url, close } = await createCollabHub({ host: DASHBOARD_HOST, port }, { cassRefresh: !cli });
+  const opening = openDashboardRuntime({ host: DASHBOARD_HOST, port }, !cli);
   let stopping = false;
   const gracefulExit = async () => {
     if (stopping) return;
     stopping = true;
-    await close();
+    const runtime = await opening.catch(() => null);
+    if (!runtime) return;
+    await runtime.close();
     process.exit(0);
   };
   process.on('SIGINT', gracefulExit);
   process.on('SIGTERM', gracefulExit);
+  const { db, url } = await opening;
+  if (stopping) return;
   if (json || !process.stdout.isTTY) {
     console.log(JSON.stringify({
       event: 'dashboard.listening', version: APP_VERSION, url,
