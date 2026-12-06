@@ -35,7 +35,7 @@ if (cmd === 'hud' && !rawArgs.some((arg) => ['--fresh', '--json', '--watch'].inc
 }
 
 moduleApi.enableCompileCache();
-if (['mcp', 'hook', 'env', 'module', 'modules', 'acp', 'benchmark-v6',
+if (['mcp', 'hook', 'env', 'module', 'modules', 'swarm', 'acp', 'benchmark-v6',
   'govern', 'fleet', 'war-room', 'routines', 'microapps', 'arena'].includes(cmd)) {
   await (await import('../src/cli-fast-commands.mjs')).runFastCommand(cmd, rawArgs);
 } else {

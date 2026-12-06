@@ -419,6 +419,42 @@
       "rollback_cmd": "node bin/collab-hub.mjs module disable perf-optimizer",
       "upstream": { "name": "nodejs/perf_hooks + open-telemetry/semantic-conventions-genai", "version": "1.29.0", "license": "Apache-2.0" },
       "kill_switch": { "max_p99_latency_ms": 50, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
+    },
+    {
+      "id": "swarm-cortex",
+      "category": "engine",
+      "title": "Shared Swarm Board (@mention Wakeup), Dual-Graph Admission Sharding, @monitor Watchdog & Verifier-Gated Landing",
+      "enabled": true,
+      "detachable": true,
+      "entrypoint": "src/packs/swarm-cortex/index.mjs",
+      "required_files": [
+        "src/packs/swarm-cortex/schema.mjs",
+        "src/packs/swarm-cortex/admission.mjs",
+        "src/packs/swarm-cortex/board-monitor.mjs",
+        "src/packs/swarm-cortex/tickets.mjs"
+      ],
+      "capabilities": [
+        "swarm-cortex:admit",
+        "swarm-cortex:create",
+        "swarm-cortex:fanout",
+        "swarm-cortex:post",
+        "swarm-cortex:board",
+        "swarm-cortex:claim-next",
+        "swarm-cortex:verify-ticket",
+        "swarm-cortex:land-ticket",
+        "swarm-cortex:monitor",
+        "swarm-cortex:lifecycle"
+      ],
+      "contracts": {
+        "inputs": ["swarm_goal", "candidate_files", "board_post", "ticket_verdict", "liveness_check"],
+        "outputs": ["admission_plan", "board_feed", "mention_graph", "verify_receipt", "liveness_alerts"],
+        "owned_tables": ["p_swarm_runs", "p_swarm_members", "p_swarm_posts", "p_swarm_tickets"],
+        "read_grants": ["asset_nodes", "asset_edges", "tasks", "worktrees", "member_status"]
+      },
+      "verify_cmd": "node bin/collab-hub.mjs module verify swarm-cortex",
+      "rollback_cmd": "node bin/collab-hub.mjs module disable swarm-cortex",
+      "upstream": { "name": "antigravity-swarm + agy-swarm-playbook + stablyai/orca + 1jehuang/jcode", "version": "1.0.0", "license": "MIT" },
+      "kill_switch": { "max_p99_latency_ms": 150, "max_error_rate_pct": 2, "auto_action": "disable_and_fallback" }
     }
   ]
 }

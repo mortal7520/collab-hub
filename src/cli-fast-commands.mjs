@@ -58,6 +58,7 @@ export function printFastHelp() {
     '',
     'Start in 30 Seconds: npm start | collab-hub setup --confirm | collab-hub cockpit',
     'v7 Modules: module [list|status|verify|enable|disable|swap|allow-root|pack-bundle|sync-clients|review-lens|audit-verify|canary-upgrade|roi]',
+    'Swarm Cortex: swarm [list|admit|create|status|fanout|post|board|claim|review|verify|land|monitor|swap|salvage|retire|set-state|replay]',
     'v6 Governance: govern [overview|pause|rot] | fleet | war-room | routines | microapps | arena | acp | benchmark-v6 [--workers 3000]',
     'Core: start|dashboard [--port 5290 --json] | mcp [--profile micro|core|cockpit|full] | hook [session-start|post-tool|stop]',
     'Views: hud [--format statusline|card|json --watch] | tui [--demo --fps 8] | glance [--json] | brief [--dir D]',
@@ -103,6 +104,14 @@ export async function runFastCommand(cmd, rawArgs) {
     try { process.exitCode = await (await import('./task-env.mjs')).taskEnvCli(rawArgs); } catch (err) { console.error(JSON.stringify({ ok: false, error: err.message })); process.exitCode = 1; }
   } else if (cmd === 'module' || cmd === 'modules') {
     await (await import('./cli-module.mjs')).runModuleCli(rawArgs);
+  } else if (cmd === 'swarm') {
+    try {
+      const out = (await import('./cli-swarm.mjs')).runSwarmCli(rawArgs);
+      console.log(JSON.stringify(out, null, 2));
+    } catch (err) {
+      console.error(JSON.stringify({ ok: false, error: err.message, code: err.code || 'SWARM_ERROR' }));
+      process.exitCode = 1;
+    }
   } else if (cmd === 'acp') {
     const [{ DASHBOARD_HOST, DASHBOARD_PORT }, acp] = await Promise.all([import('./config.mjs'), import('./acp-bridge.mjs')]);
     console.log(JSON.stringify(acp.getProtocolConvergenceInfo(`http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`), null, 2));

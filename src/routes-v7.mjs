@@ -4,6 +4,7 @@ import {
   readModuleInventory, reconcileModuleStatus, resolveInstalledBundlePath, resolveRepoRoot, setLocalModuleOverride,
   statusFromInventory, verifyDeclaredCapabilities, verifyModulesBundle,
 } from './kernel/index.mjs';
+import { handleV7SwarmRoutes } from './routes-v7-swarm.mjs';
 
 const passOrDetached = (res) => Boolean(res?.ok || res?.detached === true);
 
@@ -89,6 +90,7 @@ export async function handleV7Routes(req, res, url, db, { readBoundedJson, sendJ
   }
 
   ensureKernelPacksBooted({ db, appRoot: APP_ROOT });
+  if (await handleV7SwarmRoutes(req, res, url, db, { readBoundedJson, sendJson })) return true;
   if (req.method === 'GET' && pathname === '/api/v7/modules') {
     const inventory = readModuleInventory({ repoRoot, appRoot: APP_ROOT });
     const { registry: reg, modules, slots } = inventory;

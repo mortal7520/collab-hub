@@ -216,7 +216,7 @@ test('v7.0 Kernel #1: Single declarative modules.json, zero GPL/AGPL, Spec-vs-St
   const beforeSha = sha256(fs.readFileSync(manifestPath));
 
   const reg = loadModuleRegistry({ repoRoot: REPO_ROOT });
-  assert.equal(reg.modules.length, 16, 'All 16 detachable packs must be declared in modules.json');
+  assert.equal(reg.modules.length, 17, 'All 17 detachable packs must be declared in modules.json');
   assert.equal(Object.keys(reg.capability_slots).length, 12, 'All 12 capability slots must be declared');
   for (const mod of reg.modules) {
     assert.ok(mod.verify_cmd && mod.rollback_cmd && mod.kill_switch, `Module ${mod.id} missing audit/kill-switch metadata`);
@@ -247,7 +247,7 @@ test('v7.0 Kernel #1: Single declarative modules.json, zero GPL/AGPL, Spec-vs-St
 
   bootClean();
   const bundlePath = path.join(tmpDir, 'packs.chpack.json');
-  assertProps(packModulesBundle({ repoRoot: REPO_ROOT, outPath: bundlePath }), { ok: true, module_count: 16 });
+  assertProps(packModulesBundle({ repoRoot: REPO_ROOT, outPath: bundlePath }), { ok: true, module_count: 17 });
   assertProps(verifyModulesBundle({ repoRoot: REPO_ROOT, bundlePath }), { ok: true, middle_dot_violations: 0 });
 }));
 

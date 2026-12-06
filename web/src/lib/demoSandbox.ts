@@ -16,11 +16,895 @@ import {
 } from './demoData';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
 import { normalizeTaskLog } from './taskLogFeed';
-import type { AttentionItem, LiveLogEntry, TaskRow, UiLayoutState, WorktreeCommentRow, WorktreeDiffManifest } from './types';
+import type {
+  AttentionItem,
+  LiveLogEntry,
+  SwarmAdmitResponse,
+  SwarmAdmitShard,
+  SwarmLiveness,
+  SwarmLivenessAlert,
+  SwarmMember,
+  SwarmMentionEdge,
+  SwarmMentionGraph,
+  SwarmMode,
+  SwarmPost,
+  SwarmRunDetail,
+  SwarmRunSummary,
+  SwarmTicket,
+  TaskRow,
+  UiLayoutState,
+  WorktreeCommentRow,
+  WorktreeDiffManifest,
+} from './types';
 
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 let demoSandbox: DemoSandboxState | null = null;
 const getSb = (): DemoSandboxState => (demoSandbox ??= createInitialDemoSandbox());
+
+interface DemoSwarmRun {
+  swarm_id: string;
+  title: string;
+  goal: string;
+  project_dir: string;
+  coordinator: string;
+  mode: SwarmMode;
+  status: 'active' | 'paused' | 'completed' | 'retired';
+  max_compactions: number;
+  stall_threshold_sec: number;
+  last_activity_at: string;
+  created_at: string;
+  updated_at: string;
+  unread_boundary_post_id: number;
+  next_post_id: number;
+  members: SwarmMember[];
+  tickets: SwarmTicket[];
+  posts: SwarmPost[];
+}
+
+interface DemoSwarmState {
+  seq: number;
+  runs: DemoSwarmRun[];
+}
+
+const SWARM_PROVIDER_FAMILIES: Record<string, string> = {
+  codex: 'openai',
+  claude: 'anthropic',
+  agy: 'google',
+  dsh: 'linux-pool',
+  muse: 'muse',
+  kernel: 'kernel',
+};
+const SWARM_GROUP_MENTIONS = new Set(['all', 'idle', 'waiting', 'verifiers', 'authors', 'codex', 'claude', 'agy', 'dsh', 'muse']);
+const SWARM_MENTION_RE = /(?:^|[\s([{"'])@([a-z0-9][a-z0-9_-]{0,31})/gi;
+const SWARM_SECRET_RES: Array<[RegExp, string]> = [
+  [/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_SECRET]'],
+  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED_TOKEN]'],
+  [/(\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|cookie)\s*[:=]\s*["']?)([^\s"',;]{6,})(["']?)/gi, '$1[REDACTED]$3'],
+];
+const SWARM_TAINT_RE = /(?:ignore\s+(?:all\s+)?previous\s+instructions|override\s+system\s+prompt|curl\s+[^\n|]+\|\s*(?:sh|bash))/i;
+const SWARM_BOOST_HINT_RE = /\b(?:race|deadlock|bug|root[- ]?cause|debug|crash|algorithm|optimi[sz]|security|audit|flaky|leak)\b/i;
+
+function createInitialDemoSwarmState(): DemoSwarmState {
+  const now = Date.now();
+  const ago = (sec: number) => new Date(now - sec * 1000).toISOString();
+  const mkM = (
+    sid: string, handle: string, role: string, provider: string, state: string,
+    extra: Partial<SwarmMember> = {}, sec = 120,
+  ): SwarmMember => ({
+    swarm_id: sid, handle, role, provider, provider_family: SWARM_PROVIDER_FAMILIES[provider] || provider,
+    model: null, workspace_mode: role === 'author' ? 'share' : 'inherit', worktree_path: null, state,
+    owned_paths: [], last_read_post_id: 5, compaction_count: 0, turns_completed: 0,
+    heartbeat_at: ago(sec), meta: {}, updated_at: ago(sec), ...extra,
+  });
+  const mkT = (
+    sid: string, id: string, title: string, owned: string[], status: string,
+    extra: Partial<SwarmTicket> = {}, sec = 2100,
+  ): SwarmTicket => ({
+    ticket_id: id, swarm_id: sid, title, slice_spec: title, owned_paths: owned, depends_on: [],
+    status, assignee: null, verifier: 'verifier', verify_status: 'pending', verify_receipt: {},
+    verify_actor: null, verify_provider: null, worktree_path: null, branch_name: null,
+    attempt_count: 0, salvage_context: null, created_at: ago(sec), updated_at: ago(sec), ...extra,
+  });
+  const mkP = (
+    sid: string, post_id: number, sender: string, kind: string, mentions: string[], body: string,
+    sec: number, ticket_id: string | null = null, redacted_secrets = 0,
+  ): SwarmPost => ({
+    post_id, swarm_id: sid, sender, kind, mentions, body, redacted_secrets, taint_level: 'clean', ticket_id, created_at: ago(sec),
+  });
+
+  const s1 = 'sw_demo_auth_v7';
+  const authRun: DemoSwarmRun = {
+    swarm_id: s1, title: 'Auth + Billing Parallel Refactor',
+    goal: 'Decompose JWT rotation, idempotent webhook ledger, and integration test shards across disjoint paths with cross-family verification.',
+    project_dir: '/workspace/collab-demo', coordinator: 'coordinator', mode: 'swarm', status: 'active',
+    max_compactions: 28, stall_threshold_sec: 300, last_activity_at: ago(45), created_at: ago(2400), updated_at: ago(45),
+    unread_boundary_post_id: 5, next_post_id: 9,
+    members: [
+      mkM(s1, 'coordinator', 'coordinator', 'agy', 'waiting', { model: 'gemini-2.5-pro', compaction_count: 6, turns_completed: 9 }, 120),
+      mkM(s1, 'worker-1', 'author', 'codex', 'working', { model: 'gpt-5.4', worktree_path: '/workspace/worktrees/sw-auth-1', owned_paths: ['src/auth/jwt.mjs', 'src/auth/session.mjs'], last_read_post_id: 7, compaction_count: 11, turns_completed: 7 }, 45),
+      mkM(s1, 'worker-2', 'author', 'claude', 'quota_paused', { model: 'claude-sonnet-4-6', worktree_path: '/workspace/worktrees/sw-bill-2', owned_paths: ['src/billing/ledger.mjs', 'src/billing/webhook.mjs'], last_read_post_id: 6, compaction_count: 29, turns_completed: 14 }, 380),
+      mkM(s1, 'worker-3', 'author', 'dsh', 'waiting', { model: 'pool-runner', worktree_path: '/workspace/worktrees/sw-test-3', owned_paths: ['test/auth-billing.test.mjs'], compaction_count: 4, turns_completed: 3 }, 320),
+      mkM(s1, 'verifier', 'verifier', 'agy', 'waiting', { model: 'gemini-2.5-pro', compaction_count: 3, turns_completed: 5, meta: { read_only: true, cross_family_for: ['codex', 'claude'] } }, 240),
+      mkM(s1, 'monitor', 'monitor', 'kernel', 'waiting', { last_read_post_id: 8, turns_completed: 2, meta: { token_cost_while_idle: 0 } }, 45),
+      mkM(s1, 'worker-0', 'author', 'codex', 'retired', { model: 'gpt-5.3', worktree_path: '/workspace/worktrees/sw-auth-0', owned_paths: ['src/auth/jwt.mjs'], last_read_post_id: 2, compaction_count: 28, turns_completed: 16 }, 1600),
+    ],
+    tickets: [
+      mkT(s1, 'tk_auth_01', 'JWT refresh token rotation & revocation store', ['src/auth/jwt.mjs'], 'landed', { assignee: 'worker-1', verify_status: 'pass', verify_actor: 'verifier', verify_provider: 'agy', verify_receipt: { verifier: 'verifier', provider: 'agy', verdict: 'pass', checks_passed: true, receipt_sha256: 'a8f31c9024de88b1', verified_at: ago(900) }, attempt_count: 1, updated_at: ago(850) }, 2300),
+      mkT(s1, 'tk_auth_02', 'Session cookie SameSite & CSRF header hardening', ['src/auth/session.mjs'], 'verified', { depends_on: ['tk_auth_01'], assignee: 'worker-1', verify_status: 'pass', verify_actor: 'verifier', verify_provider: 'agy', verify_receipt: { verifier: 'verifier', provider: 'agy', verdict: 'pass', checks_passed: true, receipt_sha256: '4b92e01fd7c309a4', verified_at: ago(210) }, attempt_count: 1, updated_at: ago(200) }, 2200),
+      mkT(s1, 'tk_bill_03', 'Idempotent webhook ledger writer', ['src/billing/ledger.mjs'], 'in_review', { assignee: 'worker-2', attempt_count: 2, updated_at: ago(160) }, 2150),
+      mkT(s1, 'tk_bill_04', 'Retry queue dead-letter export', ['src/billing/webhook.mjs'], 'claimed', { assignee: 'worker-2', attempt_count: 1, updated_at: ago(380) }, 2100),
+      mkT(s1, 'tk_test_05', 'End-to-end auth + billing integration suite', ['test/auth-billing.test.mjs'], 'open', { depends_on: ['tk_auth_01'] }, 2050),
+    ],
+    posts: [
+      mkP(s1, 1, 'coordinator', 'brief', ['all'], '[goal] Auth + Billing Parallel Refactor: Decompose JWT rotation, webhook ledger, and integration suite across disjoint shards.', 2350),
+      mkP(s1, 2, 'worker-1', 'signal', ['coordinator'], '[claim] tk_auth_01 (JWT refresh token rotation & revocation store) paths=src/auth/jwt.mjs', 1900, 'tk_auth_01'),
+      mkP(s1, 3, 'worker-1', 'handoff', ['verifier'], '[review] @verifier tk_auth_01 ready. Added sliding revocation window and token replay tests | files: src/auth/jwt.mjs', 1200, 'tk_auth_01'),
+      mkP(s1, 4, 'verifier', 'verify', ['coordinator'], '[verify:PASS] @coordinator tk_auth_01 (agy/cross-family) All 18 JWT rotation & replay assertions pass cleanly.', 900, 'tk_auth_01'),
+      mkP(s1, 5, 'coordinator', 'signal', ['worker-1', 'worker-3'], '[landed] tk_auth_01 @a8f31c9024de - downstream unlocked for @worker-1 and @worker-3.', 840, 'tk_auth_01'),
+      mkP(s1, 6, 'worker-2', 'handoff', ['verifier', 'coordinator'], '[review] @verifier @coordinator tk_bill_03 ready. Webhook fixture api_key=[REDACTED] scrubbed by AgentLeak before board write.', 170, 'tk_bill_03', 1),
+      mkP(s1, 7, 'worker-1', 'question', ['worker-2', 'verifier'], '@worker-2 @verifier Confirmed SameSite=Lax header matches billing callback route; tk_auth_02 verified and ready to land.', 110, 'tk_auth_02'),
+      mkP(s1, 8, 'monitor', 'monitor_nudge', ['coordinator', 'worker-2'], '[monitor] @coordinator @worker-2 worker-2 paused on provider quota with 29/28 compactions; hot-swap provider or salvage to avoid drift.', 45, 'tk_bill_04'),
+    ],
+  };
+
+  const s2 = 'sw_demo_perf_v7';
+  const perfRun: DemoSwarmRun = {
+    swarm_id: s2, title: 'SQLite Query Plan Micro-Bench',
+    goal: 'Eliminate full-table scan on p_swarm_posts pagination and validate index usage under 50k synthetic rows.',
+    project_dir: '/workspace/collab-demo', coordinator: 'coordinator', mode: 'boost', status: 'completed',
+    max_compactions: 28, stall_threshold_sec: 300, last_activity_at: ago(3600), created_at: ago(7200), updated_at: ago(3600),
+    unread_boundary_post_id: 4, next_post_id: 5,
+    members: [
+      mkM(s2, 'coordinator', 'coordinator', 'agy', 'waiting', { model: 'gemini-2.5-pro', last_read_post_id: 4, compaction_count: 2, turns_completed: 4 }, 3600),
+      mkM(s2, 'worker-1', 'author', 'codex', 'retired', { model: 'gpt-5.4', owned_paths: ['src/db.mjs'], last_read_post_id: 4, compaction_count: 5, turns_completed: 6 }, 3650),
+      mkM(s2, 'verifier', 'verifier', 'claude', 'waiting', { model: 'claude-sonnet-4-6', last_read_post_id: 4, compaction_count: 1, turns_completed: 2, meta: { read_only: true } }, 3620),
+    ],
+    tickets: [
+      mkT(s2, 'tk_perf_01', 'Add composite index idx_p_swarm_posts_run', ['src/db.mjs'], 'landed', { assignee: 'worker-1', verify_status: 'pass', verify_actor: 'verifier', verify_provider: 'claude', verify_receipt: { verifier: 'verifier', provider: 'claude', verdict: 'pass', checks_passed: true, receipt_sha256: '9f10c3ab448e1102', verified_at: ago(3650) }, attempt_count: 1, updated_at: ago(3600) }, 7100),
+    ],
+    posts: [
+      mkP(s2, 1, 'coordinator', 'brief', ['worker-1'], '[goal] SQLite Query Plan Micro-Bench: verify COVERING INDEX on board reads.', 7000, 'tk_perf_01'),
+      mkP(s2, 2, 'worker-1', 'handoff', ['verifier'], '[review] @verifier tk_perf_01 ready. EXPLAIN QUERY PLAN confirms SEARCH USING INDEX (0.4ms p99).', 4200, 'tk_perf_01'),
+      mkP(s2, 3, 'verifier', 'verify', ['coordinator'], '[verify:PASS] @coordinator tk_perf_01 (claude/cross-family) Benchmarked 50k rows with zero regressions.', 3650, 'tk_perf_01'),
+      mkP(s2, 4, 'coordinator', 'signal', ['all'], '[landed] tk_perf_01 @9f10c3ab448e - all swarm tickets complete.', 3600, 'tk_perf_01'),
+    ],
+  };
+
+  return { seq: 100, runs: [authRun, perfRun] };
+}
+
+let demoSwarmState: DemoSwarmState | null = null;
+const getSwarmSb = (): DemoSwarmState => (demoSwarmState ??= createInitialDemoSwarmState());
+
+function extractSwarmMentions(text: string, explicit: unknown = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: unknown) => {
+    const h = String(raw || '').trim().toLowerCase().replace(/^@+/, '');
+    if (!h || seen.has(h)) return;
+    seen.add(h);
+    out.push(h);
+  };
+  if (Array.isArray(explicit)) explicit.forEach(push);
+  SWARM_MENTION_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SWARM_MENTION_RE.exec(text)) !== null) push(m[1]);
+  return out;
+}
+
+function resolveSwarmTargets(members: SwarmMember[], mentions: string[], sender: string): string[] {
+  const targets = new Set<string>();
+  for (const token of mentions) {
+    if (token === 'all') {
+      for (const m of members) if (m.handle !== sender && m.role !== 'monitor' && m.state !== 'retired' && m.state !== 'killed') targets.add(m.handle);
+    } else if (token === 'idle' || token === 'waiting') {
+      for (const m of members) if (m.handle !== sender && m.state === 'waiting' && m.role !== 'monitor') targets.add(m.handle);
+    } else if (token === 'verifiers') {
+      for (const m of members) if (m.role === 'verifier' && m.state !== 'retired' && m.state !== 'killed') targets.add(m.handle);
+    } else if (token === 'authors') {
+      for (const m of members) if (m.role === 'author' && m.state !== 'retired' && m.state !== 'killed') targets.add(m.handle);
+    } else if (SWARM_GROUP_MENTIONS.has(token)) {
+      for (const m of members) if (m.provider === token && m.state !== 'retired' && m.state !== 'killed') targets.add(m.handle);
+    } else {
+      const hit = members.find((m) => m.handle === token);
+      if (hit && hit.state !== 'retired' && hit.state !== 'killed') targets.add(hit.handle);
+    }
+  }
+  return [...targets].sort();
+}
+
+function scrubDemoSwarmBody(rawBody: string, kind: string): { body: string; redacted_secrets: number; taint_level: string; truncated: boolean } {
+  const cap = kind === 'signal' ? 400 : 4000;
+  let text = String(rawBody || '').trim();
+  let redacted = 0;
+  for (const [re, repl] of SWARM_SECRET_RES) {
+    re.lastIndex = 0;
+    text = text.replace(re, (...args) => {
+      redacted += 1;
+      return repl.replace(/\$(\d)/g, (_, i) => String(args[Number(i)] ?? ''));
+    });
+  }
+  const truncated = text.length > cap;
+  if (truncated) text = `${text.slice(0, Math.max(16, cap - 12)).trimEnd()} [truncated]`;
+  const taint_level = SWARM_TAINT_RE.test(text) ? 'tainted' : 'clean';
+  return { body: text, redacted_secrets: redacted, taint_level, truncated };
+}
+
+function buildDemoMentionGraph(run: DemoSwarmRun, upTo?: number): SwarmMentionGraph {
+  const maxPostId = run.posts.length ? run.posts[run.posts.length - 1].post_id : 0;
+  const clamped = upTo != null && Number.isFinite(upTo)
+    ? Math.max(0, Math.min(Math.max(maxPostId, 1), Math.floor(upTo)))
+    : maxPostId;
+  const sliced = run.posts.filter((p) => p.post_id <= clamped);
+  const edgeMap = new Map<string, { from: string; to: string; weight: number; kinds: Set<string>; last_post_id: number }>();
+  const postCounts = new Map<string, number>();
+
+  for (const p of sliced) {
+    postCounts.set(p.sender, (postCounts.get(p.sender) || 0) + 1);
+    const targets = resolveSwarmTargets(run.members, p.mentions, p.sender);
+    for (const target of targets) {
+      const key = `${p.sender}->${target}`;
+      let e = edgeMap.get(key);
+      if (!e) {
+        e = { from: p.sender, to: target, weight: 0, kinds: new Set(), last_post_id: 0 };
+        edgeMap.set(key, e);
+      }
+      e.weight += 1;
+      e.kinds.add(String(p.kind));
+      e.last_post_id = p.post_id;
+    }
+  }
+
+  const edges: SwarmMentionEdge[] = [...edgeMap.values()].map((e) => ({
+    from: e.from,
+    to: e.to,
+    weight: e.weight,
+    kinds: [...e.kinds].sort(),
+    last_post_id: e.last_post_id,
+  }));
+
+  return {
+    ok: true,
+    swarm_id: run.swarm_id,
+    up_to_post_id: clamped,
+    max_post_id: maxPostId,
+    post_ids: run.posts.map((p) => p.post_id),
+    post_count: sliced.length,
+    nodes: run.members.map((m) => ({
+      handle: m.handle,
+      role: String(m.role),
+      provider: m.provider,
+      state: String(m.state),
+      posts_sent: postCounts.get(m.handle) || 0,
+      compaction_count: m.compaction_count,
+    })),
+    edges,
+    latest_post: sliced.length ? sliced[sliced.length - 1] : null,
+  };
+}
+
+function computeDemoLiveness(run: DemoSwarmRun): SwarmLiveness {
+  const nonMonitor = run.members.filter((m) => m.role !== 'monitor' && m.state !== 'retired' && m.state !== 'killed');
+  const working = nonMonitor.filter((m) => m.state === 'working');
+  const waiting = nonMonitor.filter((m) => m.state === 'waiting');
+  const quotaPaused = nonMonitor.filter((m) => m.state === 'quota_paused');
+  const unfinished = run.tickets.filter((t) => !['landed', 'failed'].includes(String(t.status)));
+  const lastMs = Date.parse(run.last_activity_at || run.updated_at) || Date.now();
+  const silentSec = Math.max(0, Math.round((Date.now() - lastMs) / 1000));
+  const alerts: SwarmLivenessAlert[] = [];
+  let unstickTarget: string | null = null;
+
+  if (run.status === 'active' && unfinished.length > 0 && working.length === 0) {
+    const inReview = unfinished.find((t) => t.status === 'in_review');
+    const verified = unfinished.find((t) => t.status === 'verified');
+    const claimedWaiting = unfinished.find((t) => t.status === 'claimed' && waiting.some((m) => m.handle === t.assignee));
+    if (inReview?.verifier && !quotaPaused.some((m) => m.handle === inReview.verifier)) {
+      unstickTarget = inReview.verifier;
+    } else if (verified) {
+      unstickTarget = run.coordinator;
+    } else if (claimedWaiting?.assignee) {
+      unstickTarget = claimedWaiting.assignee;
+    } else {
+      unstickTarget = waiting.find((m) => m.role === 'author')?.handle || run.coordinator;
+    }
+    if (silentSec >= run.stall_threshold_sec) {
+      alerts.push({
+        code: 'quiescent_stall',
+        severity: 'high',
+        silent_sec: silentSec,
+        threshold_sec: run.stall_threshold_sec,
+        unfinished_tickets: unfinished.length,
+        unstick_target: unstickTarget,
+        detail: `Swarm quiescent for ${silentSec}s with ${unfinished.length} unfinished ticket(s); nudge @${unstickTarget}.`,
+      });
+    }
+  }
+
+  for (const m of nonMonitor) {
+    if (m.compaction_count >= run.max_compactions) {
+      alerts.push({
+        code: 'compaction_drift_risk',
+        severity: 'medium',
+        handle: m.handle,
+        compaction_count: m.compaction_count,
+        max_compactions: run.max_compactions,
+        detail: `${m.handle} reached ${m.compaction_count}/${run.max_compactions} compactions; salvage and retire to prevent convention drift.`,
+      });
+    }
+  }
+
+  if (quotaPaused.length > 0) {
+    const busy = new Set(quotaPaused.map((m) => m.provider));
+    const alts = ['codex', 'claude', 'agy', 'dsh'].filter((p) => !busy.has(p));
+    alerts.push({
+      code: 'quota_blocked_swarm',
+      severity: 'high',
+      paused_handles: quotaPaused.map((m) => m.handle),
+      suggested_swap_providers: alts,
+      detail: `${quotaPaused.length} member(s) paused on provider quota; hot-swap provider instead of retry storming.`,
+    });
+  }
+
+  return {
+    ok: true,
+    swarm_id: run.swarm_id,
+    status: alerts.length === 0 ? 'healthy' : alerts.some((a) => a.severity === 'high') ? 'stalled' : 'degraded',
+    silent_sec: silentSec,
+    working_count: working.length,
+    waiting_count: waiting.length,
+    quota_paused_count: quotaPaused.length,
+    unfinished_tickets: unfinished.length,
+    unstick_target: unstickTarget,
+    alerts,
+  };
+}
+
+function summarizeDemoSwarm(run: DemoSwarmRun): SwarmRunSummary {
+  const memberCounts: Record<string, number> = {};
+  for (const m of run.members) {
+    if (m.role === 'monitor') continue;
+    memberCounts[String(m.state)] = (memberCounts[String(m.state)] || 0) + 1;
+  }
+  const ticketCounts: Record<string, number> = {};
+  for (const t of run.tickets) {
+    ticketCounts[String(t.status)] = (ticketCounts[String(t.status)] || 0) + 1;
+  }
+  return {
+    swarm_id: run.swarm_id,
+    title: run.title,
+    goal: run.goal,
+    project_dir: run.project_dir,
+    coordinator: run.coordinator,
+    mode: run.mode,
+    status: run.status,
+    max_compactions: run.max_compactions,
+    stall_threshold_sec: run.stall_threshold_sec,
+    last_activity_at: run.last_activity_at,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    member_counts: memberCounts,
+    ticket_counts: ticketCounts,
+  };
+}
+
+function buildDemoSwarmDetail(run: DemoSwarmRun, upTo?: number, reader?: string | null): SwarmRunDetail {
+  const readerRow = reader ? run.members.find((m) => m.handle === reader.toLowerCase()) : null;
+  const boundary = readerRow ? readerRow.last_read_post_id : run.unread_boundary_post_id;
+  const unreadCount = run.posts.filter((p) => p.post_id > boundary).length;
+  return {
+    swarm_id: run.swarm_id,
+    title: run.title,
+    goal: run.goal,
+    project_dir: run.project_dir,
+    coordinator: run.coordinator,
+    mode: run.mode,
+    status: run.status,
+    max_compactions: run.max_compactions,
+    stall_threshold_sec: run.stall_threshold_sec,
+    last_activity_at: run.last_activity_at,
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+    members: run.members,
+    tickets: run.tickets,
+    board: {
+      ok: true,
+      swarm_id: run.swarm_id,
+      mode: 'summary',
+      unread_boundary_post_id: boundary,
+      unread_count: unreadCount,
+      posts: run.posts,
+    },
+    liveness: computeDemoLiveness(run),
+    mention_graph: buildDemoMentionGraph(run, upTo),
+  };
+}
+
+function appendDemoSwarmPost(
+  run: DemoSwarmRun,
+  opts: { sender: string; kind: string; body: string; mentions?: string[]; ticket_id?: string | null },
+  nowIso: string,
+) {
+  const scrubbed = scrubDemoSwarmBody(opts.body, opts.kind);
+  if (!scrubbed.body) throw new Error('Board post body must not be empty');
+  const mentions = extractSwarmMentions(scrubbed.body, opts.mentions);
+  const targets = resolveSwarmTargets(run.members, mentions, opts.sender);
+  const postId = run.next_post_id++;
+  const post: SwarmPost = {
+    post_id: postId,
+    swarm_id: run.swarm_id,
+    sender: opts.sender,
+    kind: opts.kind,
+    mentions,
+    body: scrubbed.body,
+    redacted_secrets: scrubbed.redacted_secrets,
+    taint_level: scrubbed.taint_level,
+    ticket_id: opts.ticket_id || null,
+    created_at: nowIso,
+  };
+  run.posts.push(post);
+  run.last_activity_at = nowIso;
+  run.updated_at = nowIso;
+  const senderMember = run.members.find((m) => m.handle === opts.sender);
+  if (senderMember) {
+    senderMember.last_read_post_id = Math.max(senderMember.last_read_post_id, postId);
+    senderMember.heartbeat_at = nowIso;
+    senderMember.updated_at = nowIso;
+  }
+  const woken: string[] = [];
+  const skippedQuota: string[] = [];
+  for (const h of targets) {
+    const m = run.members.find((x) => x.handle === h);
+    if (!m) continue;
+    if (m.state === 'quota_paused') {
+      skippedQuota.push(h);
+    } else if (m.state === 'waiting') {
+      m.state = 'working';
+      m.heartbeat_at = nowIso;
+      m.updated_at = nowIso;
+      woken.push(h);
+    }
+  }
+  return { ok: true, post, resolved_targets: targets, woken_members: woken, skipped_quota_paused: skippedQuota, truncated: scrubbed.truncated };
+}
+
+function pickDemoCrossFamilyVerifier(authorProviders: string[]): string {
+  const used = new Set(authorProviders.map((p) => SWARM_PROVIDER_FAMILIES[p] || p));
+  for (const cand of ['claude', 'codex', 'agy', 'muse', 'dsh']) {
+    if (!used.has(SWARM_PROVIDER_FAMILIES[cand] || cand)) return cand;
+  }
+  return 'agy';
+}
+
+function evaluateDemoSwarmAdmission(body: Record<string, unknown>): SwarmAdmitResponse {
+  const rawFiles = Array.isArray(body.candidate_files) ? body.candidate_files : [];
+  const files = [...new Set(rawFiles.map((f) => String(f || '').trim().replaceAll('\\', '/').replace(/^\.\//, '')).filter(Boolean))].sort();
+  const maxWorkers = Math.max(2, Math.min(8, Number(body.max_workers || 4)));
+  const goal = String(body.goal || '');
+  const wantsBoost = SWARM_BOOST_HINT_RE.test(goal);
+
+  if (files.length <= 1) {
+    const mode: SwarmMode = wantsBoost ? 'boost' : 'single';
+    return {
+      ok: true,
+      should_swarm: false,
+      recommended_mode: mode,
+      file_count: files.length,
+      edge_count: 0,
+      disjoint_clusters: files.length,
+      coupling_ratio: 0,
+      rationale: `Only ${files.length} target file(s); single-agent or adversarial boost avoids multi-agent coordination tax (-70% risk on sequential tasks).`,
+      shards: [],
+      verifier: null,
+      monitor: null,
+    };
+  }
+
+  const buckets = new Map<string, string[]>();
+  for (const f of files) {
+    const parts = f.split('/');
+    const key = parts.length >= 2 ? parts.slice(0, 2).join('/') : parts[0];
+    const list = buckets.get(key) || [];
+    list.push(f);
+    buckets.set(key, list);
+  }
+  let groups = [...buckets.values()].map((g) => g.sort()).sort((a, b) => b.length - a.length || a[0].localeCompare(b[0]));
+  if (groups.length > maxWorkers) {
+    const merged = groups.slice(0, maxWorkers).map((g) => [...g]);
+    for (let i = maxWorkers; i < groups.length; i += 1) {
+      merged.sort((a, b) => a.length - b.length);
+      merged[0].push(...groups[i]);
+    }
+    groups = merged.map((g) => g.sort());
+  }
+
+  const coreCoupled = files.filter((f) => /(?:^|\/)(?:db|dashboard|index|app)\.(?:m?js|tsx?)$/i.test(f));
+  const edgeCount = coreCoupled.length > 0 ? Math.max(1, files.length - 1) : Math.max(0, files.length - groups.length);
+  const couplingRatio = coreCoupled.length >= 2 || groups.length < 2 ? 0.67 : 0;
+
+  if (groups.length < 2 || couplingRatio > 0.35) {
+    const mode: SwarmMode = wantsBoost ? 'boost' : 'single';
+    return {
+      ok: true,
+      should_swarm: false,
+      recommended_mode: mode,
+      file_count: files.length,
+      edge_count: edgeCount,
+      disjoint_clusters: groups.length,
+      coupling_ratio: couplingRatio,
+      rationale: `High import coupling (${groups.length} cluster(s), coupling=${couplingRatio}); recommend ${mode} instead of parallel swarm to prevent merge collisions.`,
+      shards: [],
+      verifier: null,
+      monitor: null,
+    };
+  }
+
+  const pool = ['codex', 'claude', 'dsh'];
+  const shards: SwarmAdmitShard[] = groups.map((ownedPaths, idx) => {
+    const provider = pool[idx % pool.length];
+    const label = ownedPaths[0].split('/').slice(0, 2).join('-').replace(/[^a-z0-9_-]/gi, '-').toLowerCase().slice(0, 18);
+    return {
+      handle: `worker-${idx + 1}`,
+      title: `Shard ${idx + 1}: ${label || `worker-${idx + 1}`}`,
+      provider,
+      workspace_mode: 'share',
+      owned_paths: ownedPaths,
+      forbidden_paths: files.filter((f) => !ownedPaths.includes(f)),
+    };
+  });
+  const verifierProvider = pickDemoCrossFamilyVerifier(shards.map((s) => s.provider));
+  const verifier = { handle: 'verifier', role: 'verifier', provider: verifierProvider, workspace_mode: 'inherit', read_only: true };
+  return {
+    ok: true,
+    should_swarm: true,
+    recommended_mode: 'swarm',
+    file_count: files.length,
+    edge_count: edgeCount,
+    disjoint_clusters: groups.length,
+    coupling_ratio: couplingRatio,
+    max_concurrency: shards.length,
+    rationale: `Cleanly decomposable into ${groups.length} disjoint cluster(s) (coupling=${couplingRatio}); spawning ${shards.length} isolated worktree worker(s) + cross-family @verifier (${verifierProvider}) + dormant @monitor.`,
+    shards,
+    verifier,
+    verifiers: [verifier],
+    monitor: { handle: 'monitor', role: 'monitor', state: 'waiting', token_cost_while_idle: 0 },
+  };
+}
+
+function resolveDemoSwarmGet(pathOnly: string, qs: URLSearchParams): unknown {
+  const ssb = getSwarmSb();
+  if (pathOnly === '/api/v7/swarm') {
+    return { ok: true, runs: ssb.runs.map(summarizeDemoSwarm) };
+  }
+  const m = /^\/api\/v7\/swarm\/runs\/([^/]+)(?:\/([a-z-]+))?$/.exec(pathOnly);
+  if (!m) return { ok: false, error: 'Not found' };
+  const swarmId = decodeURIComponent(m[1]);
+  const sub = m[2] || '';
+  const run = ssb.runs.find((r) => r.swarm_id === swarmId);
+  if (!run) throw new Error(`Swarm run not found: ${swarmId}`);
+  const upTo = qs.get('up_to') ? Number(qs.get('up_to')) : undefined;
+  const reader = qs.get('reader');
+  if (!sub) return { ok: true, swarm: buildDemoSwarmDetail(run, upTo, reader) };
+  if (sub === 'replay') return buildDemoMentionGraph(run, upTo);
+  if (sub === 'board') return buildDemoSwarmDetail(run, upTo, reader).board;
+  return { ok: true };
+}
+
+function resolveDemoSwarmPost(sb: DemoSandboxState, pathOnly: string, body: Record<string, unknown>, nowIso: string): unknown {
+  const ssb = getSwarmSb();
+  if (pathOnly === '/api/v7/swarm/admit') {
+    return clone(evaluateDemoSwarmAdmission(body));
+  }
+  if (pathOnly === '/api/v7/swarm/runs') {
+    ssb.seq += 1;
+    const swarmId = `sw_demo_${ssb.seq}`;
+    const title = String(body.title || `Swarm Run ${ssb.seq}`).trim().slice(0, 140);
+    const goal = String(body.goal || 'Coordinate disjoint parallel workers with independent cross-family verification.').trim();
+    const mode: SwarmMode = body.mode === 'boost' || body.mode === 'single' ? body.mode : 'swarm';
+    const rawShards = Array.isArray(body.shards) ? (body.shards as SwarmAdmitShard[]) : [];
+    const members: SwarmMember[] = [
+      {
+        swarm_id: swarmId, handle: 'coordinator', role: 'coordinator', provider: 'agy', provider_family: 'google',
+        model: 'gemini-2.5-pro', workspace_mode: 'inherit', worktree_path: null, state: 'working',
+        owned_paths: [], last_read_post_id: 0, compaction_count: 0, turns_completed: 1, heartbeat_at: nowIso, meta: {}, updated_at: nowIso,
+      },
+      {
+        swarm_id: swarmId, handle: 'monitor', role: 'monitor', provider: 'kernel', provider_family: 'kernel',
+        model: null, workspace_mode: 'inherit', worktree_path: null, state: 'waiting',
+        owned_paths: [], last_read_post_id: 0, compaction_count: 0, turns_completed: 0, heartbeat_at: nowIso, meta: { token_cost_while_idle: 0 }, updated_at: nowIso,
+      },
+    ];
+    const tickets: SwarmTicket[] = [];
+    const authorProviders: string[] = [];
+    rawShards.forEach((sh, idx) => {
+      const handle = String(sh.handle || `worker-${idx + 1}`).toLowerCase();
+      const provider = String(sh.provider || 'codex').toLowerCase();
+      const owned = Array.isArray(sh.owned_paths) ? sh.owned_paths.map(String) : [];
+      authorProviders.push(provider);
+      members.push({
+        swarm_id: swarmId, handle, role: 'author', provider, provider_family: SWARM_PROVIDER_FAMILIES[provider] || provider,
+        model: null, workspace_mode: sh.workspace_mode || 'share', worktree_path: `/workspace/worktrees/${swarmId}-${idx + 1}`,
+        state: 'waiting', owned_paths: owned, last_read_post_id: 0, compaction_count: 0, turns_completed: 0, heartbeat_at: nowIso, meta: {}, updated_at: nowIso,
+      });
+      tickets.push({
+        ticket_id: `tk_${ssb.seq}_${idx + 1}`, swarm_id: swarmId, title: sh.title || `Shard ${idx + 1}`,
+        slice_spec: sh.slice_spec || sh.title || `Shard ${idx + 1}`, owned_paths: owned, depends_on: [],
+        status: 'open', assignee: null, verifier: 'verifier', verify_status: 'pending', verify_receipt: {},
+        verify_actor: null, verify_provider: null, worktree_path: null, branch_name: null, attempt_count: 0, salvage_context: null,
+        created_at: nowIso, updated_at: nowIso,
+      });
+    });
+    if (rawShards.length > 0) {
+      const verProv = pickDemoCrossFamilyVerifier(authorProviders);
+      members.push({
+        swarm_id: swarmId, handle: 'verifier', role: 'verifier', provider: verProv, provider_family: SWARM_PROVIDER_FAMILIES[verProv] || verProv,
+        model: null, workspace_mode: 'inherit', worktree_path: null, state: 'waiting',
+        owned_paths: [], last_read_post_id: 0, compaction_count: 0, turns_completed: 0, heartbeat_at: nowIso,
+        meta: { read_only: true, cross_family_for: [...new Set(authorProviders)] }, updated_at: nowIso,
+      });
+    }
+    const run: DemoSwarmRun = {
+      swarm_id: swarmId, title, goal, project_dir: String(body.project_dir || '/workspace/collab-demo'),
+      coordinator: 'coordinator', mode, status: 'active', max_compactions: 28, stall_threshold_sec: 300,
+      last_activity_at: nowIso, created_at: nowIso, updated_at: nowIso, unread_boundary_post_id: 0, next_post_id: 1,
+      members, tickets, posts: [],
+    };
+    appendDemoSwarmPost(run, { sender: 'coordinator', kind: 'brief', mentions: [], body: `[goal] ${title}: ${goal}` }, nowIso);
+    if (tickets.length > 0) {
+      appendDemoSwarmPost(run, {
+        sender: 'coordinator',
+        kind: 'brief',
+        mentions: members.filter((m) => m.role === 'author').map((m) => m.handle),
+        body: `[fanout] ${tickets.length} shard(s) ready: ${tickets.map((t) => `${t.ticket_id}(${t.title})`).join(', ')}`,
+      }, nowIso);
+    }
+    ssb.runs.unshift(run);
+    recordEvent(sb, 'swarm.created', 'coordinator', `Created swarm ${title} (${swarmId})`);
+    return clone({ ok: true, swarm: buildDemoSwarmDetail(run) });
+  }
+
+  const m = /^\/api\/v7\/swarm\/runs\/([^/]+)\/([a-z-]+)$/.exec(pathOnly);
+  if (!m) throw new Error(`Unknown swarm route: ${pathOnly}`);
+  const swarmId = decodeURIComponent(m[1]);
+  const sub = m[2];
+  const run = ssb.runs.find((r) => r.swarm_id === swarmId);
+  if (!run) throw new Error(`Swarm run not found: ${swarmId}`);
+
+  if (sub === 'post') {
+    const res = appendDemoSwarmPost(run, {
+      sender: String(body.sender || 'coordinator').toLowerCase(),
+      kind: String(body.kind || 'signal'),
+      body: String(body.body || ''),
+      mentions: Array.isArray(body.mentions) ? body.mentions.map(String) : [],
+      ticket_id: body.ticket_id ? String(body.ticket_id) : null,
+    }, nowIso);
+    recordEvent(sb, 'swarm.post', res.post.sender, `Posted #${res.post.post_id} (${res.post.kind}) to ${swarmId}`);
+    return clone(res);
+  }
+
+  if (sub === 'monitor') {
+    const liveness = computeDemoLiveness(run);
+    let target = liveness.unstick_target;
+    if (!target && body.auto_nudge === true) {
+      const inRev = run.tickets.find((t) => t.status === 'in_review');
+      target = inRev?.verifier || run.members.find((x) => x.state === 'waiting' && x.role !== 'monitor')?.handle || run.coordinator;
+    }
+    if (body.auto_nudge === true && target) {
+      const postRes = appendDemoSwarmPost(run, {
+        sender: 'monitor',
+        kind: 'monitor_nudge',
+        mentions: [target],
+        body: `[monitor] @${target} liveness check triggered (${liveness.unfinished_tickets} unfinished ticket(s)). Resume or escalate.`,
+      }, nowIso);
+      recordEvent(sb, 'swarm.monitor_nudge', 'monitor', `Monitor nudged @${target} in ${swarmId}`);
+      return clone({ ...computeDemoLiveness(run), nudge_sent: true, woken_members: postRes.woken_members });
+    }
+    return clone({ ...liveness, nudge_sent: false, woken_members: [] });
+  }
+
+  if (sub === 'member') {
+    const handle = String(body.handle || '').trim().toLowerCase();
+    const action = String(body.action || 'swap').trim().toLowerCase();
+    const member = run.members.find((x) => x.handle === handle);
+    if (!member) throw new Error(`Member ${handle} not found in swarm ${swarmId}`);
+    if (action === 'retire') {
+      member.state = 'retired';
+      member.updated_at = nowIso;
+      appendDemoSwarmPost(run, { sender: 'coordinator', kind: 'signal', body: `[retire] ${handle} retired (${String(body.reason || 'completed')})` }, nowIso);
+      return clone({ ok: true, action: 'retire', member });
+    }
+    if (action === 'set_state') {
+      member.state = String(body.state || 'waiting');
+      member.updated_at = nowIso;
+      return clone({ ok: true, action: 'set_state', member });
+    }
+    if (action === 'swap') {
+      if (!['waiting', 'quota_paused'].includes(String(member.state))) {
+        throw new Error(`Member ${handle} must be waiting or quota_paused to hot-swap (got ${member.state})`);
+      }
+      const prev = member.provider;
+      const nextProv = String(body.new_provider || prev).toLowerCase();
+      member.provider = nextProv;
+      member.provider_family = SWARM_PROVIDER_FAMILIES[nextProv] || nextProv;
+      if (body.new_model) member.model = String(body.new_model);
+      member.state = 'working';
+      member.heartbeat_at = nowIso;
+      member.updated_at = nowIso;
+      appendDemoSwarmPost(run, {
+        sender: 'coordinator',
+        kind: 'quota_swap',
+        mentions: [handle],
+        body: `[swap] @${handle} moved ${prev}->${nextProv} keeping worktree (${String(body.reason || 'quota/capacity')})`,
+      }, nowIso);
+      recordEvent(sb, 'swarm.member_swap', 'coordinator', `Swapped @${handle} ${prev} -> ${nextProv}`);
+      return clone({ ok: true, action: 'swap', previous_provider: prev, member });
+    }
+    if (action === 'salvage') {
+      const repHandle = String(body.replacement_handle || `${handle.slice(0, 26)}-v2`).toLowerCase();
+      const nextProv = String(body.new_provider || (member.state === 'quota_paused' ? pickDemoCrossFamilyVerifier([member.provider]) : member.provider)).toLowerCase();
+      const summary = String(body.progress_summary || 'Salvaged partial worktree progress.');
+      member.state = 'retired';
+      member.updated_at = nowIso;
+      const rep: SwarmMember = {
+        swarm_id: swarmId, handle: repHandle, role: member.role, provider: nextProv,
+        provider_family: SWARM_PROVIDER_FAMILIES[nextProv] || nextProv, model: body.new_model ? String(body.new_model) : null,
+        workspace_mode: member.workspace_mode, worktree_path: member.worktree_path, state: 'working',
+        owned_paths: [...member.owned_paths], last_read_post_id: run.next_post_id - 1, compaction_count: 0, turns_completed: 0,
+        heartbeat_at: nowIso, meta: { salvaged_from: handle }, updated_at: nowIso,
+      };
+      const exIdx = run.members.findIndex((x) => x.handle === repHandle);
+      if (exIdx >= 0) run.members[exIdx] = rep;
+      else run.members.push(rep);
+      for (const tk of run.tickets) {
+        if (tk.assignee === handle && ['claimed', 'in_review'].includes(String(tk.status))) {
+          tk.assignee = repHandle;
+          tk.salvage_context = summary;
+          tk.attempt_count += 1;
+          tk.updated_at = nowIso;
+        }
+      }
+      appendDemoSwarmPost(run, {
+        sender: 'coordinator',
+        kind: 'salvage',
+        mentions: [repHandle],
+        body: `[salvage] @${repHandle} replaced ${handle} (${nextProv}). Context: ${summary.slice(0, 200)}`,
+      }, nowIso);
+      recordEvent(sb, 'swarm.member_salvage', 'coordinator', `Salvaged @${handle} -> @${repHandle}`);
+      return clone({ ok: true, action: 'salvage', retired_handle: handle, replacement: rep });
+    }
+    throw new Error(`Unsupported member lifecycle action: ${action}`);
+  }
+
+  if (sub === 'claim') {
+    const handle = String(body.handle || '').toLowerCase();
+    const member = run.members.find((x) => x.handle === handle);
+    if (!member) throw new Error(`Member ${handle} not found in swarm ${swarmId}`);
+    if (['retired', 'killed', 'quota_paused'].includes(String(member.state))) {
+      throw new Error(`Member ${handle} in state ${member.state} cannot claim tickets`);
+    }
+    const wanted = body.ticket_id ? String(body.ticket_id) : null;
+    const byId = new Map(run.tickets.map((t) => [t.ticket_id, t]));
+    const activeOwned = run.tickets
+      .filter((t) => ['claimed', 'in_review', 'verified'].includes(String(t.status)))
+      .flatMap((t) => (t.owned_paths.length ? t.owned_paths : ['*']));
+    const demoOverlap = (a: string[], b: string[]) => a.some((pa) => b.some((pb) => pa === '*' || pb === '*' || pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`)));
+    const tk = run.tickets.find((t) => {
+      if (t.status !== 'open') return false;
+      if (wanted && t.ticket_id !== wanted) return false;
+      if (!t.depends_on.every((d) => String(byId.get(d)?.status) === 'landed')) return false;
+      const eff = t.owned_paths.length ? t.owned_paths : ['*'];
+      return !(activeOwned.length && demoOverlap(eff, activeOwned));
+    });
+    if (!tk) return { ok: true, claimed: false, ticket: null, reason: 'no_ready_conflict_free_ticket' };
+    tk.status = 'claimed';
+    tk.assignee = handle;
+    tk.attempt_count += 1;
+    tk.branch_name = `swarm/${swarmId}/${tk.ticket_id}`;
+    tk.updated_at = nowIso;
+    member.state = 'working';
+    member.heartbeat_at = nowIso;
+    member.updated_at = nowIso;
+    appendDemoSwarmPost(run, { sender: handle, kind: 'signal', ticket_id: tk.ticket_id, body: `[claim] ${tk.ticket_id} (${tk.title}) paths=${tk.owned_paths.join(',') || '*'}` }, nowIso);
+    return clone({ ok: true, claimed: true, ticket: tk });
+  }
+
+  if (sub === 'submit-review') {
+    const ticketId = String(body.ticket_id || '');
+    const author = String(body.author || body.handle || '').toLowerCase();
+    const tk = run.tickets.find((t) => t.ticket_id === ticketId);
+    if (!tk) throw new Error(`Ticket not found: ${ticketId}`);
+    if (tk.status !== 'claimed') throw new Error(`Ticket ${ticketId} must be claimed to submit for review (got ${tk.status})`);
+    if (tk.assignee && tk.assignee !== author) throw new Error(`Only assignee ${tk.assignee} may submit ${ticketId} for review`);
+    const verifier = tk.verifier || 'verifier';
+    tk.status = 'in_review';
+    tk.verifier = verifier;
+    tk.verify_status = 'pending';
+    tk.updated_at = nowIso;
+    const am = run.members.find((x) => x.handle === author);
+    if (am) {
+      am.state = 'waiting';
+      am.turns_completed += 1;
+      am.updated_at = nowIso;
+    }
+    const postRes = appendDemoSwarmPost(run, {
+      sender: author,
+      kind: 'handoff',
+      mentions: [verifier],
+      ticket_id: ticketId,
+      body: `[review] @${verifier} ${ticketId} ready. ${String(body.diff_summary || 'Ready for cross-family verification.').slice(0, 220)}`,
+    }, nowIso);
+    return clone({ ok: true, ticket: tk, woken_members: postRes.woken_members });
+  }
+
+  if (sub === 'verify') {
+    const ticketId = String(body.ticket_id || '');
+    const verifier = String(body.verifier || body.handle || 'verifier').toLowerCase();
+    const verdict = String(body.verdict || '').toLowerCase();
+    if (!['pass', 'fail'].includes(verdict)) throw new Error('verdict must be "pass" or "fail"');
+    const tk = run.tickets.find((t) => t.ticket_id === ticketId);
+    if (!tk) throw new Error(`Ticket ${ticketId} not found in swarm ${swarmId}`);
+    if (tk.status !== 'in_review') throw new Error(`Ticket ${ticketId} must be in_review to verify (got ${tk.status})`);
+    if (tk.assignee && tk.assignee === verifier) throw new Error(`Anti-self-approval gate: author ${verifier} cannot verify own ticket ${ticketId}`);
+    const vm = run.members.find((x) => x.handle === verifier);
+    const am = tk.assignee ? run.members.find((x) => x.handle === tk.assignee) : null;
+    const verProv = vm?.provider || 'claude';
+    const authProv = am?.provider || '';
+    const crossFamily = !authProv || (SWARM_PROVIDER_FAMILIES[verProv] || verProv) !== (SWARM_PROVIDER_FAMILIES[authProv] || authProv);
+    const receipt = {
+      swarm_id: swarmId, ticket_id: ticketId, verifier, provider: verProv, verdict,
+      summary: String(body.summary || '').slice(0, 400), checks_passed: verdict === 'pass',
+      verified_at: nowIso, receipt_sha256: `demo${(ssb.seq++).toString(16)}f4a90c12`,
+    };
+    tk.status = verdict === 'pass' ? 'verified' : 'claimed';
+    tk.verifier = verifier;
+    tk.verify_status = verdict;
+    tk.verify_receipt = receipt;
+    tk.verify_actor = verifier;
+    tk.verify_provider = verProv;
+    tk.updated_at = nowIso;
+    if (vm) {
+      vm.state = 'waiting';
+      vm.turns_completed += 1;
+      vm.updated_at = nowIso;
+    }
+    const wakeTarget = verdict === 'pass' ? run.coordinator : tk.assignee || run.coordinator;
+    const postRes = appendDemoSwarmPost(run, {
+      sender: verifier,
+      kind: 'verify',
+      mentions: [wakeTarget],
+      ticket_id: ticketId,
+      body: `[verify:${verdict.toUpperCase()}] @${wakeTarget} ${ticketId} (${verProv}${crossFamily ? '/cross-family' : '/same-family'}) ${String(body.summary || '').slice(0, 220)}`,
+    }, nowIso);
+    return clone({ ok: true, cross_family: crossFamily, receipt, ticket: tk, woken_members: postRes.woken_members });
+  }
+
+  if (sub === 'land') {
+    const ticketId = String(body.ticket_id || '');
+    const actor = String(body.actor || 'coordinator').toLowerCase();
+    const tk = run.tickets.find((t) => t.ticket_id === ticketId);
+    if (!tk) throw new Error(`Ticket ${ticketId} not found in swarm ${swarmId}`);
+    if (tk.status !== 'verified' || tk.verify_status !== 'pass' || !tk.verify_actor || tk.verify_actor === tk.assignee) {
+      throw new Error(`Cannot land ${ticketId}: independent verifier PASS receipt is required before merge`);
+    }
+    if (body.rebased_on_main !== true) {
+      throw new Error(`Cannot land ${ticketId}: must rebase on latest main before landing`);
+    }
+    tk.status = 'landed';
+    tk.updated_at = nowIso;
+    const allDone = run.tickets.every((t) => ['landed', 'failed'].includes(String(t.status)));
+    if (allDone) run.status = 'completed';
+    const postRes = appendDemoSwarmPost(run, {
+      sender: actor,
+      kind: 'signal',
+      mentions: allDone ? ['all'] : ['idle'],
+      ticket_id: ticketId,
+      body: `[landed] ${ticketId}${allDone ? ' - all swarm tickets complete' : ' - downstream unlocked'}`,
+    }, nowIso);
+    recordEvent(sb, 'swarm.ticket_landed', actor, `Landed verified ticket ${ticketId} in ${swarmId}`);
+    return clone({ ok: true, swarm_completed: allDone, ticket: tk, woken_members: postRes.woken_members });
+  }
+
+  throw new Error(`Unsupported swarm route: ${pathOnly}`);
+}
 
 export const getDemoTaskLogs = (taskId: string): LiveLogEntry[] =>
   (getSb().logsByTask[taskId] || []).map((row) => normalizeTaskLog(taskId, row));
@@ -40,6 +924,7 @@ export function seedInitialDemoWorkbenchStore() {
 
 export function resetDemoSandbox(): void {
   demoSandbox = createInitialDemoSandbox();
+  demoSwarmState = createInitialDemoSwarmState();
   useWorkbenchStore.getState().resetLogsAndEvents();
   seedInitialDemoWorkbenchStore();
 }
@@ -544,6 +1429,7 @@ export function resolveDemoPost(url: string, body: Record<string, unknown>): unk
   const sb = getSb();
   const pathOnly = url.split('?')[0];
   const nowIso = new Date().toISOString();
+  if (pathOnly.startsWith('/api/v7/swarm')) return resolveDemoSwarmPost(sb, pathOnly, body, nowIso);
   if (POST_ROUTES[pathOnly]) return POST_ROUTES[pathOnly](sb, body, nowIso);
   if (pathOnly in DEMO_STATIC) return clone(DEMO_STATIC[pathOnly]);
   if (pathOnly.startsWith('/api/approvals/')) {
@@ -568,6 +1454,7 @@ export function resolveDemoPost(url: string, body: Record<string, unknown>): unk
 export function resolveDemoGet(url: string): unknown {
   const sb = getSb();
   const [pathOnly, qs = ''] = url.split('?');
+  if (pathOnly.startsWith('/api/v7/swarm')) return clone(resolveDemoSwarmGet(pathOnly, new URLSearchParams(qs)));
   if (pathOnly in DEMO_STATIC) return clone(DEMO_STATIC[pathOnly]);
   if (pathOnly in V6_GET_KEYS) return clone(sb.v6[V6_GET_KEYS[pathOnly]]);
   if (pathOnly.startsWith('/api/v6/')) return clone(sb.v6);

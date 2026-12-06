@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, CheckCircle2, Cpu, Flame, Layers, PauseCircle, PlayCircle, Radio, Scale, ShieldAlert, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, CheckCircle2, Cpu, Flame, Layers, Network, PauseCircle, PlayCircle, Radio, Scale, ShieldAlert, ShieldCheck, Sparkles, Zap } from 'lucide-react';
 import { toast } from 'sonner';
+import { SwarmBoardPanel } from '../components/SwarmBoardPanel';
 import { ActionButton, Badge, EmptyState, Panel, StatTile, TabBar } from '../components/ui';
 import { apiPost, isStaticDemoMode } from '../lib/api';
 import { useApiAction, usePollingResource } from '../lib/hooks';
 import { formatStateLabel, type Lang, tr } from '../lib/i18n';
 
-type SubTab = 'governance' | 'fleet' | 'arena' | 'grokops';
+type SubTab = 'governance' | 'fleet' | 'arena' | 'grokops' | 'swarm';
 type Dict = Record<string, unknown>;
 type InstTier = 'L1_hard_constraint' | 'L2_automated_check' | 'L3_prose_rule';
 
@@ -174,6 +175,7 @@ export function GovernanceView({ lang, theme }: { lang: Lang; theme: 'dark' | 'l
     { id: 'fleet' as SubTab, icon: Cpu, label: tr(lang, '3,000-Agent Fleet & ACP', '3,000 逻辑体舰队与四协议') },
     { id: 'arena' as SubTab, icon: Scale, label: tr(lang, 'Blind Arena & Truth Ladder', '盲测竞技场与真值天梯') },
     { id: 'grokops' as SubTab, icon: Flame, label: tr(lang, 'War Rooms, Routines & FinOps', '作战室 / 例程 / 微应用 / 火焰图') },
+    { id: 'swarm' as SubTab, icon: Network, label: tr(lang, 'Swarm Cortex & Board', '蜂群中枢与协作看板') },
   ];
 
   const kpiRow = (cols: string, items: Array<[string, string, string]>) => (
@@ -445,6 +447,8 @@ export function GovernanceView({ lang, theme }: { lang: Lang; theme: 'dark' | 'l
           </Panel>
         </div>
       )}
+
+      {subTab === 'swarm' && <SwarmBoardPanel lang={lang} theme={theme} />}
     </div>
   );
 }

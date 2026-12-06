@@ -36,6 +36,36 @@ function scaffoldOpts(a, defaultOut) {
   return { projectDir: a.project_dir || null, projectName: a.project || null, write: a.write === true, overwrite: a.overwrite === true, outputPath: a.output_path || defaultOut };
 }
 
+const SWARM_DETACHED = Object.freeze({ ok: true, detached: true, status: 'detached', module_id: 'swarm-cortex' });
+const PRIVILEGED_SWARM_ACTIONS = new Set([
+  'swarm_verify', 'swarm_land', 'swarm_swap', 'swarm_salvage', 'swarm_retire', 'swarm_set_state',
+]);
+
+function dispatchSwarmConsensus(db, act, a, opts) {
+  if (PRIVILEGED_SWARM_ACTIONS.has(act)) assertOperatorAuthority(opts, `collab_consensus.${act}`);
+  ensureKernelPacksBooted({ db });
+  const callerOrigin = opts?.fromMcpProtocol ? 'mcp' : 'internal';
+  const call = (cap, payload) => callCapabilitySync(cap, payload, { fallback: SWARM_DETACHED, callerOrigin });
+  const { db: _d, onEvent: _e, ...safeA } = (a && typeof a === 'object' ? a : {});
+  const swarmId = safeA.swarm_id || safeA.room_id || null;
+  if (act === 'swarm_admit') return call('swarm-cortex:admit', { ...safeA, db });
+  if (act === 'swarm_create') return call('swarm-cortex:create', { ...safeA, db });
+  if (act === 'swarm_list') return call('swarm-cortex:lifecycle', { action: 'list', db });
+  if (act === 'swarm_status') return call('swarm-cortex:lifecycle', { ...safeA, action: 'status', swarm_id: swarmId, db });
+  if (act === 'swarm_fanout') return call('swarm-cortex:fanout', { ...safeA, swarm_id: swarmId, db });
+  if (act === 'swarm_post') return call('swarm-cortex:post', { ...safeA, swarm_id: swarmId, db });
+  if (act === 'swarm_board') return call('swarm-cortex:board', { ...safeA, swarm_id: swarmId, db });
+  if (act === 'swarm_claim') return call('swarm-cortex:claim-next', { ...safeA, swarm_id: swarmId, db });
+  if (act === 'swarm_submit_review') return call('swarm-cortex:verify-ticket', { ...safeA, action: 'submit_review', swarm_id: swarmId, db });
+  if (act === 'swarm_verify') return call('swarm-cortex:verify-ticket', { ...safeA, action: 'verify', swarm_id: swarmId, db });
+  if (act === 'swarm_land') return call('swarm-cortex:land-ticket', { ...safeA, swarm_id: swarmId, db });
+  if (act === 'swarm_monitor') return call('swarm-cortex:monitor', { ...safeA, swarm_id: swarmId, db });
+  if (['swarm_swap', 'swarm_salvage', 'swarm_retire', 'swarm_set_state', 'swarm_replay'].includes(act)) {
+    return call('swarm-cortex:lifecycle', { ...safeA, action: act.slice('swarm_'.length), swarm_id: swarmId, db });
+  }
+  return null;
+}
+
 export const collaborationTools = {
   collab_worktree_comments: (db, a, opts) => dispatchAction('collab_worktree_comments', a.action, {
     list: () => worktreeCommentOps.list(db, a.task_id),
@@ -52,6 +82,10 @@ export const collaborationTools = {
 
   collab_consensus(db, a, opts) {
     const act = a.action, op = resolveToolOperator(opts, a);
+    if (String(act || '').startsWith('swarm_')) {
+      const swarmRes = dispatchSwarmConsensus(db, act, a, opts);
+      if (swarmRes !== null) return swarmRes;
+    }
     if (act === 'arena_falsify' || (act === 'arena_list' && Boolean(a.reveal_blind))) assertOperatorAuthority(opts, `collab_consensus.${act}`);
     return dispatchAction('collab_consensus', act, {
       arena_create: () => ({ arena: v6Core.createArenaRun(db, a) }), arena_candidate: () => v6Core.submitBlindCandidate(db, a),

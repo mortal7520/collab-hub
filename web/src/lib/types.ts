@@ -207,3 +207,297 @@ export interface EvolutionSummaryResponse {
   summary: { counts: Record<string, number>; open_total: number; applied_total: number; calibrated_pairs: number };
   items: Array<{ item_id: string; source: string; category: string; severity: string; component?: string; title: string; status: string; proposed_fix?: string; created_at?: string }>;
 }
+
+export type SwarmMode = 'swarm' | 'boost' | 'single';
+export type SwarmRunStatus = 'active' | 'paused' | 'completed' | 'retired';
+export type SwarmMemberRole = 'coordinator' | 'author' | 'verifier' | 'monitor' | 'researcher';
+export type SwarmMemberState = 'working' | 'waiting' | 'quota_paused' | 'retired' | 'killed';
+export type SwarmPostKind =
+  | 'brief'
+  | 'signal'
+  | 'question'
+  | 'verify'
+  | 'handoff'
+  | 'monitor_nudge'
+  | 'decision'
+  | 'quota_swap'
+  | 'salvage';
+export type SwarmTicketStatus = 'open' | 'claimed' | 'in_review' | 'verified' | 'landed' | 'failed' | 'blocked';
+
+export interface SwarmRunSummary {
+  swarm_id: string;
+  title: string;
+  goal: string;
+  project_dir?: string;
+  coordinator?: string;
+  mode: SwarmMode;
+  status: SwarmRunStatus | string;
+  max_compactions?: number;
+  stall_threshold_sec?: number;
+  last_activity_at: string;
+  created_at?: string;
+  updated_at?: string;
+  member_counts: Record<string, number>;
+  ticket_counts: Record<string, number>;
+}
+
+export interface SwarmListResponse {
+  ok: boolean;
+  detached?: boolean;
+  status?: string;
+  module_id?: string;
+  capability?: string;
+  runs?: SwarmRunSummary[];
+}
+
+export interface SwarmMember {
+  swarm_id?: string;
+  handle: string;
+  role: SwarmMemberRole | string;
+  provider: string;
+  provider_family?: string;
+  model?: string | null;
+  workspace_mode?: string;
+  worktree_path?: string | null;
+  state: SwarmMemberState | string;
+  owned_paths: string[];
+  last_read_post_id: number;
+  compaction_count: number;
+  turns_completed: number;
+  heartbeat_at?: string;
+  meta?: Record<string, unknown>;
+  updated_at?: string;
+}
+
+export interface SwarmVerifyReceipt {
+  swarm_id?: string;
+  ticket_id?: string;
+  verifier?: string;
+  provider?: string;
+  verdict?: 'pass' | 'fail' | string;
+  summary?: string;
+  checks_passed?: boolean;
+  test_cmd?: string;
+  verified_at?: string;
+  receipt_sha256?: string;
+}
+
+export interface SwarmTicket {
+  ticket_id: string;
+  swarm_id?: string;
+  title: string;
+  slice_spec?: string;
+  owned_paths: string[];
+  depends_on: string[];
+  status: SwarmTicketStatus | string;
+  assignee: string | null;
+  verifier: string | null;
+  verify_status: string;
+  verify_receipt?: SwarmVerifyReceipt;
+  verify_actor?: string | null;
+  verify_provider?: string | null;
+  worktree_path?: string | null;
+  branch_name?: string | null;
+  attempt_count: number;
+  salvage_context?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SwarmPost {
+  post_id: number;
+  swarm_id?: string;
+  sender: string;
+  kind: SwarmPostKind | string;
+  mentions: string[];
+  body: string;
+  redacted_secrets: number;
+  taint_level: 'clean' | 'untrusted' | 'tainted' | string;
+  ticket_id: string | null;
+  created_at: string;
+}
+
+export interface SwarmBoardPayload {
+  ok?: boolean;
+  swarm_id?: string;
+  mode?: string;
+  unread_boundary_post_id: number;
+  unread_count: number;
+  posts: SwarmPost[];
+}
+
+export interface SwarmLivenessAlert {
+  code: string;
+  severity: 'high' | 'medium' | 'low' | string;
+  detail: string;
+  handle?: string;
+  silent_sec?: number;
+  threshold_sec?: number;
+  unfinished_tickets?: number;
+  compaction_count?: number;
+  max_compactions?: number;
+  paused_handles?: string[];
+  unstick_target?: string | null;
+  suggested_swap_providers?: string[];
+}
+
+export interface SwarmLiveness {
+  ok?: boolean;
+  detached?: boolean;
+  swarm_id?: string;
+  status: 'healthy' | 'degraded' | 'stalled' | 'empty' | string;
+  silent_sec: number;
+  working_count: number;
+  waiting_count: number;
+  quota_paused_count: number;
+  unfinished_tickets: number;
+  unstick_target: string | null;
+  alerts: SwarmLivenessAlert[];
+  nudge_sent?: boolean;
+  woken_members?: string[];
+}
+
+export interface SwarmMentionNode {
+  handle: string;
+  role: string;
+  provider: string;
+  state: string;
+  posts_sent: number;
+  compaction_count: number;
+}
+
+export interface SwarmMentionEdge {
+  from: string;
+  to: string;
+  weight: number;
+  kinds: string[];
+  last_post_id: number;
+}
+
+export interface SwarmMentionGraph {
+  ok?: boolean;
+  detached?: boolean;
+  swarm_id?: string;
+  up_to_post_id: number;
+  max_post_id: number;
+  post_ids?: number[];
+  post_count: number;
+  nodes: SwarmMentionNode[];
+  edges: SwarmMentionEdge[];
+  latest_post?: SwarmPost | null;
+}
+
+export interface SwarmRunDetail {
+  swarm_id: string;
+  title: string;
+  goal: string;
+  project_dir: string;
+  coordinator: string;
+  mode: SwarmMode;
+  status: SwarmRunStatus | string;
+  max_compactions: number;
+  stall_threshold_sec: number;
+  last_activity_at: string;
+  created_at?: string;
+  updated_at?: string;
+  members: SwarmMember[];
+  tickets: SwarmTicket[];
+  board: SwarmBoardPayload;
+  liveness: SwarmLiveness;
+  mention_graph: SwarmMentionGraph;
+}
+
+export interface SwarmRunDetailResponse {
+  ok: boolean;
+  detached?: boolean;
+  status?: string;
+  module_id?: string;
+  swarm?: SwarmRunDetail | null;
+}
+
+export interface SwarmAdmitShard {
+  handle: string;
+  title: string;
+  provider: string;
+  workspace_mode?: string;
+  owned_paths: string[];
+  forbidden_paths?: string[];
+  slice_spec?: string;
+}
+
+export interface SwarmAdmitResponse {
+  ok: boolean;
+  detached?: boolean;
+  should_swarm: boolean;
+  recommended_mode: SwarmMode;
+  file_count: number;
+  edge_count: number;
+  edge_density?: number;
+  disjoint_clusters: number;
+  coupling_ratio: number;
+  largest_cluster_share?: number;
+  max_concurrency?: number;
+  rationale: string;
+  shards: SwarmAdmitShard[];
+  verifier: { handle: string; role: string; provider: string; workspace_mode?: string; read_only?: boolean } | null;
+  verifiers?: Array<{ handle: string; role: string; provider: string; workspace_mode?: string; read_only?: boolean }>;
+  monitor: { handle: string; role: string; state: string; token_cost_while_idle?: number } | null;
+}
+
+export interface SwarmCreateResponse {
+  ok: boolean;
+  detached?: boolean;
+  swarm?: SwarmRunDetail;
+}
+
+export interface SwarmPostResponse {
+  ok: boolean;
+  detached?: boolean;
+  post?: SwarmPost;
+  resolved_targets?: string[];
+  woken_members?: string[];
+  skipped_quota_paused?: string[];
+  truncated?: boolean;
+}
+
+export interface SwarmMemberActionResponse {
+  ok: boolean;
+  detached?: boolean;
+  action?: string;
+  member?: SwarmMember;
+  previous_provider?: string;
+  retired_handle?: string;
+  replacement?: SwarmMember;
+}
+
+export interface SwarmClaimResponse {
+  ok: boolean;
+  detached?: boolean;
+  claimed?: boolean;
+  ticket?: SwarmTicket | null;
+  reason?: string;
+}
+
+export interface SwarmSubmitReviewResponse {
+  ok: boolean;
+  detached?: boolean;
+  ticket?: SwarmTicket;
+  woken_members?: string[];
+}
+
+export interface SwarmVerifyResponse {
+  ok: boolean;
+  detached?: boolean;
+  cross_family?: boolean;
+  receipt?: SwarmVerifyReceipt;
+  ticket?: SwarmTicket;
+  woken_members?: string[];
+}
+
+export interface SwarmLandResponse {
+  ok: boolean;
+  detached?: boolean;
+  swarm_completed?: boolean;
+  ticket?: SwarmTicket;
+  woken_members?: string[];
+}

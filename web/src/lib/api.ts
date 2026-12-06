@@ -7,6 +7,22 @@ import {
   seedInitialDemoWorkbenchStore,
 } from './demoSandbox';
 import { useWorkbenchStore } from '../stores/useWorkbenchStore';
+import type {
+  SwarmAdmitResponse,
+  SwarmAdmitShard,
+  SwarmClaimResponse,
+  SwarmCreateResponse,
+  SwarmLandResponse,
+  SwarmListResponse,
+  SwarmLiveness,
+  SwarmMemberActionResponse,
+  SwarmMentionGraph,
+  SwarmMode,
+  SwarmPostResponse,
+  SwarmRunDetailResponse,
+  SwarmSubmitReviewResponse,
+  SwarmVerifyResponse,
+} from './types';
 
 export { getDemoTaskLogs, resetDemoSandbox, seedInitialDemoWorkbenchStore };
 
@@ -59,4 +75,106 @@ export function apiPost<T = unknown>(url: string, body: Record<string, unknown> 
 
 export function apiPut<T = unknown>(url: string, body: Record<string, unknown> = {}): Promise<T> {
   return apiMutate<T>('PUT', url, body);
+}
+
+const swarmRunUrl = (swarmId: string, sub = '') =>
+  `/api/v7/swarm/runs/${encodeURIComponent(swarmId)}${sub ? `/${sub}` : ''}`;
+
+export function fetchSwarmRuns(): Promise<SwarmListResponse> {
+  return apiGet<SwarmListResponse>('/api/v7/swarm');
+}
+
+export function fetchSwarmRun(
+  swarmId: string,
+  opts?: { reader?: string; mode?: string; limit?: number; upTo?: number },
+): Promise<SwarmRunDetailResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.reader) qs.set('reader', opts.reader);
+  if (opts?.mode) qs.set('mode', opts.mode);
+  if (opts?.limit != null) qs.set('limit', String(opts.limit));
+  if (opts?.upTo != null) qs.set('up_to', String(opts.upTo));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiGet<SwarmRunDetailResponse>(`${swarmRunUrl(swarmId)}${suffix}`);
+}
+
+export function fetchSwarmReplay(swarmId: string, upTo?: number): Promise<SwarmMentionGraph> {
+  const suffix = upTo != null ? `?up_to=${encodeURIComponent(String(upTo))}` : '';
+  return apiGet<SwarmMentionGraph>(`${swarmRunUrl(swarmId, 'replay')}${suffix}`);
+}
+
+export function admitSwarm(payload: {
+  goal: string;
+  candidate_files: string[];
+  max_workers?: number;
+  project_dir?: string;
+}): Promise<SwarmAdmitResponse> {
+  return apiPost<SwarmAdmitResponse>('/api/v7/swarm/admit', payload);
+}
+
+export function createSwarmRun(payload: {
+  title: string;
+  goal: string;
+  mode?: SwarmMode;
+  shards?: SwarmAdmitShard[];
+  project_dir?: string;
+}): Promise<SwarmCreateResponse> {
+  return apiPost<SwarmCreateResponse>('/api/v7/swarm/runs', payload);
+}
+
+export function postSwarmMessage(
+  swarmId: string,
+  payload: { sender: string; kind: string; body: string; mentions?: string[]; ticket_id?: string },
+): Promise<SwarmPostResponse> {
+  return apiPost<SwarmPostResponse>(swarmRunUrl(swarmId, 'post'), payload);
+}
+
+export function monitorSwarmRun(
+  swarmId: string,
+  payload: { auto_nudge?: boolean } = { auto_nudge: true },
+): Promise<SwarmLiveness> {
+  return apiPost<SwarmLiveness>(swarmRunUrl(swarmId, 'monitor'), payload);
+}
+
+export function mutateSwarmMember(
+  swarmId: string,
+  payload: {
+    action: 'swap' | 'salvage' | 'retire' | 'set_state';
+    handle: string;
+    new_provider?: string;
+    new_model?: string;
+    progress_summary?: string;
+    state?: string;
+    reason?: string;
+    replacement_handle?: string;
+  },
+): Promise<SwarmMemberActionResponse> {
+  return apiPost<SwarmMemberActionResponse>(swarmRunUrl(swarmId, 'member'), payload);
+}
+
+export function claimSwarmTicket(
+  swarmId: string,
+  payload: { handle: string; ticket_id?: string },
+): Promise<SwarmClaimResponse> {
+  return apiPost<SwarmClaimResponse>(swarmRunUrl(swarmId, 'claim'), payload);
+}
+
+export function submitSwarmReview(
+  swarmId: string,
+  payload: { ticket_id: string; author: string; diff_summary?: string; files_modified?: string[] },
+): Promise<SwarmSubmitReviewResponse> {
+  return apiPost<SwarmSubmitReviewResponse>(swarmRunUrl(swarmId, 'submit-review'), payload);
+}
+
+export function verifySwarmTicket(
+  swarmId: string,
+  payload: { ticket_id: string; verifier: string; verdict: 'pass' | 'fail'; summary: string; test_cmd?: string },
+): Promise<SwarmVerifyResponse> {
+  return apiPost<SwarmVerifyResponse>(swarmRunUrl(swarmId, 'verify'), payload);
+}
+
+export function landSwarmTicket(
+  swarmId: string,
+  payload: { ticket_id: string; actor: string; rebased_on_main: boolean; head_sha?: string },
+): Promise<SwarmLandResponse> {
+  return apiPost<SwarmLandResponse>(swarmRunUrl(swarmId, 'land'), payload);
 }

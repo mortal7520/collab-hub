@@ -10,7 +10,7 @@ const MIXED_READONLY_ACTIONS = Object.freeze(Object.fromEntries(Object.entries({
   collab_worktree_comments: 'list', collab_merge_queue: 'list', collab_room: 'list',
   collab_evolve: 'list list_institutions audit_rule_rot', collab_approvals: 'list list_brakes',
   collab_budget: 'list evaluate', collab_triggers: 'list routine_list war_room_list microapp_list',
-  collab_webhooks: 'list', collab_artifacts: 'get list', collab_consensus: 'list get',
+  collab_webhooks: 'list', collab_artifacts: 'get list', collab_consensus: 'list get swarm_list swarm_status swarm_admit swarm_replay',
   collab_lessons: 'list search', collab_usage: 'live audit traces compress_context',
   collab_graph: 'list_assets blast_radius coverage mission_graph distill_context',
   collab_evidence: 'list summary goldfish_review_brief',
@@ -24,6 +24,8 @@ export function isMutatingToolCall(toolName, toolArgs = {}) {
   if (name === 'collab_doctor') return Boolean(toolArgs?.backup);
   const act = String(toolArgs?.action || '').trim().toLowerCase();
   if (name === 'collab_graph' && act === 'arch_health') return toolArgs?.persist_scan !== false;
+  if (name === 'collab_consensus' && act === 'swarm_board') return Boolean(toolArgs?.mark_read);
+  if (name === 'collab_consensus' && act === 'swarm_monitor') return Boolean(toolArgs?.auto_nudge);
   return Object.hasOwn(MIXED_READONLY_ACTIONS, name) ? !MIXED_READONLY_ACTIONS[name].has(act) : true;
 }
 

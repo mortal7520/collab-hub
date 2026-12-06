@@ -37,7 +37,7 @@ test('Invariant 1: modules.json is single immutable declarative spec matching di
   const raw = fs.readFileSync(path.join(REPO_ROOT, 'modules.json'), 'utf8');
   const reg = JSON.parse(raw);
   assert.equal(reg.schema_version, 'collabhub-modules/v1');
-  assert.equal(reg.modules.length, 16, 'expected 16 declared capability packs');
+  assert.equal(reg.modules.length, 17, 'expected 17 declared capability packs');
   assert.equal(Object.keys(reg.capability_slots || {}).length, 12, 'expected 12 declared capability slots');
 
   // Spec vs Status separation: never persist volatile health fields in tracked modules.json
