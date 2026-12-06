@@ -1,0 +1,192 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb, setCooldown } from '../core/db.mjs';
+import { runEngineTurn, selectEngine } from '../core/engines.mjs';
+import { getProcessStartTimeAsync, killProcessTree, snapshotWindowsProcessTree } from '../core/proc.mjs';
+import { reconcileOnce } from '../core/reconcile.mjs';
+import { advanceCiRound, cancelTask, createTask, executeTask, getTask, MAX_CI_ROUNDS, planExecution, runDurableStep } from '../core/runtime.mjs';
+import { assertMagpieOAuthClean } from '../core/tools.mjs';
+import { runBlindReview } from '../adapters/review.mjs';
+
+test('Law #2: planExecution defaults to 1 engine; collapses overlapping file_sets; parallelizes only disjoint sets with leases', () => {
+  const db = openDb(':memory:');
+  const pDefault = planExecution(db, { prompt: 'fix bug' });
+  assert.equal(pDefault.mode, 'single_agent');
+  assert.equal(pDefault.workers.length, 1);
+
+  const pOverlap = planExecution(db, { prompt: 'edit', fileSets: [['src/a.mjs', 'src/b.mjs'], ['src/b.mjs', 'src/c.mjs']] });
+  assert.equal(pOverlap.mode, 'single_agent');
+  assert.equal(pOverlap.workers.length, 1);
+
+  const pNoLease = planExecution(db, { prompt: 'edit', fileSets: [['src/a.mjs'], ['src/c.mjs']], leasesAvailable: false });
+  assert.equal(pNoLease.mode, 'single_agent');
+
+  const pDisjoint = planExecution(db, { prompt: 'edit', fileSets: [['src/a.mjs'], ['src/c.mjs']], leasesAvailable: true });
+  assert.equal(pDisjoint.mode, 'parallel_disjoint');
+  assert.equal(pDisjoint.workers.length, 2);
+  db.close();
+});
+
+test('Law #3: CI hard cap at MAX_CI_ROUNDS = 2 always stops in needs_human on round 3', async () => {
+  const db = openDb(':memory:');
+  const task = createTask(db, { prompt: 'ship feature', member: 'codex', maxCiRounds: 5 });
+  assert.equal(task.max_ci_rounds, MAX_CI_ROUNDS);
+
+  const r1 = await advanceCiRound(db, task.id, async () => ({ ok: false, summary: 'lint failed' }));
+  assert.equal(r1.task.status, 'ci_failed');
+
+  const r2 = await advanceCiRound(db, task.id, async () => ({ ok: false, summary: 'test failed again' }));
+  assert.equal(r2.task.status, 'needs_human');
+
+  let calledRound3 = false;
+  const r3 = await advanceCiRound(db, task.id, async () => { calledRound3 = true; return { ok: true }; });
+  assert.equal(calledRound3, false, 'CI runner must never execute round 3');
+  assert.equal(r3.stopped, true);
+  assert.equal(r3.task.status, 'needs_human');
+  db.close();
+});
+
+test('Law #4 + P1-8: blind review derives author from DB/branch/git, rejects author spoofing, same family, and ambiguous author/reviewer', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v10-rev-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'T'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'f.mjs'), 'export const x = 1;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'c1'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['checkout', '-b', 'collab/codex/t_rev1'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'f.mjs'), 'export const x = 2;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'c2'], { cwd: dir, windowsHide: true });
+  // Create a second branch authored by claude to test P1-N1 task_id <-> headRef binding!
+  execFileSync('git', ['checkout', '-b', 'collab/claude/t_other', 'main'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'f.mjs'), 'export const x = 3;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'c3'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['checkout', 'collab/codex/t_rev1'], { cwd: dir, windowsHide: true });
+
+  const db = openDb(':memory:');
+  const authored = createTask(db, { id: 't_rev1', prompt: 'update x', member: 'codex', branchName: 'collab/codex/t_rev1' });
+  // Untracked main commit cannot bypass server author derivation via caller-declared authorMember!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, headRef: 'main', authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_UNVERIFIABLE');
+  // P1-N1: Borrowing codex's taskId while pointing headRef at claude's branch MUST be rejected!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, headRef: 'collab/claude/t_other', reviewerMember: 'claude', spec: 'x' }), (e) => e.code === 'AUTHOR_MISMATCH');
+  // Caller spoofing authorMember='claude' against codex-owned task/branch MUST be rejected!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_MISMATCH');
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, headRef: 'collab/codex/t_rev1', authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_MISMATCH');
+  // Same family and ambiguous reviewer/author families MUST be rejected!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'SAME_FAMILY_REVIEW_FORBIDDEN');
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, reviewerMember: 'dsh', spec: 'x' }), (e) => e.code === 'AMBIGUOUS_REVIEWER_FAMILY');
+  const dshTask = createTask(db, { id: 't_dsh1', prompt: 'dsh edit', member: 'dsh', branchName: 'collab/codex/t_rev1' });
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: dshTask.id, reviewerMember: 'claude', spec: 'x' }), (e) => e.code === 'AMBIGUOUS_AUTHOR_FAMILY');
+
+  // Server derives author='codex' automatically from taskId/branch with zero caller declaration!
+  const packetRes = await runBlindReview(db, { repoDir: dir, taskId: authored.id, reviewerMember: 'claude', spec: 'Update x to 2', execute: false });
+  assert.equal(packetRes.ok, true);
+  assert.equal(packetRes.author, 'codex');
+  assert.equal(packetRes.author_source, 'task_db');
+  assert.notEqual(packetRes.author_family, packetRes.reviewer_family);
+  assert.equal(packetRes.packet.contains_author_transcript, false);
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Law #6: Magpie refuses startup when consumer OAuth pattern exists in config', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v10-oauth-'));
+  const badCfg = path.join(dir, 'config.json');
+  fs.writeFileSync(badCfg, JSON.stringify({ providers: [{ name: 'antigravity-oauth', refresh_token: 'fake' }] }), 'utf8');
+  assert.equal(assertMagpieOAuthClean([badCfg]).ok, false);
+
+  const db = openDb(':memory:');
+  const magpieAgent = { id: 'magpie', driver: 'magpie-api', config: { magpie_config_paths: [badCfg] } };
+  await assert.rejects(() => runEngineTurn(db, magpieAgent, { cwd: dir, prompt: 'test' }), (err) => err.code === 'MAGPIE_OAUTH_FORBIDDEN');
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('P1-4 CAS state machine + 429 cooldown failover + P1-5 remote task protection', async () => {
+  const db = openDb(':memory:');
+  const task = createTask(db, { prompt: 'do work', member: 'codex' });
+  const calls = [];
+  const done = await executeTask(db, task.id, {
+    testExecutor: async (agent) => {
+      calls.push(agent.id);
+      if (agent.id === 'codex') { const e = new Error('HTTP 429 rate limit exceeded'); e.is429 = true; throw e; }
+      return { ok: true, text: `completed by ${agent.id}` };
+    },
+  });
+  assert.equal(calls[0], 'codex');
+  assert.notEqual(calls[1], 'codex');
+  assert.equal(done.status, 'completed');
+  // Completed task cannot be re-executed (CAS guard!)
+  await assert.rejects(() => executeTask(db, task.id, { testExecutor: async () => ({ ok: true, text: 'dup' }) }), (e) => e.code === 'TASK_ALREADY_TERMINAL');
+  assert.throws(() => selectEngine(db, { member: 'codex' }), (e) => e.code === 'ENGINE_UNAVAILABLE');
+  setCooldown(db, 'codex', 60, 'test');
+
+  // Cancelled task cannot be overwritten or re-executed
+  const t2 = createTask(db, { prompt: 'cancel me', member: 'claude' });
+  cancelTask(db, t2.id);
+  await assert.rejects(() => executeTask(db, t2.id, { testExecutor: async () => ({ ok: true, text: 'no' }) }), (e) => e.code === 'TASK_ALREADY_TERMINAL');
+
+  // P1-5 & Reconcile Cross-Boot: Remote DSH task + step across hub reboot MUST NOT be orphaned, and resume re-attaches via external_id!
+  const tRemote = createTask(db, { prompt: 'remote dsh', member: 'dsh' });
+  const past400s = new Date(Date.now() - 400_000).toISOString();
+  db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old_crashed', external_id = 'run_123', updated_at = ? WHERE id = ?").run(past400s, tRemote.id);
+  db.prepare("INSERT INTO steps (id, task_id, step_key, kind, status, input_hash, output_json, attempts, started_at) VALUES ('s_rem', ?, 'exec:implement:r0', 'engine_turn', 'running', 'h', '{}', 1, ?)").run(tRemote.id, past400s);
+  const rec = await reconcileOnce(db, { currentBootId: 'boot_new_restarted' });
+  assert.equal(rec.orphaned_tasks.includes(tRemote.id), false, 'Cross-boot remote DSH task must NEVER be orphaned');
+  assert.equal(rec.orphaned_steps.includes('s_rem'), false, 'Cross-boot remote DSH step must NEVER be orphaned');
+  assert.ok(rec.preserved_remote_tasks.some((r) => r.task_id === tRemote.id && r.external_id === 'run_123'));
+  assert.equal(getTask(db, tRemote.id).status, 'running');
+
+  // Re-attaching prior-boot remote task passes existing externalId so driver polls instead of re-sending
+  let seenExternalId = null;
+  const reattached = await executeTask(db, tRemote.id, {
+    testExecutor: async (_agent, opts) => {
+      seenExternalId = opts.externalId;
+      return { ok: true, external_id: opts.externalId, text: 'reattached ok' };
+    },
+  });
+  assert.equal(seenExternalId, 'run_123');
+  assert.equal(reattached.status, 'completed');
+  db.close();
+});
+
+test('Gate #6 + P1-6: prior-boot surviving child is killed on restart, marked orphaned, and resumed with step replay', async () => {
+  const db = openDb(':memory:');
+  const task = createTask(db, { prompt: 'long work', member: 'codex' });
+
+  let step1Runs = 0;
+  await runDurableStep(db, task.id, 'step1', 'prep', { a: 1 }, async () => { step1Runs += 1; return { prepared: true }; });
+
+  // Spawn real child + grandchild tree simulating a child that survived a hub crash from an older boot_id
+  const child = spawn(process.execPath, ['-e', 'const { spawn } = require("child_process"); spawn(process.execPath, ["-e", "setTimeout(()=>{}, 60000)"], { stdio: "ignore" }); setTimeout(()=>{}, 60000);'], {
+    stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32',
+  });
+  await new Promise((r) => setTimeout(r, 350));
+  const pid = child.pid;
+  const startTime = (await getProcessStartTimeAsync(pid)) || new Date().toISOString();
+  db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old_crashed', pid = ?, pid_start_time = ? WHERE id = ?").run(pid, startTime, task.id);
+  db.prepare("INSERT INTO steps (id, task_id, step_key, kind, status, input_hash, output_json, pid, pid_start_time, attempts, started_at) VALUES ('s_run', ?, 'step2', 'exec', 'running', 'h', '{}', ?, ?, 1, ?)").run(task.id, pid, startTime, new Date().toISOString());
+
+  // Reconciler on NEW boot detects stale boot_id, kills surviving tree, and marks orphaned!
+  const rec = await reconcileOnce(db, { currentBootId: 'boot_new_restarted' });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(rec.killed_survivors.some((k) => k.pid === pid), 'reconciler must terminate surviving child from crashed prior boot');
+  assert.ok(rec.orphaned_tasks.includes(task.id));
+  assert.equal(snapshotWindowsProcessTree([pid]).length, 0, 'Windows process tree must have 0 leaked processes');
+  assert.equal(getTask(db, task.id).status, 'orphaned');
+
+  // Resume orphaned task via production executeTask and verify step1 replays without re-running!
+  const replay = await runDurableStep(db, task.id, 'step1', 'prep', { a: 1 }, async () => { step1Runs += 1; return { prepared: true }; });
+  assert.equal(replay.replayed, true);
+  assert.equal(step1Runs, 1);
+  const resumed = await executeTask(db, task.id, { testExecutor: async () => ({ ok: true, text: 'resumed ok' }) });
+  assert.equal(resumed.status, 'completed');
+  killProcessTree(child);
+  db.close();
+});

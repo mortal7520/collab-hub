@@ -1,63 +1,21 @@
 {
   "name": "collab-hub",
-  "version": "8.0.0",
-  "files": [
-    "bin/",
-    "extensions/",
-    "public/",
-    "src/",
-    "vendor/babel-parser/",
-    "modules.json",
-    "server.json",
-    "docs/UPSTREAM-REUSE.md",
-    "README.md",
-    "README.zh-CN.md",
-    "LICENSE"
-  ],
-  "description": "Local-first workbench for coordinating coding agents in Git worktrees through the CLI, HTTP API and MCP (6/16/36/57 profiles).",
+  "version": "10.0.0",
+  "description": "Ultra-lean (<5,000 LOC) multi-agent orchestration thin shell wiring real MIT/Apache-2.0 open-source tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman).",
   "type": "module",
-  "exports": {
-    ".": "./src/index.mjs",
-    "./mcp": "./src/mcp-server.mjs",
-    "./dashboard": "./src/dashboard.mjs"
-  },
   "license": "MIT",
-  "author": "Mortal",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/mortal7520/collab-hub.git"
-  },
-  "keywords": [
-    "ai-agents",
-    "multi-agent",
-    "mcp",
-    "mcp-server",
-    "mcp-apps",
-    "claude-code",
-    "codex",
-    "cursor",
-    "windsurf",
-    "git-worktree",
-    "terminal-ui",
-    "local-first"
-  ],
-  "bin": {
-    "collab-hub": "bin/collab-hub.mjs"
-  },
   "engines": {
-    "node": ">=24.10.0"
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "collab-hub": "./bin/collab-hub.mjs"
   },
   "scripts": {
-    "start": "node src/dashboard.mjs",
-    "setup": "node bin/collab-hub.mjs setup",
-    "cockpit": "node bin/collab-hub.mjs cockpit --dock",
-    "usage": "node bin/collab-hub.mjs usage",
-    "mcp": "node src/mcp-server.mjs",
-    "mail-proxy": "node src/mail-mcp-proxy.mjs",
-    "cli": "node bin/collab-hub.mjs",
-    "doctor": "node bin/collab-hub.mjs doctor",
-    "lint": "node test/run-tests.mjs test/repo-invariants.test.mjs",
-    "verify": "node bin/collab-hub.mjs module verify && npm test",
-    "test": "node test/run-tests.mjs"
-  }
+    "start": "node bin/collab-hub.mjs serve",
+    "mcp": "node bin/collab-hub.mjs mcp",
+    "test": "node --test test/*.test.mjs",
+    "check:budget": "node scripts/check-budget.mjs",
+    "tools:verify": "node bin/collab-hub.mjs tools --verify"
+  },
+  "dependencies": {}
 }

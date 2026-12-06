@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CollabHub v10 — Thin Shell</title>
+  <style>
+    :root {
+      --bg: #0c0e12; --panel: #141820; --border: #232938; --text: #e6ebf5;
+      --muted: #8b95ab; --accent: #52a8ff; --ok: #34d399; --warn: #fbbf24; --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -.01em; }
+    .badge { font: 11px/1 var(--mono); padding: 4px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.35); }
+    .badge.warn { color: var(--warn); border-color: rgba(251,191,36,.35); }
+    .badge.err { color: var(--err); border-color: rgba(248,113,113,.35); }
+    nav { display: flex; gap: 8px; }
+    button, input, select, textarea { font: inherit; color: var(--text); background: #0f131a; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+    button { cursor: pointer; background: #1a2130; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #1d4ed8; border-color: #2563eb; }
+    button.danger { background: #7f1d1d; border-color: #991b1b; }
+    nav button.active { background: var(--accent); color: #08111e; border-color: var(--accent); font-weight: 600; }
+    main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 48px; }
+    .grid { display: grid; gap: 14px; }
+    .cols-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+    .card h2 { margin: 0 0 10px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
+    .row:first-of-type { border-top: 0; }
+    .meta { font: 12px/1.4 var(--mono); color: var(--muted); }
+    .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+    .form-grid { display: grid; gap: 8px; grid-template-columns: 1fr 140px 120px auto; }
+    textarea { width: 100%; min-height: 62px; resize: vertical; }
+    pre { margin: 8px 0 0; padding: 10px; background: #0a0c10; border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 var(--mono); overflow: auto; max-height: 220px; }
+    .pill-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .toast { position: fixed; right: 16px; bottom: 16px; background: #1e293b; border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; max-width: 420px; font-size: 13px; }
+    @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>CollabHub v10</span>
+      <span id="healthBadge" class="badge">connecting</span>
+      <span id="auditBadge" class="badge">audit</span>
+      <span id="pairBadge" class="badge warn">locked</span>
+    </div>
+    <nav>
+      <button id="tabNeeds" class="active" data-view="needs">Needs You <span id="needsCount">0</span></button>
+      <button id="tabRuns" data-view="runs">Runs <span id="runsCount">0</span></button>
+      <button id="btnReconcile" title="Run orphan & cooldown reconciliation">Reconcile</button>
+      <button id="btnRefresh">Refresh</button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="engineBar" class="pill-bar"></div>
+
+    <section id="viewNeeds" class="grid cols-2">
+      <div class="card">
+        <h2>Pending Tier-2 Approvals <span id="pendingAprCount" class="badge">0</span></h2>
+        <div id="pairBar" class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+          <button id="btnPairHello" class="primary">Unlock via Windows Hello</button>
+          <input id="pairCodeInput" placeholder="Or console code (XXXX-XXXX)" style="max-width:200px" />
+          <button id="btnPairCode">Pair</button>
+        </div>
+        <div id="approvalsList" class="empty">Loading...</div>
+      </div>
+      <div class="card">
+        <h2>Blocked, Orphaned &amp; Needs Human <span id="blockedCount" class="badge">0</span></h2>
+        <div id="blockedList" class="empty">Loading...</div>
+      </div>
+      <div class="card">
+        <h2>Active Rate-Limit Cooldowns</h2>
+        <div id="cooldownsList" class="empty">None</div>
+      </div>
+    </section>
+
+    <section id="viewRuns" class="grid" style="display:none">
+      <div class="card">
+        <h2>New Run (Single-Agent Default; Disjoint File Sets for Parallel)</h2>
+        <div class="grid" style="gap:8px">
+          <textarea id="runPrompt" placeholder="Task specification and acceptance criteria..."></textarea>
+          <div class="form-grid">
+            <input id="runFiles" placeholder="Optional disjoint file sets: a.mjs; b.mjs" />
+            <select id="runMember">
+              <option value="auto">auto (priority)</option>
+              <option value="codex">codex</option>
+              <option value="claude">claude</option>
+              <option value="dsh">dsh</option>
+              <option value="agy">agy</option>
+              <option value="muse">muse</option>
+            </select>
+            <select id="runIntent">
+              <option value="review">review</option>
+              <option value="implement">implement</option>
+            </select>
+            <div style="display:flex;gap:6px">
+              <button id="btnPlan">Plan</button>
+              <button id="btnExec" class="primary">Run</button>
+            </div>
+          </div>
+          <pre id="planPreview" style="display:none"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Recent Runs &amp; Checkpoints</h2>
+        <div id="runsList" class="empty">Loading...</div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="/ui.js"></script>
+</body>
+</html>

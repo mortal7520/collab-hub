@@ -1,0 +1,3 @@
+{
+  "entry": ["scripts/check-budget.mjs", "surface/ui.js", "test/*.test.mjs"]
+}

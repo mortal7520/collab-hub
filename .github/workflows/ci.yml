@@ -1,60 +1,14 @@
 name: CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
+on: [push, pull_request]
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        node-version: [24, 26]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ matrix.node-version }}
-      - name: Check server, CLI and companion scripts
-        shell: bash
-        run: git ls-files -z -- 'src/*.mjs' 'bin/*.mjs' 'extensions/*.js' 'public/*.js' ':!public/dist' | xargs -0 -n1 node --check
-      - name: Configure git identity for test repositories
-        run: |
-          git config --global user.name "CollabHub CI"
-          git config --global user.email "ci@collab-hub.local"
-      - run: node bin/collab-hub.mjs module verify
-      - run: npm test
-      - name: Exercise the published package from a clean directory
-        shell: bash
-        run: |
-          target="$(mktemp -d)"
-          archive="$(npm pack --silent --pack-destination "$target")"
-          tar -xzf "$target/$archive" -C "$target"
-          export COLLAB_HUB_TEST_PACKAGE_ROOT="$(cd "$target/package" && node -p 'process.cwd()')"
-          node --test test/package-entrypoints.test.mjs
-
-  web:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm --prefix web ci
-      - run: npm --prefix web run typecheck
-      - run: node --test web/test/*.test.mjs
-      - run: npm --prefix web run build
-
-  container:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - run: docker build -t collabhub-check .
-      - name: Exercise the installed image as its runtime user
-        run: docker run --rm -e COLLAB_HUB_TEST_PACKAGE_ROOT=/app -v "$PWD/test/package-entrypoints.test.mjs:/tmp/check.test.mjs:ro" collabhub-check node --test /tmp/check.test.mjs
+          node-version: '22'
+      - name: Enforce <5,000 LOC thin-shell budget & hygiene
+        run: node scripts/check-budget.mjs
+      - name: Run behavioral & adapter tests
+        run: node --test test/*.test.mjs
