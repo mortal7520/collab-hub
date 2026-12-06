@@ -35,7 +35,15 @@ function resolveToolBinary(tool, cfg = resolveRuntimeConfig(), env = process.env
       if (fs.existsSync(p)) return p;
     } else if (loc === 'path') {
       const found = findOnPath([tool.binary], env);
-      if (found) return found;
+      if (found) {
+        if (tool.name === 'sem') {
+          try {
+            const ver = execFileSync(found, ['--version'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+            if (/gnu\s+parallel/i.test(String(ver || ''))) continue;
+          } catch { continue; }
+        }
+        return found;
+      }
     }
   }
   return null;
