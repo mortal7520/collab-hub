@@ -1,13 +1,6 @@
-# CollabHub v3.0 — Always-On Zsh / Bash Live Usage HUD
-# Add to ~/.zshrc or ~/.bashrc:
-#   source /path/to/collab-hub/extensions/terminal-hud/zsh-rprompt.sh
-
-_collabhub_hud_line() {
-  if command -v collab-hub >/dev/null 2>&1; then
-    collab-hub hud --format statusline --width 88 2>/dev/null
-  fi
-}
-
+# CollabHub — Always-On Zsh / Bash Live Usage HUD
+# Source in ~/.zshrc or ~/.bashrc: source /path/to/collab-hub/extensions/terminal-hud/zsh-rprompt.sh
+_collabhub_hud_line() { command -v collab-hub >/dev/null 2>&1 && collab-hub hud --format statusline --width 88 2>/dev/null; }
 if [ -n "${ZSH_VERSION:-}" ]; then
   autoload -Uz add-zsh-hook
   _collabhub_precmd() { RPROMPT="$(_collabhub_hud_line)"; }

@@ -79,77 +79,124 @@ function readEscape(source, start) {
   return [escapedChars.get(ch) ?? ch, start + 2];
 }
 
+function isLineEnd(c) {
+  return c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+}
+function isWs(c) {
+  return c < 128 ? (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) : (c === 0xa0 || c === 0xfeff || c === 0x2028 || c === 0x2029 || /\s/.test(String.fromCharCode(c)));
+}
+function isIdStart(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+function isIdPart(c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+function isNumPart(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46;
+}
+
 function tokenizeJsForImports(src) {
   const s = String(src || '');
+  const len = s.length;
   const tokens = [], parenStack = [];
   let i = 0;
   const canStartRegex = () => {
     const prev = tokens[tokens.length - 1];
     if (!prev || prev.type === 'ctrl_rparen') return true;
     if (prev.type === 'id') return REGEX_PRECEDING_KW.has(prev.value);
-    if (prev.type === 'punct') return !')]}'.includes(prev.value);
+    if (prev.type === 'punct') return prev.value !== ')' && prev.value !== ']' && prev.value !== '}';
     return false;
   };
   const scanRange = (stopOnBrace) => {
     let braceDepth = 0;
-    while (i < s.length) {
-      const ch = s[i];
-      if (stopOnBrace && ch === '}' && braceDepth === 0) { i += 1; return; }
-      if (/\s/.test(ch)) { i += 1; continue; }
-      if (ch === '/' && s[i + 1] === '/') { while (i < s.length && !LINE_END.test(s[i])) i += 1; continue; }
-      if (ch === '/' && s[i + 1] === '*') { i += 2; while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1; i += 2; continue; }
-      if (ch === '/' && canStartRegex()) {
-        i += 1;
-        let inClass = false;
-        while (i < s.length && !LINE_END.test(s[i])) {
-          if (s[i] === '\\' && i + 1 < s.length) { i += 2; continue; }
-          if (s[i] === '[') inClass = true; else if (s[i] === ']') inClass = false; else if (s[i] === '/' && !inClass) { i += 1; break; }
+    while (i < len) {
+      const code = s.charCodeAt(i);
+      if (stopOnBrace && code === 125 && braceDepth === 0) { i += 1; return; }
+      if (isWs(code)) { i += 1; continue; }
+      if (code === 47) { // '/'
+        const next = s.charCodeAt(i + 1);
+        if (next === 47) { i += 2; while (i < len && !isLineEnd(s.charCodeAt(i))) i += 1; continue; }
+        if (next === 42) {
+          const end = s.indexOf('*/', i + 2);
+          i = end === -1 ? len : end + 2;
+          continue;
+        }
+        if (canStartRegex()) {
           i += 1;
+          let inClass = false;
+          while (i < len && !isLineEnd(s.charCodeAt(i))) {
+            const c = s.charCodeAt(i);
+            if (c === 92 && i + 1 < len) { i += 2; continue; }
+            if (c === 91) inClass = true;
+            else if (c === 93) inClass = false;
+            else if (c === 47 && !inClass) { i += 1; break; }
+            i += 1;
+          }
+          while (i < len) {
+            const c = s.charCodeAt(i);
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) i += 1; else break;
+          }
+          tokens.push({ type: 're', value: '' }); continue;
         }
-        while (i < s.length && /[a-z]/i.test(s[i])) i += 1;
-        tokens.push({ type: 're', value: '' }); continue;
       }
-      if (ch === '\'' || ch === '"') {
-        const quote = ch; let val = ''; i += 1;
-        while (i < s.length && s[i] !== quote) {
-          if (s[i] === '\\' && i + 1 < s.length) {
-            const [value, next] = readEscape(s, i); val += value; i = next;
-          } else { val += s[i]; i += 1; }
+      if (code === 39 || code === 34) { // ' or "
+        const quote = code;
+        i += 1;
+        let segStart = i, val = '';
+        while (i < len) {
+          const c = s.charCodeAt(i);
+          if (c === quote) break;
+          if (c === 92 && i + 1 < len) {
+            if (i > segStart) val += s.slice(segStart, i);
+            const [decoded, next] = readEscape(s, i);
+            val += decoded; i = next; segStart = i;
+          } else { i += 1; }
         }
+        if (i > segStart) val = val ? val + s.slice(segStart, i) : s.slice(segStart, i);
         i += 1; tokens.push({ type: 'str', value: val }); continue;
       }
-      if (ch === '`') {
-        let val = '', hasExpr = false; i += 1;
-        while (i < s.length && s[i] !== '`') {
-          if (s[i] === '\\' && i + 1 < s.length) {
-            const [value, next] = readEscape(s, i); val += value; i = next; continue;
-          }
-          if (s[i] === '$' && s[i + 1] === '{') { hasExpr = true; i += 2; scanRange(true); continue; }
-          val += s[i]; i += 1;
+      if (code === 96) { // `
+        i += 1;
+        let segStart = i, val = '', hasExpr = false;
+        while (i < len) {
+          const c = s.charCodeAt(i);
+          if (c === 96) break;
+          if (c === 92 && i + 1 < len) {
+            if (i > segStart) val += s.slice(segStart, i);
+            const [decoded, next] = readEscape(s, i);
+            val += decoded; i = next; segStart = i;
+          } else if (c === 36 && s.charCodeAt(i + 1) === 123) {
+            if (i > segStart) val += s.slice(segStart, i);
+            hasExpr = true; i += 2; scanRange(true); segStart = i;
+          } else { i += 1; }
         }
+        if (i > segStart) val = val ? val + s.slice(segStart, i) : s.slice(segStart, i);
         i += 1; tokens.push({ type: hasExpr ? 'tpl' : 'str', value: val }); continue;
       }
-      if (/[0-9]/.test(ch)) {
+      if (code >= 48 && code <= 57) {
         let end = i + 1;
-        while (end < s.length && /[0-9a-zA-Z_.]/.test(s[end])) end += 1;
+        while (end < len && isNumPart(s.charCodeAt(end))) end += 1;
         tokens.push({ type: 'num', value: s.slice(i, end) }); i = end; continue;
       }
-      if (/[A-Za-z_$]/.test(ch)) {
+      if (isIdStart(code)) {
         let end = i + 1;
-        while (end < s.length && /[A-Za-z0-9_$]/.test(s[end])) end += 1;
+        while (end < len && isIdPart(s.charCodeAt(end))) end += 1;
         tokens.push({ type: 'id', value: s.slice(i, end) }); i = end; continue;
       }
-      if (ch === '(') {
+      if (code === 40) { // (
         const prev = tokens[tokens.length - 1];
         parenStack.push(Boolean(prev?.type === 'id' && CTRL_PAREN_KW.has(prev.value)));
         tokens.push({ type: 'punct', value: '(' }); i += 1; continue;
       }
-      if (ch === ')') {
+      if (code === 41) { // )
         tokens.push({ type: parenStack.pop() === true ? 'ctrl_rparen' : 'punct', value: ')' }); i += 1; continue;
       }
-      if (stopOnBrace) { if (ch === '{') braceDepth += 1; else if (ch === '}') braceDepth -= 1; }
-      const punct = s.startsWith('...', i) ? '...' : ch;
-      tokens.push({ type: 'punct', value: punct }); i += punct.length;
+      if (stopOnBrace) { if (code === 123) braceDepth += 1; else if (code === 125) braceDepth -= 1; }
+      if (code === 46 && s.charCodeAt(i + 1) === 46 && s.charCodeAt(i + 2) === 46) {
+        tokens.push({ type: 'punct', value: '...' }); i += 3;
+      } else {
+        tokens.push({ type: 'punct', value: s[i] }); i += 1;
+      }
     }
   };
   scanRange(false);
@@ -170,8 +217,17 @@ function literalArgument(tokens, start) {
   return tokens[end]?.type === 'punct' && [')', ','].includes(tokens[end].value) ? literal.value : null;
 }
 
+const SPECIFIER_LRU = new Map();
+
 function extractImportSpecifiers(content) {
-  const tokens = tokenizeJsForImports(content);
+  const s = String(content || '');
+  const hit = SPECIFIER_LRU.get(s);
+  if (hit) {
+    SPECIFIER_LRU.delete(s);
+    SPECIFIER_LRU.set(s, hit);
+    return hit;
+  }
+  const tokens = tokenizeJsForImports(s);
   const specs = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
@@ -205,14 +261,26 @@ function extractImportSpecifiers(content) {
       if (spec !== null) specs.push({ kind: 'require', spec });
     }
   }
+  if (SPECIFIER_LRU.size >= 128) SPECIFIER_LRU.delete(SPECIFIER_LRU.keys().next().value);
+  SPECIFIER_LRU.set(s, specs);
   return specs;
 }
 
+const VIOLATIONS_LRU = new Map();
+
 export function detectPackImportViolations(absFile, content, packsRoot, ownPackId = null) {
+  const s = String(content || '');
+  const vKey = `${absFile}\0${packsRoot}\0${ownPackId ?? ''}`;
+  const vHit = VIOLATIONS_LRU.get(vKey);
+  if (vHit && vHit.content === s) {
+    VIOLATIONS_LRU.delete(vKey);
+    VIOLATIONS_LRU.set(vKey, vHit);
+    return vHit.hits.slice();
+  }
   const hits = [];
   const srcRoot = path.dirname(packsRoot);
   const kernelRoot = path.join(srcRoot, 'kernel');
-  const specs = extractImportSpecifiers(content);
+  const specs = extractImportSpecifiers(s);
   for (const { spec: rawSpec } of specs) {
     const spec = String(rawSpec || '').trim();
     if (!spec) continue;
@@ -244,5 +312,7 @@ export function detectPackImportViolations(absFile, content, packsRoot, ownPackI
       }
     }
   }
+  if (VIOLATIONS_LRU.size >= 256) VIOLATIONS_LRU.delete(VIOLATIONS_LRU.keys().next().value);
+  VIOLATIONS_LRU.set(vKey, { content: s, hits: hits.slice() });
   return hits;
 }

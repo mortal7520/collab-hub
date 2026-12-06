@@ -1,51 +1,25 @@
 import * as sqliteMod from 'node:sqlite';
 
-const BASE_CONST = sqliteMod.constants || {};
+const C = sqliteMod.constants || {};
 const SQLITE_CONST = Object.freeze({
-  SQLITE_OK: BASE_CONST.SQLITE_OK ?? 0,
-  SQLITE_DENY: BASE_CONST.SQLITE_DENY ?? 1,
-  SQLITE_IGNORE: BASE_CONST.SQLITE_IGNORE ?? 2,
-  SQLITE_CREATE_INDEX: BASE_CONST.SQLITE_CREATE_INDEX ?? 1,
-  SQLITE_CREATE_TABLE: BASE_CONST.SQLITE_CREATE_TABLE ?? 2,
-  SQLITE_CREATE_TEMP_INDEX: BASE_CONST.SQLITE_CREATE_TEMP_INDEX ?? 3,
-  SQLITE_CREATE_TEMP_TABLE: BASE_CONST.SQLITE_CREATE_TEMP_TABLE ?? 4,
-  SQLITE_CREATE_TEMP_TRIGGER: BASE_CONST.SQLITE_CREATE_TEMP_TRIGGER ?? 5,
-  SQLITE_CREATE_TEMP_VIEW: BASE_CONST.SQLITE_CREATE_TEMP_VIEW ?? 6,
-  SQLITE_CREATE_TRIGGER: BASE_CONST.SQLITE_CREATE_TRIGGER ?? 7,
-  SQLITE_CREATE_VIEW: BASE_CONST.SQLITE_CREATE_VIEW ?? 8,
-  SQLITE_DELETE: BASE_CONST.SQLITE_DELETE ?? 9,
-  SQLITE_DROP_INDEX: BASE_CONST.SQLITE_DROP_INDEX ?? 10,
-  SQLITE_DROP_TABLE: BASE_CONST.SQLITE_DROP_TABLE ?? 11,
-  SQLITE_DROP_TEMP_INDEX: BASE_CONST.SQLITE_DROP_TEMP_INDEX ?? 12,
-  SQLITE_DROP_TEMP_TABLE: BASE_CONST.SQLITE_DROP_TEMP_TABLE ?? 13,
-  SQLITE_DROP_TEMP_TRIGGER: BASE_CONST.SQLITE_DROP_TEMP_TRIGGER ?? 14,
-  SQLITE_DROP_TEMP_VIEW: BASE_CONST.SQLITE_DROP_TEMP_VIEW ?? 15,
-  SQLITE_DROP_TRIGGER: BASE_CONST.SQLITE_DROP_TRIGGER ?? 16,
-  SQLITE_DROP_VIEW: BASE_CONST.SQLITE_DROP_VIEW ?? 17,
-  SQLITE_INSERT: BASE_CONST.SQLITE_INSERT ?? 18,
-  SQLITE_PRAGMA: BASE_CONST.SQLITE_PRAGMA ?? 19,
-  SQLITE_READ: BASE_CONST.SQLITE_READ ?? 20,
-  SQLITE_SELECT: BASE_CONST.SQLITE_SELECT ?? 21,
-  SQLITE_TRANSACTION: BASE_CONST.SQLITE_TRANSACTION ?? 22,
-  SQLITE_UPDATE: BASE_CONST.SQLITE_UPDATE ?? 23,
-  SQLITE_ATTACH: BASE_CONST.SQLITE_ATTACH ?? 24,
-  SQLITE_DETACH: BASE_CONST.SQLITE_DETACH ?? 25,
-  SQLITE_ALTER_TABLE: BASE_CONST.SQLITE_ALTER_TABLE ?? 26,
-  SQLITE_REINDEX: BASE_CONST.SQLITE_REINDEX ?? 27,
-  SQLITE_ANALYZE: BASE_CONST.SQLITE_ANALYZE ?? 28,
-  SQLITE_FUNCTION: BASE_CONST.SQLITE_FUNCTION ?? 31,
-  SQLITE_SAVEPOINT: BASE_CONST.SQLITE_SAVEPOINT ?? 32,
-  SQLITE_RECURSIVE: BASE_CONST.SQLITE_RECURSIVE ?? 33,
+  SQLITE_OK: C.SQLITE_OK ?? 0, SQLITE_DENY: C.SQLITE_DENY ?? 1, SQLITE_IGNORE: C.SQLITE_IGNORE ?? 2,
+  SQLITE_CREATE_INDEX: C.SQLITE_CREATE_INDEX ?? 1, SQLITE_CREATE_TABLE: C.SQLITE_CREATE_TABLE ?? 2,
+  SQLITE_CREATE_TEMP_INDEX: C.SQLITE_CREATE_TEMP_INDEX ?? 3, SQLITE_CREATE_TEMP_TABLE: C.SQLITE_CREATE_TEMP_TABLE ?? 4,
+  SQLITE_CREATE_TEMP_TRIGGER: C.SQLITE_CREATE_TEMP_TRIGGER ?? 5, SQLITE_CREATE_TEMP_VIEW: C.SQLITE_CREATE_TEMP_VIEW ?? 6,
+  SQLITE_CREATE_TRIGGER: C.SQLITE_CREATE_TRIGGER ?? 7, SQLITE_CREATE_VIEW: C.SQLITE_CREATE_VIEW ?? 8,
+  SQLITE_DELETE: C.SQLITE_DELETE ?? 9, SQLITE_DROP_INDEX: C.SQLITE_DROP_INDEX ?? 10, SQLITE_DROP_TABLE: C.SQLITE_DROP_TABLE ?? 11,
+  SQLITE_DROP_TEMP_INDEX: C.SQLITE_DROP_TEMP_INDEX ?? 12, SQLITE_DROP_TEMP_TABLE: C.SQLITE_DROP_TEMP_TABLE ?? 13,
+  SQLITE_DROP_TEMP_TRIGGER: C.SQLITE_DROP_TEMP_TRIGGER ?? 14, SQLITE_DROP_TEMP_VIEW: C.SQLITE_DROP_TEMP_VIEW ?? 15,
+  SQLITE_DROP_TRIGGER: C.SQLITE_DROP_TRIGGER ?? 16, SQLITE_DROP_VIEW: C.SQLITE_DROP_VIEW ?? 17,
+  SQLITE_INSERT: C.SQLITE_INSERT ?? 18, SQLITE_PRAGMA: C.SQLITE_PRAGMA ?? 19, SQLITE_READ: C.SQLITE_READ ?? 20,
+  SQLITE_SELECT: C.SQLITE_SELECT ?? 21, SQLITE_TRANSACTION: C.SQLITE_TRANSACTION ?? 22, SQLITE_UPDATE: C.SQLITE_UPDATE ?? 23,
+  SQLITE_ATTACH: C.SQLITE_ATTACH ?? 24, SQLITE_DETACH: C.SQLITE_DETACH ?? 25, SQLITE_ALTER_TABLE: C.SQLITE_ALTER_TABLE ?? 26,
+  SQLITE_REINDEX: C.SQLITE_REINDEX ?? 27, SQLITE_ANALYZE: C.SQLITE_ANALYZE ?? 28,
+  SQLITE_FUNCTION: C.SQLITE_FUNCTION ?? 31, SQLITE_SAVEPOINT: C.SQLITE_SAVEPOINT ?? 32, SQLITE_RECURSIVE: C.SQLITE_RECURSIVE ?? 33,
 });
 
 const INTERNAL_SQLITE_TABLES = new Set([
-  'sqlite_schema',
-  'sqlite_master',
-  'sqlite_temp_schema',
-  'sqlite_temp_master',
-  'sqlite_sequence',
-  'sqlite_stat1',
-  'sqlite_stat4',
+  'sqlite_schema', 'sqlite_master', 'sqlite_temp_schema', 'sqlite_temp_master', 'sqlite_sequence', 'sqlite_stat1', 'sqlite_stat4',
 ]);
 
 const AUTHORIZER_STACK = new WeakMap();
@@ -94,6 +68,15 @@ function popAuthorizer(db, expectedFn = null) {
 function isSystemTable(tbl) {
   const s = String(tbl || '').trim();
   return !s || INTERNAL_SQLITE_TABLES.has(s.toLowerCase());
+}
+
+function stripLeadingSqlTrivia(sql) {
+  let s = String(sql || '');
+  for (;;) {
+    const next = s.replace(/^(?:\s+|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)+/, '');
+    if (next === s) return next;
+    s = next;
+  }
 }
 
 /**
@@ -168,13 +151,16 @@ export function analyzeSqlQueries(db, queries = [], {
         activeAuthToken = null;
       }
 
-      if (/^\s*(?:SELECT|WITH)\b/i.test(sql)) {
+      const strippedSql = stripLeadingSqlTrivia(sql);
+      if (/^(?:SELECT|WITH)\b/i.test(strippedSql)) {
         const planRows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
         for (const pr of planRows) {
           const detail = String(pr.detail || '');
-          const scanMatch = /^SCAN\s+([A-Za-z0-9_]+)(?!\s+VIRTUAL\s+TABLE)/i.exec(detail);
-          if (scanMatch && !allowFullScan && !smallSet.has(scanMatch[1].toLowerCase())) {
-            eqpWarnings.push({ id, issue: 'full_table_scan', table: scanMatch[1], detail });
+          const isIndexedScan = /\bUSING\s+(?:COVERING\s+)?INDEX\b/i.test(detail);
+          const scanMatch = !isIndexedScan && /^SCAN\s+(?:TABLE\s+)?(?:"([^"]+)"|([A-Za-z0-9_]+))(?!\s+VIRTUAL\s+TABLE)/i.exec(detail);
+          const scanTable = scanMatch ? (scanMatch[1] || scanMatch[2]) : null;
+          if (scanTable && !allowFullScan && !smallSet.has(scanTable.toLowerCase())) {
+            eqpWarnings.push({ id, issue: 'full_table_scan', table: scanTable, detail });
           }
           if (/USE TEMP B-TREE FOR (?:ORDER|GROUP) BY/i.test(detail) && !allowFullScan) {
             eqpWarnings.push({ id, issue: 'temp_btree_sort', detail });

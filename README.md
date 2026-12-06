@@ -250,9 +250,10 @@ When a turn returns `APPROVAL_REQUIRED`, run `collab-hub approvals approve APPRO
 
 If the receipt has `retryable_before_send: true`, fix the reported problem and repeat the local CLI command with `--retry-before-send`, the same request ID and the original approval, if present. For an uncertain turn, inspect its request ID. After confirming the provider stopped, a local operator can close the record with `collab-hub session reconcile --provider ID --dir PROJECT --request-id REQUEST_ID --outcome abandon --provider-stopped --note "How the stop was verified"`.
 
-Use `--runtime wsl` for an installed WSL provider. All four MCP profiles support `collab_dispatch` with `session_action=providers|list|get|create|resume|review`, using `member` for the provider and an absolute `project_dir`. The full profile also supports queries through `collab_agent_list`. For native sidebar chats, `session providers --surface desktop` lists each host's actions.
+Use `--runtime wsl` for an installed WSL provider. All four MCP profiles support `collab_dispatch` with `session_action=providers|routes|handoff|list|get|create|resume|review`, using `member` for the provider and an absolute `project_dir`. The full profile also supports queries through `collab_agent_list`. For native sidebar chats, `session providers --surface desktop` lists each host's actions.
+
+For an independent handoff, use `collab-hub session handoff --provider agy --dir . --request-id my-review --prompt "Review the current diff"` or `collab_dispatch` with `session_action: "handoff"`. The handoff checks the configured CLI's capabilities, account status where supported, cooldown and original request receipt. Run `session routes` to discover members and their execution routes. Codex and Claude can review and can implement in an approved linked worktree. AGY's ACP CLI runs reviews in sandboxed plan mode. DSH, Muse and other registered task workers use ordinary task dispatch. Select an explicit native surface for a Desktop task and use the original session ID to resume it.
 
 - **Full Changelog**: [`CHANGELOG.md`](./CHANGELOG.md)
-- **Design Tokens & Visual Contract**: [`DESIGN.md`](./DESIGN.md)
 - **Open-Source Reuse & License Provenance**: [`docs/UPSTREAM-REUSE.md`](./docs/UPSTREAM-REUSE.md)
 - **License**: [MIT](./LICENSE)

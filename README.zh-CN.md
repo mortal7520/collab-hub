@@ -264,6 +264,5 @@ collab-hub session resume --provider codex --dir PROJECT --session-id ID --reque
 默认使用宿主机 CLI，可用 `--runtime wsl` 指定 WSL。四种 MCP 配置均支持 `collab_dispatch` 的 `session_action=providers|list|get|create|resume|review`，其中 `member` 指定引擎，`project_dir` 传项目绝对路径。full 配置也可通过 `collab_agent_list` 查询会话。`session providers --surface desktop` 列出各原生侧栏拥有的操作。
 
 - **完整更新日志**：[`CHANGELOG.md`](./CHANGELOG.md)
-- **视觉与设计契约**：[`DESIGN.md`](./DESIGN.md)
 - **开源复用与协议溯源**：[`docs/UPSTREAM-REUSE.md`](./docs/UPSTREAM-REUSE.md)
 - **开源协议**：[MIT](./LICENSE)

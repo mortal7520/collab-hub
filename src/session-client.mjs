@@ -1,5 +1,6 @@
 const queryActions = new Set(['providers', 'list', 'get']);
 const dispatchActions = new Set(['create', 'resume']);
+const returnActions = new Set(['returns','attach-return','receive-return']);
 const aliases = new Map([['capabilities','providers'], ['continue','resume'], ['status','get']]);
 
 const desktop = {
@@ -7,6 +8,23 @@ const desktop = {
   agy: { create: null, manual_create: 'Ctrl+N in Antigravity Desktop', list: 'list_antigravity_conversations', get: 'list_antigravity_conversations', resume: 'send_to_antigravity_conversation' },
   claude: { create: null, list: 'list_claude_sessions', get: 'list_claude_sessions', resume: 'send_to_claude_session' },
 };
+
+const trackedTaskFields = [
+  'task_id', 'batch_id', 'parent_task_id', 'depends_on', 'reserve_paths', 'worktree_path', 'branch_name',
+  'mail_message_id', 'mission_id', 'intent_id', 'allow_lease_conflict', 'auto_fallback',
+  'auto_inject_context', 'inject_graph_context', 'inject_guardrails', 'wait_sec', 'title', 'role',
+  'worktree', 'base_ref', 'async',
+];
+
+export function hasTrackedTaskFields(args) {
+  return trackedTaskFields.some(key => args[key] !== undefined);
+}
+
+export function isIndependentHandoff(args) {
+  return args.session_action === 'handoff'
+    || (args.session_action === undefined && args.surface === 'auto' && args.request_id !== undefined
+      && !hasTrackedTaskFields(args));
+}
 
 // Keep the review rubric byte-stable across providers and keep evidence in the
 // user turn. Provider-specific persistence and permissions belong to the driver.
@@ -19,7 +37,40 @@ export function reviewPrompt(packet) {
     + JSON.stringify({ spec: packet.spec, diff: packet.diff, evidence: packet.evidence });
 }
 
-export async function runSessionClient(db, input, access = 'cli') {
+export async function runSessionClient(db, input, access = 'cli', deps = {}) {
+  if (returnActions.has(input.action)) {
+    const { runSessionReturns } = await import('./session-returns.mjs');
+    return runSessionReturns(db,input,access,deps.cli);
+  }
+  if (input.action === 'routes' || input.action === 'handoff') {
+    const { listHandoffRoutes, routeHandoff } = await import('./handoff-routing.mjs');
+    if (input.action === 'routes') return listHandoffRoutes(db);
+    if (access === 'query') throw Object.assign(new Error('Handoff requires a dispatch entry point'), { code: 'INVALID_SESSION_ACTION' });
+    const result = await routeHandoff(db, input, access, { ...deps.handoff, cli:deps.cli });
+    if (result.code === 'NATIVE_HOST_REQUIRED' && Object.hasOwn(desktop, result.provider)) {
+      return { ...result, native_actions: desktop[result.provider] };
+    }
+    if (result.ok && result.surface==='cli' && input.return_to && result.session?.task_id) {
+      const { runSessionReturns } = await import('./session-returns.mjs');
+      const target={...input.return_to,task_id:result.session.task_id};
+      let report;
+      try {
+        const status=await runSessionReturns(db,{...target,action:'returns'},access,deps.cli);
+        report=status.returns[0];
+        if (access==='cli' && status.origin.intent==='review' && report?.state==='ready') {
+          const received=await runSessionReturns(db,{...target,action:'receive-return'},access,deps.cli);
+          return {...result,return:received.return};
+        }
+      } catch(error) {
+        return {...result,return:{task_id:target.task_id,...report,
+          ...(error.session ? {state:error.session.state,delivery_task_id:error.session.task_id} : {}),
+          delivery_error_code:error.code ?? 'SESSION_RETURN_FAILED',
+          ...(error.approval ? {approval_id:error.approval.approval_id} : {})}};
+      }
+      return {...result,return:report};
+    }
+    return result;
+  }
   if (input.action === 'review' && access !== 'query') {
     if (input.session_id || input.intent === 'implement' || (input.surface && input.surface !== 'cli')) {
       throw new Error('Independent review requires a fresh read-only CLI session');
@@ -44,5 +95,5 @@ export async function runSessionClient(db, input, access = 'cli') {
   }
   if (surface !== 'cli') throw new Error('Expected session surface cli or desktop');
   const { runCliSession } = await import('./cli-sessions.mjs');
-  return runCliSession(db, { ...turn, action }, { operator: access === 'cli', requireApproval: access === 'dispatch' && dispatchActions.has(action) });
+  return runCliSession(db, { ...turn, action }, { ...deps.cli, operator: access === 'cli', requireApproval: access === 'dispatch' && dispatchActions.has(action) });
 }

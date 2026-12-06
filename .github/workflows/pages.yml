@@ -12,7 +12,6 @@ on:
       - 'web/index.html'
       - 'web/scripts/build.mjs'
       - 'src/demo-fleet.mjs'
-      - 'src/studio-assets.mjs'
       - 'src/mcp-app-ui.mjs'
       - 'src/confirm-arm.mjs'
       - 'src/config.mjs'
@@ -48,29 +47,19 @@ jobs:
           import fs from 'node:fs';
           import path from 'node:path';
           import { buildCockpitAppHtml } from './src/mcp-app-ui.mjs';
-          import { STUDIO_ASSETS } from './src/studio-assets.mjs';
           fs.mkdirSync('_site', { recursive: true });
-          for (const f of ['styles.css', 'glance-diagrams.css', 'glance-diagrams.js', 'i18n.js', 'app.js', 'studios.js', ...STUDIO_ASSETS, 'ops-studio.js', 'graph-studio.js', 'llms.txt', 'manifest.webmanifest']) {
+          for (const f of ['i18n.js', 'llms.txt', 'manifest.webmanifest']) {
             let content = fs.readFileSync(path.join('public', f), 'utf8');
             if (f === 'manifest.webmanifest') content = content.replace('./cockpit?mode=dock', './cockpit.html?mode=dock');
             fs.writeFileSync(path.join('_site', f), content, 'utf8');
           }
           fs.copyFileSync('src/demo-fleet.mjs', path.join('_site', 'demo-fleet.js'));
-          let html = fs.readFileSync(path.join('public', 'index.html'), 'utf8');
-          html = html
-            .replaceAll('href=\"/assets/styles.css\"', 'href=\"./styles.css\"')
-            .replaceAll('href=\"/assets/glance-diagrams.css\"', 'href=\"./glance-diagrams.css\"')
-            .replaceAll('src=\"/assets/glance-diagrams.js\"', 'src=\"./glance-diagrams.js\"')
-            .replaceAll('src=\"/assets/app.js\"', 'src=\"./app.js\"')
-            .replaceAll('href=\"/manifest.webmanifest\"', 'href=\"./manifest.webmanifest\"')
-            .replaceAll('href=\"/cockpit\"', 'href=\"./cockpit.html\"')
-            .replace('</head>', '<meta http-equiv=\"Content-Security-Policy\" content=\"default-src \x27self\x27; script-src \x27self\x27; style-src \x27self\x27 \x27unsafe-inline\x27; connect-src \x27self\x27; img-src \x27self\x27 data:; object-src \x27none\x27; base-uri \x27none\x27\" />\n<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
-          fs.writeFileSync(path.join('_site', 'legacy.html'), html, 'utf8');
           if (fs.existsSync('public/dist/v4-assets')) fs.cpSync('public/dist/v4-assets', path.join('_site', 'v4-assets'), { recursive: true });
           if (fs.existsSync('public/dist/excalidraw-assets')) fs.cpSync('public/dist/excalidraw-assets', path.join('_site', 'excalidraw-assets'), { recursive: true });
           let v4Html = fs.readFileSync(path.join('public', 'dist', 'index.html'), 'utf8');
           v4Html = v4Html.replace('</head>', '<meta http-equiv=\"Content-Security-Policy\" content=\"default-src \x27self\x27; script-src \x27self\x27; style-src \x27self\x27 \x27unsafe-inline\x27; connect-src \x27self\x27; img-src \x27self\x27 data: blob:; font-src \x27self\x27 data:; worker-src \x27self\x27 blob:; object-src \x27none\x27; base-uri \x27none\x27\" />\n<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
           fs.writeFileSync(path.join('_site', 'index.html'), v4Html, 'utf8');
+          fs.writeFileSync(path.join('_site', 'legacy.html'), v4Html, 'utf8');
           let cockpitHtml = buildCockpitAppHtml().replace('</head>', '<meta name=\"collabhub-static-demo\" content=\"1\" />\n</head>');
           fs.writeFileSync(path.join('_site', 'cockpit.html'), cockpitHtml, 'utf8');
           fs.writeFileSync(path.join('_site', '.nojekyll'), '', 'utf8');

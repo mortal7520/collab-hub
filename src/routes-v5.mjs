@@ -1,14 +1,7 @@
 /**
  * CollabHub v5 — Spatial Topology, Decoupled Diff, Structured Steps, Causal Fork & Persistent Layout Routes
  */
-import {
-  buildV5Topology,
-  computeWorktreePreflightConflicts,
-  forkFromTraceCheckpoint,
-  getUiLayout,
-  saveUiLayout,
-  updateTaskDependencies,
-} from './collab-v5.mjs';
+import { buildV5Topology, computeWorktreePreflightConflicts, forkFromTraceCheckpoint, getUiLayout, saveUiLayout, updateTaskDependencies } from './collab-v5.mjs';
 import { assertValidTaskId } from './config.mjs';
 import { getBusStreamKey, getDbSnapshotKey } from './db.mjs';
 import { getTaskStepStats, listTaskSteps } from './step-parser.mjs';
@@ -18,174 +11,72 @@ const preflightCache = new Map();
 const PREFLIGHT_TTL_MS = 10000;
 
 export async function handleV5Routes(req, res, url, db, dispatchDeps = {}, { sendJson, readBoundedJson, worktreeWatcher = null }) {
-  if (req.method === 'GET' && url.pathname === '/api/v5/topology') {
-    try {
-      const projectDir = url.searchParams.get('project_dir') || null;
-      const batchId = url.searchParams.get('batch_id') || null;
-      sendJson(res, 200, buildV5Topology(db, { projectDir, batchId }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
+  const q = url.searchParams, key = `${req.method} ${url.pathname}`;
+  const run = async (fn, okStatus = 200) => {
+    try { sendJson(res, okStatus, await fn()); }
+    catch (err) {
+      const body = { error: String(err?.message || err) };
+      if (err?.code) body.code = err.code;
+      if (err?.cycle) body.cycle = err.cycle;
+      sendJson(res, err?.statusCode || 400, body);
     }
     return true;
+  };
+  if (key === 'GET /api/v5/topology') return run(() => buildV5Topology(db, { projectDir: q.get('project_dir') || null, batchId: q.get('batch_id') || null }));
+  if (key === 'GET /api/v5/worktrees/diff') {
+    const taskId = q.get('task_id') || '';
+    if (!taskId) { sendJson(res, 400, { error: 'task_id query parameter is required' }); return true; }
+    return run(() => getWorktreeDiffManifest(db, { taskId }));
   }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/worktrees/diff') {
-    const taskId = url.searchParams.get('task_id') || '';
-    if (!taskId) {
-      sendJson(res, 400, { error: 'task_id query parameter is required' });
-      return true;
-    }
-    try {
-      sendJson(res, 200, getWorktreeDiffManifest(db, { taskId }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'GET /api/v5/worktrees/file-diff') {
+    const taskId = q.get('task_id') || '', filePath = q.get('path') || '';
+    if (!taskId || !filePath) { sendJson(res, 400, { error: 'task_id and path query parameters are required' }); return true; }
+    return run(() => getWorktreeFileDiff(db, { taskId, filePath, prevPath: q.get('prev_path') || null }));
   }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/worktrees/file-diff') {
-    const taskId = url.searchParams.get('task_id') || '';
-    const filePath = url.searchParams.get('path') || '';
-    const prevPath = url.searchParams.get('prev_path') || null;
-    if (!taskId || !filePath) {
-      sendJson(res, 400, { error: 'task_id and path query parameters are required' });
-      return true;
-    }
-    try {
-      sendJson(res, 200, getWorktreeFileDiff(db, { taskId, filePath, prevPath }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'GET /api/v5/tasks/steps') {
+    const rawId = q.get('task_id') || '';
+    if (!rawId) { sendJson(res, 400, { error: 'task_id query parameter is required' }); return true; }
+    return run(() => {
+      const taskId = assertValidTaskId(rawId, 'task_id'), steps = listTaskSteps(db, { taskId, limit: Number(q.get('limit') || '200') });
+      const stats = getTaskStepStats(db, [taskId]).get(taskId) || { total: steps.length, done: steps.filter((s) => s.status !== 'error').length, errors: steps.filter((s) => s.status === 'error').length, latest_kind: steps.at(-1)?.kind || null, latest_summary: steps.at(-1)?.summary || null };
+      return { task_id: taskId, steps, stats };
+    });
   }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/tasks/steps') {
-    const rawId = url.searchParams.get('task_id') || '';
-    const limit = Number(url.searchParams.get('limit') || '200');
-    if (!rawId) {
-      sendJson(res, 400, { error: 'task_id query parameter is required' });
-      return true;
-    }
-    try {
-      const taskId = assertValidTaskId(rawId, 'task_id');
-      const steps = listTaskSteps(db, { taskId, limit });
-      const stats = getTaskStepStats(db, [taskId]).get(taskId) || {
-        total: steps.length,
-        done: steps.filter((s) => s.status !== 'error').length,
-        errors: steps.filter((s) => s.status === 'error').length,
-        latest_kind: steps[steps.length - 1]?.kind || null,
-        latest_summary: steps[steps.length - 1]?.summary || null,
-      };
-      sendJson(res, 200, { task_id: taskId, steps, stats });
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'GET /api/v5/ui-layout') return run(() => getUiLayout(db, q.get('scope') || ''));
+  if (key === 'PUT /api/v5/ui-layout') {
+    const p = await readBoundedJson(req);
+    return run(() => saveUiLayout(db, { scope: p.scope || q.get('scope') || '', layout: p.layout }));
   }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/ui-layout') {
-    const scope = url.searchParams.get('scope') || '';
-    try {
-      sendJson(res, 200, getUiLayout(db, scope));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'POST /api/tasks/dependencies') {
+    const p = await readBoundedJson(req);
+    return run(() => updateTaskDependencies(db, { taskId: p.task_id, dependsOn: p.depends_on }));
   }
-
-  if (req.method === 'PUT' && url.pathname === '/api/v5/ui-layout') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, saveUiLayout(db, {
-        scope: parsed.scope || url.searchParams.get('scope') || '',
-        layout: parsed.layout,
-      }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'POST /api/v4/trace-replay/fork') {
+    const p = await readBoundedJson(req);
+    return run(() => forkFromTraceCheckpoint(db, { sourceTaskId: p.source_task_id || p.task_id, fromStep: p.from_step ?? null, overrideMember: p.override_member || null, overridePrompt: p.override_prompt || null, injectSteering: p.inject_steering || null, reuseWorktreeBase: p.reuse_worktree_base !== false, workspaceRoot: dispatchDeps.workspaceRoot, worktreeRoot: dispatchDeps.worktreeRoot }), 201);
   }
-
-  if (req.method === 'POST' && url.pathname === '/api/tasks/dependencies') {
-    const parsed = await readBoundedJson(req);
-    try {
-      sendJson(res, 200, updateTaskDependencies(db, {
-        taskId: parsed.task_id,
-        dependsOn: parsed.depends_on,
-      }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, {
-        error: String(err?.message || err),
-        code: err?.code || undefined,
-        cycle: err?.cycle || undefined,
-      });
-    }
-    return true;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/v4/trace-replay/fork') {
-    const parsed = await readBoundedJson(req);
-    try {
-      const result = forkFromTraceCheckpoint(db, {
-        sourceTaskId: parsed.source_task_id || parsed.task_id,
-        fromStep: parsed.from_step ?? null,
-        overrideMember: parsed.override_member || null,
-        overridePrompt: parsed.override_prompt || null,
-        injectSteering: parsed.inject_steering || null,
-        reuseWorktreeBase: parsed.reuse_worktree_base !== false,
-        workspaceRoot: dispatchDeps.workspaceRoot,
-        worktreeRoot: dispatchDeps.worktreeRoot,
-      });
-      sendJson(res, 201, result);
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/worktrees/preflight') {
-    try {
-      const projectDir = url.searchParams.get('project_dir') || null;
-      const maxWorktrees = url.searchParams.get('max_worktrees') ? Number(url.searchParams.get('max_worktrees')) : 10;
-      const maxPairs = url.searchParams.get('max_pairs') ? Number(url.searchParams.get('max_pairs')) : 15;
-      const forceFresh = url.searchParams.get('fresh') === '1';
-      const dirtyEpoch = worktreeWatcher?.getDirtyEpoch ? worktreeWatcher.getDirtyEpoch() : 0;
-      const cacheKey = `${getBusStreamKey(db) || 'default'}|${getDbSnapshotKey(db)}|${dirtyEpoch}|${projectDir || '*'}|${maxWorktrees}|${maxPairs}`;
-      const hit = !forceFresh ? preflightCache.get(cacheKey) : null;
-      if (hit && (Date.now() - hit.at) < PREFLIGHT_TTL_MS) {
-        sendJson(res, 200, { ...hit.data, cache_hit: true });
-        return true;
-      }
+  if (key === 'GET /api/v5/worktrees/preflight') {
+    return run(() => {
+      const projectDir = q.get('project_dir') || null;
+      const maxWorktrees = q.get('max_worktrees') ? Number(q.get('max_worktrees')) : 10;
+      const maxPairs = q.get('max_pairs') ? Number(q.get('max_pairs')) : 15;
+      const cacheKey = `${getBusStreamKey(db) || 'default'}|${getDbSnapshotKey(db)}|${worktreeWatcher?.getDirtyEpoch ? worktreeWatcher.getDirtyEpoch() : 0}|${projectDir || '*'}|${maxWorktrees}|${maxPairs}`;
+      const hit = q.get('fresh') === '1' ? null : preflightCache.get(cacheKey);
+      if (hit && (Date.now() - hit.at) < PREFLIGHT_TTL_MS) return { ...hit.data, cache_hit: true };
       const data = computeWorktreePreflightConflicts(db, { projectDir, maxWorktrees, maxPairs });
       if (preflightCache.size > 32) preflightCache.clear();
       preflightCache.set(cacheKey, { at: Date.now(), data });
-      sendJson(res, 200, data);
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+      return data;
+    });
   }
-
-  if (req.method === 'POST' && url.pathname === '/api/v5/worktrees/preflight') {
-    const parsed = await readBoundedJson(req);
-    try {
-      preflightCache.clear();
-      sendJson(res, 200, computeWorktreePreflightConflicts(db, {
-        projectDir: parsed.project_dir || null,
-        maxWorktrees: parsed.max_worktrees ?? 10,
-        maxPairs: parsed.max_pairs ?? 15,
-      }));
-    } catch (err) {
-      sendJson(res, err?.statusCode || 400, { error: String(err?.message || err) });
-    }
-    return true;
+  if (key === 'POST /api/v5/worktrees/preflight') {
+    const p = await readBoundedJson(req);
+    return run(() => { preflightCache.clear(); return computeWorktreePreflightConflicts(db, { projectDir: p.project_dir || null, maxWorktrees: p.max_worktrees ?? 10, maxPairs: p.max_pairs ?? 15 }); });
   }
-
-  if (req.method === 'GET' && url.pathname === '/api/v5/worktrees/watcher') {
+  if (key === 'GET /api/v5/worktrees/watcher') {
     sendJson(res, 200, worktreeWatcher ? worktreeWatcher.getStatus() : { enabled: false, started: false, watched_count: 0, watched_task_ids: [] });
     return true;
   }
-
   return false;
 }
 

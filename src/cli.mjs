@@ -5,16 +5,11 @@ import { probeAllMembers } from './prober.mjs';
 ensureRuntimeDirs();
 const db = openHubDb();
 const [cmd, ...rest] = process.argv.slice(2);
-
-if (cmd === 'probe') {
-  console.log(JSON.stringify(await probeAllMembers(db), null, 2));
-} else if (cmd === 'status') {
-  console.log(JSON.stringify({ members: getMemberStatuses(db) }, null, 2));
-} else if (cmd === 'cooldown-set') {
-  const [member, seconds = '1800', ...reason] = rest;
-  console.log(JSON.stringify(setMemberCooldown(db, member, Number(seconds), reason.join(' ') || 'Manual cooldown'), null, 2));
-} else if (cmd === 'cooldown-clear') {
-  console.log(JSON.stringify(clearMemberCooldown(db, rest[0]), null, 2));
-} else {
-  console.log('Usage: node src/cli.mjs <probe|status|cooldown-set|cooldown-clear>');
-}
+const handlers = {
+  probe: () => probeAllMembers(db),
+  status: () => ({ members: getMemberStatuses(db) }),
+  'cooldown-set': () => setMemberCooldown(db, rest[0], Number(rest[1] ?? '1800'), rest.slice(2).join(' ') || 'Manual cooldown'),
+  'cooldown-clear': () => clearMemberCooldown(db, rest[0]),
+};
+if (Object.hasOwn(handlers, cmd)) console.log(JSON.stringify(await handlers[cmd](), null, 2));
+else console.log('Usage: node src/cli.mjs <probe|status|cooldown-set|cooldown-clear>');

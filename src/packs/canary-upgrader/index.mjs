@@ -229,7 +229,7 @@ function executeJournaledSwapUnderLock({ targetAbs, stagePath, restoreNonce }) {
       throw err;
     }
     const cleanupWarnings = [];
-    let stageCleaned = false, finishingJournal = false;
+    let stageCleaned = false, journalFinished = false;
     const mainBak = plannedBackups.find(b => !b.sfx)?.bak;
     expectStageContents(targetAbs, stageIdentity, stageSha256);
     const retired = retireReplacedInode(mainBak, originalIds['']);
@@ -245,11 +245,11 @@ function executeJournaledSwapUnderLock({ targetAbs, stagePath, restoreNonce }) {
           expectIdentity(b.bak, originalIds[b.sfx]);
           fs.unlinkSync(b.bak);
         }
-        finishingJournal = true;
         finishRestoreJournal(journalPath, [targetAbs]);
+        journalFinished = true;
       } catch (err) { cleanupWarnings.push({ path: journalPath, error: err.message }); }
     }
-    return { ok: retired.ok && stageCleaned && !(finishingJournal && cleanupWarnings.length), published: true, restored_path: targetAbs, quarantined_sidecars: quarantinedSidecars, cleanup_warnings: cleanupWarnings, durability: cleanupWarnings.length ? 'unconfirmed' : restoreDurability() };
+    return { ok: retired.ok && stageCleaned && journalFinished && cleanupWarnings.length === 0, published: true, restored_path: targetAbs, quarantined_sidecars: quarantinedSidecars, cleanup_warnings: cleanupWarnings, durability: cleanupWarnings.length ? 'unconfirmed' : restoreDurability() };
   } finally { closeProbe(); if (ownsStage && fs.existsSync(stagePath)) { try { fs.unlinkSync(stagePath); } catch (uErr) { void uErr; } } }
 }
 export function recoverInterruptedRestore({ target_db_path, allowed_roots = null, export_offline_copy = false, after_writers_stopped = null } = {}) {

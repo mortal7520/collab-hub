@@ -94,21 +94,29 @@ export function verifyOrPinMcpTools({ db, server_name, tools_list = [] } = {}) {
   ensureIfcSchema(db);
   const rugPulls = [];
   const now = new Date().toISOString();
-
-  for (const t of tools_list) {
-    const tName = String(t?.name || '').trim();
-    if (!tName) continue;
-    const digest = sha256Hex(jcsStringify({
-      name: tName,
-      description: t?.description || '',
-      inputSchema: t?.inputSchema || {},
-    }));
-    const existing = db.prepare('SELECT schema_sha256 FROM p_mcp_tool_pins WHERE server_name = ? AND tool_name = ?').get(server_name, tName);
-    if (!existing) {
-      db.prepare('INSERT INTO p_mcp_tool_pins VALUES (?, ?, ?, ?)').run(server_name, tName, digest, now);
-    } else if (existing.schema_sha256 !== digest) {
-      rugPulls.push({ server_name, tool_name: tName, expected: existing.schema_sha256, observed: digest });
+  const startedTx = !db.isTransaction;
+  if (startedTx) db.exec('BEGIN IMMEDIATE;');
+  try {
+    const insStmt = db.prepare('INSERT OR IGNORE INTO p_mcp_tool_pins (server_name, tool_name, schema_sha256, pinned_at) VALUES (?, ?, ?, ?)');
+    const selStmt = db.prepare('SELECT schema_sha256 FROM p_mcp_tool_pins WHERE server_name = ? AND tool_name = ?');
+    for (const t of tools_list) {
+      const tName = String(t?.name || '').trim();
+      if (!tName) continue;
+      const digest = sha256Hex(jcsStringify({
+        name: tName,
+        description: t?.description || '',
+        inputSchema: t?.inputSchema || {},
+      }));
+      insStmt.run(server_name, tName, digest, now);
+      const existing = selStmt.get(server_name, tName);
+      if (existing && existing.schema_sha256 !== digest) {
+        rugPulls.push({ server_name, tool_name: tName, expected: existing.schema_sha256, observed: digest });
+      }
     }
+    if (startedTx) db.exec('COMMIT;');
+  } catch (err) {
+    if (startedTx && db.isTransaction) { try { db.exec('ROLLBACK;'); } catch (rbErr) { void rbErr; } }
+    throw err;
   }
 
   return {

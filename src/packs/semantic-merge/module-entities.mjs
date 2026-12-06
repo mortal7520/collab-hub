@@ -98,13 +98,21 @@ export function orderedImports(base, left, right) {
   const same = (a, b) => a.length === b.length && a.every((line, i) => line === b[i]);
   if (same(left, right) || same(base, right)) return left;
   if (same(base, left)) return right;
-  // Independent appended bindings may retain both branch orders. Moving an
-  // existing dependency or introducing competing side-effect imports needs review.
+  // Independent appended named bindings retain deterministic order; reject duplicate
+  // module specifiers or competing side-effect/namespace/default imports.
   if (!base.every((line, i) => line === left[i] && line === right[i])) return null;
   const tails = [left.slice(base.length), right.slice(base.length)];
   const seen = new Set(base);
+  const seenSpec = new Set();
+  for (const line of base) {
+    const m = /from\s+(['"])([^'"]+)\1/.exec(line);
+    if (m) seenSpec.add(m[2]);
+  }
   for (const tail of tails) for (const line of tail) {
     if (!/^import\s+\{/.test(line) || seen.has(line)) return null;
+    const m = /from\s+(['"])([^'"]+)\1/.exec(line);
+    if (!m || seenSpec.has(m[2])) return null;
+    seenSpec.add(m[2]);
     seen.add(line);
   }
   tails.sort((a, b) => a[0] < b[0] ? -1 : 1);

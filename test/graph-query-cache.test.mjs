@@ -75,6 +75,35 @@ test('a write between graph SELECTs cannot populate the cache with a stale resul
   assert.equal(query().targets[0].name, 'after');
 });
 
+test('different analysis targets share the topology without leaking cached metadata', t => {
+  const db = openHubDb(':memory:');
+  t.after(() => db.close());
+  const project = 'shared-topology';
+  const first = upsertAsset(db, { project, kind: 'endpoint', name: 'Endpoint', refPath: 'src/api.mjs',
+    meta: { exports: [{ name: 'lookup' }] } });
+  const second = upsertAsset(db, { project, kind: 'module', name: 'Worker', refPath: 'pkg/worker.mjs' });
+  linkAssets(db, { fromAssetId: second.asset_id, toAssetId: first.asset_id, relation: 'depends_on' });
+  const original = db.prepare.bind(db);
+  let edgeReads = 0;
+  db.prepare = sql => {
+    if (sql.startsWith('SELECT e.from_asset_id, e.to_asset_id, e.relation FROM asset_edges')) edgeReads++;
+    return original(sql);
+  };
+  const blast = (query) => computeBlastRadius(db, { project, targetAssets: [query] });
+  const exposed = blast('src/API.mjs');
+  assert.strictEqual(exposed.targets[0], exposed.affected_endpoints[0]);
+  exposed.targets[0].meta.exports[0].name = 'changed';
+  assert.equal(blast('api.mjs').targets[0].meta.exports[0].name, 'lookup');
+  const ranked = rankAssetsPageRank(db, { project, focusAssets: [first.asset_id] });
+  ranked.assets.find(row => row.asset_id === first.asset_id).exports[0].name = 'changed again';
+  assert.equal(blast('Endpoint').targets[0].meta.exports[0].name, 'lookup');
+  assert.equal(blast('worker.mjs').targets[0].asset_id, second.asset_id);
+  assert.equal(edgeReads, 1);
+  db.prepare('DELETE FROM asset_edges').run();
+  assert.equal(blast('./src/api.mjs').direct_dependents.length, 0);
+  assert.equal(edgeReads, 2);
+});
+
 
 test('graph snapshots preserve aliases and user-defined property names across independent reads', t => {
   const db = openHubDb(':memory:');

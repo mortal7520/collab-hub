@@ -1,7 +1,7 @@
 import { needsOfflinePairing, offlineRecoveryError, recoveryGuidance } from './offline-restore.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fsyncFile, listRestoreJournalEntries, validateRestoreJournalMetadata, writeJsonAtomicDurable } from '../../kernel/contracts.mjs';
+import { fsyncFile, inspectRestoreJournalEntry, listRestoreJournalEntries, writeJsonAtomicDurable } from '../../kernel/contracts.mjs';
 import { captureIdentity, expectIdentity, expectStageContents, finishRestoreJournal, inspectDbHealth, retireReplacedInode, sameEntryName, restoreDurability, syncRestoreEntries } from './restore-files.mjs';
 
 const SUFFIXES = ['', '-wal', '-shm', '-journal'];
@@ -298,9 +298,8 @@ export function recoverInterruptedRestoreInternal({ targetAbs, exportCopy = fals
   if (fs.existsSync(dir)) for (const entry of listRestoreJournalEntries(targetAbs)) {
     if (!sameEntryName(dir, entry.candBase, requested)) continue;
     try {
-      if (!entry.validName) throw new Error('malformed_journal_filename');
-      const rec = JSON.parse(fs.readFileSync(entry.fullPath, 'utf8'));
-      if (!validateRestoreJournalMetadata(rec, entry.nonce)) throw new Error('invalid_journal_metadata');
+      const { record: rec, error } = inspectRestoreJournalEntry(entry);
+      if (error) throw error;
       if (rec.targetBase !== undefined && (typeof rec.targetBase !== 'string' || !sameEntryName(dir, rec.targetBase, entry.candBase))) throw new Error('journal_target_mismatch');
       validateEvidence(rec);
       const result = recoverEntry(dir, entry, rec, { exportCopy, afterWritersStopped });

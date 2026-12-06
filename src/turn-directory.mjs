@@ -139,9 +139,19 @@ function storeRecord(record, initial=false) {
   }
   verifyLedger(dir);
   const temporary=file+'.'+randomUUID()+'.tmp';
+  const sleepView = process.platform === 'win32' ? new Int32Array(new SharedArrayBuffer(4)) : null;
   try {
     fs.writeFileSync(temporary,JSON.stringify(record),{flag:'wx',mode:0o600});
-    fs.renameSync(temporary,file);
+    for (let attempt = 0; ; attempt += 1) {
+      try { fs.renameSync(temporary,file); break; }
+      catch (err) {
+        if (process.platform === 'win32' && attempt < 6 && (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES')) {
+          Atomics.wait(sleepView, 0, 0, 5 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
   } finally {
     fs.rmSync(temporary,{force:true});
   }

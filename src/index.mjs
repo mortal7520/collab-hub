@@ -62,6 +62,7 @@ export {
   finalizeApprovalExecutionTx, releaseClaimedApprovalTx, evaluateExecutionGates, approveAndResume,
 } from './approval-gates.mjs';
 export { approveAndResumeWithRuntime } from './approval-resume.mjs';
+export { evaluateApprovalPolicy, resolveApprovalPolicyMode } from './approval-policy.mjs';
 export { STUCK_PATTERN_TYPES, detectStuckPatterns } from './stuck-detector.mjs';
 export { allocateIsolatedPort, reconcileWorktreeMerge } from './worktree.mjs';
 export {

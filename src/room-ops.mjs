@@ -2,14 +2,13 @@
  * Shared Rooms — one wire-to-domain mapping shared by HTTP, MCP and CLI.
  * Surface-specific aliases/defaults stay as option flags; SQLite and room files stay in workspace-room.mjs.
  */
+import { assertStrictBoolean } from './config.mjs';
 import {
   appendRoomLog, claimRoomPath, createCollabRoom, getRoomStatus, listCollabRooms,
   promoteInboxFile, reconcileStaleClaimsInAllRooms, releaseRoomClaim, renewRoomClaim, stageInboxFile,
 } from './workspace-room.mjs';
 
-export function assertStrictBoolean(value, field = 'confirmed') {
-  if (value !== undefined && typeof value !== 'boolean') throw new Error(`${field} must be a strict boolean`);
-}
+export { assertStrictBoolean } from './config.mjs';
 
 const roomRef = (a, dir) => (dir ? a.room_id || a.name || a.project_dir : a.room_id || a.name);
 const ownerRef = (a, alias) => (alias ? a.owner_agent || a.agent : a.owner_agent);

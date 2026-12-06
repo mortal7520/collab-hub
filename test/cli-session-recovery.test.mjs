@@ -60,6 +60,15 @@ test('uncertain sends retain their claim until exact local reconciliation; no tu
   }}),{code:'CLI_SPAWN_FAILED'});
   assert.equal(status(id),'executing');
   const taskId=db.prepare('SELECT task_id FROM tasks').get().task_id;
+  const inspected=await run({...request,action:'get',prompt:undefined});
+  assert.equal(inspected.session.task_id,taskId);
+  assert.equal(inspected.session.error_message,'ambiguous');
+  assert.equal(inspected.session.retryable_before_send,false);
+  db.prepare('UPDATE tasks SET error_message=? WHERE task_id=?').run('Bearer ' + 'x'.repeat(25),taskId);
+  assert.equal((await run({...request,action:'get'})).session.error_message,'Bearer [REDACTED]');
+  db.prepare("UPDATE tasks SET error_message=?,meta_json=json_remove(meta_json,'$.error_summary_safe') WHERE task_id=?")
+    .run('Old error with a clipped sk-short',taskId);
+  assert.equal((await run({...request,action:'get'})).session.error_message,undefined);
   await assert.rejects(cancelTask(db,taskId,{force:true}),{code:'CLI_SESSION_RECOVERY_REQUIRED'});
   assert.throws(()=>reconcileTask(db,{taskId,state:'completed',resultText:'manual'}),{code:'CLI_SESSION_RECOVERY_REQUIRED'});
   const batch=reconcileStaleTasks(db,{taskIds:[taskId],minAgeMinutes:0,confirmed:true});
@@ -71,7 +80,9 @@ test('uncertain sends retain their claim until exact local reconciliation; no tu
   await assert.rejects(run({...op,provider_stopped:false},{operator:true}),{code:'RECONCILE_CONFIRMATION_REQUIRED'});
   await assert.rejects(run(op,{operator:true}),{code:'SESSION_PROCESS_ACTIVE'});
   db.prepare("UPDATE tasks SET meta_json=json_set(meta_json,'$.provider_pid',2147483647)").run();
-  assert.equal((await run(op,{operator:true})).session.error_code,'SESSION_ABANDONED');
+  const reconciled=await run(op,{operator:true});
+  assert.equal(reconciled.session.error_code,'SESSION_ABANDONED');
+  assert.equal(reconciled.session.error_message,op.note);
   assert.equal(status(id),'consumed');
   assert.equal((await run(op,{operator:true})).ok,true);
   assert.equal((await run(request,{turn:success})).session.state,'failed');

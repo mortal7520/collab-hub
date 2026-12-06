@@ -232,8 +232,8 @@ test('Closing a Streamable HTTP session stops the remaining batch calls', async 
       return null;
     });
     const url = new URL('http://127.0.0.1:5290/mcp');
-    const send = async (method, body, sessionId) => {
-      const req = { method, headers: { 'content-type': 'application/json', 'mcp-session-id': sessionId } };
+    const send = async (method, body, sessionId, headers = {}) => {
+      const req = { method, headers: { host: '127.0.0.1:5290', 'content-type': 'application/json', 'mcp-session-id': sessionId, ...headers } };
       const res = Object.assign(new EventEmitter(), {
         writeHead(status, headers) { this.status = status; this.headers = headers; },
         end() { this.writableEnded = true; },
@@ -250,6 +250,8 @@ test('Closing a Streamable HTTP session stops the remaining batch calls', async 
       });
       return res;
     };
+    assert.equal((await send('GET', undefined, undefined, { host: 'example.invalid:5290' })).status, 421);
+    assert.equal((await send('GET', undefined, undefined, { origin: 'https://example.invalid' })).status, 403);
     const init = await send('POST', { jsonrpc: '2.0', id: 1, method: 'initialize' });
     const session = init.headers['Mcp-Session-Id'];
     const batch = send('POST', [2, 3].map((id) => ({ jsonrpc: '2.0', id, method: 'tools/call' })), session);

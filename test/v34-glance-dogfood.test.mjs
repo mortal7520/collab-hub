@@ -411,14 +411,12 @@ test('v3.4 Codex adversarial regressions: resolve atomicity, read-only brief, se
     assert.equal(cockpitHtml.includes('collab_task_reconcile'), false);
     assert.match(cockpitHtml, /postJsonStrict\('\/api\/tasks\/resolve'/);
 
-    // 7. Pages workflow asset parity with public/index.html
-    const indexHtml = fs.readFileSync(path.join(REPO_DIR, 'public', 'index.html'), 'utf8');
+    // 7. Pages workflow asset parity with unified public/dist/index.html
+    const distIndexHtml = fs.readFileSync(path.join(REPO_DIR, 'public', 'dist', 'index.html'), 'utf8');
     const pagesYml = fs.readFileSync(path.join(REPO_DIR, '.github', 'workflows', 'pages.yml'), 'utf8');
-    for (const m of indexHtml.matchAll(/(?:href|src)="\/assets\/([^"]+)"/g)) {
-      const assetFile = m[1];
-      assert.equal(pagesYml.includes(`'${assetFile}'`), true, `pages.yml must copy public/${assetFile}`);
-      assert.equal(pagesYml.includes(`./${assetFile}`), true, `pages.yml must rewrite /assets/${assetFile} -> ./${assetFile}`);
-    }
+    assert.match(distIndexHtml, /v4-assets\//);
+    assert.equal(pagesYml.includes('public/dist/v4-assets'), true, 'pages.yml must copy public/dist/v4-assets');
+    assert.equal(pagesYml.includes('public/dist/index.html') || pagesYml.includes("'dist', 'index.html'"), true, 'pages.yml must bundle public/dist/index.html');
 
     // 8. Dogfood semantic doctor check + non-zero CLI exit code on probe failure
     fakeDoctorSrv = http.createServer((req, res) => {

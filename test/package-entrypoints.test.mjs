@@ -31,7 +31,7 @@ test('installed SDK serves both workbenches, their entry assets and the module r
   const entry = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1];
   assert.ok(entry, 'built workbench entry');
   assert.match((await get(entry)).headers.get('content-type'), /javascript/);
-  assert.match(await (await get('/?legacy=1')).text(), /app\.js/);
+  assert.match(await (await get('/?legacy=1')).text(), /v4-assets/);
   assert.match((await get('/cockpit')).headers.get('content-type'), /text\/html/);
   const inventory = await (await get('/api/v7/modules')).json();
   assert.equal(inventory.version, manifest.version);

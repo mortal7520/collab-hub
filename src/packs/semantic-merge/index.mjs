@@ -1,3 +1,4 @@
+import { sha256Hex } from '../../kernel/contracts.mjs';
 import { independentPrivateAdditions } from './private-additions.mjs';
 import { typedMerge } from './typed-merge.mjs';
 import { withModuleSyntax } from '../../kernel/ecmascript.mjs';
@@ -295,8 +296,29 @@ function parseModuleEntities(text) {
   return (braceDepth === 0 && parenDepth === 0 && brackDepth === 0 && flush()) ? { imports, entities, order } : null;
 }
 
+const MERGE_RESULT_LRU = new Map();
+const MAX_MERGE_LRU = 256;
+
 export function semanticThreeWayMerge(input) {
-  return withModuleSyntax(() => mergeSources(input));
+  const { base_text = '', ours_text = '', theirs_text = '', file_path = '' } = input || {};
+  const [b, o, t] = [String(base_text ?? ''), String(ours_text ?? ''), String(theirs_text ?? '')];
+  const fp = String(file_path ?? '');
+  const cacheable = (b.length + o.length + t.length) <= 262144;
+  const key = cacheable ? `${fp}\0${b.length}\0${o.length}\0${t.length}\0${sha256Hex(`${b}\0${o}\0${t}`)}` : '';
+  if (cacheable) {
+    const hit = MERGE_RESULT_LRU.get(key);
+    if (hit && hit.fp === fp && hit.b === b && hit.o === o && hit.t === t) {
+      MERGE_RESULT_LRU.delete(key);
+      MERGE_RESULT_LRU.set(key, hit);
+      return { ...hit.res, conflicts: hit.res.conflicts.map((c) => ({ ...c })) };
+    }
+  }
+  const res = withModuleSyntax(() => mergeSources(input));
+  if (cacheable) {
+    if (MERGE_RESULT_LRU.size >= MAX_MERGE_LRU) MERGE_RESULT_LRU.delete(MERGE_RESULT_LRU.keys().next().value);
+    MERGE_RESULT_LRU.set(key, { fp, b, o, t, res: { ...res, conflicts: res.conflicts.map((c) => ({ ...c })) } });
+  }
+  return res;
 }
 
 function mergeSources({ base_text = '', ours_text = '', theirs_text = '', file_path = '' } = {}) {

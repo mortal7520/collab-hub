@@ -26,6 +26,7 @@ jobs:
         run: |
           git config --global user.name "CollabHub CI"
           git config --global user.email "ci@collab-hub.local"
+      - run: node bin/collab-hub.mjs module verify
       - run: npm test
       - name: Exercise the published package from a clean directory
         shell: bash

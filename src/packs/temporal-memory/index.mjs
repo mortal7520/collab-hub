@@ -2,13 +2,82 @@ import { randomUUID } from 'node:crypto';
 import { sha256Hex } from '../../kernel/contracts.mjs';
 import { normalizeTelemetryTitle } from '../../kernel/telemetry-title.mjs';
 
-// Legacy clients stored validity times verbatim. Keep the ordinary UTC range scan
-// indexed while allowing offset-bearing rows to be read and split without rewriting history.
 const LEGACY_VALIDITY = `valid_at NOT GLOB '????-??-??T??:??:??.???Z'
   OR invalid_at NOT GLOB '????-??-??T??:??:??.???Z'`;
 const UTC_FORMAT = '%Y-%m-%dT%H:%M:%fZ';
-
 const FACT_COLUMNS = 'edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text, cjk_tokens, trust_tier, valid_at, invalid_at, created_at, expired_at';
+const RRF_INDEX_CACHE = new WeakMap();
+const SCHEMA_READY_EPOCH = new WeakMap();
+
+function getTemporalEpochs(db) {
+  if (!db?.__tableEpochs || db.isTransaction || db.__authorizerActive || db.__hasCustomTriggers) return null;
+  try {
+    const dv = db.__dataVersionStmt ? db.__dataVersionStmt.get().data_version : (db.prepare('PRAGMA data_version;').get()?.data_version ?? 0);
+    const wild = db.__tableWildEpoch || 0;
+    const tbl = db.__tableEpochs.get('p_temporal_edges') || 0;
+    return { schema: `${wild}:${dv}`, data: `${tbl}:${wild}:${dv}` };
+  } catch (err) { void err; return null; }
+}
+
+function queryInvertedRrfIndex(db, projectScope, epoch, qTokens, asOfIso, limit) {
+  let byScope = RRF_INDEX_CACHE.get(db);
+  if (!byScope) { byScope = new Map(); RRF_INDEX_CACHE.set(db, byScope); }
+  let idx = byScope.get(projectScope);
+  if (!idx || idx.epoch !== epoch) {
+    const { key } = rankLayout(db);
+    if (temporalSource(db, projectScope, key === 'rowid') !== 'p_temporal_edges') {
+      byScope.set(projectScope, { epoch, bypass: true });
+      return null;
+    }
+    const rawRows = db.prepare(`SELECT * FROM p_temporal_edges WHERE project_scope = ? AND expired_at IS NULL ORDER BY valid_at COLLATE BINARY, ${key}`).all(projectScope);
+    const postings = new Map();
+    const rows = new Array(rawRows.length);
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const r = rawRows[i];
+      if (typeof r.cjk_tokens !== 'string') { byScope.set(projectScope, { epoch, bypass: true }); return null; }
+      rows[i] = { row: r, valid_at: r.valid_at, invalid_at: r.invalid_at, boost: r.trust_tier === 'verified' ? 0.25 : r.trust_tier === 'observed' ? 0.1 : 0 };
+      const seen = new Set();
+      for (const tok of r.cjk_tokens.split(' ')) {
+        if (!tok || seen.has(tok)) continue;
+        seen.add(tok);
+        let list = postings.get(tok);
+        if (!list) { list = []; postings.set(tok, list); }
+        list.push(i);
+      }
+    }
+    if (byScope.size >= 32) byScope.delete(byScope.keys().next().value);
+    idx = { epoch, bypass: false, rows, postings, counts: new Uint16Array(rows.length) };
+    byScope.set(projectScope, idx);
+  }
+  if (idx.bypass) return null;
+  const { rows, postings, counts } = idx;
+  const touched = [];
+  for (let t = 0; t < qTokens.length; t += 1) {
+    const list = postings.get(qTokens[t]);
+    if (!list) continue;
+    for (let j = 0; j < list.length; j += 1) {
+      const ri = list[j];
+      if (counts[ri] === 0) touched.push(ri);
+      counts[ri] += 1;
+    }
+  }
+  const top = [];
+  for (let i = 0; i < touched.length; i += 1) {
+    const ri = touched[i];
+    const overlap = counts[ri];
+    counts[ri] = 0;
+    const entry = rows[ri];
+    if (entry.valid_at > asOfIso || (entry.invalid_at !== null && entry.invalid_at <= asOfIso)) continue;
+    const score = overlap + entry.boost;
+    if (top.length < limit || score > top[top.length - 1].score || (score === top[top.length - 1].score && ri < top[top.length - 1].ri)) {
+      let pos = top.length;
+      while (pos > 0 && (score > top[pos - 1].score || (score === top[pos - 1].score && ri < top[pos - 1].ri))) pos -= 1;
+      top.splice(pos, 0, { ri, score, row: entry.row });
+      if (top.length > limit) top.pop();
+    }
+  }
+  return { ok: true, results: top.map((e) => ({ ...e.row, rrf_score: e.score })) };
+}
 
 function temporalSource(db, scope, includeRowid = false) {
   const legacy = db.prepare(`SELECT 1 FROM p_temporal_edges
@@ -30,6 +99,8 @@ function utcTimestamp(db, value, field) {
 }
 
 export function ensureTemporalMemorySchema(db) {
+  const preEp = getTemporalEpochs(db);
+  if (preEp && SCHEMA_READY_EPOCH.get(db) === preEp.schema) return;
   db.exec(`
     CREATE TABLE IF NOT EXISTS p_temporal_edges (
       edge_id TEXT PRIMARY KEY,
@@ -50,6 +121,8 @@ export function ensureTemporalMemorySchema(db) {
     CREATE INDEX IF NOT EXISTS idx_p_temporal_validity_order ON p_temporal_edges(project_scope, valid_at COLLATE BINARY);
     CREATE INDEX IF NOT EXISTS idx_p_temporal_subject ON p_temporal_edges(project_scope, src_entity, rel_type, valid_at) WHERE expired_at IS NULL;
   `);
+  const postEp = getTemporalEpochs(db);
+  if (postEp) SCHEMA_READY_EPOCH.set(db, postEp.schema);
 }
 
 function tokenizeMixedCjk(text) {
@@ -67,152 +140,79 @@ function tokenizeMixedCjk(text) {
   return [...tokens];
 }
 
-/**
- * Graphiti-inspired bi-temporal fact upsert: contradicting facts mark old edges invalid/expired
- * rather than deleting history, preserving full AS-OF auditability.
- */
-export function upsertTemporalFact({
-  db,
-  project_scope = 'workspace',
-  src_entity,
-  rel_type,
-  dst_entity,
-  fact_text,
-  trust_tier = 'observed',
-  valid_at = null,
-} = {}) {
-  if (!db || !src_entity || !rel_type || !dst_entity) {
-    throw new Error('db, src_entity, rel_type, and dst_entity are required');
-  }
+export function upsertTemporalFact({ db, project_scope = 'workspace', src_entity, rel_type, dst_entity, fact_text, trust_tier = 'observed', valid_at = null } = {}) {
+  if (!db || !src_entity || !rel_type || !dst_entity) throw new Error('db, src_entity, rel_type, and dst_entity are required');
   ensureTemporalMemorySchema(db);
-  const now = new Date().toISOString();
-  const validIso = valid_at == null ? now : utcTimestamp(db, valid_at, 'valid_at');
   const edgeId = `tme_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
   const tokens = tokenizeMixedCjk(`${src_entity} ${rel_type} ${dst_entity} ${fact_text || ''}`).join(' ');
+  const explicitValidIso = valid_at == null ? null : utcTimestamp(db, valid_at, 'valid_at');
+  let validIso;
 
   db.exec('BEGIN IMMEDIATE;');
   try {
+    const maxTxRow = db.prepare('SELECT MAX(COALESCE(CASE WHEN expired_at > created_at THEN expired_at ELSE created_at END, created_at)) AS max_tx FROM p_temporal_edges WHERE project_scope = ?').get(project_scope);
+    const wallMs = Date.now();
+    const maxTxMs = maxTxRow?.max_tx ? Date.parse(maxTxRow.max_tx) : NaN;
+    const now = new Date(Number.isFinite(maxTxMs) && maxTxMs > wallMs ? maxTxMs : wallMs).toISOString();
+    validIso = explicitValidIso ?? now;
     const source = temporalSource(db, project_scope);
-    // True immutable bi-temporal interval splitting (handles both forward AND backdated facts without overlaps):
-    // 1. Find any currently active interval covering `validIso` (`valid_at <= validIso < invalid_at`) and trim it to `[old.valid_at, validIso)`.
-    // 2. Bound the newly inserted fact at the next known future boundary (`MIN(valid_at) > validIso`) so backdated facts never overlap later facts.
-    const containing = db.prepare(`
-      SELECT * FROM ${source}
-      WHERE project_scope = ?
-        AND src_entity = ?
-        AND rel_type = ?
-        AND expired_at IS NULL
-        AND valid_at <= ?
-        AND (invalid_at IS NULL OR invalid_at > ?)
-    `).all(project_scope, src_entity, rel_type, validIso, validIso);
-
-    const nextRow = db.prepare(`
-      SELECT MIN(valid_at) AS next_valid
-      FROM ${source}
-      WHERE project_scope = ?
-        AND src_entity = ?
-        AND rel_type = ?
-        AND expired_at IS NULL
-        AND valid_at > ?
-        AND (invalid_at IS NULL OR invalid_at > valid_at)
-    `).get(project_scope, src_entity, rel_type, validIso);
+    const containing = db.prepare(`SELECT * FROM ${source} WHERE project_scope = ? AND src_entity = ? AND rel_type = ? AND expired_at IS NULL AND valid_at <= ? AND (invalid_at IS NULL OR invalid_at > ?)`).all(project_scope, src_entity, rel_type, validIso, validIso);
+    const nextRow = db.prepare(`SELECT MIN(valid_at) AS next_valid FROM ${source} WHERE project_scope = ? AND src_entity = ? AND rel_type = ? AND expired_at IS NULL AND valid_at > ? AND (invalid_at IS NULL OR invalid_at > valid_at)`).get(project_scope, src_entity, rel_type, validIso);
     const boundedInvalidAt = nextRow?.next_valid || null;
-
     const expireStmt = db.prepare('UPDATE p_temporal_edges SET expired_at = ? WHERE edge_id = ?');
-    const insStmt = db.prepare(`
-      INSERT INTO p_temporal_edges (
-        edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text,
-        cjk_tokens, trust_tier, valid_at, invalid_at, created_at, expired_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-    `);
+    const insStmt = db.prepare(`INSERT INTO p_temporal_edges (edge_id, project_scope, src_entity, rel_type, dst_entity, fact_text, cjk_tokens, trust_tier, valid_at, invalid_at, created_at, expired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`);
     const reconstructEarlierNonOverlapping = (rowsToPreserve) => {
       const byStart = new Map();
-      for (const old of rowsToPreserve) {
-        if (old.valid_at < validIso && (old.invalid_at === null || old.invalid_at > old.valid_at)) byStart.set(old.valid_at, old);
-      }
+      for (const old of rowsToPreserve) if (old.valid_at < validIso && (old.invalid_at === null || old.invalid_at > old.valid_at)) byStart.set(old.valid_at, old);
       const sorted = [...byStart.values()].sort((a, b) => a.valid_at.localeCompare(b.valid_at));
-      if (sorted.length === 0) return;
-      const surviving = db.prepare(`
-        SELECT valid_at, invalid_at, dst_entity, fact_text, trust_tier FROM ${source}
-        WHERE project_scope = ?
-          AND src_entity = ?
-          AND rel_type = ?
-          AND expired_at IS NULL
-          AND valid_at < ?
-          AND (invalid_at IS NULL OR invalid_at > valid_at)
-      `).all(project_scope, src_entity, rel_type, validIso);
-      const boundaries = [...new Set([
-        ...sorted.map((r) => r.valid_at),
-        ...surviving.map((r) => r.valid_at),
-        validIso,
-      ])].sort();
-      const existsExactStmt = db.prepare(`
-        SELECT 1 FROM ${source}
-        WHERE project_scope = ? AND src_entity = ? AND rel_type = ?
-          AND dst_entity = ? AND fact_text = ? AND trust_tier = ? AND valid_at = ? AND invalid_at IS ?
-          AND expired_at IS NULL
-        LIMIT 1
-      `);
+      if (!sorted.length) return;
+      const surviving = db.prepare(`SELECT valid_at, invalid_at, dst_entity, fact_text, trust_tier FROM ${source} WHERE project_scope = ? AND src_entity = ? AND rel_type = ? AND expired_at IS NULL AND valid_at < ? AND (invalid_at IS NULL OR invalid_at > valid_at)`).all(project_scope, src_entity, rel_type, validIso);
+      const boundaries = [...new Set([...sorted.map((r) => r.valid_at), ...surviving.map((r) => r.valid_at), validIso])].sort();
+      const existsExactStmt = db.prepare(`SELECT 1 FROM ${source} WHERE project_scope = ? AND src_entity = ? AND rel_type = ? AND dst_entity = ? AND fact_text = ? AND trust_tier = ? AND valid_at = ? AND invalid_at IS ? AND expired_at IS NULL LIMIT 1`);
       const survivingSorted = [...surviving].sort((a, b) => a.valid_at.localeCompare(b.valid_at));
+      const survivingStarts = new Set(survivingSorted.map((s) => s.valid_at));
+      let bIdx = 0;
+      let sStartIdx = 0;
       for (const old of sorted) {
-        if (survivingSorted.some((s) => s.valid_at === old.valid_at)) continue;
-        const nextStart = boundaries.find((b) => b > old.valid_at) || validIso;
+        if (survivingStarts.has(old.valid_at)) continue;
+        while (bIdx < boundaries.length && boundaries[bIdx] <= old.valid_at) bIdx += 1;
+        const nextStart = bIdx < boundaries.length ? boundaries[bIdx] : validIso;
         const cappedEnd = old.invalid_at && old.invalid_at < nextStart ? old.invalid_at : nextStart;
         if (cappedEnd <= old.valid_at) continue;
         let curStart = old.valid_at;
         let blocked = false;
-        for (const s of survivingSorted) {
-          if (s.valid_at <= curStart && (s.invalid_at === null || s.invalid_at > curStart)) {
+        while (sStartIdx < survivingSorted.length && survivingSorted[sStartIdx].invalid_at !== null && survivingSorted[sStartIdx].invalid_at <= curStart) sStartIdx += 1;
+        for (let si = sStartIdx; si < survivingSorted.length; si += 1) {
+          const s = survivingSorted[si];
+          if (s.valid_at > curStart) break;
+          if (s.invalid_at === null || s.invalid_at > curStart) {
             if (s.invalid_at === null || s.invalid_at >= cappedEnd) { blocked = true; break; }
             curStart = s.invalid_at;
           }
         }
         if (blocked || cappedEnd <= curStart) continue;
         if (existsExactStmt.get(project_scope, src_entity, rel_type, old.dst_entity, old.fact_text, old.trust_tier, curStart, cappedEnd)) continue;
-        const histId = `tme_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
-        insStmt.run(
-          histId, old.project_scope, old.src_entity, old.rel_type, old.dst_entity,
-          old.fact_text, old.cjk_tokens, old.trust_tier, curStart, cappedEnd, now,
-        );
+        insStmt.run(`tme_${randomUUID().replaceAll('-', '').slice(0, 16)}`, old.project_scope, old.src_entity, old.rel_type, old.dst_entity, old.fact_text, old.cjk_tokens, old.trust_tier, curStart, cappedEnd, now);
       }
     };
-    const sameFact = containing.filter((old) => (
-      old.dst_entity === dst_entity
-      && old.valid_at === validIso
-      && String(old.fact_text || '') === String(fact_text || '')
-      && old.trust_tier === trust_tier
-    ));
-    // Legacy overlapping rows jointly cover the interval up to the next fact. Reuse an
-    // existing exact boundary or create a clipped interval before expiring the originals.
+    const sameFact = containing.filter((old) => old.dst_entity === dst_entity && old.valid_at === validIso && String(old.fact_text || '') === String(fact_text || '') && old.trust_tier === trust_tier);
     const needsClip = boundedInvalidAt && sameFact.some((row) => row.invalid_at === null || row.invalid_at > boundedInvalidAt);
-    const exactMatches = (needsClip ? sameFact.filter((row) => row.invalid_at === boundedInvalidAt) : sameFact).sort((a, b) => {
-      if (a.invalid_at === b.invalid_at) return a.edge_id.localeCompare(b.edge_id);
-      if (a.invalid_at === null) return -1;
-      if (b.invalid_at === null) return 1;
-      return b.invalid_at.localeCompare(a.invalid_at);
-    });
-    const exactMatch = exactMatches[0] || null;
+    const exactMatch = (needsClip ? sameFact.filter((row) => row.invalid_at === boundedInvalidAt) : sameFact).sort((a, b) => (a.invalid_at === b.invalid_at ? a.edge_id.localeCompare(b.edge_id) : a.invalid_at === null ? -1 : b.invalid_at === null ? 1 : b.invalid_at.localeCompare(a.invalid_at)))[0] || null;
     if (exactMatch) {
       const redundant = [];
-      for (const old of containing) {
-        if (old.edge_id === exactMatch.edge_id) continue;
-        expireStmt.run(now, old.edge_id);
-        redundant.push(old);
-      }
+      for (const old of containing) if (old.edge_id !== exactMatch.edge_id) { expireStmt.run(now, old.edge_id); redundant.push(old); }
       reconstructEarlierNonOverlapping(redundant);
       db.exec('COMMIT;');
       return { ok: true, edge_id: exactMatch.edge_id, valid_at: validIso, deduplicated: true };
     }
     for (const old of containing) expireStmt.run(now, old.edge_id);
     reconstructEarlierNonOverlapping(containing);
-
     insStmt.run(edgeId, project_scope, src_entity, rel_type, dst_entity, String(fact_text || ''), tokens, trust_tier, validIso, boundedInvalidAt, now);
     db.exec('COMMIT;');
   } catch (err) {
     try { db.exec('ROLLBACK;'); } catch (rbErr) { void rbErr; }
     throw err;
   }
-
   return { ok: true, edge_id: edgeId, valid_at: validIso };
 }
 
@@ -248,6 +248,11 @@ export function queryTemporalFactsRrf({
   const qTokens = tokenizeMixedCjk(query);
   const hasQuery = Boolean(String(query ?? '').trim());
   if ((hasQuery && !qTokens.length) || limit === 0) return { ok: true, results: [] };
+  const ep = (!txIso && qTokens.length && qTokens.length <= 64 && Number.isSafeInteger(limit) && limit > 0) ? getTemporalEpochs(db) : null;
+  if (ep) {
+    const fast = queryInvertedRrfIndex(db, project_scope, ep.data, qTokens, asOfIso, limit);
+    if (fast) return fast;
+  }
   const { key, scorePosition } = rankLayout(db);
   const source = temporalSource(db, project_scope, key === 'rowid');
   const tieOrder = 'valid_at COLLATE BINARY, ' + key;
@@ -316,24 +321,39 @@ export function queryTemporalFactsRrf({
   const bounded = Number.isSafeInteger(limit) && limit > 0;
   const best = [];
   const scored = [];
+  const qSet = new Set(qTokens);
   for (const r of statement.iterate(...args)) {
     let overlap = 0;
-    if (qTokens.length) {
-      const docSet = new Set(String(r.cjk_tokens || '').split(' ').filter(Boolean));
-      for (const qt of qTokens) if (docSet.has(qt)) overlap += 1;
+    if (qSet.size) {
+      const seenDoc = new Set();
+      for (const tok of String(r.cjk_tokens || '').split(' ')) {
+        if (tok && qSet.has(tok) && !seenDoc.has(tok)) { seenDoc.add(tok); overlap += 1; }
+      }
     }
     if (hasQuery && overlap === 0) continue;
     const trustBoost = r.trust_tier === 'verified' ? 0.25 : r.trust_tier === 'observed' ? 0.1 : 0;
-    const result = { ...r, rrf_score: Number((overlap + trustBoost).toFixed(4)) };
-    scored.push(result);
-    if (bounded && overlap === qTokens.length && r.trust_tier === 'verified') {
-      best.push(result);
-      if (best.length === limit) return { ok: true, results: best };
+    const score = Number((overlap + trustBoost).toFixed(4));
+    const result = { ...r, rrf_score: score };
+    if (bounded) {
+      if (overlap === qTokens.length && r.trust_tier === 'verified') {
+        best.push(result);
+        if (best.length === limit) return { ok: true, results: best };
+      }
+      if (scored.length < limit || score > scored[scored.length - 1].rrf_score) {
+        let lo = 0, hi = scored.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (scored[mid].rrf_score >= score) lo = mid + 1; else hi = mid;
+        }
+        scored.splice(lo, 0, result);
+        if (scored.length > limit) scored.pop();
+      }
+    } else {
+      scored.push(result);
     }
   }
-  scored.sort((a, b) => b.rrf_score - a.rrf_score);
-
-  return { ok: true, results: scored.slice(0, limit) };
+  if (!bounded) scored.sort((a, b) => b.rrf_score - a.rrf_score);
+  return { ok: true, results: bounded ? scored : scored.slice(0, limit) };
 }
 
 /**

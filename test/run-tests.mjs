@@ -11,7 +11,7 @@ try {
   const cache = path.join(home, 'cache');
   for (const dir of [scratch, config, cache]) fs.mkdirSync(dir, { recursive: true });
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !/^(COLLAB_HUB_(?!TEST_)|WORKSWARM_|GIT_|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(name)));
+    .filter(([name]) => !/^(COLLAB_HUB_(?!TEST_)|COLLAB_SLOT_|WORKSWARM_|GIT_|CODEX_HOME$|CLAUDE_CONFIG_DIR$)/i.test(name)));
   Object.assign(env, {
     COLLAB_HUB_HOME: path.join(root, 'runtime'),
     COLLAB_HUB_WORKSPACE: process.cwd(),

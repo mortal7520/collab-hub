@@ -1,21 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { APP_VERSION } from './config.mjs';
-import { isAllowedBrowserOrigin } from './http-request-policy.mjs';
+import { isAllowedBrowserOrigin, isAllowedLoopbackHost } from './http-request-policy.mjs';
 import { MCP_PROFILE_NAMES, resolveEffectiveMcpScope } from './mcp-catalog.mjs';
 import { handleMcpJsonRpcMessage } from './mcp-json-rpc.mjs';
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
-
+const parseCsv = (v) => (v != null ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : null);
 function removeSession(sessions, id, reason) {
   const state = sessions.get(id);
   sessions.delete(id);
-  for (const controller of state.activeControllers.values()) controller.abort(reason);
-}
-
-function pruneExpiredMcpSessions(sessions, now = Date.now()) {
-  for (const [id, session] of sessions) {
-    if (now - session.lastUsedAt > SESSION_TTL_MS) removeSession(sessions, id, "http_session_expired");
-  }
+  for (const ac of state.activeControllers.values()) ac.abort(reason);
 }
 
 export function createStreamableMcpHttp(db, dispatch = handleMcpJsonRpcMessage) {
@@ -24,209 +18,88 @@ export function createStreamableMcpHttp(db, dispatch = handleMcpJsonRpcMessage) 
   return {
     handle(req, res, url, options) {
       if (url.pathname !== '/mcp') return false;
-      if (closed) {
-        options.sendJson(res, 503, { error: 'Server shutting down' });
-        return true;
-      }
+      if (!isAllowedLoopbackHost(req, options.actualPort)) { options.sendJson(res, 421, { error: 'Misdirected Request: invalid Host header' }); return true; }
+      if (closed) { options.sendJson(res, 503, { error: 'Server shutting down' }); return true; }
       return handleRequest(req, res, url, db, sessions, options, () => closed, dispatch);
     },
-    close() {
-      closed = true;
-      for (const id of sessions.keys()) removeSession(sessions, id, 'http_server_shutdown');
-    },
+    close() { closed = true; for (const id of sessions.keys()) removeSession(sessions, id, 'http_server_shutdown'); },
   };
 }
 
-// Preserve the direct adapter used by embedding callers. Dashboard instances own their gateway.
-const directGateways = new WeakMap();
-const discoveryGateway = createStreamableMcpHttp(null);
+const directGateways = new WeakMap(), discoveryGateway = createStreamableMcpHttp(null);
 export function handleStreamableMcpHttp(req, res, url, db, options) {
   if (url.pathname !== '/mcp') return Promise.resolve(false);
-  if (!db) return Promise.resolve(discoveryGateway.handle(req, res, url, options));
-  if (!directGateways.has(db)) directGateways.set(db, createStreamableMcpHttp(db));
-  return Promise.resolve(directGateways.get(db).handle(req, res, url, options));
+  const gw = !db ? discoveryGateway : (directGateways.get(db) || directGateways.set(db, createStreamableMcpHttp(db)).get(db));
+  return Promise.resolve(gw.handle(req, res, url, options));
 }
 
-/**
- * Streamable HTTP MCP endpoint (`/mcp`) reusing the exact shared JSON-RPC 2.0 dispatcher
- * as stdio MCP, with loopback-only Origin verification and optional `?profile=core|cockpit|full`.
- */
 async function handleRequest(req, res, url, db, sessions, { actualPort, readBoundedJson, baseHeaders, sendJson }, isClosing, dispatch) {
-  if (!isAllowedBrowserOrigin(req, actualPort)) {
-    sendJson(res, 403, { error: 'Forbidden: cross-origin /mcp request rejected' });
-    return true;
-  }
-
-  pruneExpiredMcpSessions(sessions);
-  const incomingSessionId = String(req.headers['mcp-session-id'] || '').trim();
+  const reply = (status, body) => { sendJson(res, status, body); return true; };
+  if (!isAllowedBrowserOrigin(req, actualPort)) return reply(403, { error: 'Forbidden: cross-origin /mcp request rejected' });
+  const now = Date.now(), incomingId = String(req.headers['mcp-session-id'] || '').trim();
+  for (const [id, sess] of sessions) if (now - sess.lastUsedAt > SESSION_TTL_MS) removeSession(sessions, id, 'http_session_expired');
 
   if (req.method === 'DELETE') {
-    if (!incomingSessionId || !sessions.has(incomingSessionId)) {
-      sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
-      return true;
-    }
-    removeSession(sessions, incomingSessionId, 'http_session_closed');
+    if (!incomingId || !sessions.has(incomingId)) return reply(404, { error: 'Unknown or expired Mcp-Session-Id' });
+    removeSession(sessions, incomingId, 'http_session_closed');
     res.writeHead(204, baseHeaders);
     res.end();
     return true;
   }
-
   if (req.method === 'GET') {
     const accept = String(req.headers.accept || '').toLowerCase();
-    if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
-      sendJson(res, 405, { error: 'SSE stream on GET /mcp is not supported; use POST /mcp with application/json' });
-      return true;
-    }
-    sendJson(res, 200, {
-      name: 'collab-hub',
-      version: APP_VERSION,
-      transport: 'streamable-http',
-      endpoint: '/mcp',
-      profiles: [...MCP_PROFILE_NAMES],
-    });
-    return true;
+    if (accept.includes('text/event-stream') && !accept.includes('application/json')) return reply(405, { error: 'SSE stream on GET /mcp is not supported; use POST /mcp with application/json' });
+    return reply(200, { name: 'collab-hub', version: APP_VERSION, transport: 'streamable-http', endpoint: '/mcp', profiles: [...MCP_PROFILE_NAMES] });
   }
+  if (req.method !== 'POST') return reply(405, { error: 'Method Not Allowed for /mcp (use POST, GET, or DELETE)' });
+  if (!String(req.headers['content-type'] || '').toLowerCase().includes('application/json')) return reply(415, { error: 'Unsupported Media Type: /mcp requires application/json' });
 
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Method Not Allowed for /mcp (use POST, GET, or DELETE)' });
-    return true;
-  }
-
-  const ct = String(req.headers['content-type'] || '').toLowerCase();
-  if (!ct.includes('application/json')) {
-    sendJson(res, 415, { error: 'Unsupported Media Type: /mcp requires application/json' });
-    return true;
-  }
-
-  let parsed;
-  try {
-    parsed = await readBoundedJson(req);
-  } catch (err) {
-    sendJson(res, 400, { error: String(err.message || 'Invalid JSON body') });
-    return true;
-  }
-  if (isClosing()) {
-    sendJson(res, 503, { error: 'Server shutting down' });
-    return true;
-  }
-  const messages = Array.isArray(parsed) ? parsed : [parsed];
-  const hasInitialize = messages.some((m) => m && m.method === 'initialize');
-
-  const serverMaxTools = process.env.COLLAB_HUB_MCP_TOOLS !== undefined
-    ? process.env.COLLAB_HUB_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
-  const toolsParam = url.searchParams.get('tools');
-  const parsedReqTools = toolsParam !== null
-    ? toolsParam.split(',').map((s) => s.trim()).filter(Boolean)
-    : null;
-  let scope;
+  let parsed, scope;
+  try { parsed = await readBoundedJson(req); } catch (err) { return reply(400, { error: String(err.message || 'Invalid JSON body') }); }
+  if (isClosing()) return reply(503, { error: 'Server shutting down' });
   try {
     scope = resolveEffectiveMcpScope({
-      serverMaxProfile: process.env.COLLAB_HUB_MCP_PROFILE,
-      reqProfile: url.searchParams.get('profile'),
-      serverAllowlist: serverMaxTools,
-      reqAllowlist: parsedReqTools,
+      serverMaxProfile: process.env.COLLAB_HUB_MCP_PROFILE, reqProfile: url.searchParams.get('profile'),
+      serverAllowlist: parseCsv(process.env.COLLAB_HUB_MCP_TOOLS), reqAllowlist: parseCsv(url.searchParams.get('tools')),
     });
-  } catch (scopeErr) {
-    const status = scopeErr?.code === 'INVALID_MCP_PROFILE' ? 400 : 500;
-    sendJson(res, status, { error: String(scopeErr.message || scopeErr), code: scopeErr?.code || 'INVALID_MCP_SERVER_PROFILE' });
-    return true;
-  }
-  const serverMaxProfile = scope.server_max_profile;
-  const reqProfile = scope.profile;
-  const reqAllowlist = scope.allowlist;
+  } catch (err) { return reply(err?.code === 'INVALID_MCP_PROFILE' ? 400 : 500, { error: String(err.message || err), code: err?.code || 'INVALID_MCP_SERVER_PROFILE' }); }
 
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  const makeSession = (id) => ({ id, profile: scope.profile, allowlist: scope.allowlist, detectedHostMember: null, detectedClientName: '', activeControllers: new Map(), createdAt: now, lastUsedAt: now });
   let sessState;
-  if (incomingSessionId) {
-    sessState = sessions.get(incomingSessionId);
-    if (!sessState) {
-      sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
-      return true;
-    }
+  if (incomingId) {
+    sessState = sessions.get(incomingId);
+    if (!sessState) return reply(404, { error: 'Unknown or expired Mcp-Session-Id' });
     sessState.lastUsedAt = Date.now();
-  } else if (hasInitialize) {
+  } else if (messages.some((m) => m?.method === 'initialize')) {
+    if (sessions.size >= 100) { const oldest = sessions.keys().next().value; if (oldest) removeSession(sessions, oldest, 'http_session_evicted'); }
     const newId = randomUUID();
-    sessState = {
-      id: newId,
-      profile: reqProfile,
-      allowlist: reqAllowlist,
-      detectedHostMember: null,
-      detectedClientName: '',
-      activeControllers: new Map(),
-      createdAt: Date.now(),
-      lastUsedAt: Date.now(),
-    };
-    if (sessions.size >= 100) {
-      const oldest = sessions.keys().next().value;
-      if (oldest) removeSession(sessions, oldest, 'http_session_evicted');
-    }
-    sessions.set(newId, sessState);
+    sessions.set(newId, (sessState = makeSession(newId)));
   } else {
-    const requiresSession = messages.some((m) => m && m.method === 'tools/call');
-    if (requiresSession) {
-      sendJson(res, 400, { error: 'Missing Mcp-Session-Id header; initialize a session first.' });
-      return true;
-    }
-    sessState = {
-      id: null,
-      profile: reqProfile,
-      allowlist: reqAllowlist,
-      detectedHostMember: null,
-      detectedClientName: '',
-      activeControllers: new Map(),
-    };
+    if (messages.some((m) => m?.method === 'tools/call')) return reply(400, { error: 'Missing Mcp-Session-Id header; initialize a session first.' });
+    sessState = makeSession(null);
   }
 
-  const profile = sessState.profile || serverMaxProfile;
-  const allowlist = sessState.allowlist !== undefined ? sessState.allowlist : reqAllowlist;
-
+  const profile = sessState.profile || scope.server_max_profile, allowlist = sessState.allowlist !== undefined ? sessState.allowlist : scope.allowlist;
   const sessionEnded = () => Boolean(sessState.id && sessions.get(sessState.id) !== sessState);
   const ac = new AbortController();
-  const handleClose = () => {
-    if (!res.writableEnded) ac.abort('http_client_disconnected');
-  };
-  res.once('close', handleClose);
-  if (res.destroyed) handleClose();
+  const onClose = () => { if (!res.writableEnded) ac.abort('http_client_disconnected'); };
+  res.once('close', onClose);
+  if (res.destroyed) onClose();
   const responses = [];
   try {
     for (const m of messages) {
       if (ac.signal.aborted || isClosing() || sessionEnded()) break;
-      const out = await dispatch(db, m, {
-        profile,
-        allowlist,
-        transport: 'http',
-        signal: ac.signal,
-        sessionState: sessState,
-        activeControllers: sessState.activeControllers,
-        allowOperatorMutations: false,
-      });
+      const out = await dispatch(db, m, { profile, allowlist, transport: 'http', signal: ac.signal, sessionState: sessState, activeControllers: sessState.activeControllers, allowOperatorMutations: false });
       if (out !== null && out !== undefined) responses.push(out);
     }
-  } finally {
-    res.off('close', handleClose);
-  }
+  } finally { res.off('close', onClose); }
   if (res.destroyed) return true;
-  if (isClosing()) {
-    sendJson(res, 503, { error: 'Server shutting down' });
-    return true;
-  }
-  if (sessionEnded()) {
-    sendJson(res, 404, { error: 'Unknown or expired Mcp-Session-Id' });
-    return true;
-  }
+  if (isClosing()) return reply(503, { error: 'Server shutting down' });
+  if (sessionEnded()) return reply(404, { error: 'Unknown or expired Mcp-Session-Id' });
 
-  const headers = {
-    ...baseHeaders,
-    'Content-Type': 'application/json; charset=utf-8',
-    ...(sessState.id ? { 'Mcp-Session-Id': sessState.id } : {}),
-  };
-  if (responses.length === 0) {
-    res.writeHead(202, headers);
-    res.end();
-    return true;
-  }
-  const body = Array.isArray(parsed) ? responses : responses[0];
-  res.writeHead(200, headers);
-  res.end(JSON.stringify(body));
+  const headers = { ...baseHeaders, 'Content-Type': 'application/json; charset=utf-8', ...(sessState.id ? { 'Mcp-Session-Id': sessState.id } : {}) };
+  res.writeHead(responses.length === 0 ? 202 : 200, headers);
+  res.end(responses.length === 0 ? undefined : JSON.stringify(Array.isArray(parsed) ? responses : responses[0]));
   return true;
 }

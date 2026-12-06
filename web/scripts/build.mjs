@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import zlib, { brotliCompressSync } from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, '..');
@@ -21,12 +20,8 @@ if (fs.existsSync(htmlPath)) {
 
 let totalFiles = 0;
 let totalRawBytes = 0;
-let totalBrBytes = 0;
-let totalZstBytes = 0;
 let maxFileBytes = 0;
 let maxFileRel = '';
-const hasZstd = typeof zlib.zstdCompressSync === 'function';
-const COMPRESSIBLE_RE = /\.(js|mjs|css|html|svg|json)$/i;
 
 function scanBundleSafety(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -55,27 +50,16 @@ function scanBundleSafety(dir) {
         throw new Error(`EPL-2.0 elkjs residue detected in built chunk: ${ent.name}`);
       }
     }
-    if (sz >= 1024 && COMPRESSIBLE_RE.test(ent.name)) {
-      totalBrBytes += brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length;
-      if (hasZstd) {
-        totalZstBytes += zlib.zstdCompressSync(raw, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 19 } }).length;
-      } else {
-        totalZstBytes += sz;
-      }
-    } else {
-      totalBrBytes += sz;
-      totalZstBytes += sz;
-    }
   }
 }
 
 scanBundleSafety(distDir);
 
 const rawMiB = totalRawBytes / 1048576;
-if (rawMiB > 3.5) {
-  throw new Error(`Bundle size guardrail breached: raw ${rawMiB.toFixed(2)} MiB exceeds 3.50 MiB v6 budget (was 8.68 MiB in v5)`);
+if (rawMiB > 2.25) {
+  throw new Error(`Bundle size guardrail breached: raw ${rawMiB.toFixed(2)} MiB exceeds 2.25 MiB Wave B budget (was 8.68 MiB in v5)`);
 }
 
 console.log(
-  `[collab-hub web] Built v6 bundle into ${distDir} (files=${totalFiles}, raw=${rawMiB.toFixed(2)}MiB, br=${(totalBrBytes / 1048576).toFixed(2)}MiB, zst=${(totalZstBytes / 1048576).toFixed(2)}MiB, max_file=${maxFileRel}:${(maxFileBytes / 1024).toFixed(1)}KiB)`,
+  `[collab-hub web] Built v6 bundle into ${distDir} (files=${totalFiles}, raw=${rawMiB.toFixed(2)}MiB, max_file=${maxFileRel}:${(maxFileBytes / 1024).toFixed(1)}KiB)`,
 );

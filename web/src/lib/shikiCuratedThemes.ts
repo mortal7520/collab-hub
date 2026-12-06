@@ -14,8 +14,6 @@ export interface CuratedThemeInfo {
 export const bundledThemesInfo: CuratedThemeInfo[] = [
   { id: 'github-light', displayName: 'GitHub Light', type: 'light', import: loadGithubLight },
   { id: 'github-dark', displayName: 'GitHub Dark', type: 'dark', import: loadGithubDark },
-  { id: 'pierre-light', displayName: 'Pierre Light', type: 'light', import: loadGithubLight },
-  { id: 'pierre-dark', displayName: 'Pierre Dark', type: 'dark', import: loadGithubDark },
 ];
 
 export const bundledThemes: Record<string, ThemeLoader> = Object.fromEntries(
@@ -23,3 +21,11 @@ export const bundledThemes: Record<string, ThemeLoader> = Object.fromEntries(
 );
 
 export default bundledThemes;
+
+// Pierre resolves the same Shiki loaders through a theme collection.
+export const themes = {
+  getTheme(name: string) {
+    const theme = bundledThemesInfo.find(({ id }) => id === name);
+    return theme && { name, load: theme.import };
+  },
+};

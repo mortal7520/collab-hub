@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+export { isLockOwnerActive, isPidAlive } from './process-liveness.mjs';
 
 export const FORBIDDEN_LICENSE_RE = /^(?:GPL|AGPL|LGPL|SSPL|BUSL|EPL)(?:[-_.\s]|$)/i;
 export const MIDDLE_DOT_RE = /[\u00B7\u30FB]/g;
@@ -95,6 +96,16 @@ export function validateRestoreJournalMetadata(rec, expectedNonce = null) {
   if (rec.originalSidecars !== undefined && (!Array.isArray(rec.originalSidecars) || rec.originalSidecars.some((s) => typeof s !== 'string' || !VALID_SIDECAR_SET.has(s)))) return false;
   return true;
 }
+
+export function inspectRestoreJournalEntry({ validName, fullPath, nonce }) {
+  if (!validName) return { record: null, error: new Error('malformed_journal_filename') };
+  let record;
+  try { record = JSON.parse(fs.readFileSync(fullPath, 'utf8')); }
+  catch (error) { return { record: null, error }; }
+  const error = validateRestoreJournalMetadata(record, nonce) ? null : new Error('invalid_journal_metadata');
+  return { record, error };
+}
+
 export function sha256Hex(input) { return createHash('sha256').update(Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8')).digest('hex'); }
 export function resolveRealAncestor(targetPath) {
   let cur = path.resolve(targetPath || '.'); const tail = [];
@@ -196,27 +207,6 @@ export function pathEntryExistsOrSymlink(targetPath) {
   } catch (err) {
     if (err?.code === 'ENOENT') return null;
     throw err;
-  }
-}
-
-export function isPidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    if (process.platform === 'linux') {
-      try {
-        const stat = fs.readFileSync(`/proc/${n}/stat`, 'utf8');
-        const closeIdx = stat.lastIndexOf(')');
-        if (closeIdx >= 0) {
-          const st = stat.slice(closeIdx + 1).trim().charAt(0);
-          if (st === 'Z' || st === 'X') return false;
-        }
-      } catch (pErr) { void pErr; }
-    }
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
   }
 }
 

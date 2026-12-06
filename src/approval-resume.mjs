@@ -17,12 +17,14 @@ export async function approveAndResumeWithRuntime(db, {
   decidedBy = 'operator',
   note = '',
   allowAlreadyApproved = false,
+  trustedPolicyToken,
 } = {}, deps = {}) {
   return approveAndResume(db, {
     approvalId,
     decidedBy,
     note,
     allowAlreadyApproved,
+    trustedPolicyToken,
   }, {
     task_dispatch: (payload, { approvalId: aid }) => payload.cliSession
       ? runCliSession(db, { ...payload.cliSession, approval_id: aid }, deps.cliSessions)

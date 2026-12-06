@@ -103,6 +103,13 @@
       "allowed_providers": ["policy-ifc", "win32-restricted-job", "wsl-bwrap", "noop"],
       "env_override": "COLLAB_SLOT_SANDBOX_RUNNER",
       "fallback_mode": "graceful_noop"
+    },
+    "approval_policy": {
+      "description": "Progressive approval gate policy mode (Spec-vs-Status hot-swappable)",
+      "default_provider": "manual_compat",
+      "allowed_providers": ["manual_compat", "auto_safe", "auto_dev", "strict_manual"],
+      "env_override": "COLLAB_SLOT_APPROVAL_POLICY",
+      "fallback_mode": "fail_closed_manual"
     }
   },
   "modules": [

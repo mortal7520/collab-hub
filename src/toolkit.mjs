@@ -3,16 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import {
-  INTEGRATIONS, TOOLKIT_PATHS, WORKTREE_DIR, resolveProjectDir,
-} from './config.mjs';
+import { INTEGRATIONS, TOOLKIT_PATHS, WORKTREE_DIR, resolveProjectDir } from './config.mjs';
+import { clampInt } from './kernel/util.mjs';
 
 const execFileAsync = promisify(execFile);
 
 function requireToolFile(filePath, label) {
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`Toolkit binary "${label}" is not installed at ${filePath}`);
-  }
+  if (!fs.existsSync(filePath)) throw new Error(`Toolkit binary "${label}" is not installed at ${filePath}`);
   return filePath;
 }
 
@@ -23,65 +20,56 @@ function assertSafeGlobOrArg(value, label) {
   return value.trim();
 }
 
+function assertCleanString(value, msg) {
+  if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/.test(value)) throw new Error(msg);
+  return value.trim();
+}
+
+const execTool = (exe, args, { cwd, timeout = 30000, maxBuffer = 4 * 1024 * 1024 } = {}) => execFileAsync(exe, args, {
+  ...(cwd ? { cwd } : {}), encoding: 'utf8', timeout, windowsHide: true, maxBuffer,
+});
+
+const resolveToolDir = (projectDir, workspaceRoot, extraRoots, requireSubdir = true) => resolveProjectDir(projectDir, {
+  requireSubdir, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR],
+});
+
 let cachedToolkitStatus = null;
 let cachedToolkitAt = 0;
-const TOOLKIT_STATUS_TTL_MS = 5000;
 
 export function getToolkitStatus({ force = false } = {}) {
   const now = Date.now();
-  if (!force && cachedToolkitStatus && (now - cachedToolkitAt) < TOOLKIT_STATUS_TTL_MS) {
-    return cachedToolkitStatus;
-  }
+  if (!force && cachedToolkitStatus && (now - cachedToolkitAt) < 5000) return cachedToolkitStatus;
   let provenance = null;
   try {
     if (fs.existsSync(TOOLKIT_PATHS.provenanceJson)) {
       const st = fs.statSync(TOOLKIT_PATHS.provenanceJson);
-      if (st.isFile() && st.size <= 512 * 1024) {
-        provenance = JSON.parse(fs.readFileSync(TOOLKIT_PATHS.provenanceJson, 'utf8'));
-      }
+      if (st.isFile() && st.size <= 512 * 1024) provenance = JSON.parse(fs.readFileSync(TOOLKIT_PATHS.provenanceJson, 'utf8'));
     }
-  } catch {}
+  } catch { /* optional provenance metadata */ }
+  const entry = (p, purpose) => ({ installed: fs.existsSync(p), path: p, purpose });
   cachedToolkitStatus = {
-    cass: { installed: fs.existsSync(TOOLKIT_PATHS.cassExe), path: TOOLKIT_PATHS.cassExe, purpose: '跨端历史会话检索 (Codex/Claude/Gemini)' },
-    ast_grep: { installed: fs.existsSync(TOOLKIT_PATHS.astGrepExe), path: TOOLKIT_PATHS.astGrepExe, purpose: 'AST 语法树精准代码检索' },
-    beads: { installed: fs.existsSync(TOOLKIT_PATHS.beadsExe), path: TOOLKIT_PATHS.beadsExe, purpose: 'Git 仓库级长期任务/史诗依赖图' },
-    repomix: { installed: fs.existsSync(TOOLKIT_PATHS.repomixCjs), path: TOOLKIT_PATHS.repomixCjs, purpose: '安全打包项目上下文 (专治 Muse 无本地文件)' },
-    markitdown: { installed: fs.existsSync(TOOLKIT_PATHS.markitdownExe), path: TOOLKIT_PATHS.markitdownExe, purpose: '本地 PDF/Word/Excel/PPT 转 Markdown' },
+    cass: entry(TOOLKIT_PATHS.cassExe, '跨端历史会话检索 (Codex/Claude/Gemini)'),
+    ast_grep: entry(TOOLKIT_PATHS.astGrepExe, 'AST 语法树精准代码检索'),
+    beads: entry(TOOLKIT_PATHS.beadsExe, 'Git 仓库级长期任务/史诗依赖图'),
+    repomix: entry(TOOLKIT_PATHS.repomixCjs, '安全打包项目上下文 (专治 Muse 无本地文件)'),
+    markitdown: entry(TOOLKIT_PATHS.markitdownExe, '本地 PDF/Word/Excel/PPT 转 Markdown'),
     provenance,
   };
   cachedToolkitAt = now;
   return cachedToolkitStatus;
 }
 
-/**
- * 1. Read-only cross-client coding session history search via Dicklesworthstone/coding_agent_session_search (cass.exe).
- */
 export async function searchSessionsCass({ query, limit = 10, agent = null, maxChars = 16000 }) {
   const exe = requireToolFile(TOOLKIT_PATHS.cassExe, 'cass.exe');
-  if (typeof query !== 'string' || !query.trim() || /[\0\r\n]/.test(query)) {
-    throw new Error('query is required');
-  }
-  const lim = Math.max(1, Math.min(30, Number(limit) || 10));
+  const q = assertCleanString(query, 'query is required');
   fs.mkdirSync(TOOLKIT_PATHS.cassDataDir, { recursive: true });
-  const args = ['search', query.trim(), '--robot', '--limit', String(lim), '--data-dir', TOOLKIT_PATHS.cassDataDir];
+  const args = ['search', q, '--robot', '--limit', String(clampInt(limit, 1, 30, 10)), '--data-dir', TOOLKIT_PATHS.cassDataDir];
   if (agent) args.push('--agent', assertSafeGlobOrArg(agent, 'agent'));
-
   try {
-    const { stdout } = await execFileAsync(exe, args, {
-      encoding: 'utf8',
-      timeout: 30000,
-      windowsHide: true,
-      maxBuffer: 6 * 1024 * 1024,
-    });
-    const trimmed = stdout.trim();
-    try {
-      const parsed = JSON.parse(trimmed);
-      return { ok: true, query: query.trim(), result: parsed };
-    } catch {
-      return { ok: true, query: query.trim(), raw: trimmed.slice(0, maxChars), truncated: trimmed.length > maxChars };
-    }
+    const trimmed = (await execTool(exe, args, { maxBuffer: 6 * 1024 * 1024 })).stdout.trim();
+    try { return { ok: true, query: q, result: JSON.parse(trimmed) }; }
+    catch { return { ok: true, query: q, raw: trimmed.slice(0, maxChars), truncated: trimmed.length > maxChars }; }
   } catch (err) {
-    // Some cass subcommands write JSON or hints on non-zero exit when index not built yet
     const out = String(err.stdout || err.stderr || err.message || '').trim();
     if (/index|not initialized|no database/i.test(out)) {
       return { ok: false, needs_index: true, hint: `Run \`cass index --full --data-dir ${TOOLKIT_PATHS.cassDataDir}\` once to build the local read-only session index on D:.`, detail: out.slice(0, 600) };
@@ -90,21 +78,12 @@ export async function searchSessionsCass({ query, limit = 10, agent = null, maxC
   }
 }
 
-/**
- * 1b. Read-only cass archive stats & incremental index refresh (stored on D:\Apps\CollabHub\data\cass).
- */
 export async function getCassStats({ timeoutMs = 4000 } = {}) {
   const exe = requireToolFile(TOOLKIT_PATHS.cassExe, 'cass.exe');
-  if (!fs.existsSync(TOOLKIT_PATHS.cassDataDir)) {
-    return { ok: false, initialized: false, data_dir: TOOLKIT_PATHS.cassDataDir };
-  }
-  const safeTimeout = Math.min(Math.max(Number(timeoutMs) || 4000, 500), 10000);
+  if (!fs.existsSync(TOOLKIT_PATHS.cassDataDir)) return { ok: false, initialized: false, data_dir: TOOLKIT_PATHS.cassDataDir };
   try {
-    const { stdout } = await execFileAsync(exe, ['stats', '--json', '--data-dir', TOOLKIT_PATHS.cassDataDir], {
-      encoding: 'utf8',
-      timeout: safeTimeout,
-      windowsHide: true,
-      maxBuffer: 2 * 1024 * 1024,
+    const { stdout } = await execTool(exe, ['stats', '--json', '--data-dir', TOOLKIT_PATHS.cassDataDir], {
+      timeout: clampInt(timeoutMs, 500, 10000, 4000), maxBuffer: 2 * 1024 * 1024,
     });
     return { ok: true, initialized: true, data_dir: TOOLKIT_PATHS.cassDataDir, stats: JSON.parse(stdout.trim()) };
   } catch (err) {
@@ -115,20 +94,13 @@ export async function getCassStats({ timeoutMs = 4000 } = {}) {
 export async function reindexSessionsCass({ full = false } = {}) {
   const exe = requireToolFile(TOOLKIT_PATHS.cassExe, 'cass.exe');
   fs.mkdirSync(TOOLKIT_PATHS.cassDataDir, { recursive: true });
-  const args = ['index', '--json', '--no-progress-events', '--data-dir', TOOLKIT_PATHS.cassDataDir];
-  if (full) args.splice(1, 0, '--full');
+  const args = ['index', ...(full ? ['--full'] : []), '--json', '--no-progress-events', '--data-dir', TOOLKIT_PATHS.cassDataDir];
   try {
-    const { stdout } = await execFileAsync(exe, args, {
-      encoding: 'utf8',
-      timeout: 90000,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-    });
+    const { stdout } = await execTool(exe, args, { timeout: 90000 });
     const stats = await getCassStats().catch(() => null);
     return { ok: true, partial: false, data_dir: TOOLKIT_PATHS.cassDataDir, output: stdout.trim().slice(0, 1200), stats: stats?.stats || null };
   } catch (err) {
     const detail = String(err.stderr || err.stdout || err.message || '').trim();
-    // Exit code 9 = retained completed work, one live file was concurrently written
     if (err.code === 9 || /retained completed work/i.test(detail)) {
       const stats = await getCassStats().catch(() => null);
       return { ok: true, partial: true, data_dir: TOOLKIT_PATHS.cassDataDir, note: 'Incremental index updated (skipped active locked transcript).', stats: stats?.stats || null };
@@ -137,205 +109,109 @@ export async function reindexSessionsCass({ full = false } = {}) {
   }
 }
 
-/**
- * 2. Sandboxed repository context packer via yamadashy/repomix.
- * Produces bounded Markdown/XML ideal for feeding Cloud Muse or cross-agent code reviews.
- */
 export async function packRepoRepomix({
   projectDir, include = null, ignore = null, style = 'markdown', compress = true, maxChars = 48000, workspaceRoot, extraRoots,
 }) {
   const script = requireToolFile(TOOLKIT_PATHS.repomixCjs, 'repomix');
-  const resolved = resolveProjectDir(projectDir, { requireSubdir: true, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR] });
-  const allowedStyles = new Set(['markdown', 'xml', 'plain']);
-  const safeStyle = allowedStyles.has(style) ? style : 'markdown';
-
+  const resolved = resolveToolDir(projectDir, workspaceRoot, extraRoots);
+  const safeStyle = ['markdown', 'xml', 'plain'].includes(style) ? style : 'markdown';
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'collabhub-repomix-'));
   const tmpOut = path.join(tmpDir, 'pack.txt');
-  const args = [
-    script,
-    resolved.windows,
-    '--style', safeStyle,
-    '--output', tmpOut,
-    '--no-file-summary',
-  ];
+  const args = [script, resolved.windows, '--style', safeStyle, '--output', tmpOut, '--no-file-summary'];
   if (compress) args.push('--compress');
   if (include) args.push('--include', assertSafeGlobOrArg(include, 'include'));
   if (ignore) args.push('--ignore', assertSafeGlobOrArg(ignore, 'ignore'));
 
   try {
-    const { stdout } = await execFileAsync(INTEGRATIONS.nodeExe, args, {
-      cwd: resolved.windows,
-      encoding: 'utf8',
-      timeout: 60000,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    if (!fs.existsSync(tmpOut)) {
-      throw new Error(`repomix finished without producing output (${stdout.slice(0, 300)})`);
-    }
-    // Bounded read (never slurp a 150MB pack into V8 heap only to slice maxChars!)
+    const { stdout } = await execTool(INTEGRATIONS.nodeExe, args, { cwd: resolved.windows, timeout: 60000 });
+    if (!fs.existsSync(tmpOut)) throw new Error(`repomix finished without producing output (${stdout.slice(0, 300)})`);
     const maxBytes = Math.min(2 * 1024 * 1024, Math.max(4096, Number(maxChars) || 48000) * 4);
     const stat = fs.statSync(tmpOut);
     const fd = fs.openSync(tmpOut, 'r');
     let rawChunk = '';
     try {
-      const readLen = Math.min(stat.size, maxBytes);
-      const buf = Buffer.allocUnsafe(readLen);
-      const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
-      rawChunk = buf.subarray(0, bytesRead).toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
+      const buf = Buffer.allocUnsafe(Math.min(stat.size, maxBytes));
+      rawChunk = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString('utf8');
+    } finally { fs.closeSync(fd); }
     const truncated = stat.size > maxBytes || rawChunk.length > maxChars;
     const content = rawChunk.length > maxChars ? rawChunk.slice(0, maxChars) : rawChunk;
     return {
-      ok: true,
-      project_dir: resolved.windows,
-      style: safeStyle,
-      compressed: Boolean(compress),
-      total_bytes: stat.size,
-      total_chars: content.length,
-      approx_tokens: Math.ceil(stat.size / 4),
-      truncated,
-      content: truncated ? content + '\n\n... [repomix output truncated]' : content,
+      ok: true, project_dir: resolved.windows, style: safeStyle, compressed: Boolean(compress),
+      total_bytes: stat.size, total_chars: content.length, approx_tokens: Math.ceil(stat.size / 4),
+      truncated, content: truncated ? `${content}\n\n... [repomix output truncated]` : content,
     };
   } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* best-effort tmp cleanup */ }
   }
 }
 
-/**
- * 3. AST structural code search via ast-grep (sg.exe) — read-only, strictly jailed to projectDir.
- */
-export async function searchAstGrep({
-  projectDir, pattern, lang = null, maxMatches = 40, workspaceRoot, extraRoots,
-}) {
+export async function searchAstGrep({ projectDir, pattern, lang = null, maxMatches = 40, workspaceRoot, extraRoots }) {
   const exe = requireToolFile(TOOLKIT_PATHS.astGrepExe, 'sg.exe');
-  if (typeof pattern !== 'string' || !pattern.trim() || /[\0\r\n]/.test(pattern)) {
-    throw new Error('AST pattern is required');
-  }
-  const resolved = resolveProjectDir(projectDir, { requireSubdir: true, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR] });
-  const args = ['run', '--pattern', pattern.trim(), '--json=compact'];
-  if (lang) args.push('--lang', assertSafeGlobOrArg(lang, 'lang'));
-  args.push('--', resolved.windows);
-
+  const pat = assertCleanString(pattern, 'AST pattern is required');
+  const resolved = resolveToolDir(projectDir, workspaceRoot, extraRoots);
+  const args = ['run', '--pattern', pat, '--json=compact', ...(lang ? ['--lang', assertSafeGlobOrArg(lang, 'lang')] : []), '--', resolved.windows];
   try {
-    const { stdout } = await execFileAsync(exe, args, {
-      cwd: resolved.windows,
-      encoding: 'utf8',
-      timeout: 30000,
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    const { stdout } = await execTool(exe, args, { cwd: resolved.windows, maxBuffer: 8 * 1024 * 1024 });
     const parsed = stdout.trim() ? JSON.parse(stdout.trim()) : [];
     const list = Array.isArray(parsed) ? parsed : [];
-    const cap = Math.max(1, Math.min(200, Number(maxMatches) || 40));
-    const matches = list.slice(0, cap).map((m) => ({
-      file: m.file,
-      line: (m.range?.start?.line ?? 0) + 1,
-      column: (m.range?.start?.column ?? 0) + 1,
-      text: String(m.text || '').slice(0, 400),
-    }));
+    const cap = clampInt(maxMatches, 1, 200, 40);
     return {
-      ok: true,
-      project_dir: resolved.windows,
-      pattern: pattern.trim(),
-      total_matches: list.length,
-      truncated: list.length > cap,
-      matches,
+      ok: true, project_dir: resolved.windows, pattern: pat, total_matches: list.length, truncated: list.length > cap,
+      matches: list.slice(0, cap).map((m) => ({
+        file: m.file, line: (m.range?.start?.line ?? 0) + 1,
+        column: (m.range?.start?.column ?? 0) + 1, text: String(m.text || '').slice(0, 400),
+      })),
     };
   } catch (err) {
-    // sg exits 1 when 0 matches in some modes
     if (err.stdout && String(err.stdout).trim() === '[]') {
-      return { ok: true, project_dir: resolved.windows, pattern: pattern.trim(), total_matches: 0, truncated: false, matches: [] };
+      return { ok: true, project_dir: resolved.windows, pattern: pat, total_matches: 0, truncated: false, matches: [] };
     }
     throw new Error(`ast-grep failed: ${String(err.stderr || err.message || '').slice(0, 400)}`);
   }
 }
 
-/**
- * 4. Git-native long-horizon issue/dependency graph via steveyegge/beads (bd.exe).
- */
 export async function runBeads({
   projectDir, action, title = null, description = null, issueId = null, status = null, priority = null, workspaceRoot, extraRoots,
 }) {
   const exe = requireToolFile(TOOLKIT_PATHS.beadsExe, 'bd.exe');
-  const resolved = resolveProjectDir(projectDir, { requireSubdir: true, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR] });
-  const allowedActions = new Set(['init', 'list', 'ready', 'show', 'create', 'close']);
-  if (!allowedActions.has(action)) {
-    throw new Error(`Invalid beads action "${action}". Allowed: ${[...allowedActions].join(', ')}`);
-  }
+  const resolved = resolveToolDir(projectDir, workspaceRoot, extraRoots);
+  const allowedActions = ['init', 'list', 'ready', 'show', 'create', 'close'];
+  if (!allowedActions.includes(action)) throw new Error(`Invalid beads action "${action}". Allowed: ${allowedActions.join(', ')}`);
 
   let args;
   if (action === 'init') args = ['init', '--quiet'];
-  else if (action === 'list') args = ['list', '--json'];
-  else if (action === 'ready') args = ['ready', '--json'];
-  else if (action === 'show') {
-    args = ['show', assertSafeGlobOrArg(issueId, 'issue_id'), '--json'];
-  } else if (action === 'create') {
+  else if (action === 'list' || action === 'ready') args = [action, '--json'];
+  else if (action === 'show') args = ['show', assertSafeGlobOrArg(issueId, 'issue_id'), '--json'];
+  else if (action === 'create') {
     if (!title || !String(title).trim()) throw new Error('title is required for beads create');
     const safeTitle = String(title).trim();
     if (/[\0\r\n]/.test(safeTitle)) throw new Error('title must not contain newlines or null bytes');
     args = ['create', '--json', '--', safeTitle];
     if (description) args.push('-d', String(description).trim().slice(0, 4000));
     if (priority !== null && priority !== undefined) args.push('-p', String(Math.max(0, Math.min(4, Number(priority)))));
-  } else if (action === 'close') {
-    args = ['close', assertSafeGlobOrArg(issueId, 'issue_id'), '--json'];
-    if (status) args.push('--reason', String(status).slice(0, 300));
+  } else {
+    args = ['close', assertSafeGlobOrArg(issueId, 'issue_id'), '--json', ...(status ? ['--reason', String(status).slice(0, 300)] : [])];
   }
 
   let stdout = '';
-  try {
-    ({ stdout } = await execFileAsync(exe, args, {
-      cwd: resolved.windows,
-      encoding: 'utf8',
-      timeout: 30000,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-    }));
-  } catch (err) {
-    const detail = String(err.stderr || err.message || 'unknown error').slice(0, 400);
-    throw new Error(`beads ${action} failed: ${detail}`);
-  }
+  try { ({ stdout } = await execTool(exe, args, { cwd: resolved.windows })); }
+  catch (err) { throw new Error(`beads ${action} failed: ${String(err.stderr || err.message || 'unknown error').slice(0, 400)}`); }
   const trimmed = stdout.trim();
-  try {
-    return { ok: true, project_dir: resolved.windows, action, data: JSON.parse(trimmed) };
-  } catch {
-    return { ok: true, project_dir: resolved.windows, action, output: trimmed.slice(0, 8000) };
-  }
+  try { return { ok: true, project_dir: resolved.windows, action, data: JSON.parse(trimmed) }; }
+  catch { return { ok: true, project_dir: resolved.windows, action, output: trimmed.slice(0, 8000) }; }
 }
 
-/**
- * 5. Local PDF/Word/Excel/PPT/HTML -> Markdown conversion via microsoft/markitdown.
- * Strictly jailed to files inside allowed project roots.
- */
 export async function convertDocToMd({ filePath, maxChars = 32000, workspaceRoot, extraRoots }) {
   const exe = requireToolFile(TOOLKIT_PATHS.markitdownExe, 'markitdown.exe');
-  if (typeof filePath !== 'string' || !filePath.trim() || /[\0\r\n]/.test(filePath)) {
-    throw new Error('file_path is required');
-  }
-  const abs = path.resolve(filePath.trim());
-  const parentDir = path.dirname(abs);
-  resolveProjectDir(parentDir, { requireSubdir: false, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR] });
-  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-    throw new Error(`Document file does not exist: ${abs}`);
-  }
+  const abs = path.resolve(assertCleanString(filePath, 'file_path is required'));
+  resolveToolDir(path.dirname(abs), workspaceRoot, extraRoots, false);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`Document file does not exist: ${abs}`);
   const canonical = fs.realpathSync(abs);
-  // Re-verify realpath parent is still inside allowed roots
-  resolveProjectDir(path.dirname(canonical), { requireSubdir: false, workspaceRoot, extraRoots: extraRoots ?? [WORKTREE_DIR] });
-
-  const { stdout } = await execFileAsync(exe, [canonical], {
-    encoding: 'utf8',
-    timeout: 60000,
-    windowsHide: true,
-    maxBuffer: 12 * 1024 * 1024,
-  });
+  resolveToolDir(path.dirname(canonical), workspaceRoot, extraRoots, false);
+  const { stdout } = await execTool(exe, [canonical], { timeout: 60000, maxBuffer: 12 * 1024 * 1024 });
   const truncated = stdout.length > maxChars;
   return {
-    ok: true,
-    file_path: canonical,
-    total_chars: stdout.length,
-    truncated,
-    markdown: truncated ? stdout.slice(0, maxChars) + '\n\n... [markdown truncated]' : stdout,
+    ok: true, file_path: canonical, total_chars: stdout.length, truncated,
+    markdown: truncated ? `${stdout.slice(0, maxChars)}\n\n... [markdown truncated]` : stdout,
   };
 }

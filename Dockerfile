@@ -4,7 +4,7 @@ WORKDIR /app
 
 RUN apk add --no-cache git
 
-COPY package.json LICENSE README.md README.zh-CN.md modules.json SPEC.md ARCHITECTURE.md server.json ./
+COPY package.json LICENSE README.md README.zh-CN.md modules.json server.json ./
 COPY bin ./bin
 COPY src ./src
 COPY vendor ./vendor

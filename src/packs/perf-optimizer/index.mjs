@@ -93,9 +93,19 @@ function classifyPcmaCause(p) {
   return 'CACHE_HIT';
 }
 
+export function hasTokenRoiTable(db) {
+  return Boolean(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'p_token_roi_turns'").get());
+}
+
+export function requirePackDb(payload, capabilityName = 'perf-optimizer') {
+  const db = payload?.db;
+  if (!db || typeof db.prepare !== 'function') throw new Error(`db handle is required for ${capabilityName}`);
+  return db;
+}
+
 export function handleTokenRoi(payload = {}) {
-  const { db, action = 'summary' } = payload;
-  if (!db) throw new Error('db handle is required for perf-optimizer:token-roi');
+  const db = requirePackDb(payload, 'perf-optimizer:token-roi');
+  const { action = 'summary' } = payload;
 
   if (action === 'record_turn') {
     ensureTokenRoiSchema(db);
@@ -122,10 +132,7 @@ export function handleTokenRoi(payload = {}) {
   }
 
   // Read-only summary: zero DDL writes if table does not exist yet
-  const tblExists = db.prepare(
-    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'p_token_roi_turns'",
-  ).get();
-  if (!tblExists) {
+  if (!hasTokenRoiTable(db)) {
     return {
       ok: true,
       turns: 0,

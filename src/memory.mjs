@@ -1,53 +1,70 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MEMORY_DIR } from './config.mjs';
 import {
-  canonicalFilePath,
-  flushPendingMemoryExports,
-  formatStoredMemoryMarkdown,
-  logEvent,
-  memoryNoteKeyHash,
-  onDbTransactionSettled,
-  refreshDbOwnershipFlags,
+  canonicalFilePath, flushPendingMemoryExports, formatStoredMemoryMarkdown,
+  getPreparedStmt, logEvent, memoryNoteKeyHash, onDbTransactionSettled, refreshDbOwnershipFlags,
 } from './db.mjs';
+import { clampInt, nowIso, sha256Hex } from './kernel/util.mjs';
 
 export { flushPendingMemoryExports };
-
-export function resolveIsolatedMemoryDir(db) {
-  const absDb = path.resolve(String(db.__collabHubPath));
-  const baseName = path.basename(absDb) || 'hub.db';
-  const canonKey = db.__collabHubCanonicalPath || canonicalFilePath(absDb);
-  const pathHash8 = createHash('sha256').update(canonKey).digest('hex').slice(0, 8);
-  return path.join(path.dirname(absDb), `${baseName}.${pathHash8}.memory`);
-}
-
-function sanitizeSegment(value, fallback = 'default') {
-  const cleaned = String(value || '').trim().toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 80);
-  return cleaned || fallback;
-}
-
-function memoryNoteRevKey(project, slug) {
-  return `memory_note_rev:${memoryNoteKeyHash(project, slug)}`;
-}
-
-function memoryNotePendingExportKey(project, slug) {
-  return `memory_note_pending_export:${memoryNoteKeyHash(project, slug)}`;
-}
 
 export const MEMORY_TRUST_TIERS = Object.freeze(['speculative', 'observed', 'verified']);
 const TRUST_TIER_RANK = Object.freeze({ speculative: 1, observed: 2, verified: 3 });
 
+export function resolveIsolatedMemoryDir(db) {
+  const absDb = path.resolve(String(db.__collabHubPath));
+  const canonKey = db.__collabHubCanonicalPath || canonicalFilePath(absDb);
+  return path.join(path.dirname(absDb), `${path.basename(absDb) || 'hub.db'}.${sha256Hex(canonKey).slice(0, 8)}.memory`);
+}
+
+const sanitizeSegment = (v, fb = 'default') =>
+  String(v || '').trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || fb;
+const noteRevKey = (project, slug) => `memory_note_rev:${memoryNoteKeyHash(project, slug)}`;
+const noteExportKey = (project, slug) => `memory_note_pending_export:${memoryNoteKeyHash(project, slug)}`;
+
 function normalizeTrustTier(value, fallback = 'observed') {
   if (value === undefined || value === null || value === '') return fallback;
   const norm = String(value).trim().toLowerCase();
-  if (!Object.hasOwn(TRUST_TIER_RANK, norm)) {
-    throw new Error(`Invalid trust_tier "${value}". Expected: ${MEMORY_TRUST_TIERS.join(', ')}`);
-  }
+  if (!Object.hasOwn(TRUST_TIER_RANK, norm)) throw new Error(`Invalid trust_tier "${value}". Expected: ${MEMORY_TRUST_TIERS.join(', ')}`);
   return norm;
+}
+
+function resolveEffectiveMemoryDir(db, memoryDir) {
+  if (memoryDir) return memoryDir;
+  const rawDbPath = String(db?.__collabHubPath || '');
+  if (!rawDbPath || rawDbPath === ':memory:' || rawDbPath.startsWith('file::memory:')) return MEMORY_DIR;
+  const own = refreshDbOwnershipFlags(db);
+  return (own.isClonedCopy || own.ownershipUnverified) ? resolveIsolatedMemoryDir(db) : MEMORY_DIR;
+}
+
+function exportFallbackMarkdown({ rawExec, rawPrepare, safeProject, safeSlug, now, normTitle, tagStr, normAuthor, filePath, normContent }) {
+  let tmp = null, startedTx = false;
+  try {
+    rawExec('BEGIN IMMEDIATE;');
+    startedTx = true;
+    const c = rawPrepare('SELECT title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, updated_at FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug);
+    const unchanged = c && c.updated_at === now && String(c.title || '').trim() === normTitle && String(c.tags || '') === tagStr
+      && String(c.author || 'coordinator') === normAuthor && String(c.file_path || '') === filePath && String(c.content || '').trim() === normContent;
+    if (!unchanged) { rawExec('COMMIT;'); startedTx = false; return; }
+    const targetPath = String(c.file_path || filePath);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    try { const st = fs.lstatSync(targetPath); if (st.isSymbolicLink() || !st.isFile()) throw new Error('Security rule: memory note must not be a symlink'); }
+    catch (stErr) { if (stErr?.code !== 'ENOENT') throw stErr; }
+    tmp = `${targetPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}.tmp`;
+    fs.writeFileSync(tmp, formatStoredMemoryMarkdown(c, safeProject, safeSlug), 'utf8');
+    fs.renameSync(tmp, targetPath);
+    tmp = null;
+    rawExec('COMMIT;');
+    startedTx = false;
+  } catch (err) {
+    if (startedTx) { try { rawExec('ROLLBACK;'); } catch { /* ignore */ } startedTx = false; }
+    if (tmp) { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ } }
+    console.error(`[collab-hub] memory markdown export warning (${filePath}): ${err.message}`);
+  } finally {
+    if (startedTx) { try { rawExec('ROLLBACK;'); } catch { /* ignore */ } }
+  }
 }
 
 export function writeMemoryNote(db, {
@@ -57,390 +74,141 @@ export function writeMemoryNote(db, {
   if (!title || !String(title).trim()) throw new Error('title is required');
   if (!content || !String(content).trim()) throw new Error('content is required');
 
-  const safeProject = sanitizeSegment(project, 'workspace');
-  const safeSlug = sanitizeSegment(slug || title, `note-${Date.now()}`);
+  const safeProject = sanitizeSegment(project, 'workspace'), safeSlug = sanitizeSegment(slug || title, `note-${Date.now()}`);
   const safeTrustTier = normalizeTrustTier(trustTier, 'observed');
-  const rawSupersedes = (supersedesSlug !== undefined && supersedesSlug !== null && String(supersedesSlug).trim())
-    ? sanitizeSegment(supersedesSlug, '')
-    : null;
-  if (rawSupersedes && rawSupersedes === safeSlug) {
-    const existingSelf = db.prepare('SELECT 1 FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug);
-    if (!existingSelf) {
-      throw new Error(`Memory note "${safeSlug}" cannot supersede itself`);
-    }
+  const rawSup = (supersedesSlug != null && String(supersedesSlug).trim()) ? sanitizeSegment(supersedesSlug, '') : null;
+  if (rawSup && rawSup === safeSlug && !db.prepare('SELECT 1 FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug)) {
+    throw new Error(`Memory note "${safeSlug}" cannot supersede itself`);
   }
-  const safeSupersedes = (rawSupersedes && rawSupersedes !== safeSlug) ? rawSupersedes : null;
-  const normTitle = String(title).trim();
+  const safeSupersedes = rawSup && rawSup !== safeSlug ? rawSup : null;
+  const normTitle = String(title).trim(), normAuthor = String(author || 'coordinator'), normContent = String(content).trim(), now = nowIso();
   const tagStr = Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).join(', ') : String(tags || '');
-  const normAuthor = String(author || 'coordinator');
-  const normContent = String(content).trim();
-  const now = new Date().toISOString();
-
-  let effectiveMemoryDir = memoryDir;
-  if (!effectiveMemoryDir) {
-    const rawDbPath = String(db?.__collabHubPath || '');
-    const isFileDb = Boolean(rawDbPath && rawDbPath !== ':memory:' && !rawDbPath.startsWith('file::memory:'));
-    if (isFileDb) {
-      const ownership = refreshDbOwnershipFlags(db);
-      effectiveMemoryDir = (ownership.isClonedCopy || ownership.ownershipUnverified)
-        ? resolveIsolatedMemoryDir(db)
-        : MEMORY_DIR;
-    } else {
-      effectiveMemoryDir = MEMORY_DIR;
-    }
-  }
-
-  const projDir = path.join(effectiveMemoryDir, safeProject);
-  const filePath = path.join(projDir, `${safeSlug}.md`);
+  const filePath = path.join(resolveEffectiveMemoryDir(db, memoryDir), safeProject, `${safeSlug}.md`);
   const noteRev = randomUUID().replaceAll('-', '').slice(0, 16);
-  const revKey = memoryNoteRevKey(safeProject, safeSlug);
-  const pendingExportKey = memoryNotePendingExportKey(safeProject, safeSlug);
 
-  // SQLite is authoritative: commit inside short transaction first (or SAVEPOINT inside caller's outer TX),
-  // then atomically export Markdown strictly after commit with no pre-commit directory creation.
-  const rawExec = db.__origExec || db.exec.bind(db);
-  const rawPrepare = db.__origPrepare || db.prepare.bind(db);
-  const useLocalTx = !db.isTransaction;
-  const spName = useLocalTx ? '' : `sp_mem_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-  let startedTx = false;
-  let activeSavepoint = false;
-  let recordedRev = false;
-  if (useLocalTx) {
-    db.exec('BEGIN IMMEDIATE;');
-    startedTx = true;
-  } else {
-    rawExec(`SAVEPOINT ${spName};`);
-    activeSavepoint = true;
-  }
-  let supersededTargetFound = false;
-  let effectiveSupersedes = safeSupersedes;
+  const rawExec = db.__origExec || db.exec.bind(db), rawPrepare = db.__origPrepare || db.prepare.bind(db);
+  const useLocalTx = !db.isTransaction, spName = useLocalTx ? '' : `sp_mem_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  let startedTx = false, activeSp = false, recordedRev = false, supersededTargetFound = false, effectiveSupersedes = safeSupersedes;
+  if (useLocalTx) { db.exec('BEGIN IMMEDIATE;'); startedTx = true; } else { rawExec(`SAVEPOINT ${spName};`); activeSp = true; }
+
   try {
     db.prepare(`
       INSERT INTO memory_notes (project, slug, title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, superseded_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
-      ON CONFLICT(project, slug) DO UPDATE SET
-        title = excluded.title,
-        tags = excluded.tags,
-        author = excluded.author,
-        file_path = excluded.file_path,
-        content = excluded.content,
-        trust_tier = excluded.trust_tier,
-        supersedes_slug = COALESCE(excluded.supersedes_slug, memory_notes.supersedes_slug),
-        superseded_by = NULL,
-        superseded_at = NULL,
-        updated_at = excluded.updated_at
+      ON CONFLICT(project, slug) DO UPDATE SET title = excluded.title, tags = excluded.tags, author = excluded.author,
+        file_path = excluded.file_path, content = excluded.content, trust_tier = excluded.trust_tier,
+        supersedes_slug = COALESCE(excluded.supersedes_slug, memory_notes.supersedes_slug), superseded_by = NULL, superseded_at = NULL, updated_at = excluded.updated_at
     `).run(safeProject, safeSlug, normTitle, tagStr, normAuthor, filePath, normContent, safeTrustTier, safeSupersedes, now);
-    const storedSup = db.prepare('SELECT supersedes_slug FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug);
-    effectiveSupersedes = storedSup?.supersedes_slug ?? safeSupersedes;
+    effectiveSupersedes = db.prepare('SELECT supersedes_slug FROM memory_notes WHERE project = ? AND slug = ?').get(safeProject, safeSlug)?.supersedes_slug ?? safeSupersedes;
     if (safeSupersedes) {
-      const supRes = db.prepare(`
-        UPDATE memory_notes
-        SET superseded_by = ?, superseded_at = ?
-        WHERE project = ? AND slug = ?
-      `).run(safeSlug, now, safeProject, safeSupersedes);
-      supersededTargetFound = Number(supRes?.changes || 0) > 0;
+      supersededTargetFound = Number(db.prepare('UPDATE memory_notes SET superseded_by = ?, superseded_at = ? WHERE project = ? AND slug = ?').run(safeSlug, now, safeProject, safeSupersedes)?.changes || 0) > 0;
     }
-    const hasHubMeta = Boolean(
-      rawPrepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_meta'").get(),
-    );
-    if (hasHubMeta) {
-      const upsertMetaStmt = rawPrepare(`
-        INSERT INTO hub_meta (key, value, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `);
+    if (rawPrepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_meta'").get()) {
+      const upsertMeta = rawPrepare('INSERT INTO hub_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at');
       const ownerDbPath = db.__collabHubCanonicalPath || canonicalFilePath(db.__collabHubPath);
-      upsertMetaStmt.run(revKey, noteRev, now);
-      upsertMetaStmt.run(
-        pendingExportKey,
-        JSON.stringify({ project: safeProject, slug: safeSlug, rev: noteRev, owner_db_path: ownerDbPath }),
-        now,
-      );
-      if (supersededTargetFound) {
-        const supRev = randomUUID().replaceAll('-', '').slice(0, 16);
-        upsertMetaStmt.run(memoryNoteRevKey(safeProject, safeSupersedes), supRev, now);
-        upsertMetaStmt.run(
-          memoryNotePendingExportKey(safeProject, safeSupersedes),
-          JSON.stringify({ project: safeProject, slug: safeSupersedes, rev: supRev, owner_db_path: ownerDbPath }),
-          now,
-        );
-      }
+      const enqueue = (s, rev) => {
+        upsertMeta.run(noteRevKey(safeProject, s), rev, now);
+        upsertMeta.run(noteExportKey(safeProject, s), JSON.stringify({ project: safeProject, slug: s, rev, owner_db_path: ownerDbPath }), now);
+      };
+      enqueue(safeSlug, noteRev);
+      if (supersededTargetFound) enqueue(safeSupersedes, randomUUID().replaceAll('-', '').slice(0, 16));
       recordedRev = true;
     }
-    logEvent(db, {
-      eventType: 'memory.write',
-      actor: normAuthor,
-      payload: {
-        project: safeProject,
-        slug: safeSlug,
-        title: normTitle,
-        trust_tier: safeTrustTier,
-        supersedes_slug: effectiveSupersedes,
-      },
-    });
-    if (startedTx) {
-      db.exec('COMMIT;');
-      startedTx = false;
-    } else if (activeSavepoint) {
-      rawExec(`RELEASE SAVEPOINT ${spName};`);
-      activeSavepoint = false;
-    }
+    logEvent(db, { eventType: 'memory.write', actor: normAuthor, payload: { project: safeProject, slug: safeSlug, title: normTitle, trust_tier: safeTrustTier, supersedes_slug: effectiveSupersedes } });
+    if (startedTx) { db.exec('COMMIT;'); startedTx = false; } else if (activeSp) { rawExec(`RELEASE SAVEPOINT ${spName};`); activeSp = false; }
   } catch (err) {
-    if (startedTx) {
-      try { db.exec('ROLLBACK;'); } catch {}
-    } else if (activeSavepoint) {
-      try { rawExec(`ROLLBACK TO SAVEPOINT ${spName};`); } catch {}
-      try { rawExec(`RELEASE SAVEPOINT ${spName};`); } catch {}
-    }
+    if (startedTx) { try { db.exec('ROLLBACK;'); } catch { /* ignore */ } }
+    else if (activeSp) { try { rawExec(`ROLLBACK TO SAVEPOINT ${spName};`); } catch { /* ignore */ } try { rawExec(`RELEASE SAVEPOINT ${spName};`); } catch { /* ignore */ } }
     throw err;
   }
 
   const exportMarkdownFile = () => {
     if (!db || db.isOpen === false || db.isTransaction) return;
-    if (recordedRev) {
-      flushPendingMemoryExports(db, { project: safeProject, slug: safeSlug, bestEffort: true });
-      return;
-    }
-    let tmp = null;
-    let startedExportTx = false;
-    try {
-      rawExec('BEGIN IMMEDIATE;');
-      startedExportTx = true;
-      const committed = rawPrepare(`
-        SELECT title, tags, author, file_path, content, trust_tier, supersedes_slug, superseded_by, updated_at
-        FROM memory_notes WHERE project = ? AND slug = ?
-      `).get(safeProject, safeSlug);
-      if (!committed) {
-        rawExec('COMMIT;');
-        startedExportTx = false;
-        return;
-      }
-      if (
-        committed.updated_at !== now
-        || String(committed.title || '').trim() !== normTitle
-        || String(committed.tags || '') !== tagStr
-        || String(committed.author || 'coordinator') !== normAuthor
-        || String(committed.file_path || '') !== filePath
-        || String(committed.content || '').trim() !== normContent
-      ) {
-        rawExec('COMMIT;');
-        startedExportTx = false;
-        return;
-      }
-      const committedPath = String(committed.file_path || filePath);
-      const committedDir = path.dirname(committedPath);
-      const md = formatStoredMemoryMarkdown(committed, safeProject, safeSlug);
-      fs.mkdirSync(committedDir, { recursive: true });
-      try {
-        const st = fs.lstatSync(committedPath);
-        if (st.isSymbolicLink() || !st.isFile()) {
-          throw new Error('Security rule: memory note must not be a symlink');
-        }
-      } catch (stErr) {
-        if (stErr?.code !== 'ENOENT') throw stErr;
-      }
-      tmp = `${committedPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}.tmp`;
-      fs.writeFileSync(tmp, md, 'utf8');
-      fs.renameSync(tmp, committedPath);
-      tmp = null;
-      rawExec('COMMIT;');
-      startedExportTx = false;
-    } catch (err) {
-      if (startedExportTx) {
-        try { rawExec('ROLLBACK;'); } catch {}
-        startedExportTx = false;
-      }
-      if (tmp) {
-        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
-      }
-      console.error(`[collab-hub] memory markdown export warning (${filePath}): ${err.message}`);
-    } finally {
-      if (startedExportTx) {
-        try { rawExec('ROLLBACK;'); } catch {}
-      }
-    }
+    if (recordedRev) { flushPendingMemoryExports(db, { project: safeProject, slug: safeSlug, bestEffort: true }); return; }
+    exportFallbackMarkdown({ rawExec, rawPrepare, safeProject, safeSlug, now, normTitle, tagStr, normAuthor, filePath, normContent });
   };
-
-  if (!db.isTransaction) {
-    exportMarkdownFile();
-  } else {
-    let unsubExport = null;
-    unsubExport = onDbTransactionSettled(db, () => {
-      if (unsubExport) {
-        try { unsubExport(); } catch {}
-        unsubExport = null;
-      }
-      exportMarkdownFile();
-    });
+  if (!db.isTransaction) exportMarkdownFile();
+  else {
+    let unsub = null;
+    unsub = onDbTransactionSettled(db, () => { if (unsub) { try { unsub(); } catch { /* ignore */ } unsub = null; } exportMarkdownFile(); });
   }
 
   return {
-    project: safeProject,
-    slug: safeSlug,
-    title: normTitle,
-    tags: tagStr,
-    author: normAuthor,
-    trust_tier: safeTrustTier,
-    supersedes_slug: effectiveSupersedes,
-    superseded_target_found: supersededTargetFound,
-    file_path: filePath,
-    updated_at: now,
+    project: safeProject, slug: safeSlug, title: normTitle, tags: tagStr, author: normAuthor, trust_tier: safeTrustTier,
+    supersedes_slug: effectiveSupersedes, superseded_target_found: supersededTargetFound, file_path: filePath, updated_at: now,
   };
+}
+
+function memoryVisibility(project, includeSuperseded, minTier, prefix = '') {
+  const clauses = [], params = [];
+  if (project) { clauses.push(`${prefix}project = ?`); params.push(project); }
+  if (!includeSuperseded) clauses.push(`${prefix}superseded_by IS NULL`);
+  if (minTier) {
+    const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= TRUST_TIER_RANK[minTier]);
+    clauses.push(`COALESCE(${prefix}trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
+    params.push(...allowed);
+  }
+  return { clauses, params };
 }
 
 export function listMemoryNotes(db, { project = null, limit = 30, includeSuperseded = false, minTrustTier = null, flushPending = true } = {}) {
-  if (flushPending && db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) {
-    flushPendingMemoryExports(db, { bestEffort: true });
-  }
-  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 30));
-  const minTier = normalizeTrustTier(minTrustTier, null);
-  const clauses = [];
-  const params = [];
-  if (project) {
-    clauses.push('project = ?');
-    params.push(sanitizeSegment(project));
-  }
-  if (!includeSuperseded) {
-    clauses.push('superseded_by IS NULL');
-  }
-  if (minTier) {
-    const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= TRUST_TIER_RANK[minTier]);
-    clauses.push(`COALESCE(trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
-    params.push(...allowed);
-  }
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  return db.prepare(`
+  if (flushPending && db && db.isOpen !== false && !db.isTransaction && !db.__collabHubSnapshot) flushPendingMemoryExports(db, { bestEffort: true });
+  const { clauses, params } = memoryVisibility(project ? sanitizeSegment(project) : null, includeSuperseded, normalizeTrustTier(minTrustTier, null));
+  return getPreparedStmt(db, `
     SELECT id, project, slug, title, tags, author, file_path, substr(content, 1, 240) AS preview,
            COALESCE(trust_tier, 'observed') AS trust_tier, supersedes_slug, superseded_by, superseded_at, updated_at
-    FROM memory_notes ${where} ORDER BY updated_at DESC LIMIT ?
-  `).all(...params, safeLimit);
+    FROM memory_notes ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY updated_at DESC LIMIT ?
+  `).all(...params, clampInt(limit || 30, 1, 200, 30));
 }
 
-/**
- * Hybrid search: SQLite FTS5 + SQL-side LIKE filter (supports CJK substrings without scanning full table in JS).
- */
 export function searchMemoryNotes(db, { query, project = null, limit = 15, includeSuperseded = false, minTrustTier = null } = {}) {
-  const q = String(query || '').trim();
-  const minTier = normalizeTrustTier(minTrustTier, null);
+  const q = String(query || '').trim(), minTier = normalizeTrustTier(minTrustTier, null);
   if (!q) return listMemoryNotes(db, { project, limit, includeSuperseded, minTrustTier: minTier, flushPending: false });
-  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
-  const safeProject = project ? sanitizeSegment(project) : null;
-  const minRank = minTier ? TRUST_TIER_RANK[minTier] : 0;
+  const safeLimit = clampInt(limit || 15, 1, 100, 15), safeProject = project ? sanitizeSegment(project) : null, minRank = minTier ? TRUST_TIER_RANK[minTier] : 0;
+  const scores = new Map(), rowsById = new Map();
+  const isEligible = (r) => (includeSuperseded || !r.superseded_by) && (TRUST_TIER_RANK[r.trust_tier || 'observed'] || 2) >= minRank;
 
-  const scores = new Map();
-  const rowsById = new Map();
-  const isEligible = (row) => {
-    if (!includeSuperseded && row.superseded_by) return false;
-    const t = row.trust_tier || 'observed';
-    return (TRUST_TIER_RANK[t] || 2) >= minRank;
-  };
-
-  // 1. FTS5 query (sanitize operators & reserved keywords so URLs/colons/hyphens never break MATCH)
-  const ftsKeywords = new Set(['AND', 'OR', 'NOT', 'NEAR']);
-  const ftsTokens = q
-    .split(/[\s:/\\.,;!?()[\]{}"'`~*^+<>|=-]+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && !ftsKeywords.has(t.toUpperCase()))
-    .slice(0, 8);
-  if (ftsTokens.length > 0) {
-    const ftsExpr = ftsTokens.map((t) => `"${t.replaceAll('"', '')}"*`).join(' OR ');
+  const ftsTokens = q.split(/[\s:/\\.,;!?()[\]{}"'`~*^+<>|=-]+/).map((t) => t.trim()).filter((t) => t && !['AND', 'OR', 'NOT', 'NEAR'].includes(t.toUpperCase())).slice(0, 8);
+  if (ftsTokens.length) {
     try {
-      const ftsWhere = ['memory_notes_fts MATCH ?'];
-      const ftsParams = [ftsExpr];
-      if (safeProject) {
-        ftsWhere.push('m.project = ?');
-        ftsParams.push(safeProject);
-      }
-      if (!includeSuperseded) ftsWhere.push('m.superseded_by IS NULL');
-      if (minTier) {
-        const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= minRank);
-        ftsWhere.push(`COALESCE(m.trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
-        ftsParams.push(...allowed);
-      }
-      const ftsSql = `SELECT m.*, bm25(memory_notes_fts) AS rank FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE ${ftsWhere.join(' AND ')} ORDER BY rank LIMIT ?`;
-      const ftsRows = db.prepare(ftsSql).all(...ftsParams, safeLimit * 2);
-      for (const r of ftsRows) {
+      const { clauses, params } = memoryVisibility(safeProject, includeSuperseded, minTier, 'm.');
+      const ftsSql = `SELECT m.*, bm25(memory_notes_fts) AS rank FROM memory_notes_fts f JOIN memory_notes m ON m.id = f.rowid WHERE ${['memory_notes_fts MATCH ?', ...clauses].join(' AND ')} ORDER BY rank LIMIT ?`;
+      for (const r of getPreparedStmt(db, ftsSql).all(ftsTokens.map((t) => `"${t.replaceAll('"', '')}"*`).join(' OR '), ...params, safeLimit * 2)) {
         if (!isEligible(r)) continue;
         rowsById.set(r.id, r);
         scores.set(r.id, (scores.get(r.id) || 0) + 10 - Math.min(9, Math.abs(Number(r.rank) || 0)));
       }
-    } catch {
-      // fallback to SQL LIKE below
-    }
+    } catch { /* fallback to SQL LIKE */ }
   }
 
-  // 2. SQL-side LIKE query for exact & CJK substrings (capped term length avoids LIKE pattern complexity crash)
   const terms = q.split(/\s+/).filter(Boolean).slice(0, 6).map((t) => t.slice(0, 64));
-  const likeClauses = [];
-  const params = [];
-  if (safeProject) {
-    likeClauses.push('project = ?');
-    params.push(safeProject);
-  }
-  if (!includeSuperseded) likeClauses.push('superseded_by IS NULL');
-  if (minTier) {
-    const allowed = MEMORY_TRUST_TIERS.filter((t) => TRUST_TIER_RANK[t] >= minRank);
-    likeClauses.push(`COALESCE(trust_tier, 'observed') IN (${allowed.map(() => '?').join(', ')})`);
-    params.push(...allowed);
-  }
-  const termOr = [];
-  for (const term of terms) {
+  const { clauses: likeClauses, params } = memoryVisibility(safeProject, includeSuperseded, minTier);
+  const termOr = terms.map((term) => {
     const pat = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
-    termOr.push("(title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\')");
     params.push(pat, pat, pat, pat);
-  }
+    return "(title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\')";
+  });
   if (termOr.length) likeClauses.push(`(${termOr.join(' OR ')})`);
-  const where = likeClauses.length ? `WHERE ${likeClauses.join(' AND ')}` : '';
-  const sqlRows = db.prepare(`SELECT * FROM memory_notes ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, safeLimit * 3);
-
   const lowerQ = q.toLowerCase();
-  for (const row of sqlRows) {
+  for (const row of getPreparedStmt(db, `SELECT * FROM memory_notes ${likeClauses.length ? `WHERE ${likeClauses.join(' AND ')}` : ''} ORDER BY updated_at DESC LIMIT ?`).all(...params, safeLimit * 3)) {
     if (!isEligible(row)) continue;
-    const hayTitle = `${row.title} ${row.slug}`.toLowerCase();
-    const hayTags = (row.tags || '').toLowerCase();
-    const hayContent = (row.content || '').toLowerCase();
-    let score = 0;
-    if (hayTitle.includes(lowerQ)) score += 20;
-    if (hayTags.includes(lowerQ)) score += 12;
-    if (hayContent.includes(lowerQ)) score += 8;
-    for (const term of terms) {
-      const lt = term.toLowerCase();
-      if (hayTitle.includes(lt)) score += 6;
-      if (hayTags.includes(lt)) score += 4;
-      if (hayContent.includes(lt)) score += 3;
-    }
-    if (score > 0) {
-      rowsById.set(row.id, row);
-      scores.set(row.id, (scores.get(row.id) || 0) + score);
-    }
+    const hT = `${row.title} ${row.slug}`.toLowerCase(), hTags = (row.tags || '').toLowerCase(), hC = (row.content || '').toLowerCase();
+    let sc = (hT.includes(lowerQ) ? 20 : 0) + (hTags.includes(lowerQ) ? 12 : 0) + (hC.includes(lowerQ) ? 8 : 0);
+    for (const term of terms) { const lt = term.toLowerCase(); if (hT.includes(lt)) sc += 6; if (hTags.includes(lt)) sc += 4; if (hC.includes(lt)) sc += 3; }
+    if (sc > 0) { rowsById.set(row.id, row); scores.set(row.id, (scores.get(row.id) || 0) + sc); }
   }
 
-  for (const [id, baseScore] of scores.entries()) {
+  for (const [id, base] of scores.entries()) {
+    const tier = rowsById.get(id)?.trust_tier || 'observed';
+    scores.set(id, base + (tier === 'verified' ? 3 : (tier === 'observed' ? 1 : 0)));
+  }
+  return [...scores.entries()].sort((a, b) => b[1] - a[1]).slice(0, safeLimit).map(([id, score]) => {
     const r = rowsById.get(id);
-    const tier = r?.trust_tier || 'observed';
-    const boost = tier === 'verified' ? 3 : (tier === 'observed' ? 1 : 0);
-    scores.set(id, baseScore + boost);
-  }
-
-  return [...scores.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, safeLimit)
-    .map(([id, score]) => {
-      const r = rowsById.get(id);
-      return {
-        id: r.id,
-        project: r.project,
-        slug: r.slug,
-        title: r.title,
-        tags: r.tags,
-        author: r.author,
-        trust_tier: r.trust_tier || 'observed',
-        supersedes_slug: r.supersedes_slug || null,
-        superseded_by: r.superseded_by || null,
-        superseded_at: r.superseded_at || null,
-        file_path: r.file_path,
-        content: r.content,
-        updated_at: r.updated_at,
-        score: Number(score.toFixed(2)),
-      };
-    });
+    return {
+      id: r.id, project: r.project, slug: r.slug, title: r.title, tags: r.tags, author: r.author,
+      trust_tier: r.trust_tier || 'observed', supersedes_slug: r.supersedes_slug || null,
+      superseded_by: r.superseded_by || null, superseded_at: r.superseded_at || null,
+      file_path: r.file_path, content: r.content, updated_at: r.updated_at, score: Number(score.toFixed(2)),
+    };
+  });
 }

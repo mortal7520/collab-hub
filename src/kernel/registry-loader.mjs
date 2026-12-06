@@ -9,7 +9,7 @@ import {
   assertPathNotManifestAlias,
   canonicalCasePath,
   fsyncParentDirBestEffort,
-  isPidAlive,
+  isLockOwnerActive,
   jcsStringify,
   loadLocalModuleOverrides,
   parseStrictModuleOverridesJson,
@@ -133,11 +133,7 @@ export function acquireExclusiveLock(lockPath, timeoutMs = 2000) {
         const st = fs.statSync(lockPath);
         let meta = null;
         try { meta = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch (pErr) { void pErr; }
-        const pid = Number(meta?.pid), hasValidPid = Number.isInteger(pid) && pid > 0;
-        const externalLiveOrFresh = meta?.released === true
-          ? false
-          : (hasValidPid ? isPidAlive(pid) : (Date.now() - st.mtimeMs) <= 30_000);
-        if (externalLiveOrFresh) {
+        if (isLockOwnerActive(meta, st.mtimeMs)) {
           closeKernelLockDb(kdb); kdb = null;
           if (Date.now() >= deadline) throw new Error(`Timed out acquiring lock "${lockPath}"`);
           Atomics.wait(SLEEP_ARR, 0, 0, Math.min(15, Math.max(1, deadline - Date.now())));
