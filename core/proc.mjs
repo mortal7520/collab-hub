@@ -85,21 +85,36 @@ export async function getProcessStartTimeAsync(pid) {
   } catch { return null; }
 }
 
-let selfIdentityPromise = null;
+let cachedSelfIdentity = null;
+let inflightSelfIdentity = null;
 
 export function getSelfIdentityAsync() {
-  if (!selfIdentityPromise) {
-    selfIdentityPromise = getProcessStartTimeAsync(process.pid)
-      .then((startTime) => ({ pid: process.pid, start_time: startTime || nowIso() }))
-      .catch(() => ({ pid: process.pid, start_time: nowIso() }));
+  if (cachedSelfIdentity) return Promise.resolve(cachedSelfIdentity);
+  if (!inflightSelfIdentity) {
+    inflightSelfIdentity = getProcessStartTimeAsync(process.pid)
+      .then((startTime) => {
+        inflightSelfIdentity = null;
+        if (startTime) {
+          cachedSelfIdentity = { pid: process.pid, start_time: startTime };
+          return cachedSelfIdentity;
+        }
+        // Never cache a synthetic nowIso() fallback — return null start_time and retry next call
+        return { pid: process.pid, start_time: null };
+      })
+      .catch(() => {
+        inflightSelfIdentity = null;
+        return { pid: process.pid, start_time: null };
+      });
   }
-  return selfIdentityPromise;
+  return inflightSelfIdentity;
 }
 
 /**
- * Non-blocking PID + start_time identity check (fast process.kill(pid, 0) pre-check avoids spawning PowerShell on dead PIDs).
+ * Non-blocking PID + start_time identity check.
+ * When `failSafeOnProbeError` is true (e.g. checking a sibling `owner_pid`), a confirmed-alive PID
+ * whose start_time lookup times out or hits AccessDenied is treated as alive rather than killed.
  */
-export async function isProcessIdentityAliveAsync(pid, expectedStartTime = null) {
+export async function isProcessIdentityAliveAsync(pid, expectedStartTime = null, { failSafeOnProbeError = false } = {}) {
   const n = Number(pid);
   if (!Number.isSafeInteger(n) || n < 1) return false;
   try {
@@ -109,7 +124,7 @@ export async function isProcessIdentityAliveAsync(pid, expectedStartTime = null)
   }
   if (!expectedStartTime) return true;
   const actual = await getProcessStartTimeAsync(n);
-  if (!actual) return false;
+  if (!actual) return Boolean(failSafeOnProbeError);
   if (actual === expectedStartTime) return true;
   const tExp = Date.parse(expectedStartTime);
   const tAct = Date.parse(actual);

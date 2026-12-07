@@ -93,9 +93,10 @@ export async function runJulesCliTurn({
     const res = await runner(exe, ['remote', 'list', '--session'], { cwd, trackKey, stepMs: pollOnly ? 15000 : 45000, totalMs: pollOnly ? 20000 : 60000 });
     checkCliExit(res, 'jules remote list');
     const out = String(res.stdout || '').trim();
-    const line = out.split(/\r?\n/).find((l) => l.includes(String(externalId))) || out;
+    const line = out.split(/\r?\n/).find((l) => l.includes(String(externalId)));
+    if (!line) return { ok: true, external_id: String(externalId), reattached: true, pending_remote: true, text: `Jules session ${externalId} not yet listed` };
     if (REMOTE_FAIL_RE.test(line)) throw makeError('JULES_FAILED', `Jules session ${externalId} failed: ${line.slice(0, 200)}`);
-    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(line), text: out.slice(0, 32000) };
+    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(line), text: line.slice(0, 32000) };
   }
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll jules without external_id');
   if (!execRunner && unwrapWinNpmShim(exe, []).isShellShim) {
@@ -171,7 +172,10 @@ export async function runMagpieTurn(agent, { prompt, stepMs = 60000 } = {}) {
   return { ok: true, text: String(data?.choices?.[0]?.message?.content || '').trim() };
 }
 
-export async function runCodyncTurn({ cwd, prompt, botName = null, cfg = resolveRuntimeConfig(), stepMs = 180000, totalMs = 300000, execRunner = null } = {}) {
+export async function runCodyncTurn({ cwd, prompt, botName = null, externalId = null, trackKey = null, onSpawn = null, cfg = resolveRuntimeConfig(), stepMs = 180000, totalMs = 300000, execRunner = null } = {}) {
+  if (externalId) {
+    throw makeError('CODYNC_REATTACH_UNSUPPORTED', `Codync reply ${externalId} already recorded; inspect Codync chat instead of resending`);
+  }
   const bin = execRunner ? 'codync-host' : (getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env));
   if (!bin) throw makeError('CODYNC_NOT_INSTALLED', 'Codync host binary not installed (install leepokai/Codync for isolated persistent bots)');
   const runner = execRunner || defaultExec;
@@ -182,7 +186,7 @@ export async function runCodyncTurn({ cwd, prompt, botName = null, cfg = resolve
   }
   const timeoutSec = Math.max(30, Math.min(1800, Math.round(stepMs / 1000)));
   const args = ['send', '--bot', targetBot, '--file', '-', '--wait', '--timeout', String(timeoutSec), '--json'];
-  const res = await runner(bin, args, { cwd, stdinText: String(prompt || ''), stepMs, totalMs });
+  const res = await runner(bin, args, { cwd, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
   if (res.code !== 0) throw makeError(res.code === 3 ? 'CODYNC_HOST_OFFLINE' : 'CODYNC_TURN_FAILED', extractCliErrorTail(res, 'codync-host'));
   const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
   const text = String(parsed?.reply ?? parsed?.text ?? parsed?.message ?? res.stdout ?? '').trim();

@@ -1,23 +1,28 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRetryAfterSeconds } from '../core/config.mjs';
-import { openDb } from '../core/db.mjs';
+import { openDb, setCooldown } from '../core/db.mjs';
+import { decideApproval, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { getProcessStartTimeAsync, killProcessTree } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { createTask, executeTask, getTask } from '../core/runtime.mjs';
 import { buildWindowsSrtExecArgs, buildWslBwrapArgs, prepareSandboxExecution, validateSandboxPath } from '../core/sandbox.mjs';
 import { runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
-import { extractCliErrorTail } from '../drivers/cli.mjs';
-import { probeCloudDriver } from '../drivers/cloud.mjs';
+import { extractCliErrorTail, runGeminiCliTurn } from '../drivers/cli.mjs';
+import { probeCloudDriver, runJulesCliTurn } from '../drivers/cloud.mjs';
 import { runDshBatonTurn, steerDshSession } from '../drivers/dsh.mjs';
+import { steerEngine } from '../drivers/index.mjs';
 import { runMuseTailnetTurn } from '../drivers/muse.mjs';
-import { setupGitWeaveRepo } from '../adapters/vcs.mjs';
+import { runBlindReview } from '../adapters/review.mjs';
+import { createWorktree, removeWorktree, setupGitWeaveRepo } from '../adapters/vcs.mjs';
+import { createHttpServer } from '../surface/http.mjs';
 
 function makeGitRepo(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -292,8 +297,16 @@ test('P1-2 + P1-3: OS sandbox blocks path/ADS/config escapes, strict fails close
     const bwrap = buildWslBwrapArgs({ workspaceDir: dir, networkDeny: true, commandArgs: ['node', '-v'] });
     assert.equal(bwrap.exe, 'wsl.exe');
     assert.equal(bwrap.args.includes('--unshare-net'), true);
-    const srtArgs = buildWindowsSrtExecArgs({ srtWinPath: 'D:\\Apps\\CollabHub\\bin\\srt-win.exe', commandArgs: ['node', '-v'] });
+    const srtArgs = buildWindowsSrtExecArgs({
+      srtWinPath: path.join(dir, 'srt-win.exe'),
+      writeRoots: [dir],
+      envOverlay: { TEMP: dir },
+      commandArgs: ['node', '-v'],
+    });
     assert.equal(srtArgs.args[0], 'exec');
+    assert.equal(srtArgs.args.includes('--write-restricted-token'), true);
+    assert.equal(srtArgs.args.includes('--write-root'), true);
+    assert.equal(srtArgs.args.includes('--env'), true);
     assert.equal(srtArgs.args.includes('--'), true);
 
     // P1-3: legacy hub.db with task_id & approval_id NEVER creates legacy_undefined!
@@ -319,6 +332,327 @@ test('P1-2 + P1-3: OS sandbox blocks path/ADS/config escapes, strict fails close
     assert.ok(db.prepare("SELECT id FROM approvals WHERE id = 'legacy_apr_real_1'").get());
     db.close();
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function startMockMailServer({ conflictPaths = [] } = {}) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const msg = JSON.parse(body || '{}');
+      calls.push(msg);
+      let result = {};
+      if (msg.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} } };
+      else if (msg.method === 'tools/call') {
+        const name = msg.params?.name;
+        const args = msg.params?.arguments || {};
+        if (name === 'file_reservation_paths') {
+          const hits = (args.paths || []).filter((p) => conflictPaths.includes(p));
+          result = hits.length
+            ? { content: [{ type: 'text', text: JSON.stringify({ conflicts: hits.map((p) => ({ path: p, holder: 'OtherAgent' })) }) }], structuredContent: { conflicts: hits.map((p) => ({ path: p, holder: 'OtherAgent' })) } }
+            : { content: [{ type: 'text', text: JSON.stringify({ granted: args.paths, conflicts: [] }) }], structuredContent: { granted: args.paths, conflicts: [] } };
+        } else {
+          result = { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'mcp-session-id': 'mock_mail_sid' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return { server, url: `http://127.0.0.1:${port}`, calls };
+}
+
+test('Review fixes #1, #6, #20: HTTP POST /api/runs creates real worktree + CI R1, resume runs persisted CI R2, and malformed cookies never throw', async () => {
+  const { dir } = makeGitRepo('ch-v11-http-');
+  const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v11-http-wt-'));
+  const db = openDb(':memory:');
+  const cfg = {
+    appRoot: wtDir, workspaceRoot: dir, dataDir: wtDir, dbPath: ':memory:', legacyDbPath: '',
+    worktreeDir: path.join(wtDir, 'worktrees'), statusDir: path.join(wtDir, 'status'), logDir: path.join(wtDir, 'logs'),
+    integrationsPath: '', host: '127.0.0.1', port: 0, mailUrl: 'http://127.0.0.1:59994',
+    integrations: { nodeExe: process.execPath, cliSessionProviders: {} },
+  };
+  let turnCount = 0;
+  const { server } = createHttpServer(db, cfg, {
+    startLoop: false,
+    testExecutor: async (_agent, opts) => {
+      turnCount += 1;
+      if (turnCount >= 2) fs.writeFileSync(path.join(opts.cwd, 'fixed.flag'), 'yes', 'utf8');
+      return { ok: true, text: `turn ${turnCount}` };
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const waitForStatus = async (taskId, wanted) => {
+    for (let i = 0; i < 60; i += 1) {
+      const t = getTask(db, taskId);
+      if (wanted.includes(t?.status)) return t;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return getTask(db, taskId);
+  };
+
+  try {
+    // Minor #20: malformed cookie must not throw URIError
+    const badCookieRes = await fetch(`${base}/api/status`, { headers: { Cookie: 'ch_human_session=%E0%A4%A' } });
+    assert.equal(badCookieRes.status, 200);
+
+    // Critical #1: POST /api/runs with execute=true creates real worktree and runs verify_cmd CI Round 1
+    const verifyCmd = [process.execPath, '-e', "const fs=require('fs'); process.exit(fs.existsSync('fixed.flag')?0:1)"];
+    const r1 = await fetch(`${base}/api/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'http worktree + ci', member: 'codex', intent: 'implement', project_dir: dir, verify_cmd: verifyCmd, execute: true }),
+    });
+    assert.equal(r1.status, 201);
+    const created = await r1.json();
+    const afterR1 = await waitForStatus(created.task.id, ['ci_failed', 'completed', 'failed']);
+    assert.equal(afterR1.status, 'ci_failed');
+    assert.equal(afterR1.ci_round, 1);
+    assert.ok(afterR1.worktree_path && fs.existsSync(afterR1.worktree_path), 'HTTP POST /api/runs MUST allocate a real worktree');
+    assert.deepEqual(afterR1.constraints.verify_cmd, verifyCmd);
+
+    // Important #6: POST /api/runs/:id/resume restores persisted verify_cmd and executes CI Round 2
+    const r2 = await fetch(`${base}/api/runs/${created.task.id}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allow_failover: true }),
+    });
+    assert.equal(r2.status, 200);
+    const afterR2 = await waitForStatus(created.task.id, ['completed', 'needs_human', 'failed']);
+    assert.equal(afterR2.status, 'completed');
+    assert.equal(afterR2.ci_round, 2);
+  } finally {
+    await new Promise((r) => server.close(r));
+    db.close();
+    fs.rmSync(wtDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Review fixes #2, #5, #9, #19: reconciler CAS guard, remote poll step sync/failure, non-stranding errors, and resuming failed tasks', async () => {
+  const db = openDb(':memory:');
+  try {
+    // Critical #2: CAS prevents overwriting a task that completed while isAlive was running
+    const raceTask = createTask(db, { prompt: 'cas race', member: 'claude' });
+    db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old', owner_pid = 999991, pid = 999992 WHERE id = ?").run(raceTask.id);
+    const recCas = await reconcileOnce(db, {
+      currentBootId: 'boot_new',
+      isAlive: async (pid) => {
+        if (pid === 999992) {
+          db.prepare("UPDATE tasks SET status = 'completed', pid = NULL WHERE id = ?").run(raceTask.id);
+        }
+        return pid === 999992;
+      },
+    });
+    assert.equal(recCas.orphaned_tasks.length, 0);
+    assert.equal(recCas.killed_survivors.length, 0);
+    assert.equal(getTask(db, raceTask.id).status, 'completed');
+
+    // Important #9: synchronous codync and pre-dispatch remote tasks without external_id ARE orphaned (never stuck forever)
+    const codyncTask = createTask(db, { prompt: 'codync crash', member: 'codync' });
+    const dshPreDispatch = createTask(db, { prompt: 'dsh pre-dispatch crash', member: 'dsh' });
+    db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old', external_id = NULL WHERE id IN (?, ?)").run(codyncTask.id, dshPreDispatch.id);
+    const recPre = await reconcileOnce(db, { currentBootId: 'boot_new' });
+    assert.ok(recPre.orphaned_tasks.includes(codyncTask.id));
+    assert.ok(recPre.orphaned_tasks.includes(dshPreDispatch.id));
+
+    // Important #9: pollOneDispatchedTask syncs steps on completion AND transitions terminal remote failures to failed
+    const okRemote = createTask(db, { prompt: 'remote ok', member: 'muse' });
+    const failRemote = createTask(db, { prompt: 'remote fail', member: 'muse' });
+    await executeTask(db, okRemote.id, {
+      testExecutor: async (_a, opts) => { opts.onExternalRef?.({ external_id: 'm_ok_1' }); return { ok: true, external_id: 'm_ok_1', pending_remote: true, text: 'queued' }; },
+    });
+    await executeTask(db, failRemote.id, {
+      testExecutor: async (_a, opts) => { opts.onExternalRef?.({ external_id: 'm_fail_1' }); return { ok: true, external_id: 'm_fail_1', pending_remote: true, text: 'queued' }; },
+    });
+    const recPoll = await reconcileOnce(db, {
+      pollRemote: true,
+      testExecutor: async (_a, opts) => {
+        if (opts.externalId === 'm_ok_1') return { ok: true, external_id: 'm_ok_1', pending_remote: false, text: 'remote done' };
+        const err = new Error('Muse task failed');
+        err.code = 'MUSE_TASK_FAILED';
+        throw err;
+      },
+    });
+    assert.equal(recPoll.polled_remote_tasks.length, 2);
+    const okAfter = getTask(db, okRemote.id);
+    const failAfter = getTask(db, failRemote.id);
+    assert.equal(okAfter.status, 'completed');
+    assert.equal(okAfter.steps[0].status, 'completed');
+    assert.equal(failAfter.status, 'failed');
+    assert.equal(failAfter.steps[0].status, 'failed');
+
+    // Minor #19: failed task can be resumed cleanly without TASK_STATE_CONFLICT
+    const resumedFailed = await executeTask(db, failRemote.id, {
+      testExecutor: async () => ({ ok: true, pending_remote: false, text: 'recovered' }),
+    });
+    assert.equal(resumedFailed.status, 'completed');
+
+    // Critical #5: selectEngine throw inside executeTask NEVER strands task in running
+    const cdTask = createTask(db, { prompt: 'cooldown test', member: 'codex' });
+    setCooldown(db, 'codex', 600, 'test cooldown');
+    const afterCd = await executeTask(db, cdTask.id, { testExecutor: async () => ({ ok: true, text: 'never' }) });
+    assert.equal(afterCd.status, 'needs_human');
+    assert.equal(afterCd.error_code, 'ENGINE_UNAVAILABLE');
+
+    // Critical #5: ENOENT verify_cmd NEVER strands task in running
+    const badVerify = await runOrchestratedTask(db, {
+      prompt: 'bad verify', member: 'claude', intent: 'review', useWorktree: false,
+      verifyCmd: 'definitely_nonexistent_collabhub_bin_xyz_999', execute: true,
+      testExecutor: async () => ({ ok: true, text: 'ran' }),
+    });
+    assert.equal(badVerify.task.status, 'ci_failed');
+    assert.equal(badVerify.task.ci_round, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, mock mail leases, DSH/Jules/steer/race/vcs/review/CLI flags', async () => {
+  const { dir } = makeGitRepo('ch-v11-fix-');
+  const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v11-fix-wt-'));
+  const db = openDb(':memory:');
+  const mailOk = await startMockMailServer();
+  const mailConflict = await startMockMailServer({ conflictPaths: ['src/a.mjs'] });
+  const baseCfg = {
+    appRoot: wtDir, workspaceRoot: dir, dataDir: wtDir, dbPath: ':memory:', legacyDbPath: '',
+    worktreeDir: path.join(wtDir, 'worktrees'), statusDir: path.join(wtDir, 'status'), logDir: path.join(wtDir, 'logs'),
+    integrationsPath: '', host: '127.0.0.1', port: 0, mailUrl: mailOk.url,
+    integrations: { nodeExe: process.execPath, cliSessionProviders: {} },
+  };
+
+  try {
+    // Critical #3: Windows case-insensitive protected prefixes, leading colon ADS, drive-relative, read-secret blocking
+    assert.throws(() => validateSandboxPath('.env', dir, { mode: 'read' }), (e) => e.code === 'SANDBOX_SECRET_PROTECTED');
+    assert.throws(() => validateSandboxPath('data/runtime.json', dir, { mode: 'read' }), (e) => e.code === 'SANDBOX_SECRET_PROTECTED');
+    if (process.platform === 'win32') {
+      assert.throws(() => validateSandboxPath('.CLAUDE/settings.json', dir, { mode: 'write' }), (e) => e.code === 'SANDBOX_WRITE_PROTECTED');
+      assert.throws(() => validateSandboxPath('.Git/Hooks/pre-commit', dir, { mode: 'write' }), (e) => e.code === 'SANDBOX_WRITE_PROTECTED');
+      assert.throws(() => validateSandboxPath(':stream', dir, { mode: 'read' }), (e) => e.code === 'SANDBOX_PATH_FORBIDDEN');
+      assert.throws(() => validateSandboxPath('C:relative.txt', dir, { mode: 'read' }), (e) => e.code === 'SANDBOX_PATH_FORBIDDEN');
+    }
+
+    // Critical #3: runGeminiCliTurn uses buildIsolatedEnv (no cross-vendor key leak)
+    const prevAnth = process.env.ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = 'secret-test-key-must-not-leak';
+    try {
+      let seenEnv = null;
+      await runGeminiCliTurn({
+        cwd: dir, prompt: 'review', cfg: baseCfg,
+        execRunner: async (_e, _a, opts) => { seenEnv = opts.env; return { code: 0, stdout: '{"response":"ok"}', stderr: '' }; },
+      });
+      assert.equal(seenEnv.ANTHROPIC_API_KEY, undefined);
+      assert.ok(seenEnv.TEMP && seenEnv.TEMP.includes('turn-'));
+    } finally {
+      if (prevAnth === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevAnth;
+    }
+
+    // Important #7 + Minor #21: real disjoint parallel 2-worktree execution with mock mail server (granted + released)
+    const parOk = await runOrchestratedTask(db, {
+      prompt: 'disjoint parallel', intent: 'implement', projectDir: dir,
+      fileSets: [['src/a.mjs'], ['src/b.mjs']], execute: true, useWorktree: true, cfg: baseCfg,
+      testExecutor: async (agent, opts) => ({ ok: true, text: `${agent.id}:${opts.cwd}` }),
+    });
+    assert.equal(parOk.plan.mode, 'parallel_disjoint');
+    assert.equal(parOk.tasks.length, 2);
+    assert.ok(parOk.tasks.every((t) => t.status === 'completed' && t.lease_acquired && fs.existsSync(t.worktree_path)));
+    assert.notEqual(parOk.tasks[0].worktree_path, parOk.tasks[1].worktree_path);
+    const mailToolNames = mailOk.calls.filter((c) => c.method === 'tools/call').map((c) => c.params.name);
+    assert.ok(mailToolNames.includes('register_agent'));
+    assert.ok(mailToolNames.includes('file_reservation_paths'));
+    assert.ok(mailToolNames.includes('release_file_reservations'));
+
+    // Important #7: mail conflict blocks contended worker with MAIL_LEASE_CONFLICT
+    const parConf = await runOrchestratedTask(db, {
+      prompt: 'conflicted parallel', intent: 'implement', projectDir: dir,
+      fileSets: [['src/a.mjs'], ['src/b.mjs']], execute: true, useWorktree: true, cfg: { ...baseCfg, mailUrl: mailConflict.url },
+      testExecutor: async () => ({ ok: true, text: 'done' }),
+    });
+    const blocked = parConf.tasks.find((t) => t.error_code === 'MAIL_LEASE_CONFLICT');
+    assert.ok(blocked && blocked.status === 'needs_human', 'Contended file_set worker MUST pause with MAIL_LEASE_CONFLICT');
+
+    // Important #8: DSH wait deadline returns pending_remote: true (dispatched) instead of throwing
+    const dshWait = await runDshBatonTurn({
+      cwd: dir, prompt: 'long dsh', stepMs: 60, pollDelayMs: 25,
+      rpcCaller: async (tool) => (tool === 'dsh_send' ? { run_id: 'r_long', session_id: 's_long' } : { state: 'running' }),
+    });
+    assert.equal(dshWait.ok, true);
+    assert.equal(dshWait.pending_remote, true);
+    assert.equal(dshWait.external_id, 'r_long');
+
+    // Important #10: Jules missing externalId stays pending_remote (never matches unrelated FAILED/COMPLETED rows)
+    const julesMissing = await runJulesCliTurn({
+      cwd: dir, externalId: 'sess_target_99', pollOnly: true,
+      execRunner: async () => ({ code: 0, stdout: 'sess_other_1 COMPLETED\nsess_other_2 FAILED\n', stderr: '' }),
+    });
+    assert.equal(julesMissing.pending_remote, true);
+
+    // Important #11: steerEngine preserves review intent (never escalates to implement)
+    const revTask = createTask(db, { prompt: 'audit', member: 'claude', role: 'reviewer', intent: 'review', projectDir: dir });
+    db.prepare("UPDATE tasks SET session_id = 'sess_rev_1' WHERE id = ?").run(revTask.id);
+    let steeredIntent = null;
+    await steerEngine(db, getTask(db, revTask.id), 'check error handling', baseCfg, {
+      testExecutor: async (_a, opts) => { steeredIntent = opts.intent; return { ok: true, text: 'ok' }; },
+    });
+    assert.equal(steeredIntent, 'review');
+
+    // Important #12: runEngineRace tolerates one racer throwing and still cleans up losers
+    const raceThrow = await runEngineRace(db, {
+      repoDir: dir, prompt: 'race with crash', members: ['codex', 'claude'], cfg: baseCfg,
+      testExecutor: async (agent) => {
+        if (agent.id === 'codex') throw new Error('codex boom');
+        return { ok: true, text: 'claude won' };
+      },
+    });
+    assert.equal(raceThrow.ok, true);
+    assert.equal(raceThrow.winner.member, 'claude');
+    assert.equal(raceThrow.cleaned_loser_worktrees.length, 1);
+
+    // Minor #17: removeWorktree does NOT burn delete_dirty_worktree approval when delete_branch approval is missing
+    const dirtyWt = createWorktree(dir, { taskId: 't_dirty_preval', member: 'codex', cfg: baseCfg });
+    fs.writeFileSync(path.join(dirtyWt.worktree_path, 'dirty.txt'), 'uncommitted', 'utf8');
+    let dirtyAprId = null;
+    try {
+      requireApproval(db, 'delete_dirty_worktree', {
+        targetId: dirtyWt.worktree_path, summary: 'dirty',
+        payload: { repo_dir: path.resolve(dir), worktree_path: path.resolve(dirtyWt.worktree_path) },
+      });
+    } catch (e) { dirtyAprId = e.approval_id; }
+    decideApproval(db, dirtyAprId, { decision: 'approved', verifiedActor: 'human:winhello' });
+    assert.throws(
+      () => removeWorktree(db, { repoDir: dir, worktreePath: dirtyWt.worktree_path, branchName: dirtyWt.branch_name, deleteBranch: true, approvalId: dirtyAprId }),
+      (e) => e.code === 'APPROVAL_REQUIRED',
+    );
+    const aprRow = db.prepare('SELECT status FROM approvals WHERE id = ?').get(dirtyAprId);
+    assert.equal(aprRow.status, 'approved', 'delete_dirty_worktree approval MUST remain unconsumed when delete_branch approval is missing');
+
+    // Minor #18: explicit reviewerMember on cooldown is rejected by runBlindReview
+    setCooldown(db, 'claude', 600, 'test review cooldown');
+    await assert.rejects(
+      () => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'codex', reviewerMember: 'claude', execute: false, cfg: baseCfg }),
+      (e) => e.code === 'ENGINE_UNAVAILABLE',
+    );
+
+    // Minor #20: CLI boolean flag --remove does not swallow positional repo path
+    const cliOut = execFileSync(process.execPath, [path.resolve('bin/collab-hub.mjs'), 'git-setup', '--remove', dir], {
+      cwd: path.resolve('.'), encoding: 'utf8', windowsHide: true,
+    });
+    const parsedCli = JSON.parse(cliOut);
+    assert.equal(parsedCli.action, 'removed');
+    assert.equal(parsedCli.repo_dir, path.resolve(dir));
+  } finally {
+    await new Promise((r) => mailOk.server.close(r));
+    await new Promise((r) => mailConflict.server.close(r));
+    db.close();
+    fs.rmSync(wtDir, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

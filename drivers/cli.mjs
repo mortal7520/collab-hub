@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findOnPath, makeError, parseRetryAfterSeconds, safeJsonParse } from '../core/config.mjs';
 import { runProcess } from '../core/proc.mjs';
-import { buildIsolatedEnv } from '../core/sandbox.mjs';
+import { buildIsolatedEnv, buildWindowsSrtExecArgs, buildWslBwrapArgs, prepareSandboxExecution } from '../core/sandbox.mjs';
 
 export const RATE_LIMIT_RE = /\b429\b|rate.?limit|usage\s+limit|too many requests|quota\s*(?:exceeded|exhausted|limit)|overloaded_error|resource.?exhausted|purchase\s+more\s+credits|try\s+again\s+at/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
@@ -75,6 +75,29 @@ function makeScratchDir(appRoot) {
 
 function cleanScratchDir(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1 }); } catch { /* ignore */ }
+}
+
+function applyOsSandboxWrapper(exe, args, { sandboxProfile, cwd, scratchDir, env, cfg }) {
+  if (!sandboxProfile) return { exe, args };
+  const prep = prepareSandboxExecution({ profileName: sandboxProfile, cwd, scratchDir, cfg });
+  if (prep.backend === 'srt-win' && prep.srt_win) {
+    return buildWindowsSrtExecArgs({
+      srtWinPath: prep.srt_win,
+      commandArgs: [exe, ...args],
+      denyWrite: prep.deny_write,
+      envOverlay: { TEMP: scratchDir, TMP: scratchDir, TMPDIR: scratchDir },
+    });
+  }
+  if (prep.backend === 'wsl-bwrap') {
+    return buildWslBwrapArgs({
+      distro: cfg?.integrations?.wslDistro || 'Ubuntu-24.04',
+      user: cfg?.integrations?.wslUser || '',
+      workspaceDir: cwd,
+      networkDeny: prep.network === 'deny',
+      commandArgs: [exe, ...args],
+    });
+  }
+  return { exe, args, env };
 }
 
 function buildOfficialArgs(protocol, { intent = 'review', sessionId = null } = {}) {
@@ -170,7 +193,7 @@ function handleAgyEvent(v, state, stdin, { cwd, prompt }) {
 
 export async function runOfficialCliTurn(protocol, {
   cwd, prompt, intent = 'review', sessionId = null, cfg = null, trackKey = null,
-  onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
+  sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
 } = {}) {
   const exe = resolveOfficialCliBin(protocol, cfg);
   if (!exe) throw makeError('CLI_NOT_FOUND', `Official ${protocol} CLI executable not found`);
@@ -178,17 +201,19 @@ export async function runOfficialCliTurn(protocol, {
   const scratch = makeScratchDir(cfg?.appRoot);
   const env = buildIsolatedEnv(protocol, scratch);
   const args = buildOfficialArgs(protocol, { intent, sessionId });
-  const wrapped = unwrapWinNpmShim(exe, args);
+  const unwrapped = unwrapWinNpmShim(exe, args);
+  const finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
   const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
 
   try {
-    const res = await runProcess(wrapped.exe, wrapped.args, {
+    const res = await runProcess(finalCmd.exe, finalCmd.args, {
       cwd, env, trackKey, stepMs, totalMs, heartbeatMs,
       stdinText: protocol === 'agy' ? null : String(prompt || ''),
       keepStdinOpen: protocol === 'agy',
-      onSpawn: ({ pid, pid_start_time, child }) => {
+      onSpawn: ({ pid, pid_start_time, child, refined }) => {
         onSpawn?.({ pid, pid_start_time });
-        if (protocol === 'agy') {
+        // Critical #4: NEVER send duplicate ACP initialize on async refined start_time callback!
+        if (!refined && protocol === 'agy') {
           child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'CollabHub', version: '11' } } })}\n`);
         }
       },
@@ -211,10 +236,10 @@ export async function runOfficialCliTurn(protocol, {
 }
 
 export async function runGeminiCliTurn({
-  cwd, prompt, intent = 'review', sessionId = null, trackKey = null,
-  onSpawn = null, stepMs = 180000, totalMs = 300000, execRunner = null,
+  cwd, prompt, intent = 'review', sessionId = null, trackKey = null, cfg = null,
+  sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, execRunner = null,
 } = {}) {
-  const runner = execRunner || ((e, a, o) => { const w = unwrapWinNpmShim(e, a); return runProcess(w.exe, w.args, o); });
+  const runner = execRunner || ((e, a, o) => runProcess(e, a, o));
   const exe = execRunner ? 'gemini' : findOnPath(['gemini'], process.env);
   if (!exe) throw makeError('CLI_NOT_FOUND', 'Official gemini CLI executable not found');
   const mode = intent === 'implement' ? 'auto_edit' : 'plan';
@@ -223,11 +248,19 @@ export async function runGeminiCliTurn({
     if (!SAFE_SESSION_ID_RE.test(String(sessionId))) throw makeError('INVALID_SESSION_ID', `Unsafe Gemini session id: "${sessionId}"`);
     args.push('--resume', String(sessionId));
   }
-  const res = await runner(exe, args, { cwd, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
-  if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, 'gemini'), 'CLI_EXIT_FAILED');
-  const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
-  const text = String(parsed?.response ?? parsed?.text ?? parsed?.result ?? res.stdout ?? '').trim();
-  return { ok: true, session_id: parsed?.session_id || sessionId || null, text: text.slice(0, 32000) };
+  const scratch = makeScratchDir(cfg?.appRoot);
+  const env = buildIsolatedEnv('gemini', scratch);
+  try {
+    const unwrapped = execRunner ? { exe, args } : unwrapWinNpmShim(exe, args);
+    const finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
+    const res = await runner(finalCmd.exe, finalCmd.args, { cwd, env, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
+    if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, 'gemini'), 'CLI_EXIT_FAILED');
+    const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
+    const text = String(parsed?.response ?? parsed?.text ?? parsed?.result ?? res.stdout ?? '').trim();
+    return { ok: true, session_id: parsed?.session_id || sessionId || null, text: text.slice(0, 32000) };
+  } finally {
+    cleanScratchDir(scratch);
+  }
 }
 
 export async function probeOfficialCli(protocol, cfg = null) {

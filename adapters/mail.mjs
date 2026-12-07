@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { resolveRuntimeConfig } from '../core/config.mjs';
+import { resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 
 async function mailRpc(cfg, method, params, sessionId = null) {
   const res = await fetch(`${cfg.mailUrl}/mcp/`, {
@@ -15,9 +15,18 @@ async function mailRpc(cfg, method, params, sessionId = null) {
   const nextSid = res.headers.get('mcp-session-id') || sessionId;
   const text = await res.text();
   const dataLine = text.split(/\r?\n/).find((l) => l.startsWith('data:'))?.slice(5).trim() || text.trim();
-  let parsed = null;
-  try { parsed = JSON.parse(dataLine); } catch { /* non-json */ }
+  const parsed = safeJsonParse(dataLine, null);
   return { ok: res.ok && !parsed?.error, status: res.status, sessionId: nextSid, result: parsed?.result || null, error: parsed?.error || null };
+}
+
+function extractLeaseConflicts(result) {
+  if (!result) return [];
+  const sc = result.structuredContent;
+  if (Array.isArray(sc?.conflicts) && sc.conflicts.length) return sc.conflicts;
+  const text = (result.content || []).map((c) => c.text || '').join('\n').trim();
+  const parsed = safeJsonParse(text, null);
+  if (Array.isArray(parsed?.conflicts) && parsed.conflicts.length) return parsed.conflicts;
+  return [];
 }
 
 export async function checkMailHubAvailable(cfg = resolveRuntimeConfig()) {
@@ -36,11 +45,24 @@ export async function acquireMailFileLease(cfg = resolveRuntimeConfig(), { proje
     if (!init.ok) return { ok: false, skipped: true, reason: `mail_unavailable:${init.status}` };
     const humanKey = path.resolve(projectDir);
     await mailRpc(cfg, 'tools/call', { name: 'ensure_project', arguments: { human_key: humanKey } }, init.sessionId);
+    await mailRpc(cfg, 'tools/call', {
+      name: 'register_agent',
+      arguments: { project_key: humanKey, name: agentName, program: 'collab-hub', model: 'orchestrator' },
+    }, init.sessionId).catch(() => {});
     const res = await mailRpc(cfg, 'tools/call', {
       name: 'file_reservation_paths',
       arguments: { project_key: humanKey, agent_name: agentName, paths, ttl_seconds: ttlSeconds, exclusive: true, reason: 'collab-hub-v11 disjoint worktree' },
     }, init.sessionId);
-    return { ok: res.ok && !res.result?.isError, tool: 'mcp-agent-mail:file_reservation_paths', session_id: init.sessionId, result: res.result };
+    const conflicts = extractLeaseConflicts(res.result);
+    const ok = Boolean(res.ok && !res.result?.isError && conflicts.length === 0);
+    return {
+      ok,
+      tool: 'mcp-agent-mail:file_reservation_paths',
+      session_id: init.sessionId,
+      conflicts,
+      ...(conflicts.length ? { reason: 'lease_conflict' } : {}),
+      result: res.result,
+    };
   } catch (err) {
     return { ok: false, skipped: true, reason: err.message };
   }

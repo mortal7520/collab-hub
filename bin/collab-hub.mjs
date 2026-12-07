@@ -9,6 +9,11 @@ import { createHttpServer } from '../surface/http.mjs';
 import { startMcpStdio } from '../surface/mcp.mjs';
 import { runDbCommand } from './cli-commands.mjs';
 
+const BOOL_FLAGS = new Set([
+  'execute', 'working', 'remove', 'check', 'verify', 'cancel', 'dry-run', 'compress',
+  'fact-lock', 'delete-branch', 'no-worktree', 'worktree', 'allow-failover', 'poll-remote', 'execute-review',
+]);
+
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
@@ -17,8 +22,12 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
-      else if (argv[i + 1] && !argv[i + 1].startsWith('--')) { flags[a.slice(2)] = argv[i + 1]; i += 1; }
-      else flags[a.slice(2)] = true;
+      else {
+        const key = a.slice(2);
+        const takesVal = !BOOL_FLAGS.has(key) || (key === 'verify' && argv[i + 1] && !argv[i + 1].startsWith('--') && pos[0] !== 'tools');
+        if (takesVal && argv[i + 1] && !argv[i + 1].startsWith('--')) { flags[key] = argv[i + 1]; i += 1; }
+        else flags[key] = true;
+      }
     } else pos.push(a);
   }
   return { cmd: pos[0] || 'help', sub: pos[1] || '', pos, flags };

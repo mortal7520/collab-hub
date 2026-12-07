@@ -3,9 +3,9 @@ import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs
 import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, executeTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { runOrchestratedTask } from '../core/workflow.mjs';
+import { resumeOrchestratedTask, runOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
 import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -39,6 +39,7 @@ const MCP_TOOLS = Object.freeze([
         required_capabilities: { type: 'array', items: { type: 'string' } },
         use_worktree: { type: 'boolean', description: 'Create isolated git worktree (defaults true for implement in git repos).' },
         verify_cmd: { type: 'string', description: 'Optional shell-free verification command run up to MAX_CI_ROUNDS=2.' },
+        sandbox_profile: { type: 'string', enum: ['review', 'implement', 'strict'], description: 'Optional OS sandbox profile from sandbox.json.' },
         allow_failover: { type: 'boolean', description: 'Allow 429 failover even when member is explicitly pinned.' },
         execute: { type: 'boolean', description: 'When false (default), returns plan/task without spawning.' },
         approval_id: { type: 'string', description: 'Optional human-granted Tier-2 external_send approval_id for cloud/Dots dispatch.' },
@@ -135,9 +136,11 @@ async function handleStatus(db, args, cfg) {
 
 async function handleRun(db, args, cfg) {
   if (args.resume_task_id) {
-    const resumed = await executeTask(db, String(args.resume_task_id), {
+    const resumed = await resumeOrchestratedTask(db, String(args.resume_task_id), {
       intent: args.intent || null, approvalId: args.approval_id || null,
       dryRun: Boolean(args.dry_run),
+      verifyCmd: args.verify_cmd || null,
+      sandboxProfile: args.sandbox_profile || null,
       allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
       cfg,
     });
@@ -152,6 +155,7 @@ async function handleRun(db, args, cfg) {
     requiredCapabilities: Array.isArray(args.required_capabilities) ? args.required_capabilities : [],
     useWorktree: args.use_worktree !== undefined ? Boolean(args.use_worktree) : null,
     verifyCmd: args.verify_cmd || null,
+    sandboxProfile: args.sandbox_profile || null,
     allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
     maxCiRounds: args.max_ci_rounds || 2,
     execute: Boolean(args.execute),

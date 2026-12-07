@@ -3,13 +3,14 @@ import path from 'node:path';
 import { assertSafeId, boundedJson, makeError, nowIso, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
 import { kvGet, kvSet, runInTx } from './db.mjs';
 import { runEngineTurn, selectEngine, steerEngine } from '../drivers/index.mjs';
-import { getActiveChild, getSelfIdentityAsync, killProcessTree } from './proc.mjs';
+import { getActiveChild, getSelfIdentityAsync, isProcessIdentityAliveAsync, killProcessTree, killProcessTreeAsync } from './proc.mjs';
 
 export const MAX_CI_ROUNDS = 2;
 export const SERVER_BOOT_ID = `boot_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
 const BREAKER_WINDOW_MS = 5 * 60 * 1000;
 const BREAKER_MAX_RESTARTS = 3;
 const TERMINAL_STATES = new Set(['completed', 'cancelled']);
+const PAUSE_ERROR_CODES = new Set(['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN', 'APPROVAL_REQUIRED', 'RATE_LIMITED', 'ENGINE_UNAVAILABLE', 'NO_AVAILABLE_ENGINE']);
 
 function normPathKey(p) {
   return String(p || '').trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
@@ -78,7 +79,7 @@ export function createTask(db, {
   id = null, title = '', prompt = '', member = 'auto', role = 'implementer', intent = 'implement',
   projectDir = process.cwd(), fileSets = [], requiredCapabilities = [], worktreePath = null,
   branchName = null, baseRef = null, batchId = null, parentId = null, maxCiRounds = MAX_CI_ROUNDS,
-  pinned = null,
+  pinned = null, verifyCmd = null, sandboxProfile = null,
 } = {}) {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
@@ -94,6 +95,8 @@ export function createTask(db, {
   kvSet(db, `constraints:${taskId}`, {
     intent, role, required_capabilities: requiredCapabilities,
     original_member: chosen.agent.id, pinned: isPinned,
+    ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
+    ...(sandboxProfile ? { sandbox_profile: sandboxProfile } : {}),
   });
   return getTask(db, taskId);
 }
@@ -163,13 +166,22 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn) {
   }
 }
 
+function recordTaskFailure(db, taskId, err, { canFailover = true, agentId = null } = {}) {
+  const nextSt = (err.is429 || PAUSE_ERROR_CODES.has(err.code)) ? 'needs_human' : 'failed';
+  const msg = err.is429 && !canFailover
+    ? `Pinned engine "${agentId || 'unknown'}" rate-limited (cooldown until ${err.cooldown?.until_at || 'n/a'}; pass allow_failover=true or member="auto" to switch): ${String(err.message || '').slice(0, 320)}`
+    : String(err.message || '').slice(0, 500);
+  db.prepare("UPDATE tasks SET status = ?, pid = NULL, pid_start_time = NULL, error_code = ?, error_message = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running'")
+    .run(nextSt, err.is429 ? 'RATE_LIMITED' : (err.code || 'EXEC_FAILED'), msg, nowIso(), nextSt, nowIso(), taskId);
+  return getTask(db, taskId);
+}
+
 /**
- * CAS-protected execution with owner_pid ownership (P0-1), explicit-member pinning (P0-4),
- * non-tripping dispatched remote re-attach (P1-1), and bounded Law #3 CI rounds.
+ * CAS-protected execution (Critical #5 fixed: selectEngine & ciRunner throws NEVER strand tasks in `running`).
  */
 export async function executeTask(db, taskId, {
   intent = null, approvalId = null, dryRun = false, ciRunner = null, testExecutor = null,
-  cfg = resolveRuntimeConfig(), allowFailover = null,
+  cfg = resolveRuntimeConfig(), allowFailover = null, sandboxProfile = null,
 } = {}) {
   const task = getTask(db, taskId);
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
@@ -181,7 +193,6 @@ export async function executeTask(db, taskId, {
     throw makeError('TASK_ALREADY_RUNNING', `Task "${taskId}" is already running`, { status_code: 409 });
   }
 
-  // P1-1: Polling/re-attaching a healthy dispatched remote task MUST NOT trip the crash restart breaker!
   const isRemoteReattach = (task.status === 'dispatched' || canReattachRemote) && Boolean(task.external_id);
   if (!isRemoteReattach) {
     const breaker = checkRestartCircuitBreaker(db, `task:${taskId}`);
@@ -195,13 +206,13 @@ export async function executeTask(db, taskId, {
   const owner = await getSelfIdentityAsync();
   const claim = canReattachRemote
     ? db.prepare("UPDATE tasks SET boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, updated_at = ? WHERE id = ? AND status = 'running' AND boot_id = ?").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId, task.boot_id)
-    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human', 'dispatched')").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId);
+    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human', 'dispatched', 'failed')").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId);
   if (claim.changes !== 1) throw makeError('TASK_STATE_CONFLICT', `Task "${taskId}" state changed concurrently`, { status_code: 409 });
 
   const frozen = task.constraints || {};
   const effIntent = intent || frozen.intent || 'implement';
+  const effSandbox = sandboxProfile || frozen.sandbox_profile || null;
   const reqCaps = Array.isArray(frozen.required_capabilities) ? frozen.required_capabilities : [];
-  // P0-4: Pinned explicit member defaults to NO silent cross-family failover!
   const canFailover = allowFailover !== null ? Boolean(allowFailover) : !Boolean(frozen.pinned);
   const maxAttempts = canFailover ? 3 : 1;
   const tried = [];
@@ -209,21 +220,21 @@ export async function executeTask(db, taskId, {
   let activeMember = task.member;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const agent = attempt === 0
-      ? selectEngine(db, { member: activeMember, role: task.role, intent: effIntent, requiredCapabilities: reqCaps }).agent
-      : selectEngine(db, { member: 'auto', role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps }).agent;
-    activeMember = agent.id;
-    tried.push(agent.id);
-    if (agent.id !== task.member) {
-      db.prepare("UPDATE tasks SET member = ?, updated_at = ? WHERE id = ? AND status = 'running'").run(agent.id, nowIso(), taskId);
-    }
-
+    let agent = null;
     try {
+      agent = attempt === 0
+        ? selectEngine(db, { member: activeMember, role: task.role, intent: effIntent, requiredCapabilities: reqCaps }).agent
+        : selectEngine(db, { member: 'auto', role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps }).agent;
+      activeMember = agent.id;
+      tried.push(agent.id);
+      if (agent.id !== task.member) {
+        db.prepare("UPDATE tasks SET member = ?, updated_at = ? WHERE id = ? AND status = 'running'").run(agent.id, nowIso(), taskId);
+      }
       const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', { prompt: task.prompt, intent: effIntent, round: task.ci_round }, async ({ setPid, setExternalRef }) => (
         runEngineTurn(db, agent, {
           cwd: task.worktree_path || task.project_dir, prompt: task.prompt, role: task.role, intent: effIntent,
           sessionId: task.session_id, externalId: task.external_id || null, trackKey: taskId,
-          approvalId, dryRun, cfg, testExecutor,
+          approvalId, dryRun, sandboxProfile: effSandbox, cfg, testExecutor,
           onSpawn: ({ pid, pid_start_time }) => setPid(pid, pid_start_time),
           onExternalRef: setExternalRef,
         })
@@ -231,15 +242,8 @@ export async function executeTask(db, taskId, {
       turnResult = step.output;
       break;
     } catch (err) {
-      if (err.is429 && canFailover) continue;
-      const pauseCodes = new Set(['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN', 'APPROVAL_REQUIRED', 'RATE_LIMITED']);
-      const nextSt = (err.is429 || pauseCodes.has(err.code)) ? 'needs_human' : 'failed';
-      const msg = err.is429 && !canFailover
-        ? `Pinned engine "${agent.id}" rate-limited (cooldown until ${err.cooldown?.until_at || 'n/a'}; pass allow_failover=true or member="auto" to switch): ${String(err.message || '').slice(0, 320)}`
-        : String(err.message || '').slice(0, 500);
-      db.prepare("UPDATE tasks SET status = ?, pid = NULL, pid_start_time = NULL, error_code = ?, error_message = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running'")
-        .run(nextSt, err.is429 ? 'RATE_LIMITED' : (err.code || 'EXEC_FAILED'), msg, nowIso(), nextSt, nowIso(), taskId);
-      return getTask(db, taskId);
+      if (err.is429 && canFailover && attempt + 1 < maxAttempts) continue;
+      return recordTaskFailure(db, taskId, err, { canFailover, agentId: agent?.id || activeMember });
     }
   }
 
@@ -259,8 +263,12 @@ export async function executeTask(db, taskId, {
   }
 
   if (typeof ciRunner === 'function') {
-    const ci = await advanceCiRound(db, taskId, ciRunner);
-    return ci.task;
+    try {
+      const ci = await advanceCiRound(db, taskId, ciRunner);
+      return ci.task;
+    } catch (err) {
+      return recordTaskFailure(db, taskId, err, { canFailover: false, agentId: activeMember });
+    }
   }
 
   db.prepare("UPDATE tasks SET status = 'completed', updated_at = ?, finished_at = ? WHERE id = ? AND status = 'running'")
@@ -305,8 +313,14 @@ export function cancelTask(db, taskId, reason = 'cancelled_by_user') {
   const task = getTask(db, taskId);
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
   const active = getActiveChild(taskId);
-  if (active) killProcessTree(active);
-  else if (task.pid) killProcessTree(task.pid);
+  if (active) {
+    killProcessTree(active);
+  } else if (task.pid && task.pid !== process.pid) {
+    // Verify PID + start_time before terminating an external PID (prevents Windows PID-reuse mis-kill)
+    isProcessIdentityAliveAsync(task.pid, task.pid_start_time).then((same) => {
+      if (same) return killProcessTreeAsync(task.pid);
+    }).catch(() => {});
+  }
   db.prepare("UPDATE tasks SET status = 'cancelled', pid = NULL, pid_start_time = NULL, error_code = 'CANCELLED', error_message = ?, updated_at = ?, finished_at = ? WHERE id = ? AND status != 'completed'")
     .run(String(reason).slice(0, 240), nowIso(), nowIso(), taskId);
   db.prepare("UPDATE steps SET status = 'cancelled', pid = NULL, pid_start_time = NULL, finished_at = ? WHERE task_id = ? AND status = 'running'")

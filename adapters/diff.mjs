@@ -2,9 +2,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeGitRev, makeError, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
-
-const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
 
 export function resolveGitSha(repoDir, ref) {
   try {

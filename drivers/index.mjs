@@ -100,7 +100,7 @@ export async function runEngineTurn(db, agent, opts = {}) {
   }
 }
 
-export async function steerEngine(db, task, message, cfg = resolveRuntimeConfig()) {
+export async function steerEngine(db, task, message, cfg = resolveRuntimeConfig(), { testExecutor = null } = {}) {
   const agent = listAgents(db).find((a) => a.id === task.member);
   if (!agent) throw makeError('AGENT_NOT_FOUND', `Unknown engine "${task.member}"`);
   if (agent.driver === 'dsh-baton' && task.session_id) return steerDshSession(task, message, cfg);
@@ -108,8 +108,12 @@ export async function steerEngine(db, task, message, cfg = resolveRuntimeConfig(
     if (task.status === 'running') {
       return { ok: true, transport: 'queued_note', note: 'Active turn running on worktree; steering note persisted in steps for next turn' };
     }
-    const r = await runEngineTurn(db, agent, { cwd: task.worktree_path || task.project_dir, prompt: message, intent: 'implement', sessionId: task.session_id, trackKey: task.id, cfg });
-    return { ok: true, transport: `${agent.driver}:resume`, result: r };
+    const steerIntent = task.constraints?.intent || (task.role === 'reviewer' ? 'review' : 'implement');
+    const r = await runEngineTurn(db, agent, {
+      cwd: task.worktree_path || task.project_dir, prompt: message, intent: steerIntent,
+      sessionId: task.session_id, trackKey: task.id, cfg, testExecutor,
+    });
+    return { ok: true, transport: `${agent.driver}:resume`, intent: steerIntent, result: r };
   }
   return { ok: true, transport: 'queued_note', note: 'Steering note persisted in steps for next turn' };
 }

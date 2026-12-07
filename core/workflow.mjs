@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { makeError, resolveRuntimeConfig } from './config.mjs';
+import { makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { runProcess } from './proc.mjs';
-import { attachTaskWorktree, createTask, executeTask, planExecution } from './runtime.mjs';
+import { attachTaskWorktree, createTask, executeTask, getTask, planExecution } from './runtime.mjs';
+import { validateSandboxPath } from './sandbox.mjs';
 import { unwrapWinNpmShim } from '../drivers/cli.mjs';
 import { acquireMailFileLease, checkMailHubAvailable, releaseMailFileLease } from '../adapters/mail.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -14,8 +15,7 @@ function parseSafeVerifyCmd(verifyCmd) {
   if (!verifyCmd) return null;
   if (Array.isArray(verifyCmd)) {
     const parts = verifyCmd.map((s) => String(s || '').trim()).filter(Boolean);
-    if (!parts.length) return null;
-    return { exe: parts[0], args: parts.slice(1) };
+    return parts.length ? { exe: parts[0], args: parts.slice(1) } : null;
   }
   const raw = String(verifyCmd).trim();
   if (!raw) return null;
@@ -23,8 +23,7 @@ function parseSafeVerifyCmd(verifyCmd) {
     throw makeError('UNSAFE_VERIFY_CMD', 'verify_cmd must be a simple shell-free command without pipes, redirects, or command chaining');
   }
   const tokens = raw.match(/(?:"[^"]*"|'[^']*'|\S+)/g)?.map((t) => t.replace(/^["']|["']$/g, '')) || [];
-  if (!tokens.length) return null;
-  return { exe: tokens[0], args: tokens.slice(1) };
+  return tokens.length ? { exe: tokens[0], args: tokens.slice(1) } : null;
 }
 
 function buildVerifyCiRunner(verifyCmd) {
@@ -33,84 +32,150 @@ function buildVerifyCiRunner(verifyCmd) {
   return async (task, round) => {
     const cwd = task.worktree_path || task.project_dir;
     const w = unwrapWinNpmShim(parsed.exe, parsed.args);
-    const res = await runProcess(w.exe, w.args, { cwd, stepMs: 120000, totalMs: 150000, heartbeatMs: 60000 });
-    const summary = String(res.stderr || res.stdout || `exit ${res.code}`).trim().slice(-320);
-    return { ok: res.code === 0, round, code: res.code, summary };
+    try {
+      const res = await runProcess(w.exe, w.args, { cwd, stepMs: 120000, totalMs: 150000, heartbeatMs: 60000 });
+      const summary = String(res.stderr || res.stdout || `exit ${res.code}`).trim().slice(-320);
+      return { ok: res.code === 0, round, code: res.code, summary };
+    } catch (err) {
+      return { ok: false, round, code: err.code || 'VERIFY_SPAWN_ERROR', summary: String(err.message || err).slice(0, 320) };
+    }
   };
 }
 
+function validateDeclaredFileSets(fileSets, projectDir, intent) {
+  const mode = intent === 'implement' ? 'write' : 'read';
+  for (const group of (fileSets || [])) {
+    for (const f of (Array.isArray(group) ? group : [])) {
+      if (String(f || '').trim()) validateSandboxPath(f, projectDir, { mode });
+    }
+  }
+}
+
 /**
- * P0-3 REAL production orchestration:
- * - Actually creates git worktrees for `implement` tasks & disjoint parallel workers
- * - Actually acquires and releases `mcp-agent-mail` file leases in `try/finally`
- * - Actually spawns & tracks all disjoint parallel workers under a shared `batch_id`
- * - Actually runs `verify_cmd` CI rounds (capped at MAX_CI_ROUNDS = 2)
+ * Step 1 of unified orchestration (shared by MCP, HTTP POST /api/runs, and CLI):
+ * plans single vs parallel disjoint workers, validates fileSets against sandbox policy, and persists tasks.
  */
-export async function runOrchestratedTask(db, {
+export async function createOrchestratedRun(db, {
   prompt = '', title = '', member = 'auto', role = 'implementer', intent = 'implement',
   projectDir = null, fileSets = [], requiredCapabilities = [], maxCiRounds = 2,
-  execute = false, useWorktree = null, verifyCmd = null, approvalId = null,
-  dryRun = false, allowFailover = null, cfg = resolveRuntimeConfig(), testExecutor = null,
+  useWorktree = null, verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(),
 } = {}) {
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
+  if (Array.isArray(fileSets) && fileSets.length) validateDeclaredFileSets(fileSets, dir, intent);
+  parseSafeVerifyCmd(verifyCmd);
   const mail = Array.isArray(fileSets) && fileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
   const plan = planExecution(db, { prompt, member, role, intent, fileSets, requiredCapabilities, leasesAvailable: mail.ok });
-  const ciRunner = buildVerifyCiRunner(verifyCmd);
   const wantWorktree = useWorktree !== null ? Boolean(useWorktree) : (intent === 'implement' && isGitRepo(dir));
   const isPinned = Boolean(member && member !== 'auto');
 
   if (plan.mode === 'parallel_disjoint') {
     const batchId = `b_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
-    const created = plan.workers.map((w) => createTask(db, {
+    const tasks = plan.workers.map((w) => createTask(db, {
       title: title ? `${title} [${w.index + 1}/${plan.workers.length}]` : '',
       prompt, member: w.member, role, intent, projectDir: dir,
-      fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: false,
+      fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: false, verifyCmd, sandboxProfile,
     }));
-    if (!execute) return { plan, batch_id: batchId, tasks: created, task: created[0] };
+    return { plan, batch_id: batchId, tasks, task: tasks[0], _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent } };
+  }
 
-    const settled = await Promise.all(created.map(async (t, idx) => {
+  const task = createTask(db, {
+    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent,
+    projectDir: dir, fileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile,
+  });
+  return { plan, task, _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent, flatFiles: fileSets.flat().filter(Boolean) } };
+}
+
+function markLeaseBlocked(db, taskId, lease) {
+  const detail = lease.conflicts?.length
+    ? `Mail file lease conflict on ${JSON.stringify(lease.conflicts).slice(0, 260)}`
+    : `Mail file lease unavailable (${lease.reason || 'unknown'})`;
+  db.prepare("UPDATE tasks SET status = 'needs_human', error_code = 'MAIL_LEASE_CONFLICT', error_message = ?, updated_at = ? WHERE id = ?")
+    .run(detail, nowIso(), taskId);
+  return { ...getTask(db, taskId), lease_acquired: false, lease_conflicts: lease.conflicts || [] };
+}
+
+/**
+ * Step 2 of unified orchestration: allocates worktrees, enforces exclusive mail leases in try/finally,
+ * wires verify_cmd CI rounds, and runs single or parallel disjoint workers cleanly.
+ */
+export async function executeOrchestratedRun(db, created, {
+  approvalId = null, dryRun = false, allowFailover = null, cfg = resolveRuntimeConfig(), testExecutor = null,
+} = {}) {
+  const { plan, _meta } = created;
+  const { dir, wantWorktree, verifyCmd, sandboxProfile, intent } = _meta;
+  const ciRunner = buildVerifyCiRunner(verifyCmd);
+
+  if (plan.mode === 'parallel_disjoint') {
+    const settled = await Promise.all(created.tasks.map(async (t, idx) => {
       const workerFiles = plan.workers[idx].files || [];
       let lease = { ok: false, skipped: true };
-      if (wantWorktree && isGitRepo(dir)) {
-        const wt = createWorktree(dir, { taskId: t.id, member: t.member, cfg });
-        attachTaskWorktree(db, t.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
-      }
       try {
-        if (workerFiles.length) lease = await acquireMailFileLease(cfg, { projectDir: dir, paths: workerFiles, agentName: `CollabHub-${t.id}` });
-        const done = await executeTask(db, t.id, { intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover: allowFailover ?? true });
+        if (workerFiles.length) {
+          lease = await acquireMailFileLease(cfg, { projectDir: dir, paths: workerFiles, agentName: `CollabHub-${t.id}` });
+          if (!lease.ok) return markLeaseBlocked(db, t.id, lease);
+        }
+        if (wantWorktree && isGitRepo(dir)) {
+          const wt = createWorktree(dir, { taskId: t.id, member: t.member, cfg });
+          attachTaskWorktree(db, t.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
+        }
+        const done = await executeTask(db, t.id, {
+          intent, approvalId: null, dryRun, ciRunner, testExecutor, cfg,
+          allowFailover: allowFailover ?? true, sandboxProfile,
+        });
         return { ...done, lease_acquired: Boolean(lease.ok) };
       } finally {
         if (lease.ok) await releaseMailFileLease(cfg, { projectDir: dir, paths: workerFiles, agentName: `CollabHub-${t.id}` }).catch(() => {});
       }
     }));
-    return { plan, batch_id: batchId, tasks: settled, task: settled[0] };
+    return { plan, batch_id: created.batch_id, tasks: settled, task: settled[0] };
   }
 
-  const flatFiles = fileSets.flat().filter(Boolean);
-  const task = createTask(db, {
-    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent,
-    projectDir: dir, fileSets, requiredCapabilities, maxCiRounds, pinned: isPinned,
-  });
-  if (!execute) return { plan, task };
-
-  if (wantWorktree && isGitRepo(dir)) {
-    const wt = createWorktree(dir, { taskId: task.id, member: task.member, cfg });
-    attachTaskWorktree(db, task.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
-  }
+  const task = created.task;
+  const flatFiles = _meta.flatFiles || [];
   let lease = { ok: false, skipped: true };
   try {
-    if (flatFiles.length) lease = await acquireMailFileLease(cfg, { projectDir: dir, paths: flatFiles, agentName: `CollabHub-${task.id}` });
-    const done = await executeTask(db, task.id, { intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover });
+    if (flatFiles.length) {
+      lease = await acquireMailFileLease(cfg, { projectDir: dir, paths: flatFiles, agentName: `CollabHub-${task.id}` });
+      if (!lease.ok && lease.conflicts?.length) return { plan, task: markLeaseBlocked(db, task.id, lease), lease_acquired: false };
+    }
+    if (wantWorktree && isGitRepo(dir)) {
+      const wt = createWorktree(dir, { taskId: task.id, member: task.member, cfg });
+      attachTaskWorktree(db, task.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
+    }
+    const done = await executeTask(db, task.id, { intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover, sandboxProfile });
     return { plan, task: done, lease_acquired: Boolean(lease.ok) };
   } finally {
     if (lease.ok) await releaseMailFileLease(cfg, { projectDir: dir, paths: flatFiles, agentName: `CollabHub-${task.id}` }).catch(() => {});
   }
 }
 
+export async function runOrchestratedTask(db, opts = {}) {
+  const created = await createOrchestratedRun(db, opts);
+  if (!opts.execute) {
+    const { _meta, ...pub } = created;
+    return pub;
+  }
+  return executeOrchestratedRun(db, created, opts);
+}
+
 /**
- * Route-A daily one-shot pipeline:
- * isolated worktree + lease -> execute -> <=2 CI rounds -> bound cross-family blind review -> weave preview.
+ * Unified resume helper (Important #6): restores persisted `verify_cmd` and `sandbox_profile`
+ * so CI Round 2 and sandbox policies ALWAYS run on resumed tasks across MCP, HTTP, and CLI.
  */
+export async function resumeOrchestratedTask(db, taskId, {
+  intent = null, approvalId = null, dryRun = false, allowFailover = null,
+  verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(), testExecutor = null,
+} = {}) {
+  const task = getTask(db, taskId);
+  if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
+  const effVerify = verifyCmd || task.constraints?.verify_cmd || null;
+  const ciRunner = buildVerifyCiRunner(effVerify);
+  return executeTask(db, taskId, {
+    intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover,
+    sandboxProfile: sandboxProfile || task.constraints?.sandbox_profile || null,
+  });
+}
+
 export async function runDelegatePipeline(db, {
   repoDir, prompt, member = 'auto', fileSets = [], verifyCmd = null, spec = '',
   reviewerMember = 'auto', executeReview = false, cfg = resolveRuntimeConfig(), testExecutor = null,
@@ -139,8 +204,7 @@ export async function runDelegatePipeline(db, {
 }
 
 /**
- * Best-of-N isolated worktree race scored by objective `verify_cmd`.
- * Cleanly removes clean loser worktrees; dirty loser worktrees stay untouched under Tier-2 rules.
+ * Best-of-N isolated worktree race (Important #12 fixed: Promise.allSettled + guaranteed loser cleanup).
  */
 export async function runEngineRace(db, {
   repoDir, prompt, members = ['codex', 'claude'], verifyCmd = null,
@@ -153,23 +217,29 @@ export async function runEngineRace(db, {
 
   const ciRunner = buildVerifyCiRunner(verifyCmd);
   const batchId = `race_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
-  const results = await Promise.all(racers.map(async (m) => {
-    const t = createTask(db, { prompt, member: m, role: 'implementer', intent: 'implement', projectDir: dir, batchId, pinned: true });
+  const createdWorktrees = [];
+
+  const settled = await Promise.allSettled(racers.map(async (m) => {
+    const t = createTask(db, { prompt, member: m, role: 'implementer', intent: 'implement', projectDir: dir, batchId, pinned: true, verifyCmd });
     const wt = createWorktree(dir, { taskId: t.id, member: m, cfg });
+    createdWorktrees.push({ taskId: t.id, worktreePath: wt.worktree_path });
     attachTaskWorktree(db, t.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
     const t0 = Date.now();
     const done = await executeTask(db, t.id, { intent: 'implement', ciRunner, testExecutor, cfg, allowFailover: false });
     return { member: m, task: done, duration_ms: Date.now() - t0, passed: done.status === 'completed' };
   }));
 
+  const results = settled.map((s, idx) => (s.status === 'fulfilled'
+    ? s.value
+    : { member: racers[idx], task: null, duration_ms: 0, passed: false, error: s.reason?.message || String(s.reason) }));
   const ranked = [...results].sort((a, b) => (Number(b.passed) - Number(a.passed)) || (a.duration_ms - b.duration_ms));
   const winner = ranked[0]?.passed ? ranked[0] : null;
   const cleanedLosers = [];
-  for (const r of ranked) {
-    if (winner && r.task.id === winner.task.id) continue;
+  for (const wt of createdWorktrees) {
+    if (winner && wt.taskId === winner.task?.id) continue;
     try {
-      removeWorktree(db, { repoDir: dir, worktreePath: r.task.worktree_path, deleteBranch: false });
-      cleanedLosers.push(r.task.id);
+      removeWorktree(db, { repoDir: dir, worktreePath: wt.worktreePath, deleteBranch: false });
+      cleanedLosers.push(wt.taskId);
     } catch { /* preserve dirty loser worktree under Tier-2 safety */ }
   }
   return { ok: Boolean(winner), batch_id: batchId, winner, candidates: ranked, cleaned_loser_worktrees: cleanedLosers };

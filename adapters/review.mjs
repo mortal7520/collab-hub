@@ -122,9 +122,10 @@ export async function runBlindReview(db, {
 
   let reviewer;
   if (reviewerMember && reviewerMember !== 'auto') {
-    reviewer = agents.find((a) => a.id === reviewerMember);
-    if (!reviewer) throw makeError('REVIEWER_NOT_FOUND', `Unknown reviewer "${reviewerMember}"`);
-    assertCrossFamily(authorFamily, reviewer.family);
+    const picked = agents.find((a) => a.id === reviewerMember);
+    if (!picked) throw makeError('REVIEWER_NOT_FOUND', `Unknown reviewer "${reviewerMember}"`);
+    assertCrossFamily(authorFamily, picked.family);
+    reviewer = selectEngine(db, { member: reviewerMember, role: 'reviewer', intent: 'review' }).agent;
   } else {
     const excluded = agents.filter((a) => a.family === authorFamily || AMBIGUOUS_FAMILIES.has(a.family) || a.capabilities.includes('remote_cloud')).map((a) => a.id);
     reviewer = selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: excluded }).agent;

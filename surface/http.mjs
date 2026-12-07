@@ -40,7 +40,11 @@ function parseCookies(header) {
   const out = {};
   for (const part of String(header || '').split(';')) {
     const eq = part.indexOf('=');
-    if (eq > 0) out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+    if (eq > 0) {
+      const rawVal = part.slice(eq + 1).trim();
+      try { out[part.slice(0, eq).trim()] = decodeURIComponent(rawVal); }
+      catch { out[part.slice(0, eq).trim()] = rawVal; }
+    }
   }
   return out;
 }
@@ -66,6 +70,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
   startLoop = true,
   reconcileIntervalMs = 15000,
   verifyHumanPresence = (msg) => verifyWindowsHelloConsent(msg),
+  testExecutor = null,
 } = {}) {
   const sseClients = new Set();
   const humanSessionToken = randomBytes(32).toString('hex');
@@ -139,7 +144,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
       if (addr && typeof addr === 'object') boundPort = addr.port;
       guards.assertHost(req);
       await routeHttpRequest({
-        db, cfg, boundPort, startedAt: STARTED_AT, sseClients,
+        db, cfg, boundPort, startedAt: STARTED_AT, sseClients, testExecutor,
         sendJson, readJsonBody, broadcast, isPaired, guards, pairSession, verifyHumanPresence,
       }, req, res);
     } catch (err) {

@@ -186,6 +186,16 @@ export function removeWorktree(db, {
   approvalId = null, branchApprovalId = null, actor = 'system', surface = 'cli',
 } = {}) {
   const dirty = isWorktreeDirty(worktreePath);
+  if (deleteBranch && branchName) assertSafeGitRef(branchName);
+  // Pre-validate that second approval exists BEFORE consuming the first when both dirty-remove and branch-delete are requested
+  if (dirty && deleteBranch && branchName && approvalId && !branchApprovalId) {
+    requireApproval(db, 'delete_branch', {
+      targetId: branchName,
+      summary: `Delete git branch ${branchName}`,
+      payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
+      approvalId: null, actor, surface,
+    });
+  }
   if (dirty) {
     requireApproval(db, 'delete_dirty_worktree', {
       targetId: worktreePath,
@@ -195,7 +205,6 @@ export function removeWorktree(db, {
     });
   }
   if (deleteBranch && branchName) {
-    assertSafeGitRef(branchName);
     requireApproval(db, 'delete_branch', {
       targetId: branchName,
       summary: `Delete git branch ${branchName}`,

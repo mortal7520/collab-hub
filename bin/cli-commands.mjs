@@ -4,10 +4,10 @@ import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, executeTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
 import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
-import { runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
+import { resumeOrchestratedTask, runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
 import { extractMuseToolsEnvelope } from '../drivers/muse.mjs';
 import { retrieveCavemanHandle, selectAffectedTests } from '../adapters/diff.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -41,7 +41,9 @@ const DB_COMMANDS = Object.freeze({
       projectDir: f.cwd || cfg.workspaceRoot, fileSets: parseFileSets(f['file-sets']),
       requiredCapabilities: parseList(f.caps),
       useWorktree: f['no-worktree'] ? false : (f.worktree ? true : null),
-      verifyCmd: f.verify || null, allowFailover: f['allow-failover'] ? true : null,
+      verifyCmd: typeof f.verify === 'string' ? f.verify : null,
+      sandboxProfile: f.sandbox || null,
+      allowFailover: f['allow-failover'] ? true : null,
       execute: Boolean(f.execute), approvalId: f.approval || null, dryRun: Boolean(f['dry-run']), cfg,
     });
   },
@@ -51,7 +53,7 @@ const DB_COMMANDS = Object.freeze({
     return runDelegatePipeline(db, {
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
       member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
-      verifyCmd: f.verify || null, spec: f.spec || prompt,
+      verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: f.spec || prompt,
       reviewerMember: f.reviewer || 'auto', executeReview: Boolean(f['execute-review']), cfg,
     });
   },
@@ -60,16 +62,18 @@ const DB_COMMANDS = Object.freeze({
     if (!prompt) throw new Error('Usage: collab-hub race --prompt "..." [--members codex,claude] [--verify "..."]');
     return runEngineRace(db, {
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
-      members: parseList(f.members || 'codex,claude'), verifyCmd: f.verify || null, cfg,
+      members: parseList(f.members || 'codex,claude'), verifyCmd: typeof f.verify === 'string' ? f.verify : null, cfg,
     });
   },
   resume: async (db, sub, f, cfg) => {
     if (!sub) throw new Error('Usage: collab-hub resume <task_id>');
     return {
       resumed: true,
-      task: await executeTask(db, sub, {
+      task: await resumeOrchestratedTask(db, sub, {
         intent: f.intent || null, approvalId: f.approval || null,
-        dryRun: Boolean(f['dry-run']), allowFailover: f['allow-failover'] ? true : null, cfg,
+        dryRun: Boolean(f['dry-run']), allowFailover: f['allow-failover'] ? true : null,
+        verifyCmd: typeof f.verify === 'string' ? f.verify : null,
+        sandboxProfile: f.sandbox || null, cfg,
       }),
     };
   },

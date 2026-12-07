@@ -4,9 +4,9 @@ import { nowIso, PKG_VERSION, REPO_ROOT } from '../core/config.mjs';
 import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { decideApproval, listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, executeTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { runOrchestratedTask } from '../core/workflow.mjs';
+import { createOrchestratedRun, executeOrchestratedRun, resumeOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
 import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -72,14 +72,18 @@ async function handleGetRoutes(ctx, req, res, p, url) {
 }
 
 async function handleRunControlPost(ctx, req, res, p) {
-  const { db, cfg, readJsonBody, sendJson, broadcast } = ctx;
+  const { db, cfg, readJsonBody, sendJson, broadcast, testExecutor } = ctx;
   const [, , , rawId, op] = p.split('/');
   const taskId = decodeURIComponent(rawId);
   const body = await readJsonBody(req);
   let out;
   if (op === 'cancel') out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
   else if (op === 'resume') {
-    executeTask(db, taskId, { intent: body.intent || null, approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run), cfg })
+    resumeOrchestratedTask(db, taskId, {
+      intent: body.intent || null, approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
+      allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
+      verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null, cfg, testExecutor,
+    })
       .then((t) => broadcast('task', { id: t.id, status: t.status }))
       .catch((err) => { if (err?.status_code !== 409) broadcast('task', { id: taskId, status: getTask(db, taskId)?.status || 'failed' }); });
     out = { resumed: true, task_id: taskId };
@@ -111,28 +115,31 @@ async function handleGatePost(ctx, req, res) {
 }
 
 async function handlePostRoutes(ctx, req, res, p) {
-  const { db, cfg, readJsonBody, sendJson, broadcast, guards, pairSession, verifyHumanPresence } = ctx;
+  const { db, cfg, readJsonBody, sendJson, broadcast, guards, pairSession, verifyHumanPresence, testExecutor } = ctx;
   if (p === '/api/runs') {
     guards.assertPostGuard(req);
     const body = await readJsonBody(req);
-    const planOnly = !body.execute;
-    const result = await runOrchestratedTask(db, {
+    const created = await createOrchestratedRun(db, {
       prompt: body.prompt || '', title: body.title || '', member: body.member || 'auto',
       role: body.role || 'implementer', intent: body.intent || 'implement',
       projectDir: body.project_dir || cfg.workspaceRoot, fileSets: body.file_sets || [],
       requiredCapabilities: Array.isArray(body.required_capabilities) ? body.required_capabilities : [],
       useWorktree: body.use_worktree !== undefined ? Boolean(body.use_worktree) : null,
-      verifyCmd: body.verify_cmd || null, maxCiRounds: body.max_ci_rounds || 2,
-      execute: false, cfg,
+      verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null,
+      maxCiRounds: body.max_ci_rounds || 2, cfg,
     });
-    if (!planOnly) {
-      const targets = result.tasks || [result.task];
-      Promise.all(targets.map((t) => executeTask(db, t.id, { intent: body.intent || 'implement', approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run), cfg })))
-        .then((done) => done.forEach((t) => broadcast('task', { id: t.id, status: t.status })))
-        .catch(() => broadcast('task', { id: result.task.id, status: 'failed' }));
+    if (body.execute) {
+      executeOrchestratedRun(db, created, {
+        approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
+        allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
+        cfg, testExecutor,
+      })
+        .then((res) => (res.tasks || [res.task]).forEach((t) => broadcast('task', { id: t.id, status: t.status })))
+        .catch(() => broadcast('task', { id: created.task.id, status: 'failed' }));
     }
-    broadcast('task', { id: result.task.id, status: result.task.status });
-    sendJson(res, 201, { ok: true, ...result });
+    const { _meta, ...pub } = created;
+    broadcast('task', { id: created.task.id, status: created.task.status });
+    sendJson(res, 201, { ok: true, ...pub });
     return true;
   }
   if (/^\/api\/runs\/[^/]+\/(steer|cancel|resume)$/.test(p)) {

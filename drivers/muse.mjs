@@ -1,16 +1,18 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { assertSafeId, makeError, resolveRuntimeConfig, safeJsonParse, toWslPath } from '../core/config.mjs';
 import { runProcess } from '../core/proc.mjs';
 
+const execFileAsync = promisify(execFile);
 const MUSE_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled', 'expired']);
 const MUSE_RUNNING = new Set(['pending', 'queued', 'running', 'in_progress', 'dispatched', 'accepted', 'waiting']);
 const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied']);
 
 async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRuntimeConfig()) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations;
-  if (!wslDistro || !wslUser || !museOperatorClient || !musePublisherSocket) {
+  if (!museOperatorClient || !musePublisherSocket || (process.platform === 'win32' && (!wslDistro || !wslUser))) {
     throw makeError('MUSE_UNCONFIGURED', 'Muse tailnet operator not configured');
   }
   const tmpFile = bodyObj ? path.join(cfg.dataDir, `muse-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.json`) : null;
@@ -19,8 +21,10 @@ async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRunt
     fs.writeFileSync(tmpFile, JSON.stringify(bodyObj), 'utf8');
   }
   try {
-    const args = ['-d', wslDistro, '-u', wslUser, '--exec', 'python3', museOperatorClient, '--socket', musePublisherSocket, method, route, ...(tmpFile ? ['--body-file', toWslPath(tmpFile)] : [])];
-    const res = await runProcess('wsl.exe', args, { stepMs: 45000, totalMs: 50000, heartbeatMs: 45000 });
+    const pyArgs = [museOperatorClient, '--socket', musePublisherSocket, method, route, ...(tmpFile ? ['--body-file', process.platform === 'win32' ? toWslPath(tmpFile) : tmpFile] : [])];
+    const res = process.platform === 'win32'
+      ? await runProcess('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', 'python3', ...pyArgs], { stepMs: 45000, totalMs: 50000, heartbeatMs: 45000 })
+      : await runProcess('python3', pyArgs, { stepMs: 45000, totalMs: 50000, heartbeatMs: 45000 });
     const parsed = safeJsonParse(res.stdout.trim(), null);
     if (parsed !== null) {
       if (parsed.ok === false) {
@@ -53,8 +57,7 @@ function parseMuseTaskPoll(polled, taskKey) {
   const replyBody = replyObj?.body ?? replyObj?.text ?? polled?.reply ?? polled?.result ?? null;
   if (replyBody || (replyObj && Number(replyObj.generation) > 0) || MUSE_DONE.has(status)) {
     return {
-      done: true,
-      request_id: requestId,
+      done: true, request_id: requestId,
       reply_generation: Number(replyObj?.generation || 0) || null,
       text: String(replyBody || JSON.stringify(polled)).slice(0, 32000),
     };
@@ -65,11 +68,6 @@ function parseMuseTaskPoll(polled, taskKey) {
   return { done: false, request_id: requestId, status: status || 'running' };
 }
 
-/**
- * Fixed P0-2 Muse wire protocol:
- * - POST /publish with exact `{ task_id, envelope: { task_id, actor_id: "muse", role, prompt, project_dir } }`
- * - GET /tasks/<task_id> unwrapping `operator_client.py`'s `{ ok, http_status, result: { task_id, request_id, upstream } }`
- */
 export async function runMuseTailnetTurn({
   cwd, prompt, role = 'researcher', externalId = null, trackKey = null,
   cfg = resolveRuntimeConfig(), onExternalRef = null, stepMs = 180000,
@@ -84,11 +82,9 @@ export async function runMuseTailnetTurn({
     const body = {
       task_id: taskKey,
       envelope: {
-        task_id: taskKey,
-        actor_id: 'muse',
+        task_id: taskKey, actor_id: 'muse',
         role: String(role || 'researcher').trim() || 'researcher',
-        prompt: String(prompt || ''),
-        project_dir: cwd || '',
+        prompt: String(prompt || ''), project_dir: cwd || '',
       },
     };
     const published = await call('POST', '/publish', body);
@@ -108,13 +104,7 @@ export async function runMuseTailnetTurn({
         pending_remote: false, text: state.text,
       };
     }
-    if (pollOnly) {
-      return {
-        ok: true, external_id: taskKey, session_id: state.request_id,
-        reattached: true, pending_remote: true, text: `Muse task ${taskKey} still ${state.status}`,
-      };
-    }
-    if (Date.now() >= deadline) {
+    if (pollOnly || Date.now() >= deadline) {
       return {
         ok: true, external_id: taskKey, session_id: state.request_id,
         reattached: Boolean(externalId), pending_remote: true,
@@ -126,7 +116,7 @@ export async function runMuseTailnetTurn({
 }
 
 /**
- * Strictly read-only helper for D:\workspace\agent-workbench\muse-tools\cli.py (`extract-tincan`).
+ * Strictly read-only helper for local `muse-tools/cli.py` (`extract-tincan`).
  * NEVER auto-approves or invokes Tier-3 writes — preserves `manual_coordinator_attestation`.
  */
 export function extractMuseToolsEnvelope(tincanTaskFile, cfg = resolveRuntimeConfig()) {
@@ -138,14 +128,14 @@ export function extractMuseToolsEnvelope(tincanTaskFile, cfg = resolveRuntimeCon
   return { ok: true, tool: 'muse-tools:extract-tincan', attestation_required: true, data: safeJsonParse(raw, { raw }) };
 }
 
-export function probeMuseDriver(cfg = resolveRuntimeConfig()) {
+export async function probeMuseDriver(cfg = resolveRuntimeConfig()) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations || {};
-  if (!wslDistro || !wslUser || !museOperatorClient || !musePublisherSocket) {
+  if (!museOperatorClient || !musePublisherSocket || (process.platform === 'win32' && (!wslDistro || !wslUser))) {
     return { status: 'offline', available: false, detail: 'muse tailnet unconfigured' };
   }
   if (process.platform === 'win32') {
     try {
-      execFileSync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 3500, windowsHide: true, stdio: 'ignore' });
+      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 3500, windowsHide: true });
       return { status: 'online', available: true, detail: 'muse tailnet Unix socket live' };
     } catch {
       return { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };

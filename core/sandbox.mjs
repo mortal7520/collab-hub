@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { findOnPath, makeError, REPO_ROOT, resolveRuntimeConfig, safeJsonParse, toWslPath } from './config.mjs';
 
-const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*|runtime\.json)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
-const WINDOWS_ADS_RE = /^([a-zA-Z]:)?[^:]*:/;
+export const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*|runtime\.json)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
+const DRIVE_RELATIVE_RE = /^[a-zA-Z]:(?![\\/])/;
 
 const HOST_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
@@ -51,18 +51,34 @@ function loadSandboxPolicy(policyPath = path.join(REPO_ROOT, 'sandbox.json')) {
   return DEFAULT_POLICY;
 }
 
-function resolveCanonicalPath(p) {
+function lstatSafe(p) {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+/**
+ * Resolves symlinks including DANGLING symlinks so a link inside workspace pointing outside
+ * can never bypass the workspace boundary.
+ */
+function resolveCanonicalPath(p, depth = 0) {
+  if (depth > 16) throw makeError('SANDBOX_SYMLINK_LOOP', `Excessive symlink nesting: "${p}"`);
   const abs = path.resolve(p);
-  if (fs.existsSync(abs)) return fs.realpathSync(abs);
+  const lst = lstatSafe(abs);
+  if (lst?.isSymbolicLink()) {
+    const linkTarget = fs.readlinkSync(abs);
+    const next = path.isAbsolute(linkTarget) ? linkTarget : path.resolve(path.dirname(abs), linkTarget);
+    return resolveCanonicalPath(next, depth + 1);
+  }
+  if (lst) return fs.realpathSync(abs);
   let cur = abs;
   const tail = [];
-  while (!fs.existsSync(cur)) {
+  while (!lstatSafe(cur)) {
     const parent = path.dirname(cur);
     if (parent === cur) return abs;
     tail.unshift(path.basename(cur));
     cur = parent;
   }
-  return path.join(fs.realpathSync(cur), ...tail);
+  const baseCanon = resolveCanonicalPath(cur, depth + 1);
+  return path.join(baseCanon, ...tail);
 }
 
 function isInsideRoot(rootCanon, targetCanon) {
@@ -75,8 +91,10 @@ export function validateSandboxPath(targetPath, workspaceRoot, { mode = 'read', 
   const raw = String(targetPath || '').trim();
   if (!raw || raw.includes('\0')) throw makeError('SANDBOX_PATH_INVALID', 'Empty or NUL-containing sandbox path');
   if (/^(?:\\\\|\/\/)/.test(raw)) throw makeError('SANDBOX_PATH_FORBIDDEN', `UNC or device path rejected: "${raw}"`);
-  if (process.platform === 'win32' && WINDOWS_ADS_RE.test(raw.slice(2))) {
-    throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows Alternate Data Stream syntax rejected: "${raw}"`);
+  if (process.platform === 'win32') {
+    if (DRIVE_RELATIVE_RE.test(raw)) throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows drive-relative path rejected: "${raw}"`);
+    const afterDrive = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.slice(2) : raw;
+    if (afterDrive.includes(':')) throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows Alternate Data Stream syntax rejected: "${raw}"`);
   }
 
   const rootCanon = resolveCanonicalPath(workspaceRoot);
@@ -87,15 +105,17 @@ export function validateSandboxPath(targetPath, workspaceRoot, { mode = 'read', 
   }
 
   const relPosix = path.relative(rootCanon, targetCanon).replaceAll('\\', '/');
+  if (SECRET_FILE_RE.test(relPosix)) {
+    throw makeError('SANDBOX_SECRET_PROTECTED', `Access to secret-pattern path blocked: "${relPosix}"`);
+  }
   if (mode === 'write') {
+    const cmpRel = process.platform === 'win32' ? relPosix.toLowerCase() : relPosix;
     for (const prefix of policy.protectedWritePrefixes || []) {
       const p = String(prefix).replaceAll('\\', '/').replace(/\/+$/, '');
-      if (relPosix === p || relPosix.startsWith(`${p}/`)) {
+      const cmpP = process.platform === 'win32' ? p.toLowerCase() : p;
+      if (cmpRel === cmpP || cmpRel.startsWith(`${cmpP}/`)) {
         throw makeError('SANDBOX_WRITE_PROTECTED', `Write to protected agent/git path blocked: "${relPosix}"`);
       }
-    }
-    if (SECRET_FILE_RE.test(relPosix)) {
-      throw makeError('SANDBOX_SECRET_PROTECTED', `Write to secret-pattern path blocked: "${relPosix}"`);
     }
   }
   return { ok: true, canonical: targetCanon, relative: relPosix };
@@ -140,9 +160,9 @@ function probeWindowsSrt(cfg = null, env = process.env) {
     const out = execFileSync(srtWin, ['status'], { encoding: 'utf8', timeout: 2000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const parsed = safeJsonParse(String(out || '').trim(), null);
     const provisioned = Boolean(parsed?.user?.user?.exists && parsed?.user?.cred_present);
-    const seclogon = parsed?.user?.seclogon || 'unknown';
     return {
-      installed: true, os_enforced: provisioned, path: srtBin, srt_win: srtWin, seclogon,
+      installed: true, os_enforced: provisioned, path: srtBin, srt_win: srtWin,
+      seclogon: parsed?.user?.seclogon || 'unknown',
       status: provisioned ? 'os_enforced' : 'needs_uac_install',
       install_hint: provisioned ? null : 'npx @anthropic-ai/sandbox-runtime windows-install',
     };
@@ -158,18 +178,16 @@ function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {})
     return { available: Boolean(bwrap), bwrap: Boolean(bwrap), unshare: Boolean(findOnPath(['unshare'])), os_enforced: Boolean(bwrap) };
   }
   const distro = cfg?.integrations?.wslDistro || 'Ubuntu-24.04';
-  const user = cfg?.integrations?.wslUser || 'mortal';
-  if (skipWsl) return { distro, user, bwrap: false, unshare: false, os_enforced: false, skipped: true };
+  const user = cfg?.integrations?.wslUser || '';
+  if (skipWsl) return { distro, user: user || null, bwrap: false, unshare: false, os_enforced: false, skipped: true };
   try {
-    const out = execFileSync('wsl.exe', [
-      '-d', distro, '-u', user, '--exec', '/bin/sh', '-c',
-      'command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true',
-    ], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const wslArgs = ['-d', distro, ...(user ? ['-u', user] : []), '--exec', '/bin/sh', '-c', 'command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true'];
+    const out = execFileSync('wsl.exe', wslArgs, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const bwrap = out.includes('BWRAP=1');
     const unshare = out.includes('UNSHARE=1');
-    return { distro, user, bwrap, unshare, os_enforced: bwrap || unshare };
+    return { distro, user: user || null, bwrap, unshare, os_enforced: bwrap || unshare };
   } catch {
-    return { distro, user, bwrap: false, unshare: false, os_enforced: false };
+    return { distro, user: user || null, bwrap: false, unshare: false, os_enforced: false };
   }
 }
 
@@ -187,19 +205,26 @@ export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, op
   };
 }
 
-export function buildWindowsSrtExecArgs({ srtWinPath, commandArgs = [], denyRead = [], denyWrite = [] } = {}) {
+export function buildWindowsSrtExecArgs({
+  srtWinPath, commandArgs = [], denyRead = [], denyWrite = [], writeRoots = [], envOverlay = {}, writeRestricted = true,
+} = {}) {
   if (!srtWinPath) throw makeError('SRT_WIN_NOT_FOUND', 'srt-win.exe path required');
   const args = ['exec', '--quiet'];
+  if (writeRestricted) args.push('--write-restricted-token');
+  for (const r of writeRoots) args.push('--write-root', path.resolve(r));
   for (const p of denyRead) args.push('--deny-read', path.resolve(p));
   for (const p of denyWrite) args.push('--deny-write', path.resolve(p));
+  for (const [k, v] of Object.entries(envOverlay || {})) {
+    if (v !== undefined && v !== null) args.push('--env', `${k}=${String(v)}`);
+  }
   args.push('--', ...commandArgs);
   return { exe: srtWinPath, args };
 }
 
-export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = 'mortal', workspaceDir, networkDeny = false, commandArgs = [] } = {}) {
+export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = '', workspaceDir, networkDeny = false, commandArgs = [] } = {}) {
   const wslWork = toWslPath(path.resolve(workspaceDir || process.cwd()));
   const args = [
-    '-d', distro, '-u', user, '--exec', 'bwrap',
+    '-d', distro, ...(user ? ['-u', user] : []), '--exec', 'bwrap',
     '--unshare-pid', '--unshare-ipc', '--unshare-uts',
     ...(networkDeny ? ['--unshare-net'] : []),
     '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
@@ -212,17 +237,17 @@ export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = 'mortal', wo
 export function prepareSandboxExecution({ profileName = 'implement', cwd = process.cwd(), scratchDir = os.tmpdir(), cfg = resolveRuntimeConfig(), probeResult = null } = {}) {
   const policy = loadSandboxPolicy();
   const profile = policy.profiles[profileName] || policy.profiles.implement;
-  const probe = probeResult || probeSandbox(cfg);
+  const probe = probeResult || probeSandbox(cfg, process.env, { skipWsl: process.platform === 'win32' });
   if (profile.requireOsEnforcement && probe.mode !== 'os_enforced') {
     throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${profileName}" requires OS enforcement, but active backend is "${probe.preferred_backend}" (run srt-win install or install WSL bubblewrap)`);
   }
-  const srtSettings = {
-    network: { allowedDomains: profile.network === 'deny' ? [] : ['*'], deniedDomains: [] },
-    filesystem: {
-      denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'],
-      allowWrite: profile.writeBoundary === 'none' ? [scratchDir] : [path.resolve(cwd), scratchDir],
-      denyWrite: (policy.protectedWritePrefixes || []).map((p) => path.join(path.resolve(cwd), p)),
+  const denyWrite = (policy.protectedWritePrefixes || []).map((p) => path.join(path.resolve(cwd), p)).filter((p) => fs.existsSync(p));
+  return {
+    mode: probe.mode, backend: probe.preferred_backend, profile: profileName,
+    network: profile.network, srt_win: probe.windows_srt?.srt_win || null, deny_write: denyWrite,
+    srt_settings: {
+      network: { allowedDomains: profile.network === 'deny' ? [] : ['*'], deniedDomains: [] },
+      filesystem: { denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'], allowWrite: profile.writeBoundary === 'none' ? [scratchDir] : [path.resolve(cwd), scratchDir], denyWrite },
     },
   };
-  return { mode: probe.mode, backend: probe.preferred_backend, profile: profileName, network: profile.network, srt_settings: srtSettings };
 }

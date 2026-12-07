@@ -36,6 +36,7 @@ function getBatonWorker(nodeExe, launcher) {
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => { if (entry.pending.size === 0) destroyBaton(key, entry); }, 90000).unref();
   };
+  const releaseIfIdle = () => { if (entry.pending.size === 0) { child.unref(); resetIdle(); } };
   child.on('exit', () => destroyBaton(key, entry));
   child.on('error', () => destroyBaton(key, entry));
   entry.rl = readline.createInterface({ input: child.stdout });
@@ -44,7 +45,7 @@ function getBatonWorker(nodeExe, launcher) {
     if (!msg || msg.id === undefined || !entry.pending.has(msg.id)) return;
     const w = entry.pending.get(msg.id);
     entry.pending.delete(msg.id);
-    if (entry.pending.size === 0) { child.unref(); resetIdle(); }
+    releaseIfIdle();
     if (msg.error) w.reject(makeError('BATON_RPC_ERROR', msg.error.message || 'Baton error'));
     else w.resolve(msg.result);
   });
@@ -54,6 +55,7 @@ function getBatonWorker(nodeExe, launcher) {
     const id = entry.nextId++;
     const timer = setTimeout(() => {
       entry.pending.delete(id);
+      releaseIfIdle();
       reject(makeError('BATON_TIMEOUT', `Baton ${method} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     entry.pending.set(id, {
@@ -65,7 +67,11 @@ function getBatonWorker(nodeExe, launcher) {
   entry.initialized = entry.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'collab-hub-v11', version: '11.0.0' } }, 15000)
     .then(() => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
-      resetIdle();
+      releaseIfIdle();
+    })
+    .catch((err) => {
+      destroyBaton(key, entry);
+      throw err;
     });
   BATON_POOL.set(key, entry);
   return entry;
@@ -83,11 +89,14 @@ async function callDshBaton(toolName, args, cfg = resolveRuntimeConfig(), timeou
 }
 
 /**
- * Fixed P0-2 DSH wire protocol: dsh_send strictly requires `{ cwd, message }` (NOT `prompt`)!
+ * Fixed P0-2 & Important #8 DSH driver:
+ * - dsh_send sends `{ cwd, message }`
+ * - returns `pending_remote: true` on wait deadline so task enters `dispatched` (never trips breaker)
+ * - backs off 1500ms if dsh_wait returns non-blocking `running` status
  */
 export async function runDshBatonTurn({
   cwd, prompt, sessionId = null, externalId = null, cfg = resolveRuntimeConfig(),
-  onExternalRef = null, stepMs = 180000, pollOnly = false, rpcCaller = null,
+  onExternalRef = null, stepMs = 180000, pollOnly = false, rpcCaller = null, pollDelayMs = 1500,
 } = {}) {
   const call = rpcCaller || ((tool, args, t) => callDshBaton(tool, args, cfg, t));
   let runId = externalId || null;
@@ -106,7 +115,7 @@ export async function runDshBatonTurn({
     }
   }
 
-  const deadline = pollOnly ? Date.now() + 1 : Date.now() + Math.max(45000, Number(stepMs) || 180000);
+  const deadline = pollOnly ? Date.now() + 1 : Date.now() + Math.max(50, Number(stepMs) || 180000);
   let cursor = null;
   while (true) {
     const waited = await call('dsh_wait', { run_id: runId, ...(cursor ? { cursor } : {}) }, pollOnly ? 15000 : 60000);
@@ -120,9 +129,14 @@ export async function runDshBatonTurn({
       return { ok: true, session_id: sid, external_id: runId, reattached: Boolean(externalId), pending_remote: false, text: String(waited?.final_text || waited?.reply || JSON.stringify(waited)).slice(0, 32000) };
     }
     if (Boolean(waited?.timed_out) || DSH_RUNNING.has(st)) {
-      if (pollOnly) return { ok: true, session_id: sid, external_id: runId, reattached: true, pending_remote: true, text: `DSH run ${runId} still ${st || 'running'}` };
-      if (Date.now() < deadline) continue;
-      throw makeError('REMOTE_WAIT_TIMEOUT', `DSH run ${runId} still running after ${stepMs}ms (re-attach via resume without re-sending)`, { external_id: runId });
+      if (pollOnly || Date.now() >= deadline) {
+        return {
+          ok: true, session_id: sid, external_id: runId, reattached: Boolean(externalId),
+          pending_remote: true, text: `DSH run ${runId} still ${st || 'running'} (dispatched; resume or wait for reconciler poll)`,
+        };
+      }
+      if (!waited?.timed_out && pollDelayMs > 0) await new Promise((r) => setTimeout(r, Math.min(pollDelayMs, Math.max(10, deadline - Date.now()))));
+      continue;
     }
     throw makeError('DSH_UNKNOWN_STATE', `DSH run ${runId} returned unrecognized state="${st}"`);
   }
