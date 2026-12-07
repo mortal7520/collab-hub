@@ -293,7 +293,7 @@ async function probeJulesAuth(exe) {
   if (JULES_AUTH_CACHE.res && (Date.now() - JULES_AUTH_CACHE.ts) < cacheTtl) return JULES_AUTH_CACHE.res;
   try {
     const w = unwrapWinNpmShim(exe, ['remote', 'list', '--repo']);
-    const { stdout, stderr } = await execFileAsync(w.exe, w.args, { timeout: 8000, windowsHide: true, encoding: 'utf8' });
+    const { stdout, stderr } = await execFileAsync(w.exe, w.args, { timeout: 15000, windowsHide: true, encoding: 'utf8' });
     const out = `${stdout || ''}\n${stderr || ''}`;
     const unauth = /did you forget to login|not authenticated|run\s+[`'"]?jules login|please sign in|unauthorized|authentication required/i.test(out);
     const hasRepoOrEmpty = /(?:^|\s)[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\s|$)/m.test(out) || /no repositories found/i.test(out);

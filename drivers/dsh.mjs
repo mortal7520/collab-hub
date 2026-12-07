@@ -167,6 +167,28 @@ export async function steerDshSession(task, message, cfg = resolveRuntimeConfig(
   return { ok: true, transport: 'dsh-baton:steer', result: r };
 }
 
+function probeDshVia9p(wslDistro, dshSocket) {
+  if (!/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
+  if (!dshSocket || !dshSocket.startsWith('/') || dshSocket.includes('..')) return null;
+  const base = `//wsl.localhost/${wslDistro}`;
+  try {
+    const idx = dshSocket.lastIndexOf('/');
+    const sockDir = idx > 0 ? dshSocket.slice(0, idx) : '/';
+    const sockName = dshSocket.slice(idx + 1);
+    if (!sockName || !fs.readdirSync(`${base}${sockDir}`).includes(sockName)) return null;
+    const pids = fs.readdirSync(`${base}/proc`).filter((n) => /^\d+$/.test(n));
+    for (const pid of pids) {
+      try {
+        const cmd = fs.readFileSync(`${base}/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+        if (/(?:dsh-runtimes|dsh-collaboration\/baton|dsh-web)/i.test(cmd)) {
+          return { status: 'online', available: true, detail: `dsh-baton + WSL live (pid ${pid} via 9P)` };
+        }
+      } catch { /* process exited or unreadable */ }
+    }
+    return null;
+  } catch { return null; }
+}
+
 export async function probeDshDriver(cfg = resolveRuntimeConfig()) {
   const launcher = cfg?.integrations?.batonLauncher;
   if (!launcher || !fs.existsSync(launcher)) return { status: 'offline', available: false, detail: 'dsh-baton launcher not configured' };
@@ -175,12 +197,17 @@ export async function probeDshDriver(cfg = resolveRuntimeConfig()) {
     const cacheKey = `${wslDistro}:${wslUser}:${dshSocket || ''}`;
     const hit = DSH_PROBE_CACHE.get(cacheKey);
     if (hit && (Date.now() - hit.ts) < 60000) return hit.res;
+    const fast9p = probeDshVia9p(wslDistro, dshSocket);
+    if (fast9p) {
+      DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), res: fast9p });
+      return fast9p;
+    }
     try {
       const checkScript = 'systemctl is-active dsh-web.service >/dev/null 2>&1 && { [ -z "$1" ] || test -S "$1"; } && echo LIVE';
       const { stdout } = await execFileAsync(
         'wsl.exe',
         ['-d', wslDistro, '-u', wslUser, '--exec', '/bin/sh', '-c', checkScript, '_', String(dshSocket || '')],
-        { timeout: 6000, windowsHide: true, encoding: 'utf8' },
+        { timeout: 12000, windowsHide: true, encoding: 'utf8' },
       );
       const live = String(stdout || '').includes('LIVE');
       const res = live

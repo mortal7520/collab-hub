@@ -128,14 +128,36 @@ export function extractMuseToolsEnvelope(tincanTaskFile, cfg = resolveRuntimeCon
   return { ok: true, tool: 'muse-tools:extract-tincan', attestation_required: true, data: safeJsonParse(raw, { raw }) };
 }
 
+function probeMuseVia9p(wslDistro, musePublisherSocket) {
+  if (!/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
+  if (!musePublisherSocket || !musePublisherSocket.startsWith('/') || musePublisherSocket.includes('..')) return null;
+  const base = `//wsl.localhost/${wslDistro}`;
+  try {
+    const idx = musePublisherSocket.lastIndexOf('/');
+    const sockDir = idx > 0 ? musePublisherSocket.slice(0, idx) : '/';
+    const sockName = musePublisherSocket.slice(idx + 1);
+    if (!sockName || !fs.readdirSync(`${base}${sockDir}`).includes(sockName)) return null;
+    const rp = safeJsonParse(fs.readFileSync(`${base}${sockDir}/runtime-process.json`, 'utf8'), null);
+    const pid = Number(rp?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    const cmd = fs.readFileSync(`${base}/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    if (/tincan-workbench|workswarm-muse-relay/i.test(cmd)) {
+      return { status: 'online', available: true, detail: `muse tailnet relay live (pid ${pid} via 9P)` };
+    }
+    return null;
+  } catch { return null; }
+}
+
 export async function probeMuseDriver(cfg = resolveRuntimeConfig()) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations || {};
   if (!museOperatorClient || !musePublisherSocket || (process.platform === 'win32' && (!wslDistro || !wslUser))) {
     return { status: 'offline', available: false, detail: 'muse tailnet unconfigured' };
   }
   if (process.platform === 'win32') {
+    const fast9p = probeMuseVia9p(wslDistro, musePublisherSocket);
+    if (fast9p) return fast9p;
     try {
-      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 8000, windowsHide: true });
+      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 12000, windowsHide: true });
       return { status: 'online', available: true, detail: 'muse tailnet Unix socket live' };
     } catch {
       return { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };

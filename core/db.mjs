@@ -124,7 +124,7 @@ const DEFAULT_AGENTS = Object.freeze([
   { id: 'claude', name: 'Claude CLI', driver: 'claude-cli', family: 'anthropic', priority: 20, roles: ['implementer', 'planner', 'reviewer', 'synthesizer'], capabilities: ['local_fs', 'coding', 'review', 'ui', 'synthesis'] },
   { id: 'gemini', name: 'Gemini CLI', driver: 'gemini-cli', family: 'google', priority: 25, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['local_fs', 'coding', 'review', 'research'] },
   { id: 'dsh', name: 'WSL DSH', driver: 'dsh-baton', family: 'multi', priority: 30, roles: ['tester', 'implementer', 'reviewer', 'researcher'], capabilities: ['local_linux', 'testing', 'coding', 'background'] },
-  { id: 'codync', name: 'Codync Bot Host', driver: 'codync-acp', family: 'multi', priority: 35, roles: ['implementer', 'planner', 'researcher'], capabilities: ['isolated_bot', 'coding', 'remote_relay'] },
+  { id: 'codync', name: 'Codync Bot Host', driver: 'codync-acp', family: 'multi', priority: 35, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['isolated_bot', 'coding', 'remote_relay'], config: { bot: 'auto', role_bots: { implementer: 'Coder', reviewer: 'Reviewer', researcher: 'Researcher', planner: 'Researcher', tester: 'Coder', synthesizer: 'Reviewer' } } },
   { id: 'agy', name: 'AGY ACP', driver: 'agy-acp', family: 'google', priority: 40, roles: ['reviewer', 'planner', 'researcher', 'synthesizer'], capabilities: ['review', 'planning', 'research', 'synthesis'] },
   { id: 'codex-cloud', name: 'Codex Cloud', driver: 'codex-cloud', family: 'openai', priority: 45, roles: ['implementer', 'reviewer', 'tester'], capabilities: ['remote_cloud', 'coding', 'pr_diff'] },
   { id: 'muse', name: 'Muse Cloud', driver: 'muse-tailnet', family: 'muse', priority: 50, roles: ['researcher', 'reviewer', 'planner', 'synthesizer'], capabilities: ['research', 'review', 'remote_cloud'] },
@@ -152,9 +152,9 @@ export function openDb(dbPath) {
 
 function seedDefaultAgents(db) {
   const ins = db.prepare(`INSERT OR IGNORE INTO agents (id, name, driver, family, priority, roles_json, capabilities_json, config_json, enabled, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 1, 'unknown')`);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown')`);
   for (const a of DEFAULT_AGENTS) {
-    ins.run(a.id, a.name, a.driver, a.family, a.priority, JSON.stringify(a.roles), JSON.stringify(a.capabilities));
+    ins.run(a.id, a.name, a.driver, a.family, a.priority, JSON.stringify(a.roles), JSON.stringify(a.capabilities), JSON.stringify(a.config || {}));
   }
 }
 
