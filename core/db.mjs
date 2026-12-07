@@ -118,10 +118,14 @@ CREATE TABLE IF NOT EXISTS agents (
 const DEFAULT_AGENTS = Object.freeze([
   { id: 'codex', name: 'Codex CLI', driver: 'codex-cli', family: 'openai', priority: 10, roles: ['implementer', 'planner', 'reviewer', 'tester'], capabilities: ['local_fs', 'coding', 'testing', 'review'] },
   { id: 'claude', name: 'Claude CLI', driver: 'claude-cli', family: 'anthropic', priority: 20, roles: ['implementer', 'planner', 'reviewer', 'synthesizer'], capabilities: ['local_fs', 'coding', 'review', 'ui', 'synthesis'] },
+  { id: 'gemini', name: 'Gemini CLI', driver: 'gemini-cli', family: 'google', priority: 25, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['local_fs', 'coding', 'review', 'research'] },
   { id: 'dsh', name: 'WSL DSH', driver: 'dsh-baton', family: 'multi', priority: 30, roles: ['tester', 'implementer', 'reviewer', 'researcher'], capabilities: ['local_linux', 'testing', 'coding', 'background'] },
   { id: 'agy', name: 'AGY ACP', driver: 'agy-acp', family: 'google', priority: 40, roles: ['reviewer', 'planner', 'researcher', 'synthesizer'], capabilities: ['review', 'planning', 'research', 'synthesis'] },
+  { id: 'codex-cloud', name: 'Codex Cloud', driver: 'codex-cloud', family: 'openai', priority: 45, roles: ['implementer', 'reviewer', 'tester'], capabilities: ['remote_cloud', 'coding', 'pr_diff'] },
   { id: 'muse', name: 'Muse Cloud', driver: 'muse-tailnet', family: 'muse', priority: 50, roles: ['researcher', 'reviewer', 'planner', 'synthesizer'], capabilities: ['research', 'review', 'remote_cloud'] },
+  { id: 'jules', name: 'Google Jules', driver: 'jules-cli', family: 'google', priority: 55, roles: ['implementer', 'tester', 'researcher'], capabilities: ['remote_cloud', 'github_repo', 'refactoring'] },
   { id: 'magpie', name: 'Magpie API Pool', driver: 'magpie-api', family: 'api-pool', priority: 60, roles: ['researcher', 'reviewer', 'synthesizer'], capabilities: ['api_key_pool', 'research', 'review'] },
+  { id: 'dots', name: 'OpenAI Dots (GitHub Bus)', driver: 'dots-github', family: 'openai', priority: 65, roles: ['researcher', 'planner', 'implementer', 'reviewer'], capabilities: ['remote_cloud', 'github_bus', 'async_handoff'] },
 ]);
 
 export function openDb(dbPath) {

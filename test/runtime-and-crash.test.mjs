@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDb, setCooldown } from '../core/db.mjs';
+import { listAgents, openDb, setCooldown } from '../core/db.mjs';
+import { runCodexCloudTurn, runDotsGithubTurn, runGeminiCliTurn, runJulesCliTurn } from '../core/cloud-drivers.mjs';
 import { runEngineTurn, selectEngine } from '../core/engines.mjs';
 import { getProcessStartTimeAsync, killProcessTree, snapshotWindowsProcessTree } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
@@ -188,5 +189,71 @@ test('Gate #6 + P1-6: prior-boot surviving child is killed on restart, marked or
   const resumed = await executeTask(db, task.id, { testExecutor: async () => ({ ok: true, text: 'resumed ok' }) });
   assert.equal(resumed.status, 'completed');
   killProcessTree(child);
+  db.close();
+});
+
+test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, and enforces Dots Tier-2 gate', async () => {
+  const db = openDb(':memory:');
+  const ids = listAgents(db).map((a) => a.id).sort();
+  assert.deepEqual(ids, ['agy', 'claude', 'codex', 'codex-cloud', 'dots', 'dsh', 'gemini', 'jules', 'magpie', 'muse']);
+  const byId = new Map(listAgents(db).map((a) => [a.id, a]));
+  assert.equal(byId.get('gemini').family, 'google');
+  assert.equal(byId.get('jules').family, 'google');
+  assert.equal(byId.get('codex-cloud').family, 'openai');
+  assert.equal(byId.get('dots').family, 'openai');
+
+  // Reconciler preserves codex-cloud, jules, and dots across reboot
+  const past = new Date(Date.now() - 400_000).toISOString();
+  for (const [idx, m] of ['codex-cloud', 'jules', 'dots'].entries()) {
+    const t = createTask(db, { prompt: `cloud ${m}`, member: m });
+    db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old', external_id = ?, updated_at = ? WHERE id = ?")
+      .run(`ext_${idx}`, past, t.id);
+  }
+  const rec = await reconcileOnce(db, { currentBootId: 'boot_new' });
+  assert.equal(rec.orphaned_tasks.length, 0);
+  assert.equal(rec.preserved_remote_tasks.length, 3);
+
+  // Dots GitHub write MUST enforce Tier-2 external_send approval when dryRun=false
+  let ghCalled = false;
+  await assert.rejects(
+    () => runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: false, execRunner: async () => { ghCalled = true; return { code: 0, stdout: '', stderr: '' }; } }),
+    (err) => err.code === 'APPROVAL_REQUIRED' && Boolean(err.approval_id),
+  );
+  assert.equal(ghCalled, false);
+  const dry = await runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: true });
+  assert.equal(dry.ok, true);
+  assert.equal(dry.dry_run, true);
+  assert.match(dry.text, /mortal7520\/collab-hub/);
+
+  // Codex Cloud requires envId on fresh submit and parses task ID cleanly
+  await assert.rejects(
+    () => runCodexCloudTurn({ cwd: os.tmpdir(), prompt: 'run tests', envId: '', execRunner: async () => ({ code: 0, stdout: '', stderr: '' }) }),
+    (err) => err.code === 'CODEX_CLOUD_ENV_REQUIRED',
+  );
+  let capturedRef = null;
+  const cc = await runCodexCloudTurn({
+    cwd: os.tmpdir(), prompt: 'fix tests', envId: 'env_123',
+    onExternalRef: (r) => { capturedRef = r; },
+    execRunner: async () => ({ code: 0, stdout: 'Submitted task task_cloud_99\nstatus: queued\n', stderr: '' }),
+  });
+  assert.equal(cc.ok, true);
+  assert.equal(cc.external_id, 'task_cloud_99');
+  assert.equal(capturedRef?.external_id, 'task_cloud_99');
+
+  // Gemini CLI & Jules CLI turn parsing via injectable execRunner
+  const gem = await runGeminiCliTurn({
+    cwd: os.tmpdir(), prompt: 'review code', intent: 'review',
+    execRunner: async () => ({ code: 0, stdout: JSON.stringify({ session_id: 'gem_s1', response: 'looks good' }), stderr: '' }),
+  });
+  assert.equal(gem.ok, true);
+  assert.equal(gem.session_id, 'gem_s1');
+  assert.equal(gem.text, 'looks good');
+
+  const jul = await runJulesCliTurn({
+    cwd: os.tmpdir(), prompt: 'add unit tests', repoName: 'mortal7520/collab-hub',
+    execRunner: async () => ({ code: 0, stdout: 'Session created: https://jules.google.com/session/jul_42\n', stderr: '' }),
+  });
+  assert.equal(jul.ok, true);
+  assert.equal(jul.external_id, 'jul_42');
   db.close();
 });

@@ -5,7 +5,7 @@ import { expireStaleApprovals } from './gates.mjs';
 import { isProcessIdentityAliveAsync, killProcessTreeAsync } from './proc.mjs';
 import { SERVER_BOOT_ID } from './runtime.mjs';
 
-const REMOTE_DRIVERS = new Set(['dsh-baton', 'muse-tailnet', 'magpie-api']);
+const REMOTE_DRIVERS = new Set(['dsh-baton', 'muse-tailnet', 'magpie-api', 'codex-cloud', 'jules-cli', 'dots-github']);
 
 /**
  * Non-blocking K8s level-triggered reconciler:

@@ -5,6 +5,7 @@ import readline from 'node:readline';
 import { makeError, nowIso, resolveRuntimeConfig, safeJsonParse, toWslPath } from './config.mjs';
 import { getActiveCooldown, listAgents, setCooldown } from './db.mjs';
 import { probeOfficialCli, RATE_LIMIT_RE, runOfficialCliTurn } from './cli-drivers.mjs';
+import { probeCloudDriver, runCodexCloudTurn, runDotsGithubTurn, runGeminiCliTurn, runJulesCliTurn } from './cloud-drivers.mjs';
 import { killProcessTree, runProcess } from './proc.mjs';
 import { assertMagpieOAuthClean, getToolPath } from './tools.mjs';
 
@@ -157,6 +158,10 @@ export async function runEngineTurn(db, agent, {
     if (agent.driver === 'codex-cli') return await runOfficialCliTurn('codex', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
     if (agent.driver === 'claude-cli') return await runOfficialCliTurn('claude', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
     if (agent.driver === 'agy-acp') return await runOfficialCliTurn('agy', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
+    if (agent.driver === 'gemini-cli') return await runGeminiCliTurn({ cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
+    if (agent.driver === 'codex-cloud') return await runCodexCloudTurn({ cwd, prompt, externalId, cfg, trackKey, onSpawn, onExternalRef, stepMs, totalMs, envId: agent.config?.env_id, branch: agent.config?.branch });
+    if (agent.driver === 'jules-cli') return await runJulesCliTurn({ cwd, prompt, externalId, trackKey, onSpawn, onExternalRef, stepMs, totalMs, repoName: agent.config?.repo_name });
+    if (agent.driver === 'dots-github') return await runDotsGithubTurn(db, { cwd, prompt, externalId, approvalId: agent.config?.approval_id || null, dryRun: Boolean(agent.config?.dry_run), repoName: agent.config?.repo_name, onExternalRef, stepMs });
     if (agent.driver === 'dsh-baton') {
       // Persist run_id immediately on dsh_send; loop dsh_wait with cursor until explicit terminal state!
       let runId = externalId || null;
@@ -300,6 +305,7 @@ export async function probeEngines(db, cfg = resolveRuntimeConfig()) {
     if (a.driver === 'codex-cli') { const r = await probeOfficialCli('codex', cfg); ok = r.available; detail = r.version || r.error || ''; }
     else if (a.driver === 'claude-cli') { const r = await probeOfficialCli('claude', cfg); ok = r.available; detail = r.version || r.error || ''; }
     else if (a.driver === 'agy-acp') { const r = await probeOfficialCli('agy', cfg); ok = r.available; detail = r.version || r.error || ''; }
+    else if (['gemini-cli', 'codex-cloud', 'jules-cli', 'dots-github'].includes(a.driver)) { const r = await probeCloudDriver(a.driver, cfg); ok = r.available; detail = r.detail; }
     else if (a.driver === 'dsh-baton') { ok = Boolean(cfg.integrations.batonLauncher && fs.existsSync(cfg.integrations.batonLauncher)); detail = ok ? 'baton launcher present' : 'unconfigured'; }
     else if (a.driver === 'muse-tailnet') { ok = Boolean(cfg.integrations.museOperatorClient && cfg.integrations.musePublisherSocket); detail = ok ? 'muse tailnet configured' : 'unconfigured'; }
     else if (a.driver === 'magpie-api') {
