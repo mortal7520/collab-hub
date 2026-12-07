@@ -11,7 +11,7 @@ import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { getProcessStartTimeAsync, killProcessTree } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { createTask, executeTask, getTask } from '../core/runtime.mjs';
-import { buildWslBwrapArgs, prepareSandboxExecution, validateSandboxPath } from '../core/sandbox.mjs';
+import { buildWindowsSrtExecArgs, buildWslBwrapArgs, prepareSandboxExecution, validateSandboxPath } from '../core/sandbox.mjs';
 import { runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
 import { extractCliErrorTail } from '../drivers/cli.mjs';
 import { probeCloudDriver } from '../drivers/cloud.mjs';
@@ -292,6 +292,9 @@ test('P1-2 + P1-3: OS sandbox blocks path/ADS/config escapes, strict fails close
     const bwrap = buildWslBwrapArgs({ workspaceDir: dir, networkDeny: true, commandArgs: ['node', '-v'] });
     assert.equal(bwrap.exe, 'wsl.exe');
     assert.equal(bwrap.args.includes('--unshare-net'), true);
+    const srtArgs = buildWindowsSrtExecArgs({ srtWinPath: 'D:\\Apps\\CollabHub\\bin\\srt-win.exe', commandArgs: ['node', '-v'] });
+    assert.equal(srtArgs.args[0], 'exec');
+    assert.equal(srtArgs.args.includes('--'), true);
 
     // P1-3: legacy hub.db with task_id & approval_id NEVER creates legacy_undefined!
     const legPath = path.join(dir, 'hub.db');

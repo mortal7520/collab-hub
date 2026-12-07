@@ -1,5 +1,20 @@
 # Changelog
 
+## v11.0.0 (2026-12-07)
+
+Clean 4-layer zero-overlap modular architecture (`core/`, `drivers/`, `adapters/`, `surface/`, `bin/` — 29 files, `<= 350` LOC/file, `0` runtime npm deps, `0` fallow dead-code/clones), forensic root-cause fixes for every P0/P1 production defect discovered in live `v10.db` runs, real OS-level isolation (`Codync 2.57.2` + Windows `srt-win.exe` WFP/SID + WSL `unshare`), and real production wiring for worktrees, mail leases, CI rounds, `delegate`, `race`, and `git-setup`.
+
+### Forensic P0/P1 Root-Cause Fixes
+- **P0-1 Multi-process `owner_pid` anti-assassination (`core/runtime.mjs`, `core/reconcile.mjs`, `drivers/cli.mjs`)**: Stamped `owner_pid + owner_pid_start_time` on tasks and steps so the `:5290` background reconciler never kills live child workers spawned by sibling MCP/CLI processes sharing `v10.db`; CAS-updates DB state before killing dead owners' survivors; extracts real error tails + exit/signal instead of line-1 stream `init` JSON.
+- **P0-2 External wire protocols fixed (`drivers/dsh.mjs`, `drivers/muse.mjs`)**: Aligned `dsh_send` / `steer` to the real `{ cwd, message }` schema (`dsh-baton`) and aligned Muse to real `POST /publish` (`{ task_id, envelope }`) + `GET /tasks/<task_id>` + `.result` unwrapping + read-only `muse-tools` `extract-tincan` helper (`collab-hub muse-extract`).
+- **P0-3 Production orchestration wired (`core/workflow.mjs`, `surface/mcp.mjs`, `surface/http-routes.mjs`, `bin/cli-commands.mjs`)**: Wired `createWorktree`, `acquireMailFileLease`/`releaseMailFileLease` (`try/finally`), parallel disjoint batch execution, bounded `<= 2` `verify_cmd` CI rounds, `collab-hub delegate`, `collab-hub race`, and `collab-hub git-setup --repo <dir> [--remove]`.
+- **P0-4 Pinned-member safety & exact 429 cooldowns (`core/runtime.mjs`, `core/config.mjs`)**: Explicit `member !== 'auto'` refuses silent cross-family failover on 429 unless `allow_failover=true`; parses `try again at <date>` / `retry-after` into exact cooldown expiry.
+- **P1-1 Honest 3-state health & remote re-attach (`drivers/index.mjs`, `drivers/cloud.mjs`, `core/reconcile.mjs`)**: Probes report `online | needs_auth | offline` truthfully; `dispatched` cloud polls no longer trip `RESTART_BREAKER_TRIPPED`; reconciler safely polls `dispatched` remote tasks read-only.
+- **P1-2 Real OS sandbox & Codync (`core/sandbox.mjs`, `sandbox.json`, `tools.json`)**: Added `sandbox.json` + `collab-hub sandbox-check` validating path/ADS/config escapes, wired `leepokai/Codync 2.57.2` (`codync-host send --file - --wait --json`) and native Windows `srt-win.exe` (WFP egress fence + `srt-sandbox` SID).
+- **P1-3 Legacy importer & host hygiene (`core/import-v7.mjs`, `scripts/sync-hosts.mjs`)**: Fixed `task_id`/`approval_id` legacy import (recovering all 10 legacy tasks with zero `legacy_undefined`), unified `gemini-extension.json` onto `collab-hub mcp`, and replaced arbitrary total-LOC hard caps with per-file `<= 350` LOC & static hygiene gates.
+
+---
+
 ## v10.1.0 (2026-12-07)
 
 Universal direct-chat auto-activation and deep MIT / Apache-2.0 open-source ecosystem unification across all 5 local hosts and 4 cloud lanes (`4,740 / 5,000` prod LOC, 21 files, max `397` LOC/file, `0` runtime npm deps, `0` fallow issues/clones).

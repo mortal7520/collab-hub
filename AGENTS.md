@@ -1,19 +1,20 @@
-# CollabHub v10.1 — Universal Thin Shell Index
+# CollabHub v11 — Modular Multi-Agent Control Plane Index
 
-CollabHub v10.1 is a zero-runtime-dependency (`<= 5,000` prod LOC) orchestration thin shell wiring real MIT/Apache-2.0 open-source tools (`git worktree`, `weave`, `sem`, `fallow`, `ast-grep`, `mcp-agent-mail`, `magpie`, `jj`, `caveman`, `cc-safety-net`, `codex-plugin-cc`, `deliberation`) across 10 local and cloud engines (`codex`, `claude`, `gemini`, `dsh`, `agy`, `codex-cloud`, `muse`, `jules`, `magpie`, `dots`).
+CollabHub v11 is a zero-runtime-dependency, modular orchestration control plane (`<= 350` LOC/file, 0 dead exports, 0 clones) wiring real MIT/Apache-2.0 open-source tools across **11 local and cloud engines** (`codex`, `claude`, `gemini`, `dsh`, `codync`, `agy`, `codex-cloud`, `muse`, `jules`, `magpie`, `dots`). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the zero-overlap 4-layer division of labor.
 
 ## Hard Rules
-1. **Budget**: Total production LOC `<= 5,000`, every file `<= 400` LOC, `0` npm runtime deps (`npm run check:budget`).
+1. **Structural Quality**: Every file `<= 350` LOC, `0` runtime npm deps, `0` dead exports / `0` circular deps (`fallow`), `0` `shell: true`, MIT/Apache-2.0/BSD/ISC only (`npm run check:budget`).
 2. **Tier-2 Gates**: `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` MUST pass `core/gates.mjs` (`requireApproval`) across CLI, HTTP, and MCP.
-3. **Single-Agent Default**: `planExecution` defaults to 1 engine; parallel fan-out requires strictly disjoint `file_sets` and available `mcp-agent-mail` leases.
+3. **Real Parallelism**: Single-agent default; disjoint `file_sets` automatically spawn isolated `git worktree` batches + `mcp-agent-mail` file leases (released in `finally`) + optional `verify_cmd`.
 4. **CI Cap**: Hard cap `MAX_CI_ROUNDS = 2`; round 3 always halts in `needs_human`.
-5. **Cross-Family Blind Review**: `adapters/review.mjs` passes `(spec, git diff, sem diff)` with zero author transcript and rejects same-family reviewers.
-6. **Zero OAuth Proxying**: Consumer OAuth accounts use official CLIs only; `magpie-cli` refuses to start if OAuth tokens appear in its config.
+5. **Cross-Family Integrity**: `adapters/review.mjs` omits author transcripts and rejects same-family reviewers; explicit pinned `member` refuses silent cross-family failover on 429.
+6. **Owner-PID Safety & Zero OAuth Proxying**: Tasks/steps record `owner_pid + owner_pid_start_time` so reconciler never kills live sibling MCP/CLI children; consumer OAuth accounts use official CLIs only (`magpie-cli` refuses OAuth tokens).
 
 ## Layout
-- `tools.json` — Declarative OSS binary & plugin manifest (`collab-hub tools --verify`, `collab-hub doctor`).
-- `core/` — `config`, `db` (7 tables, 10 seeded engines in `v10.db`), `import-v7`, `tools`, `proc`, `cli-drivers`, `cloud-drivers`, `engines`, `gates`, `runtime`, `reconcile`.
-- `adapters/` — `vcs` (`git worktree` + `weave` + `jj`), `review` (`sem` + `fallow` + optional read-only `caveman`, committed & `--working` modes).
-- `surface/` — `mcp` (6 tools), `http` (10 routes), `hooks` (`<1.5s` fail-open SessionStart + `<20ms` bilingual intent router + anti-loop Stop nudge), `ui.html` + `ui.js` (2 views).
+- `core/` — `config`, `db`, `gates`, `proc`, `sandbox` (`sandbox.json`), `tools`, `runtime`, `reconcile`, `workflow` (`runOrchestratedTask`, `delegate`, `race`), `import-v7`.
+- `drivers/` — `index` (dispatcher + 3-state probes), `cli` (`codex`/`claude`/`gemini`/`agy`), `dsh` (`{ cwd, message }`), `muse` (`POST /publish`, `GET /tasks/<id>`, `muse-tools`), `cloud` (`codex-cloud`/`jules`/`dots`/`codync`/`magpie`).
+- `adapters/` — `vcs` (`worktree`, `weave`, `git-setup`), `mail` (`mcp-agent-mail`), `diff` (`sem`, `fallow`, `caveman`, WriteHub fact-lock), `review` (cross-family blind review).
+- `surface/` — `mcp` (6 tools), `http` + `http-routes` (10 routes), `hooks` (intent routing + anti-loop Stop), `ui.html` + `ui.js`.
+- `bin/` — `collab-hub.mjs` + `cli-commands.mjs` + `collab-hub-hud.cmd`.
 - `scripts/` — `check-budget.mjs`, `sync-hosts.mjs` (canonical 5-host manifest generator + CI drift gate).
-- `test/` — Behavioral, crash-recovery, gate-matrix, and real-OSS-binary tests (`npm test`).
+- `test/` — Behavioral, multi-process owner-PID, wire-protocol, workflow, gate-matrix, and real-OSS tests (`npm test`).

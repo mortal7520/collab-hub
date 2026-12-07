@@ -114,9 +114,12 @@ export function buildIsolatedEnv(protocol, scratchDir, env = process.env) {
   return out;
 }
 
-function findSrtWinExe(srtBin, env = process.env) {
+function findSrtWinExe(srtBin, cfg = null, env = process.env) {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
   const candidates = [];
+  if (cfg?.appRoot) candidates.push(path.join(cfg.appRoot, 'bin', 'srt-win.exe'));
+  const onPath = findOnPath(['srt-win'], env);
+  if (onPath) candidates.push(onPath);
   if (srtBin) {
     const dir = path.dirname(srtBin);
     candidates.push(path.join(dir, 'node_modules', '@anthropic-ai', 'sandbox-runtime', 'vendor', 'srt-win', arch, 'srt-win.exe'));
@@ -127,10 +130,10 @@ function findSrtWinExe(srtBin, env = process.env) {
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
 
-function probeWindowsSrt(env = process.env) {
+function probeWindowsSrt(cfg = null, env = process.env) {
   if (process.platform !== 'win32') return { installed: false, os_enforced: false, status: 'non_windows' };
   const srtBin = findOnPath(['srt'], env);
-  const srtWin = findSrtWinExe(srtBin, env);
+  const srtWin = findSrtWinExe(srtBin, cfg, env);
   if (!srtBin && !srtWin) return { installed: false, os_enforced: false, status: 'not_installed', install_hint: 'npm install -g @anthropic-ai/sandbox-runtime' };
   if (!srtWin) return { installed: true, os_enforced: false, path: srtBin, status: 'missing_srt_win_binary' };
   try {
@@ -172,7 +175,7 @@ function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {})
 
 export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, opts = {}) {
   const policy = loadSandboxPolicy();
-  const win = probeWindowsSrt(env);
+  const win = probeWindowsSrt(cfg, env);
   const wsl = probeWslSandbox(cfg, opts);
   const preferred = win.os_enforced ? 'srt-win' : (wsl.bwrap ? 'wsl-bwrap' : (wsl.unshare ? 'wsl-unshare' : 'env-only'));
   return {
@@ -182,6 +185,15 @@ export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, op
     wsl,
     policy: { readBoundary: policy.readBoundary, privateTmp: policy.privateTmp, protectedWritePrefixes: policy.protectedWritePrefixes },
   };
+}
+
+export function buildWindowsSrtExecArgs({ srtWinPath, commandArgs = [], denyRead = [], denyWrite = [] } = {}) {
+  if (!srtWinPath) throw makeError('SRT_WIN_NOT_FOUND', 'srt-win.exe path required');
+  const args = ['exec', '--quiet'];
+  for (const p of denyRead) args.push('--deny-read', path.resolve(p));
+  for (const p of denyWrite) args.push('--deny-write', path.resolve(p));
+  args.push('--', ...commandArgs);
+  return { exe: srtWinPath, args };
 }
 
 export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = 'mortal', workspaceDir, networkDeny = false, commandArgs = [] } = {}) {

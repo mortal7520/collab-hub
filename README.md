@@ -2,23 +2,23 @@
 
 # CollabHub
 
-**A 4,000-line, zero-dependency multi-agent orchestration thin shell built on real MIT / Apache-2.0 open-source tools.**
+**A zero-dependency, modular multi-agent orchestration control plane built on real MIT / Apache-2.0 open-source tools.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C740%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Max File Size](https://img.shields.io/badge/max_file-%3C%3D350_LOC-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
 
-CollabHub coordinates **10 local and cloud coding engines** (`codex`, `claude`, `gemini`, WSL `dsh`, `agy`, `codex-cloud`, `muse`, `jules`, `dots`, and API-key `magpie`) from a single local control plane and ships **native auto-activating plugins and hooks** (`scripts/sync-hosts.mjs`) into Claude Code, Codex CLI, Gemini CLI, Antigravity, and WSL DSH. It keeps **only three responsibilities** inside its own codebase:
+CollabHub coordinates **11 local and cloud coding engines** (`codex`, `claude`, `gemini`, WSL `dsh`, `codync`, `agy`, `codex-cloud`, `muse`, `jules`, `dots`, and API-key `magpie`) from a single modular local control plane and ships **native auto-activating plugins and hooks** (`scripts/sync-hosts.mjs`) into Claude Code, Codex CLI, Gemini CLI, Antigravity, and WSL DSH. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full 4-layer zero-overlap division of labor. It keeps **three crisp responsibilities** inside its own codebase:
 
-1. **Durable execution and recovery** — SQLite step checkpoints (`v10.db`), 4-timeout process supervision, and a 15-second async reconciler that cleans up crashed local children without blindly resending remote cloud runs (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`).
-2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations (paired browser + Windows Hello `UserConsentVerifier`), strict server-derived cross-family blind review (plus ad-hoc `--working` working-tree cross-family review), and zero-overlap pre-execution safety via `cc-safety-net`.
-3. **Zero-friction multi-host surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI, `<20ms` `UserPromptSubmit`/`BeforeAgent` bilingual intent-routing hooks, anti-loop `Stop`/`AfterAgent` review reminders, and canonical 5-host plugin manifests verified in CI.
+1. **Durable execution, real isolation & recovery** — SQLite step checkpoints (`v10.db`), real `git worktree` + `mcp-agent-mail` lease orchestration (single, disjoint parallel batches, `delegate`, and `race`), `owner_pid`-verified 15-second async reconciliation (so sibling MCP/CLI processes never have their live children killed), and OS-level sandbox policy (`sandbox.json` + Windows `srt-win.exe` WFP/SID + WSL `bwrap`/`unshare`).
+2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations (paired browser + Windows Hello `UserConsentVerifier`), server-derived cross-family blind review (committed & `--working`), pinned-member 429 protection (never silently swaps families on explicit `member`), and zero-overlap pre-execution safety via `cc-safety-net`.
+3. **Zero-friction multi-host surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI with honest 3-state health (`online | needs_auth | offline`), `<20ms` bilingual intent-routing hooks, anti-loop `Stop`/`AfterAgent` review reminders, and canonical 5-host plugin manifests verified in CI.
 
 Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent mailboxes, file leases, API failover, and read-only diff compression — is delegated to maintained upstream MIT / Apache-2.0 binaries verified by SHA-256 and SPDX license policy in [`tools.json`](tools.json).
 
@@ -28,9 +28,9 @@ Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent 
 
 Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)) accumulated custom reimplementations of AST parsers, graph engines, a 2.25 MiB React bundle, 59 SQLite tables, and 57 MCP tools. Version 10 tore all of that down and rebuilt around a strict hard budget enforced in CI by [`scripts/check-budget.mjs`](scripts/check-budget.mjs):
 
-| Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v10 (`main`) | Change |
+| Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v11 (`main`) | Change |
 |---|---:|---:|---|
-| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,740 LOC** (21 files, max 397 LOC/file) | **-91.1%** |
+| Production structure | 53,155 LOC (238 tangled files) | **29 modular files** (`<= 350` LOC/file, max 316 LOC) | **-89.7%** |
 | Runtime npm dependencies | Bundled React / Vite / Shiki (2.25 MiB `public/dist/`) | **0** (native Node.js 22+ ESM + zero-build UI) | **-100%** |
 | SQLite schema | 59 tables (`hub.db`) | **7 tables** (`v10.db`, read-only migration from `hub.db`) | **-88.1%** |
 | MCP surface | 57 tools across 4 profiles | **6 tools** | **-89.5%** |
@@ -49,31 +49,30 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10.1 Thin Shell (4,740 LOC, 0 npm deps)"]
-    Surface["surface/ (6 MCP tools, 10 HTTP routes, intent-routing hooks)"]
-    Gates["core/gates.mjs (Tier-2 Approval + Windows Hello UV)"]
-    Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]
-    Adapters["adapters/vcs.mjs + adapters/review.mjs (committed & --working)"]
+  subgraph Shell["CollabHub v11 Modular Control Plane (<=350 LOC/file, 0 npm deps)"]
+    Surface["surface/ (6 MCP tools, 10 HTTP routes, hooks, 2-view UI)"]
+    Core["core/ (gates, sandbox, runtime, owner_pid reconcile, workflow)"]
+    Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
+    Adapters["adapters/ (vcs + weave, mail leases, diff/sem/fallow, blind review)"]
   end
 
   subgraph OSS["Wired MIT / Apache-2.0 Upstream Tools (tools.json)"]
-    VCS["git worktree + weave 0.7.1 (+ 3-way fallback) + jj"]
+    VCS["git worktree + weave 0.7.1 (+ git-setup & 3-way fallback) + jj"]
     Review["sem 0.30.1 + fallow 3.54.0 + ast-grep + caveman"]
     Plugins["cc-safety-net 2.9.1 + codex-plugin-cc + deliberation 4.7.1"]
-    Engines["claude/codex/gemini/agy + dsh-baton + codex-cloud + jules + muse + dots + magpie"]
+    Sandbox["Codync 2.57.2 + sandbox-runtime 0.0.83 (Windows srt-win WFP/SID)"]
   end
 
   CLI --> Surface
   MCPClients --> Surface
   Browser -->|"POST /api/pair + HttpOnly cookie"| Surface
-  Surface --> Gates
-  Surface --> Runtime
-  Runtime --> Adapters
-  Gates --> Adapters
+  Surface --> Core
+  Core --> Drivers
+  Core --> Adapters
   Adapters --> VCS
   Adapters --> Review
   Surface --> Plugins
-  Runtime --> Engines
+  Drivers --> Sandbox
 ```
 
 ---
@@ -97,7 +96,8 @@ Every external binary is declared in [`tools.json`](tools.json) and checked at r
 | [`kenryu42/cc-safety-net`](https://github.com/kenryu42/cc-safety-net) | Optional | `2.9.1` | MIT | Pre-execution destructive-command and secret-read guard across Antigravity, Claude Code, Codex, Gemini CLI, and WSL DSH |
 | [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) | Optional | `1.0.x` | Apache-2.0 | Native Claude Code plugin for `/codex:review`, `/codex:adversarial-review`, and `/codex:rescue` using local Codex auth |
 | [`antonbabenko/deliberation`](https://github.com/antonbabenko/deliberation) | Optional | `4.7.1` | MIT | Read-only cross-vendor `/consensus` & `/ask-all` architectural deliberation panel (official CLI/API keys only) |
-| [`leepokai/Codync`](https://github.com/leepokai/Codync) | Optional | `latest` | Apache-2.0 | Optional local-first ACP bot host and encrypted remote assistant bridge for ChatGPT/Dots/mobile |
+| [`leepokai/Codync`](https://github.com/leepokai/Codync) | Optional | `2.57.2` | Apache-2.0 | Local-first persistent ACP bot host, `@name` group chat, and encrypted remote assistant bridge (`codync-host send`) |
+| [`anthropics/sandbox-runtime`](https://github.com/anthropics/sandbox-runtime) (`srt`, `srt-win`) | Optional | `0.0.83` | Apache-2.0 | OS-level filesystem and network egress isolation (Windows `srt-win` WFP + `srt-sandbox` SID / Linux `bwrap`) |
 
 ---
 

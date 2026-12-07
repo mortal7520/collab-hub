@@ -171,13 +171,22 @@ export async function runMagpieTurn(agent, { prompt, stepMs = 60000 } = {}) {
   return { ok: true, text: String(data?.choices?.[0]?.message?.content || '').trim() };
 }
 
-export async function runCodyncTurn({ cwd, prompt, cfg = resolveRuntimeConfig(), stepMs = 60000, execRunner = null } = {}) {
+export async function runCodyncTurn({ cwd, prompt, botName = null, cfg = resolveRuntimeConfig(), stepMs = 180000, totalMs = 300000, execRunner = null } = {}) {
   const bin = execRunner ? 'codync-host' : (getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env));
   if (!bin) throw makeError('CODYNC_NOT_INSTALLED', 'Codync host binary not installed (install leepokai/Codync for isolated persistent bots)');
   const runner = execRunner || defaultExec;
-  const res = await runner(bin, ['status', '--json'], { cwd, stepMs: Math.min(stepMs, 15000), totalMs: 20000 });
-  if (res.code !== 0) throw makeError('CODYNC_UNAVAILABLE', extractCliErrorTail(res, 'codync'));
-  return { ok: true, text: `Codync bot host active (${String(res.stdout || '').trim().slice(0, 400)}). Use Codync UI/team MCP to dispatch persistent bot threads for: ${String(prompt || '').slice(0, 200)}` };
+  const targetBot = String(botName || process.env.COLLAB_HUB_CODYNC_BOT || '').trim();
+  if (!targetBot) {
+    const st = await runner(bin, ['status'], { cwd, stepMs: 10000, totalMs: 15000 });
+    throw makeError('CODYNC_BOT_REQUIRED', `Specify Codync bot name via agent.config.bot or COLLAB_HUB_CODYNC_BOT (host status: ${String(st.stdout || st.stderr || '').trim().slice(0, 120)})`);
+  }
+  const timeoutSec = Math.max(30, Math.min(1800, Math.round(stepMs / 1000)));
+  const args = ['send', '--bot', targetBot, '--file', '-', '--wait', '--timeout', String(timeoutSec), '--json'];
+  const res = await runner(bin, args, { cwd, stdinText: String(prompt || ''), stepMs, totalMs });
+  if (res.code !== 0) throw makeError(res.code === 3 ? 'CODYNC_HOST_OFFLINE' : 'CODYNC_TURN_FAILED', extractCliErrorTail(res, 'codync-host'));
+  const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
+  const text = String(parsed?.reply ?? parsed?.text ?? parsed?.message ?? res.stdout ?? '').trim();
+  return { ok: true, external_id: parsed?.replyId || parsed?.entryId || null, text: text.slice(0, 32000) };
 }
 
 async function isLoopbackListening(urlStr) {

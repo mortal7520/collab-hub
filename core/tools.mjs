@@ -211,7 +211,7 @@ export function probeLocalSurfaces(cfg = resolveRuntimeConfig(), env = process.e
       cc_safety_net: pluginState('cc-safety-net', () => Boolean(findOnPath(['cc-safety-net', 'ccsn'], env) || fs.existsSync(path.join(home, '.cc-safety-net')))),
       codex_plugin_cc: pluginState('codex-plugin-cc', () => detectHostPlugin('codex@openai-codex', home).found),
       deliberation: pluginState('deliberation', () => detectHostPlugin('deliberation', home).found),
-      codync: pluginState('codync', () => Boolean(findOnPath(['codync-host'], env) || siblingExe('CollabHub/bin', 'codync-host'))),
+      codync: pluginState('codync', () => Boolean(findOnPath(['codync-host'], env) || siblingExe('Codync/app/resources', 'codync-host') || siblingExe('CollabHub/bin', 'codync-host'))),
       jules_extension: pluginState('jules', () => hasGeminiExtension(home, 'gemini-cli-jules')),
     },
   };

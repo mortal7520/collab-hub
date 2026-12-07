@@ -186,9 +186,10 @@
       "kind": "binary",
       "enabled": true,
       "binary": "codync-host",
-      "search": ["sibling:Codync", "app_bin", "path"],
+      "search": ["sibling:Codync/app/resources", "sibling:Codync", "app_bin", "path"],
       "version": "2.57.2",
       "version_args": ["--version"],
+      "sha256_win32": "d11de0847e8d926f7d2896a49b1871a640e3fedff00f4d7c329c0cdb5ab31bde",
       "license": "Apache-2.0",
       "upstream": "https://github.com/leepokai/Codync",
       "purpose": "Local-first persistent ACP bot host, @name group chat, and encrypted remote assistant relay"
@@ -204,7 +205,21 @@
       "version_args": ["--version"],
       "license": "Apache-2.0",
       "upstream": "https://github.com/anthropics/sandbox-runtime",
-      "purpose": "OS-level filesystem and network sandbox (Windows srt-win WFP/SID + Linux bwrap)"
+      "purpose": "OS-level filesystem and network sandbox CLI (Windows srt-win WFP/SID + Linux bwrap)"
+    },
+    {
+      "name": "srt-win",
+      "role": "optional",
+      "kind": "binary",
+      "enabled": true,
+      "binary": "srt-win",
+      "search": ["app_bin", "path"],
+      "version": "0.0.83",
+      "version_args": ["--version"],
+      "sha256_win32": "3a24b3694322cdad449844786b2d35576ebd17370ab3e09e27652cab74c850dd",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/anthropics/sandbox-runtime",
+      "purpose": "Native Windows WFP + srt-sandbox SID OS-level isolation helper"
     }
   ]
 }

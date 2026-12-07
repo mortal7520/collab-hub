@@ -2,23 +2,23 @@
 
 # CollabHub
 
-**4,000 行、零运行时依赖的多智能体极简薄壳，直接串联真实 MIT / Apache-2.0 开源工具链。**
+**零运行时依赖、模块化分层的多智能体编排控制面，直接串联真实 MIT / Apache-2.0 开源工具链。**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C740%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
-[![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
+[![单文件上限](https://img.shields.io/badge/max_file-%3C%3D350_LOC-informational.svg)](scripts/check-budget.mjs)
+[![运行时依赖](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
 
-CollabHub 用一个本机控制面协同调度 **10 个本地与云端编码引擎**（`codex`、`claude`、`gemini`、WSL `dsh`、`agy`、`codex-cloud`、`muse`、`jules`、`dots` 以及 API-Key `magpie`），并通过单一源码生成器 [`scripts/sync-hosts.mjs`](scripts/sync-hosts.mjs) 直接向 Claude Code、Codex CLI、Gemini CLI、Antigravity 与 WSL DSH 输出原生插件和 Hook，让你在任意 Agent 直接对话时自动激活协作。自身代码只保留**三件事**：
+CollabHub 用一个模块化本机控制面协同调度 **11 个本地与云端编码引擎**（`codex`、`claude`、`gemini`、WSL `dsh`、`codync`、`agy`、`codex-cloud`、`muse`、`jules`、`dots` 以及 API-Key `magpie`），并通过单一源码生成器 [`scripts/sync-hosts.mjs`](scripts/sync-hosts.mjs) 向 Claude Code、Codex CLI、Gemini CLI、Antigravity 与 WSL DSH 输出统一插件和 Hook。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 四层零重叠分工。自身代码只保留**三件事**：
 
-1. **持久执行与崩溃恢复** — SQLite 步骤检查点（`v10.db`）、4 类超时进程监管、15 秒异步对账器（清理上一次崩溃遗留的本地子进程，绝不盲目重发远端云任务 `dsh`/`muse`/`codex-cloud`/`jules`/`dots`）。
-2. **代码级安全闸门** — 高危操作默认拒绝、配对浏览器 + Windows Hello（`UserConsentVerifier`）人工放行、服务端校验作者身份的跨家族盲审（并支持日常无摩擦 `--working` 工作区跨家族盲审），底层命令与密钥安全交给 `cc-safety-net`。
-3. **零摩擦多宿主入口** — 6 个 MCP 工具、10 条本机 HTTP 路由、零构建 2 视图 Web UI、`<20ms` 中英文 `UserPromptSubmit`/`BeforeAgent` 意图路由、防死循环 `Stop`/`AfterAgent` 审查提醒，以及接入 CI 漂移校验的五端原生插件清单。
+1. **持久执行、真实隔离与崩溃恢复** — SQLite 步骤检查点（`v10.db`）、真实 `git worktree` + `mcp-agent-mail` 租约编排（单任务、并行互不相交批次、`delegate` 与 `race`）、基于 `owner_pid` 判活的 15 秒异步对账器（跨进程绝不误杀活着的 MCP/CLI 子进程），以及真实 OS 沙箱策略（`sandbox.json` + Windows `srt-win.exe` WFP/SID + WSL `bwrap`/`unshare`）。
+2. **代码级安全闸门** — 高危操作默认拒绝、配对浏览器 + Windows Hello 人工放行、服务端校验作者身份的跨家族盲审（支持提交态与 `--working`）、显式点名引擎 429 绝不静默跨家族偷换，底层命令与密钥安全交给 `cc-safety-net`。
+3. **零摩擦多宿主入口** — 6 个 MCP 工具、10 条本机 HTTP 路由、零构建 2 视图 Web UI（诚实三态健康：`online | needs_auth | offline`）、`<20ms` 中英文意图路由、防死循环 `Stop`/`AfterAgent` 审查提醒，以及接入 CI 漂移校验的五端统一清单。
 
 其余能力（实体级语义合并、28 语言树解析 Diff、死代码与克隆体检、邮箱与文件租约、API 故障转移、只读 Diff 压缩）全部交给成熟维护的 MIT / Apache-2.0 上游二进制执行，并在 [`tools.json`](tools.json) 中统一校验 SHA-256 与 SPDX 许可证。
 
@@ -28,9 +28,9 @@ CollabHub 用一个本机控制面协同调度 **10 个本地与云端编码引�
 
 旧版单体（完整归档在 Git 标签 [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)）累积了大量自写解析器、图引擎、2.25 MiB React 前端构建产物、59 张数据表和 57 个 MCP 工具。v10 彻底推倒重建，并由 [`scripts/check-budget.mjs`](scripts/check-budget.mjs) 在 CI 中强制锁死体积红线：
 
-| 维度 | 旧版单体（`legacy/v7-monolith`） | CollabHub v10（`main`） | 变化 |
+| 维度 | 旧版单体（`legacy/v7-monolith`） | CollabHub v11（`main`） | 变化 |
 |---|---:|---:|---|
-| 生产代码行数 | 53,155 行（194 个 `src/` + 44 个 `web/src/`） | **4,740 行**（21 个文件，单文件上限 397 行） | **-91.1%** |
+| 生产模块化结构 | 53,155 行（238 个耦合文件） | **29 个分层文件**（单文件 `<= 350` 行，最大 316 行） | **-89.7%** |
 | 运行时 npm 依赖 | React / Vite / Shiki 打包（2.25 MiB `public/dist/`） | **0 依赖**（原生 Node.js 22+ ESM + 零构建 UI） | **归零** |
 | SQLite 数据表 | 59 张表（`hub.db`） | **7 张表**（全新 `v10.db`，只读迁移旧库） | **-88.1%** |
 | MCP 工具数 | 57 个（4 套 profile） | **6 个** | **-89.5%** |
@@ -49,31 +49,30 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10.1 极简薄壳 (4,740 LOC, 0 npm 依赖)"]
-    Surface["surface/ (6 个 MCP 工具, 10 条 HTTP 路由, 意图路由 Hook)"]
-    Gates["core/gates.mjs (Tier-2 闸门 + Windows Hello 校验)"]
-    Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]
-    Adapters["adapters/vcs.mjs + adapters/review.mjs (提交态与 --working)"]
+  subgraph Shell["CollabHub v11 模块化控制面 (单文件<=350行, 0 依赖)"]
+    Surface["surface/ (6 MCP, 10 HTTP 路由, Hooks, 2 视图 UI)"]
+    Core["core/ (闸门, OS 沙箱, 运行时, owner_pid 对账, 编排工作流)"]
+    Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
+    Adapters["adapters/ (vcs+weave, mail 租约, diff/sem/fallow, 跨家族盲审)"]
   end
 
   subgraph OSS["真实串联的 MIT / Apache-2.0 开源生态 (tools.json)"]
-    VCS["git worktree + weave 0.7.1 (失败回退 3-way) + jj"]
+    VCS["git worktree + weave 0.7.1 (+ git-setup 与 3-way 回退) + jj"]
     Review["sem 0.30.1 + fallow 3.54.0 + ast-grep + caveman"]
     Plugins["cc-safety-net 2.9.1 + codex-plugin-cc + deliberation 4.7.1"]
-    Engines["claude/codex/gemini/agy + dsh-baton + codex-cloud + jules + muse + dots + magpie"]
+    Sandbox["Codync 2.57.2 + sandbox-runtime 0.0.83 (Windows srt-win WFP/SID)"]
   end
 
   CLI --> Surface
   MCPClients --> Surface
   Browser -->|"POST /api/pair + HttpOnly Cookie"| Surface
-  Surface --> Gates
-  Surface --> Runtime
-  Runtime --> Adapters
-  Gates --> Adapters
+  Surface --> Core
+  Core --> Drivers
+  Core --> Adapters
   Adapters --> VCS
   Adapters --> Review
   Surface --> Plugins
-  Runtime --> Engines
+  Drivers --> Sandbox
 ```
 
 ---
@@ -97,7 +96,8 @@ flowchart LR
 | [`kenryu42/cc-safety-net`](https://github.com/kenryu42/cc-safety-net) | 可选 | `2.9.1` | MIT | 覆盖 Antigravity / Claude Code / Codex / Gemini CLI / WSL DSH 的执行前破坏性命令与密钥防护 |
 | [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) | 可选 | `1.0.x` | Apache-2.0 | Claude Code 原生 Codex 插件（`/codex:review`、`/codex:adversarial-review`、`/codex:rescue`） |
 | [`antonbabenko/deliberation`](https://github.com/antonbabenko/deliberation) | 可选 | `4.7.1` | MIT | 只读多厂商架构合议面板 `/consensus` 与 `/ask-all`（仅使用官方 CLI / API Key） |
-| [`leepokai/Codync`](https://github.com/leepokai/Codync) | 可选 | `latest` | Apache-2.0 | 可选本地优先 ACP Bot 宿主与加密远端助手桥（供 ChatGPT/Dots/手机远程协作） |
+| [`leepokai/Codync`](https://github.com/leepokai/Codync) | 可选 | `2.57.2` | Apache-2.0 | 本地优先常驻 ACP Bot 宿主、`@name` 群聊与加密远端助手桥（`codync-host send`） |
+| [`anthropics/sandbox-runtime`](https://github.com/anthropics/sandbox-runtime)（`srt`、`srt-win`） | 可选 | `0.0.83` | Apache-2.0 | OS 级文件系统与网络出站隔离（Windows `srt-win` WFP + `srt-sandbox` SID / Linux `bwrap`） |
 
 ---
 
