@@ -1,0 +1,23 @@
+{
+  "name": "collab-hub",
+  "version": "10.1.0",
+  "description": "Thin-shell multi-agent orchestrator wiring real MIT/Apache-2.0 OSS tools across local and cloud coding agents.",
+  "author": {
+    "name": "CollabHub Maintainers",
+    "url": "https://github.com/mortal7520/collab-hub"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "CollabHub",
+    "developerName": "CollabHub Maintainers",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "shortDescription": "Thin-shell multi-agent orchestrator wiring real MIT/Apache-2.0 OSS tools across local and cloud coding agents.",
+    "longDescription": "Unified multi-agent control plane wiring worktrees, weave semantic merge, sem diff, mcp-agent-mail leases, cross-family blind review, and cloud engines (Codex Cloud, Jules, Muse, Dots).",
+    "websiteURL": "https://github.com/mortal7520/collab-hub"
+  }
+}

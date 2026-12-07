@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "collab-hub": {
+      "command": "collab-hub",
+      "args": [
+        "mcp"
+      ],
+      "type": "stdio"
+    }
+  }
+}

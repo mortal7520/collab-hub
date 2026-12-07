@@ -19,5 +19,7 @@ jobs:
           node-version: '22'
       - name: Enforce <5,000 LOC thin-shell budget & hygiene
         run: node scripts/check-budget.mjs
+      - name: Verify cross-host plugin manifests stay in sync
+        run: node scripts/sync-hosts.mjs --check
       - name: Run behavioral & adapter tests
         run: node --test test/*.test.mjs

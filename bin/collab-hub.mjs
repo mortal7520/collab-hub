@@ -5,7 +5,8 @@ import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { cancelTask, createTask, executeTask, getTask, listTasks, planExecution, steerTask } from '../core/runtime.mjs';
-import { probeLocalSurfaces, getToolPath, verifyTools } from '../core/tools.mjs';
+import { probeLocalSurfaces, getToolPath, runFleetDoctor, verifyTools } from '../core/tools.mjs';
+import { syncHosts } from '../scripts/sync-hosts.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { mergeWorktree, previewMergeWithWeave, removeWorktree } from '../adapters/vcs.mjs';
 import { retrieveCavemanHandle, runBlindReview, selectAffectedTests } from '../adapters/review.mjs';
@@ -81,6 +82,16 @@ async function main() {
     const report = verifyTools({ cfg, writeStatus: Boolean(flags.verify) });
     out({ ...report, local_surfaces: probeLocalSurfaces(cfg) });
     if (flags.verify && !report.ok) process.exitCode = 1;
+    return;
+  }
+  if (cmd === 'doctor') {
+    out({ version: PKG_VERSION, ...runFleetDoctor(cfg) });
+    return;
+  }
+  if (cmd === 'sync-hosts') {
+    const res = syncHosts({ check: Boolean(flags.check) });
+    out(res);
+    if (flags.check && !res.ok) process.exitCode = 1;
     return;
   }
 
@@ -166,7 +177,7 @@ async function main() {
     } else if (cmd === 'review') {
       out(await runBlindReview(db, { repoDir: flags.repo || cfg.workspaceRoot, baseRef: flags.base || 'HEAD~1', headRef: flags.head || 'HEAD', taskId: flags.task || null, workingTree: Boolean(flags.working), spec: flags.spec || '', authorMember: flags.author || null, reviewerMember: flags.reviewer || 'auto', compressDiff: Boolean(flags.compress), verifyFactLock: Boolean(flags['fact-lock']), execute: Boolean(flags.execute), cfg }));
     } else {
-      process.stdout.write(`CollabHub v${PKG_VERSION} — Thin Shell Multi-Agent Orchestrator\nCommands: serve | mcp | status | run | resume | poll | steer | approve | merge | remove-worktree | review | reconcile | tools --verify | import-v7 | hook | hud\n`);
+      process.stdout.write(`CollabHub v${PKG_VERSION} — Thin Shell Multi-Agent Orchestrator\nCommands: serve | mcp | status | doctor | sync-hosts [--check] | run | resume | poll | steer | approve | merge | remove-worktree | review [--working] | reconcile | tools --verify | import-v7 | hook | hud\n`);
     }
   } finally {
     db.close();

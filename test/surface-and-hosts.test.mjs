@@ -10,6 +10,7 @@ import { openDb } from '../core/db.mjs';
 import { createHttpServer } from '../surface/http.mjs';
 import { classifyPromptIntent, runHostHook } from '../surface/hooks.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
+import { buildHostArtifacts } from '../scripts/sync-hosts.mjs';
 
 test('Gate #2: hooks exit 0 in <1.5s read-only when server is offline, statusline prints cleanly, and MCP stays compact', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v10-host-'));
@@ -188,4 +189,50 @@ test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilin
   assert.equal(offStop.output, '');
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Task 5: sync-hosts emits clean 5-host manifests obeying Codex subdir rule, drift check passes, and doctor reports fleet', () => {
+  const artifacts = buildHostArtifacts(REPO_ROOT);
+  const expectedKeys = [
+    '.claude-plugin/plugin.json',
+    '.claude-plugin/marketplace.json',
+    'skills/collab-hub/SKILL.md',
+    '.agents/plugins/marketplace.json',
+    'plugins/collab-hub/.codex-plugin/plugin.json',
+    'plugins/collab-hub/.mcp.json',
+    'plugins/collab-hub/skills/collab-hub/SKILL.md',
+    'gemini-extension.json',
+    '.agents/skills/collab-hub/SKILL.md',
+    '.gemini/skills/collab-hub/SKILL.md',
+    '.agents/mcp.json',
+    'docs/dsh-integration.md',
+  ];
+  for (const k of expectedKeys) assert.ok(artifacts[k], `missing host artifact: ${k}`);
+
+  // openai/codex#17066: Codex marketplace source.path MUST be a strict subdirectory!
+  const codexMarket = JSON.parse(artifacts['.agents/plugins/marketplace.json']);
+  assert.equal(codexMarket.plugins[0].source.path, './plugins/collab-hub');
+
+  // Non-Claude host artifacts must never leak Claude-only tokens or personal paths
+  for (const [rel, body] of Object.entries(artifacts)) {
+    if (rel.startsWith('.claude-plugin/')) continue;
+    assert.equal(/\$\{CLAUDE_PLUGIN_ROOT\}|mcp__collab-hub|\/reload-plugins/i.test(body), false, `Claude-only leak in ${rel}`);
+    assert.equal(/[A-Za-z]:\\Users\\(?!Public|Default)/i.test(body), false, `Personal path leak in ${rel}`);
+  }
+
+  // CLI drift check and doctor JSON check
+  const cli = path.join(REPO_ROOT, 'bin', 'collab-hub.mjs');
+  const syncOut = execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'sync-hosts.mjs'), '--check'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  assert.match(syncOut, /up to date/i);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-doc-'));
+  const docOut = execFileSync(process.execPath, [cli, 'doctor'], {
+    env: { ...process.env, COLLAB_HUB_APP_ROOT: tmpDir, COLLAB_HUB_DB_PATH: path.join(tmpDir, 'v10.db') },
+    encoding: 'utf8', timeout: 8000, windowsHide: true,
+  });
+  const doc = JSON.parse(docOut);
+  assert.ok(doc.hosts && doc.cloud_lanes && doc.oss_plugins);
+  for (const h of ['claude', 'codex', 'gemini', 'antigravity', 'dsh']) assert.ok(h in doc.hosts);
+  for (const c of ['codex-cloud', 'jules', 'muse', 'dots']) assert.ok(c in doc.cloud_lanes);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

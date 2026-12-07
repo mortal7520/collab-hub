@@ -214,3 +214,63 @@ export function getToolPath(name, cfg = resolveRuntimeConfig()) {
   if (!tool || !tool.enabled) return null;
   return resolveToolBinary(tool, cfg);
 }
+
+export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) {
+  const home = os.homedir();
+  const readTxt = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
+  const claudeTxt = readTxt(path.join(home, '.claude', 'settings.json'));
+  const codexCfg = readTxt(path.join(home, '.codex', 'config.toml'));
+  const codexHooks = readTxt(path.join(home, '.codex', 'hooks.json'));
+  const geminiCfg = readTxt(path.join(home, '.gemini', 'settings.json'));
+  const agyHooks = readTxt(path.join(home, '.gemini', 'config', 'plugins', 'collab-hub-default', 'hooks.json'));
+
+  const hosts = {
+    claude: {
+      cli: Boolean(findOnPath(['claude'], env)),
+      hooks_prompt_route: claudeTxt.includes('prompt-route'),
+      hooks_stop: claudeTxt.includes('hook stop'),
+      codex_plugin: detectHostPlugin('codex@openai-codex', home).found,
+      deliberation: detectHostPlugin('deliberation', home).found,
+    },
+    codex: {
+      cli: Boolean(findOnPath(['codex'], env)),
+      mcp: codexCfg.includes('[mcp_servers.collab-hub]'),
+      hooks_prompt_route: codexHooks.includes('prompt-route'),
+      hooks_stop: codexHooks.includes('hook stop'),
+      plugin_installed: detectHostPlugin('collab-hub', home).hosts.includes('codex'),
+    },
+    gemini: {
+      cli: Boolean(findOnPath(['gemini'], env)),
+      extension_linked: fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', 'gemini-extension.json')),
+      jules_extension: fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', 'gemini-extension.json')),
+      hooks_configured: geminiCfg.includes('prompt-route') || geminiCfg.includes('BeforeAgent'),
+    },
+    antigravity: {
+      cli: Boolean(findOnPath(['agy'], env) || (env.LOCALAPPDATA && fs.existsSync(path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')))),
+      hooks_prompt_route: agyHooks.includes('prompt-route'),
+      hooks_stop: agyHooks.includes('hook stop'),
+    },
+    dsh: {
+      baton_configured: Boolean(cfg.integrations?.batonLauncher && fs.existsSync(cfg.integrations.batonLauncher)),
+    },
+  };
+
+  const cloud_lanes = {
+    'codex-cloud': { cli: Boolean(findOnPath(['codex'], env)), env_configured: Boolean(cfg.integrations?.codexCloudEnvId || env.COLLAB_HUB_CODEX_CLOUD_ENV) },
+    jules: { cli: Boolean(findOnPath(['jules'], env)), gemini_extension: hosts.gemini.jules_extension },
+    muse: { tailnet_configured: Boolean(cfg.integrations?.museOperatorClient && cfg.integrations?.musePublisherSocket) },
+    dots: { gh_cli: Boolean(findOnPath(['gh'], env)), tier2_gated: true },
+  };
+
+  const surfaces = probeLocalSurfaces(cfg, env);
+  const toolsReport = verifyTools({ cfg, writeStatus: false });
+  return {
+    checked_at: nowIso(),
+    hosts,
+    cloud_lanes,
+    oss_plugins: surfaces.oss_plugins,
+    local_surfaces: surfaces,
+    tools_ok: toolsReport.ok,
+    tools_summary: toolsReport.summary,
+  };
+}

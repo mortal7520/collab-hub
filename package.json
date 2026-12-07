@@ -1,6 +1,6 @@
 {
   "name": "collab-hub",
-  "version": "10.0.0",
+  "version": "10.1.0",
   "description": "4,000-line, zero-dependency multi-agent orchestration thin shell wiring real MIT/Apache-2.0 tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman).",
   "type": "module",
   "license": "MIT",
@@ -37,6 +37,9 @@
     "mcp": "node bin/collab-hub.mjs mcp",
     "test": "node --test test/*.test.mjs",
     "check:budget": "node scripts/check-budget.mjs",
+    "sync:hosts": "node scripts/sync-hosts.mjs",
+    "sync:hosts:check": "node scripts/sync-hosts.mjs --check",
+    "doctor": "node bin/collab-hub.mjs doctor",
     "tools:verify": "node bin/collab-hub.mjs tools --verify"
   },
   "dependencies": {}
