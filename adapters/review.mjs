@@ -1,4 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { assertSafeGitRev, makeError, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { listAgents } from '../core/db.mjs';
 import { runEngineTurn, selectEngine } from '../core/engines.mjs';
@@ -38,7 +40,7 @@ function inferAuthorFromGitCommit(repoDir, headRef) {
 
 function resolveGitSha(repoDir, ref) {
   try {
-    return execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { cwd: repoDir, encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+    return execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { cwd: repoDir, encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch { return null; }
 }
 
@@ -238,6 +240,28 @@ function detectHostAuthorMember(env = process.env) {
   return null;
 }
 
+const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
+
+function readUntrackedDiffs(repoDir, maxTotal = 12000) {
+  let list = [];
+  try {
+    list = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd: repoDir, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).split(/\r?\n/).filter(Boolean);
+  } catch { return ''; }
+  const parts = [];
+  let used = 0;
+  for (const rel of list) {
+    if (used >= maxTotal || SECRET_FILE_RE.test(rel.replaceAll('\\', '/'))) continue;
+    try {
+      const buf = fs.readFileSync(path.join(repoDir, rel));
+      if (buf.includes(0)) continue;
+      const body = buf.toString('utf8').slice(0, Math.min(4000, maxTotal - used));
+      parts.push(`diff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n${body.split(/\r?\n/).map((l) => `+${l}`).join('\n')}`);
+      used += body.length;
+    } catch { /* ignore unreadable */ }
+  }
+  return parts.join('\n');
+}
+
 function buildBlindReviewPacket({
   repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', workingTree = false,
   authorFamily = '', reviewerFamily = '', compressDiff = false, maxDiffChars = 24000,
@@ -252,11 +276,14 @@ function buildBlindReviewPacket({
   let fallow = { ok: false, skipped: true, reason: 'working_tree' };
 
   if (workingTree) {
-    const wtStat = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
-    const untracked = execFileSync('git', ['status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
-    stat = [wtStat, untracked ? `Status:\n${untracked}` : ''].filter(Boolean).join('\n');
-    rawDiff = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
-    fallow = runFallowCheck(repoDir, { changedSince: 'HEAD', cfg });
+    const hasHead = Boolean(resolveGitSha(repoDir, 'HEAD'));
+    const wtStat = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim() : '(unborn HEAD)';
+    const untrackedStatus = execFileSync('git', ['status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
+    stat = [wtStat, untrackedStatus ? `Status:\n${untrackedStatus}` : ''].filter(Boolean).join('\n');
+    const trackedDiff = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }) : '';
+    const untrackedDiff = readUntrackedDiffs(repoDir);
+    rawDiff = [trackedDiff, untrackedDiff].filter(Boolean).join('\n');
+    fallow = hasHead ? runFallowCheck(repoDir, { changedSince: 'HEAD', cfg }) : fallow;
   } else {
     assertSafeGitRev(baseRef);
     assertSafeGitRev(headRef);
@@ -315,11 +342,16 @@ export async function runBlindReview(db, {
   let author_source;
   if (workingTree) {
     if (taskId) throw makeError('INVALID_REVIEW_MODE', 'working_tree review cannot be combined with tracked task_id verification', { status_code: 400 });
-    const detected = String(authorMember || detectHostAuthorMember() || '').trim().toLowerCase();
+    const hostAuthor = detectHostAuthorMember();
+    const declared = String(authorMember || '').trim().toLowerCase();
+    if (hostAuthor && declared && declared !== hostAuthor) {
+      throw makeError('AUTHOR_MISMATCH', `Declared author "${declared}" contradicts detected host environment "${hostAuthor}"`, { status_code: 403 });
+    }
+    const detected = hostAuthor || declared;
     if (!detected) throw makeError('AUTHOR_UNVERIFIABLE', 'Working-tree review requires --author <claude|codex|gemini|agy> or a detected host environment', { status_code: 403 });
     author = agents.find((a) => a.id === detected);
     if (!author) throw makeError('UNKNOWN_AUTHOR', `Unknown author "${detected}"`);
-    author_source = 'working_tree_host';
+    author_source = hostAuthor ? 'working_tree_host' : 'working_tree_declared';
   } else {
     assertSafeGitRev(headRef);
     ({ author, author_source } = resolveServerAuthor(db, repoDir, { taskId, headRef, authorMember, agents }));
@@ -336,7 +368,7 @@ export async function runBlindReview(db, {
     if (!reviewer) throw makeError('REVIEWER_NOT_FOUND', `Unknown reviewer "${reviewerMember}"`);
     assertCrossFamily(authorFamily, reviewer.family);
   } else {
-    const excluded = agents.filter((a) => a.family === authorFamily || AMBIGUOUS_FAMILIES.has(a.family)).map((a) => a.id);
+    const excluded = agents.filter((a) => a.family === authorFamily || AMBIGUOUS_FAMILIES.has(a.family) || a.capabilities.includes('remote_cloud')).map((a) => a.id);
     reviewer = selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: excluded }).agent;
     assertCrossFamily(authorFamily, reviewer.family);
   }

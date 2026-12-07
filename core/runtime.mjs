@@ -147,8 +147,9 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn) {
       },
     });
     const doneAt = nowIso();
-    db.prepare("UPDATE steps SET status = 'completed', output_json = ?, pid = NULL, pid_start_time = NULL, finished_at = ? WHERE id = ? AND status = 'running'")
-      .run(boundedJson(out, 32768), doneAt, stepId);
+    const nextStepStatus = out?.pending_remote ? 'dispatched' : 'completed';
+    db.prepare('UPDATE steps SET status = ?, output_json = ?, pid = NULL, pid_start_time = NULL, finished_at = CASE WHEN ? = \'completed\' THEN ? ELSE finished_at END WHERE id = ? AND status = \'running\'')
+      .run(nextStepStatus, boundedJson(out, 32768), nextStepStatus, doneAt, stepId);
     return { replayed: false, output: out };
   } catch (err) {
     db.prepare("UPDATE steps SET status = 'failed', output_json = ?, pid = NULL, pid_start_time = NULL, finished_at = ? WHERE id = ? AND status = 'running'")
@@ -161,7 +162,7 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn) {
  * CAS-protected execution (P1-4) + frozen capability failover + Law #3 CI cap + crash resume (P1-6).
  */
 export async function executeTask(db, taskId, {
-  intent = null, ciRunner = null, testExecutor = null, cfg = resolveRuntimeConfig(), allowFailover = true,
+  intent = null, approvalId = null, dryRun = false, ciRunner = null, testExecutor = null, cfg = resolveRuntimeConfig(), allowFailover = true,
 } = {}) {
   const task = getTask(db, taskId);
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
@@ -182,7 +183,7 @@ export async function executeTask(db, taskId, {
 
   const claim = canReattachRemote
     ? db.prepare("UPDATE tasks SET boot_id = ?, updated_at = ? WHERE id = ? AND status = 'running' AND boot_id = ?").run(SERVER_BOOT_ID, nowIso(), taskId, task.boot_id)
-    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human')").run(SERVER_BOOT_ID, nowIso(), taskId);
+    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human', 'dispatched')").run(SERVER_BOOT_ID, nowIso(), taskId);
   if (claim.changes !== 1) throw makeError('TASK_STATE_CONFLICT', `Task "${taskId}" state changed concurrently`, { status_code: 409 });
 
   const frozen = task.constraints || {};
@@ -206,7 +207,8 @@ export async function executeTask(db, taskId, {
       const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', { prompt: task.prompt, intent: effIntent, round: task.ci_round }, async ({ setPid, setExternalRef }) => (
         runEngineTurn(db, agent, {
           cwd: task.worktree_path || task.project_dir, prompt: task.prompt, intent: effIntent,
-          sessionId: task.session_id, externalId: task.external_id || null, trackKey: taskId, cfg, testExecutor,
+          sessionId: task.session_id, externalId: task.external_id || null, trackKey: taskId,
+          approvalId, dryRun, cfg, testExecutor,
           onSpawn: ({ pid, pid_start_time }) => setPid(pid, pid_start_time),
           onExternalRef: setExternalRef,
         })
@@ -215,7 +217,7 @@ export async function executeTask(db, taskId, {
       break;
     } catch (err) {
       if (err.is429 && allowFailover) continue;
-      const nextSt = ['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN'].includes(err.code) ? 'needs_human' : 'failed';
+      const nextSt = ['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN', 'APPROVAL_REQUIRED'].includes(err.code) ? 'needs_human' : 'failed';
       // CAS: never overwrite cancelled or orphaned tasks!
       db.prepare("UPDATE tasks SET status = ?, pid = NULL, pid_start_time = NULL, error_code = ?, error_message = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running'")
         .run(nextSt, err.code || 'EXEC_FAILED', String(err.message || '').slice(0, 500), nowIso(), nextSt, nowIso(), taskId);
@@ -233,6 +235,11 @@ export async function executeTask(db, taskId, {
   const stillRunning = db.prepare("UPDATE tasks SET session_id = COALESCE(?, session_id), external_id = COALESCE(?, external_id), result_text = ?, pid = NULL, pid_start_time = NULL, updated_at = ? WHERE id = ? AND status = 'running'")
     .run(turnResult.session_id || null, turnResult.external_id || null, String(turnResult.text || '').slice(0, 32000), nowIso(), taskId);
   if (stillRunning.changes !== 1) return getTask(db, taskId);
+
+  if (turnResult.pending_remote) {
+    db.prepare("UPDATE tasks SET status = 'dispatched', updated_at = ? WHERE id = ? AND status = 'running'").run(nowIso(), taskId);
+    return getTask(db, taskId);
+  }
 
   if (typeof ciRunner === 'function') {
     const ci = await advanceCiRound(db, taskId, ciRunner);

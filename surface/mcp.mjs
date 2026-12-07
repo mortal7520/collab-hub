@@ -40,6 +40,8 @@ const MCP_TOOLS = Object.freeze([
         file_sets: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
         required_capabilities: { type: 'array', items: { type: 'string' } },
         execute: { type: 'boolean', description: 'When false (default), returns plan/task without spawning.' },
+        approval_id: { type: 'string', description: 'Optional human-granted Tier-2 external_send approval_id for cloud/Dots dispatch.' },
+        dry_run: { type: 'boolean', description: 'When true, generates cloud/Dots handoff packet without publishing externally.' },
         max_ci_rounds: { type: 'integer', minimum: 1, maximum: 2 },
       },
     },
@@ -133,7 +135,7 @@ async function dispatchMcpTool(db, name, args = {}, cfg = resolveRuntimeConfig()
 
   if (name === 'collab_run') {
     if (args.resume_task_id) {
-      const resumed = await executeTask(db, String(args.resume_task_id), { intent: args.intent || null, cfg });
+      const resumed = await executeTask(db, String(args.resume_task_id), { intent: args.intent || null, approvalId: args.approval_id || null, dryRun: Boolean(args.dry_run), cfg });
       return { resumed: true, task: resumed };
     }
     if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
@@ -150,7 +152,7 @@ async function dispatchMcpTool(db, name, args = {}, cfg = resolveRuntimeConfig()
       requiredCapabilities: reqCaps, maxCiRounds: args.max_ci_rounds || 2,
     });
     if (args.execute) {
-      const done = await executeTask(db, task.id, { intent: args.intent || 'implement', cfg });
+      const done = await executeTask(db, task.id, { intent: args.intent || 'implement', approvalId: args.approval_id || null, dryRun: Boolean(args.dry_run), cfg });
       return { plan, task: done };
     }
     return { plan, task };

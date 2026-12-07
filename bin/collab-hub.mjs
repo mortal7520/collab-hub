@@ -142,11 +142,11 @@ async function main() {
       const reqCaps = flags.caps ? String(flags.caps).split(',').map((s) => s.trim()).filter(Boolean) : [];
       const plan = planExecution(db, { prompt, member: flags.member || 'auto', role: flags.role || 'implementer', intent: flags.intent || 'implement', fileSets, requiredCapabilities: reqCaps });
       const task = createTask(db, { prompt, title: flags.title || '', member: plan.workers[0].member, role: flags.role || 'implementer', intent: flags.intent || 'implement', projectDir: flags.cwd || cfg.workspaceRoot, fileSets, requiredCapabilities: reqCaps });
-      if (flags.execute) out({ plan, task: await executeTask(db, task.id, { intent: flags.intent || 'implement', cfg }) });
+      if (flags.execute) out({ plan, task: await executeTask(db, task.id, { intent: flags.intent || 'implement', approvalId: flags.approval || null, dryRun: Boolean(flags['dry-run']), cfg }) });
       else out({ plan, task });
     } else if (cmd === 'resume') {
       if (!sub) throw new Error('Usage: collab-hub resume <task_id>');
-      out({ resumed: true, task: await executeTask(db, sub, { intent: flags.intent || null, cfg }) });
+      out({ resumed: true, task: await executeTask(db, sub, { intent: flags.intent || null, approvalId: flags.approval || null, dryRun: Boolean(flags['dry-run']), cfg }) });
     } else if (cmd === 'poll') {
       out(sub ? { task: getTask(db, sub) } : { tasks: listTasks(db, { limit: Number(flags.limit) || 25 }) });
     } else if (cmd === 'steer') {

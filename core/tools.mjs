@@ -25,28 +25,31 @@ function loadToolsManifest(manifestPath = path.join(REPO_ROOT, 'tools.json')) {
   };
 }
 
+function readTextSafe(filePath) {
+  try { return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : ''; } catch { return ''; }
+}
+
+export function hasGeminiExtension(home, name) {
+  const dir = path.join(home, '.gemini', 'extensions', name);
+  return fs.existsSync(path.join(dir, 'gemini-extension.json')) || fs.existsSync(path.join(dir, '.gemini-extension-install.json'));
+}
+
 function detectHostPlugin(pluginId, home = os.homedir()) {
   const needle = String(pluginId || '').trim().toLowerCase();
   if (!needle) return { found: false, hosts: [] };
   const baseName = needle.split('@')[0];
   const hosts = [];
-  const claudeInstalled = safeJsonParse(fs.existsSync(path.join(home, '.claude', 'plugins', 'installed_plugins.json'))
-    ? fs.readFileSync(path.join(home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8') : '', null);
-  const claudeSettings = safeJsonParse(fs.existsSync(path.join(home, '.claude', 'settings.json'))
-    ? fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8') : '', null);
+  const claudeInstalled = safeJsonParse(readTextSafe(path.join(home, '.claude', 'plugins', 'installed_plugins.json')), null);
+  const claudeSettings = safeJsonParse(readTextSafe(path.join(home, '.claude', 'settings.json')), null);
   const claudeKeys = [
     ...Object.keys(claudeInstalled?.plugins || {}),
     ...Object.keys(claudeSettings?.enabledPlugins || {}).filter((k) => claudeSettings.enabledPlugins[k]),
   ].map((k) => k.toLowerCase());
   if (claudeKeys.some((k) => k === needle || k.startsWith(`${baseName}@`))) hosts.push('claude');
 
-  const codexCfgPath = path.join(home, '.codex', 'config.toml');
-  if (fs.existsSync(codexCfgPath)) {
-    const toml = fs.readFileSync(codexCfgPath, 'utf8').toLowerCase();
-    if (toml.includes(`[plugins."${needle}"]`) || toml.includes(`[plugins."${baseName}@`)) hosts.push('codex');
-  }
-  const hasGeminiExt = (n) => fs.existsSync(path.join(home, '.gemini', 'extensions', n, 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', n, '.gemini-extension-install.json'));
-  if (hasGeminiExt(baseName)) hosts.push('gemini');
+  const toml = readTextSafe(path.join(home, '.codex', 'config.toml')).toLowerCase();
+  if (toml.includes(`[plugins."${needle}"]`) || toml.includes(`[plugins."${baseName}@`)) hosts.push('codex');
+  if (hasGeminiExtension(home, baseName)) hosts.push('gemini');
   if (fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', baseName))) hosts.push('antigravity');
   return { found: hosts.length > 0, hosts };
 }
@@ -128,8 +131,12 @@ export function verifyTools({
       results.push({ name: tool.name, role: tool.role, kind: tool.kind, enabled: true, status: det.found ? 'verified' : 'missing', hosts: det.hosts, version_expected: tool.version, license: tool.license, license_ok: !licBad, upstream: tool.upstream, ok });
       continue;
     }
-    const binPath = resolveToolBinary(tool, cfg);
+    const binPath = resolveToolBinary(tool, cfg) || (tool.kind === 'npm_cli' && tool.name === 'cc-safety-net' ? findOnPath(['ccsn'], process.env) : null);
     if (!binPath) {
+      if (tool.kind === 'npm_cli' && tool.name === 'cc-safety-net' && fs.existsSync(path.join(os.homedir(), '.cc-safety-net'))) {
+        results.push({ name: tool.name, role: tool.role, kind: tool.kind, enabled: true, status: 'verified', version_expected: tool.version, version_detected: 'npx-configured', license: tool.license, license_ok: !licBad, upstream: tool.upstream, ok: !licBad });
+        continue;
+      }
       if (tool.role === 'core') coreFailures += 1;
       results.push({ name: tool.name, role: tool.role, kind: tool.kind, enabled: true, status: 'missing', version_expected: tool.version, license: tool.license, upstream: tool.upstream, ok: tool.role !== 'core' && !licBad });
       continue;
@@ -204,7 +211,7 @@ export function probeLocalSurfaces(cfg = resolveRuntimeConfig(), env = process.e
       codex_plugin_cc: pluginState('codex-plugin-cc', () => detectHostPlugin('codex@openai-codex', home).found),
       deliberation: pluginState('deliberation', () => detectHostPlugin('deliberation', home).found),
       codync: pluginState('codync', () => Boolean(findOnPath(['codync-host'], env) || siblingExe('CollabHub/bin', 'codync-host'))),
-      jules_extension: pluginState('jules', () => fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', 'gemini-extension.json'))),
+      jules_extension: pluginState('jules', () => hasGeminiExtension(home, 'gemini-cli-jules')),
     },
   };
 }
@@ -218,12 +225,11 @@ export function getToolPath(name, cfg = resolveRuntimeConfig()) {
 
 export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) {
   const home = os.homedir();
-  const readTxt = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '');
-  const claudeTxt = readTxt(path.join(home, '.claude', 'settings.json'));
-  const codexCfg = readTxt(path.join(home, '.codex', 'config.toml'));
-  const codexHooks = readTxt(path.join(home, '.codex', 'hooks.json'));
-  const geminiCfg = readTxt(path.join(home, '.gemini', 'settings.json'));
-  const agyHooks = readTxt(path.join(home, '.gemini', 'config', 'plugins', 'collab-hub-default', 'hooks.json'));
+  const claudeTxt = readTextSafe(path.join(home, '.claude', 'settings.json'));
+  const codexCfg = readTextSafe(path.join(home, '.codex', 'config.toml'));
+  const codexHooks = readTextSafe(path.join(home, '.codex', 'hooks.json'));
+  const geminiCfg = readTextSafe(path.join(home, '.gemini', 'settings.json'));
+  const agyHooks = readTextSafe(path.join(home, '.gemini', 'config', 'plugins', 'collab-hub-default', 'hooks.json'));
 
   const hosts = {
     claude: {
@@ -242,8 +248,8 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
     },
     gemini: {
       cli: Boolean(findOnPath(['gemini'], env)),
-      extension_linked: fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', '.gemini-extension-install.json')),
-      jules_extension: fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', '.gemini-extension-install.json')),
+      extension_linked: hasGeminiExtension(home, 'collab-hub'),
+      jules_extension: hasGeminiExtension(home, 'gemini-cli-jules'),
       hooks_configured: geminiCfg.includes('prompt-route') || geminiCfg.includes('BeforeAgent'),
     },
     antigravity: {

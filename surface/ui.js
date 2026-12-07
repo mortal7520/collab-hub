@@ -39,9 +39,13 @@ function renderEngines() {
   });
   const surf = state.local_surfaces || {};
   const surfPills = Object.entries(surf).map(([k, v]) => {
-    const label = Array.isArray(v) ? `${k}:${v.length}` : `${k}:${v}`;
-    const cls = (Array.isArray(v) ? v.length > 0 : v === 'ready') ? 'ok' : '';
-    return `<span class="badge ${cls}">${esc(label)}</span>`;
+    if (Array.isArray(v)) return `<span class="badge ${v.length > 0 ? 'ok' : ''}">${esc(`${k}:${v.length}`)}</span>`;
+    if (v && typeof v === 'object') {
+      const vals = Object.values(v);
+      const ready = vals.filter((s) => s === 'ready').length;
+      return `<span class="badge ${ready > 0 ? 'ok' : ''}" title="${esc(JSON.stringify(v))}">${esc(`${k}:${ready}/${vals.length}`)}</span>`;
+    }
+    return `<span class="badge ${v === 'ready' ? 'ok' : ''}">${esc(`${k}:${v}`)}</span>`;
   });
   $('engineBar').innerHTML = [...enginePills, ...surfPills].join('');
 }

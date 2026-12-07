@@ -21,7 +21,7 @@ const ACCOUNT_ENV = {
   agy: [],
 };
 
-function resolveOfficialCliBin(protocol, cfg = null, env = process.env) {
+export function resolveOfficialCliBin(protocol, cfg = null, env = process.env) {
   const custom = cfg?.integrations?.cliSessionProviders?.[protocol]?.native_path;
   if (custom && fs.existsSync(custom)) return custom;
   const win = process.platform === 'win32';

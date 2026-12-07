@@ -11,15 +11,16 @@ const REVIEW_RE = /\b(?:code\s*review|adversarial[\s-]*review|blind[\s-]*review|
 const DEBATE_RE = /\b(?:consensus|ask-all|deliberation|second\s+opinion)\b|多模型(?:讨论|辩论|合议|评审)|架构(?:辩论|合议|评审)/i;
 const PARALLEL_RE = /并行(?:修改|处理|开发|跑|执行)|同时(?:修改|处理|跑)|disjoint\s+file[_\s-]*sets|split\s+across\s+agents/i;
 
+const DELEGATE_VERB = '(?:交给|委派给?|让|派给?|丢给|发给|转给|delegate\\s+to|send\\s+to|assign\\s+to|hand\\s*off\\s+to|offload\\s+to|run\\s+(?:on|in|with))';
 const MEMBER_PATTERNS = [
-  ['codex-cloud', /\bcodex[\s-]*cloud\b/i],
-  ['jules', /\b(?:google\s+)?jules\b/i],
-  ['muse', /\b(?:meta\s+)?muse\b/i],
-  ['dots', /\b(?:openai\s+)?dots\b/i],
-  ['dsh', /\b(?:wsl\s+)?dsh\b|deepseek\s+harness/i],
-  ['gemini', /(?:交给|委派给?|让|派给?|丢给)\s*gemini\b|\bdelegate\s+to\s+gemini\b/i],
-  ['claude', /(?:交给|委派给?|让|派给?|丢给)\s*claude\b|\bdelegate\s+to\s+claude\b/i],
-  ['codex', /(?:交给|委派给?|让|派给?|丢给)\s*codex\b|\bdelegate\s+to\s+codex\b/i],
+  ['codex-cloud', new RegExp(`${DELEGATE_VERB}\\s*codex[\\s-]*cloud\\b`, 'i')],
+  ['jules', new RegExp(`${DELEGATE_VERB}\\s*(?:google\\s+)?jules\\b`, 'i')],
+  ['muse', new RegExp(`${DELEGATE_VERB}\\s*(?:meta\\s+)?muse\\b`, 'i')],
+  ['dots', new RegExp(`${DELEGATE_VERB}\\s*(?:openai\\s+)?dots\\b`, 'i')],
+  ['dsh', new RegExp(`${DELEGATE_VERB}\\s*(?:wsl\\s+)?(?:dsh|deepseek\\s+harness)\\b`, 'i')],
+  ['gemini', new RegExp(`${DELEGATE_VERB}\\s*gemini\\b`, 'i')],
+  ['claude', new RegExp(`${DELEGATE_VERB}\\s*claude\\b`, 'i')],
+  ['codex', new RegExp(`${DELEGATE_VERB}\\s*codex\\b`, 'i')],
 ];
 
 export function classifyPromptIntent(promptText, client = 'claude') {
@@ -117,8 +118,9 @@ function inspectDirtyCodeRepo(cwd) {
 function handleStopHook({ client, stdinText, cwd, env }) {
   const mode = String(env.COLLAB_HUB_STOP_GATE || 'remind').trim().toLowerCase();
   if (mode === 'off' || mode === '0' || mode === 'false') return '';
-  const payload = safeJsonParse(String(stdinText || '').trim(), {});
-  if (payload?.stop_hook_active === true) return '';
+  const rawIn = String(stdinText || '').trim();
+  const payload = safeJsonParse(rawIn, {});
+  if (payload?.stop_hook_active === true || /"stop_hook_active"\s*:\s*true/i.test(rawIn)) return '';
   const workDir = String(payload?.cwd || cwd || process.cwd());
   const dirty = inspectDirtyCodeRepo(workDir);
   if (!dirty) return '';
@@ -143,10 +145,12 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
     if (ev === 'post-tool') return { ok: true, output: '' };
     if (ev === 'prompt-route' || ev === 'user-prompt-submit' || ev === 'before-agent') {
       if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: '' };
-      const parsed = safeJsonParse(String(stdinText || '').trim(), null);
+      const rawIn = String(stdinText || '').trim();
+      const parsed = safeJsonParse(rawIn, null);
+      if (parsed === null && rawIn.startsWith('{')) return { ok: true, output: '' };
       const prompt = typeof parsed === 'object' && parsed !== null
         ? (parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '')
-        : String(stdinText || '');
+        : rawIn;
       const hit = classifyPromptIntent(prompt, client);
       if (!hit.matched) return { ok: true, output: '' };
       const eventName = client === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit';

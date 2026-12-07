@@ -9,7 +9,7 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C650%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C740%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
@@ -30,7 +30,7 @@ Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.
 
 | Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v10 (`main`) | Change |
 |---|---:|---:|---|
-| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,650 LOC** (21 files, max 365 LOC/file) | **-91.3%** |
+| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,740 LOC** (21 files, max 397 LOC/file) | **-91.1%** |
 | Runtime npm dependencies | Bundled React / Vite / Shiki (2.25 MiB `public/dist/`) | **0** (native Node.js 22+ ESM + zero-build UI) | **-100%** |
 | SQLite schema | 59 tables (`hub.db`) | **7 tables** (`v10.db`, read-only migration from `hub.db`) | **-88.1%** |
 | MCP surface | 57 tools across 4 profiles | **6 tools** | **-89.5%** |
@@ -49,7 +49,7 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10.1 Thin Shell (4,650 LOC, 0 npm deps)"]
+  subgraph Shell["CollabHub v10.1 Thin Shell (4,740 LOC, 0 npm deps)"]
     Surface["surface/ (6 MCP tools, 10 HTTP routes, intent-routing hooks)"]
     Gates["core/gates.mjs (Tier-2 Approval + Windows Hello UV)"]
     Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]

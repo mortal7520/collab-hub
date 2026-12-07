@@ -9,7 +9,7 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C650%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C740%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
@@ -30,7 +30,7 @@ CollabHub 用一个本机控制面协同调度 **10 个本地与云端编码引�
 
 | 维度 | 旧版单体（`legacy/v7-monolith`） | CollabHub v10（`main`） | 变化 |
 |---|---:|---:|---|
-| 生产代码行数 | 53,155 行（194 个 `src/` + 44 个 `web/src/`） | **4,650 行**（21 个文件，单文件上限 365 行） | **-91.3%** |
+| 生产代码行数 | 53,155 行（194 个 `src/` + 44 个 `web/src/`） | **4,740 行**（21 个文件，单文件上限 397 行） | **-91.1%** |
 | 运行时 npm 依赖 | React / Vite / Shiki 打包（2.25 MiB `public/dist/`） | **0 依赖**（原生 Node.js 22+ ESM + 零构建 UI） | **归零** |
 | SQLite 数据表 | 59 张表（`hub.db`） | **7 张表**（全新 `v10.db`，只读迁移旧库） | **-88.1%** |
 | MCP 工具数 | 57 个（4 套 profile） | **6 个** | **-89.5%** |
@@ -49,7 +49,7 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10.1 极简薄壳 (4,650 LOC, 0 npm 依赖)"]
+  subgraph Shell["CollabHub v10.1 极简薄壳 (4,740 LOC, 0 npm 依赖)"]
     Surface["surface/ (6 个 MCP 工具, 10 条 HTTP 路由, 意图路由 Hook)"]
     Gates["core/gates.mjs (Tier-2 闸门 + Windows Hello 校验)"]
     Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]

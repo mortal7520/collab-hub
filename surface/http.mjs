@@ -211,7 +211,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
         const plan = planExecution(db, { prompt: body.prompt || '', member: body.member || 'auto', role: body.role || 'implementer', intent: body.intent || 'implement', fileSets: body.file_sets || [], requiredCapabilities: reqCaps, leasesAvailable: mail.ok });
         const task = createTask(db, { title: body.title || '', prompt: body.prompt || '', member: plan.workers[0].member, role: body.role || 'implementer', intent: body.intent || 'implement', projectDir: body.project_dir || cfg.workspaceRoot, fileSets: body.file_sets || [], requiredCapabilities: reqCaps, maxCiRounds: body.max_ci_rounds || 2 });
         if (body.execute) {
-          executeTask(db, task.id, { intent: body.intent || 'implement', cfg })
+          executeTask(db, task.id, { intent: body.intent || 'implement', approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run), cfg })
             .then((t) => broadcast('task', { id: t.id, status: t.status }))
             .catch(() => broadcast('task', { id: task.id, status: 'failed' }));
         }
@@ -226,7 +226,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
         let out;
         if (op === 'cancel') out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
         else if (op === 'resume') {
-          executeTask(db, taskId, { intent: body.intent || null, cfg })
+          executeTask(db, taskId, { intent: body.intent || null, approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run), cfg })
             .then((t) => broadcast('task', { id: t.id, status: t.status }))
             .catch((err) => {
               if (err?.status_code !== 409) broadcast('task', { id: taskId, status: getTask(db, taskId)?.status || 'failed' });

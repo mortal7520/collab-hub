@@ -239,11 +239,36 @@ test('Task 5: sync-hosts emits clean 5-host manifests obeying Codex subdir rule,
   const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-home-'));
   fs.mkdirSync(path.join(fakeHome, '.gemini', 'extensions', 'collab-hub'), { recursive: true });
   fs.writeFileSync(path.join(fakeHome, '.gemini', 'extensions', 'collab-hub', '.gemini-extension-install.json'), '{"type":"link"}', 'utf8');
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'extensions', 'gemini-cli-jules'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'extensions', 'gemini-cli-jules', '.gemini-extension-install.json'), '{"type":"link"}', 'utf8');
   const linkedDoc = JSON.parse(execFileSync(process.execPath, [cli, 'doctor'], {
     env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, COLLAB_HUB_APP_ROOT: tmpDir, COLLAB_HUB_DB_PATH: path.join(tmpDir, 'v10.db') },
     encoding: 'utf8', timeout: 8000, windowsHide: true,
   }));
   assert.equal(linkedDoc.hosts.gemini.extension_linked, true);
+  assert.equal(linkedDoc.oss_plugins.jules_extension, 'ready', 'Fix #10: linked jules extension must match doctor');
   fs.rmSync(fakeHome, { recursive: true, force: true });
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Final Fix #6, #8, #9: negative intent tests, malformed/truncated stdin safety, clean DSH docs, and Web UI formatting', async () => {
+  assert.equal(classifyPromptIntent('fix the loading dots spinner in CSS', 'claude').matched, false);
+  assert.equal(classifyPromptIntent('explain how codex-cloud works under the hood', 'claude').matched, false);
+  const revDots = classifyPromptIntent('review the three dots menu diff', 'claude');
+  assert.equal(revDots.kind, 'review');
+
+  const malJson = await runHostHook('prompt-route', { client: 'codex', stdinText: '{"cwd":"/tmp/dots-project","prompt":"hi', env: { ...process.env } });
+  assert.equal(malJson.output, '');
+
+  const truncStop = await runHostHook('stop', { client: 'claude', cwd: REPO_ROOT, stdinText: '{"stop_hook_active":true,"big":"abc', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'block' } });
+  assert.equal(truncStop.output, '');
+
+  const dshDoc = buildHostArtifacts(REPO_ROOT)['docs/dsh-integration.md'];
+  assert.equal(dshDoc.includes('--author dsh'), false);
+  assert.equal(dshDoc.includes('/mnt/d/'), false);
+
+  const uiHtml = fs.readFileSync(path.join(REPO_ROOT, 'surface', 'ui.html'), 'utf8');
+  const uiJs = fs.readFileSync(path.join(REPO_ROOT, 'surface', 'ui.js'), 'utf8');
+  for (const id of ['gemini', 'codex-cloud', 'jules', 'dots']) assert.match(uiHtml, new RegExp(`value="${id}"`));
+  assert.match(uiJs, /typeof v === 'object'/);
 });

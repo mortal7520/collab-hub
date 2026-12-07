@@ -149,19 +149,19 @@ export function selectEngine(db, {
 
 export async function runEngineTurn(db, agent, {
   cwd, prompt, intent = 'review', sessionId = null, externalId = null, trackKey = null, cfg = resolveRuntimeConfig(),
-  onSpawn = null, onExternalRef = null, stepMs = 180000, totalMs = 300000, testExecutor = null,
+  approvalId = null, dryRun = false, onSpawn = null, onExternalRef = null, stepMs = 180000, totalMs = 300000, testExecutor = null,
 } = {}) {
   try {
     if (typeof testExecutor === 'function') {
-      return await testExecutor(agent, { cwd, prompt, intent, sessionId, externalId, trackKey, onSpawn, onExternalRef });
+      return await testExecutor(agent, { cwd, prompt, intent, sessionId, externalId, trackKey, approvalId, dryRun, onSpawn, onExternalRef });
     }
     if (agent.driver === 'codex-cli') return await runOfficialCliTurn('codex', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
     if (agent.driver === 'claude-cli') return await runOfficialCliTurn('claude', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
     if (agent.driver === 'agy-acp') return await runOfficialCliTurn('agy', { cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
-    if (agent.driver === 'gemini-cli') return await runGeminiCliTurn({ cwd, prompt, intent, sessionId, cfg, trackKey, onSpawn, stepMs, totalMs });
+    if (agent.driver === 'gemini-cli') return await runGeminiCliTurn({ cwd, prompt, intent, sessionId, trackKey, onSpawn, stepMs, totalMs });
     if (agent.driver === 'codex-cloud') return await runCodexCloudTurn({ cwd, prompt, externalId, cfg, trackKey, onSpawn, onExternalRef, stepMs, totalMs, envId: agent.config?.env_id, branch: agent.config?.branch });
     if (agent.driver === 'jules-cli') return await runJulesCliTurn({ cwd, prompt, externalId, trackKey, onSpawn, onExternalRef, stepMs, totalMs, repoName: agent.config?.repo_name });
-    if (agent.driver === 'dots-github') return await runDotsGithubTurn(db, { cwd, prompt, externalId, approvalId: agent.config?.approval_id || null, dryRun: Boolean(agent.config?.dry_run), repoName: agent.config?.repo_name, onExternalRef, stepMs });
+    if (agent.driver === 'dots-github') return await runDotsGithubTurn(db, { cwd, prompt, externalId, approvalId: approvalId ?? agent.config?.approval_id ?? null, dryRun: Boolean(dryRun || agent.config?.dry_run), repoName: agent.config?.repo_name, onExternalRef, stepMs });
     if (agent.driver === 'dsh-baton') {
       // Persist run_id immediately on dsh_send; loop dsh_wait with cursor until explicit terminal state!
       let runId = externalId || null;

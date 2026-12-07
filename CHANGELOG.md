@@ -2,7 +2,7 @@
 
 ## v10.1.0 (2026-12-07)
 
-Universal direct-chat auto-activation and deep MIT / Apache-2.0 open-source ecosystem unification across all 5 local hosts and 4 cloud lanes (`4,650 / 5,000` prod LOC, 21 files, max `365` LOC/file, `0` runtime npm deps, `0` fallow issues/clones).
+Universal direct-chat auto-activation and deep MIT / Apache-2.0 open-source ecosystem unification across all 5 local hosts and 4 cloud lanes (`4,740 / 5,000` prod LOC, 21 files, max `397` LOC/file, `0` runtime npm deps, `0` fallow issues/clones).
 
 ### Multi-Host Auto-Activation & OSS Slots
 - **Canonical 5-host generator (`scripts/sync-hosts.mjs` + CI drift gate)**: Generates native manifests from one source (`docs/tool-guide.md`) for Claude Code (`.claude-plugin/`), Codex CLI (`.agents/plugins/marketplace.json` + strict subdirectory `plugins/collab-hub/.codex-plugin/` obeying `openai/codex#17066`), Gemini CLI (`gemini-extension.json`), Antigravity (`.agents/skills/` + `.gemini/skills/` + `.agents/mcp.json`), and WSL DSH (`docs/dsh-integration.md`).

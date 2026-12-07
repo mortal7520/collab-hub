@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { decideApproval } from '../core/gates.mjs';
+import { resolveRuntimeConfig } from '../core/config.mjs';
 import { listAgents, openDb, setCooldown } from '../core/db.mjs';
 import { runCodexCloudTurn, runDotsGithubTurn, runGeminiCliTurn, runJulesCliTurn } from '../core/cloud-drivers.mjs';
 import { runEngineTurn, selectEngine } from '../core/engines.mjs';
@@ -258,6 +260,126 @@ test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, 
   db.close();
 });
 
+test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-attach, Dots needs_human->approve->resume, and codexCloudEnvId config', async () => {
+  // #1 & #4: Gemini passes multi-line/metachar prompt via stdin (never argv) and uses --resume (not --session-file)
+  let gemCall = null;
+  const nastyPrompt = '- bullet 1\n& calc.exe | echo %PATH% > evil';
+  await runGeminiCliTurn({
+    cwd: os.tmpdir(), prompt: nastyPrompt, intent: 'review', sessionId: 'gem_s1',
+    execRunner: async (exe, args, opts) => { gemCall = { exe, args, opts }; return { code: 0, stdout: '{"response":"ok"}', stderr: '' }; },
+  });
+  assert.equal(gemCall.args.some((a) => a.includes('calc.exe')), false, 'prompt must never be passed in argv');
+  assert.equal(gemCall.opts.stdinText, nastyPrompt);
+  assert.equal(gemCall.args.includes('--resume'), true);
+  assert.equal(gemCall.args.includes('--session-file'), false);
+
+  // #1: Codex Cloud puts -- before prompt so leading '-' is never parsed as a flag
+  let ccCall = null;
+  await runCodexCloudTurn({
+    cwd: os.tmpdir(), prompt: '- fix leading dash', envId: 'env_1',
+    execRunner: async (exe, args) => { ccCall = { exe, args }; return { code: 0, stdout: 'task_abc123', stderr: '' }; },
+  });
+  const dashIdx = ccCall.args.indexOf('--');
+  assert.ok(dashIdx >= 0 && ccCall.args[dashIdx + 1] === '- fix leading dash', 'codex cloud exec must place -- before prompt');
+
+  // #2: Cloud task enters dispatched (not completed), survives reboot reconciler, and resumes via externalId re-attach
+  const db = openDb(':memory:');
+  const cloudTask = createTask(db, { prompt: 'cloud work', member: 'codex-cloud' });
+  let submitCount = 0;
+  let pollCount = 0;
+  const mockCloudExec = async (_agent, opts) => {
+    if (!opts.externalId) {
+      submitCount += 1;
+      opts.onExternalRef?.({ external_id: 'task_cld_77' });
+      return { ok: true, external_id: 'task_cld_77', pending_remote: true, text: 'queued' };
+    }
+    pollCount += 1;
+    return { ok: true, external_id: opts.externalId, reattached: true, pending_remote: false, text: 'cloud diff ready' };
+  };
+  const dispatched = await executeTask(db, cloudTask.id, { testExecutor: mockCloudExec });
+  assert.equal(dispatched.status, 'dispatched');
+  assert.equal(dispatched.external_id, 'task_cld_77');
+  assert.equal(submitCount, 1);
+
+  const rec = await reconcileOnce(db, { currentBootId: 'boot_after_restart' });
+  assert.equal(rec.orphaned_tasks.length, 0);
+  assert.ok(rec.preserved_remote_tasks.some((r) => r.task_id === cloudTask.id));
+
+  const finished = await executeTask(db, cloudTask.id, { testExecutor: mockCloudExec });
+  assert.equal(finished.status, 'completed');
+  assert.equal(submitCount, 1, 'resume MUST NOT re-submit cloud task');
+  assert.equal(pollCount, 1, 'resume MUST poll via externalId');
+
+  // #3: Dots APPROVAL_REQUIRED transitions task to needs_human (resumable), then human approve + resume with approvalId succeeds
+  const dotsTask = createTask(db, { prompt: 'investigate regression', member: 'dots' });
+  const blocked = await executeTask(db, dotsTask.id, {
+    testExecutor: async (_agent, opts) => runDotsGithubTurn(db, {
+      cwd: os.tmpdir(), prompt: opts.prompt, repoName: 'mortal7520/collab-hub',
+      approvalId: opts.approvalId, dryRun: opts.dryRun,
+      execRunner: async () => ({ code: 0, stdout: 'https://github.com/mortal7520/collab-hub/issues/99\n', stderr: '' }),
+    }),
+  });
+  assert.equal(blocked.status, 'needs_human', 'APPROVAL_REQUIRED must pause task in needs_human');
+  const aprRow = db.prepare("SELECT id FROM approvals WHERE status = 'pending' AND action = 'external_send' ORDER BY created_at DESC LIMIT 1").get();
+  assert.ok(aprRow?.id);
+  decideApproval(db, aprRow.id, { decision: 'approve', verifiedActor: 'human:ui' });
+  const approvedRun = await executeTask(db, dotsTask.id, {
+    approvalId: aprRow.id,
+    testExecutor: async (_agent, opts) => runDotsGithubTurn(db, {
+      cwd: os.tmpdir(), prompt: opts.prompt, repoName: 'mortal7520/collab-hub',
+      approvalId: opts.approvalId, dryRun: opts.dryRun,
+      execRunner: async () => ({ code: 0, stdout: 'https://github.com/mortal7520/collab-hub/issues/99\n', stderr: '' }),
+    }),
+  });
+  assert.equal(approvedRun.status, 'dispatched');
+  assert.equal(approvedRun.external_id, '99');
+
+  // #5: resolveRuntimeConfig loads codexCloudEnvId from integrations.json
+  const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-cfg-'));
+  fs.mkdirSync(path.join(tmpCfg, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(tmpCfg, 'data', 'integrations.json'), JSON.stringify({ codexCloudEnvId: 'env_from_file' }), 'utf8');
+  const loadedCfg = resolveRuntimeConfig({ ...process.env, COLLAB_HUB_APP_ROOT: tmpCfg, COLLAB_HUB_CODEX_CLOUD_ENV: '' });
+  assert.equal(loadedCfg.integrations.codexCloudEnvId, 'env_from_file');
+  fs.rmSync(tmpCfg, { recursive: true, force: true });
+  db.close();
+});
+
+test('Final Fix #7: workingTree blocks host-env author spoofing, excludes remote_cloud auto-reviewers, and includes untracked files (excluding secrets)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-wt-fix7-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'brand-new.mjs'), 'export const fresh = 42;\n', 'utf8');
+  fs.writeFileSync(path.join(dir, '.env'), 'SECRET_TOKEN=supersecret\n', 'utf8');
+
+  const db = openDb(':memory:');
+  const prevClaude = process.env.CLAUDECODE;
+  process.env.CLAUDECODE = '1';
+  try {
+    await assert.rejects(
+      () => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'codex', reviewerMember: 'claude', spec: 'check' }),
+      (e) => e.code === 'AUTHOR_MISMATCH',
+    );
+    const res = await runBlindReview(db, { repoDir: dir, workingTree: true, spec: 'new file', execute: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.author, 'claude');
+    assert.equal(res.author_source, 'working_tree_host');
+    assert.match(res.packet.prompt, /export const fresh = 42;/);
+    assert.doesNotMatch(res.packet.prompt, /supersecret/);
+    const revAgent = listAgents(db).find((a) => a.id === res.reviewer);
+    assert.equal(revAgent.capabilities.includes('remote_cloud'), false, 'auto reviewer must never pick remote_cloud');
+
+    db.prepare("UPDATE agents SET enabled = 0 WHERE id IN ('codex', 'gemini', 'agy')").run();
+    await assert.rejects(
+      () => runBlindReview(db, { repoDir: dir, workingTree: true, spec: 'new file', execute: false }),
+      (e) => e.code === 'NO_AVAILABLE_ENGINE',
+    );
+  } finally {
+    if (prevClaude === undefined) delete process.env.CLAUDECODE;
+    else process.env.CLAUDECODE = prevClaude;
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Task 3: workingTree blind review works ad-hoc cross-family while preserving strict tracked-task verification', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-wt-rev-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
@@ -283,7 +405,7 @@ test('Task 3: workingTree blind review works ad-hoc cross-family while preservin
   const res = await runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'claude', spec: 'Add extra flag', execute: false });
   assert.equal(res.ok, true);
   assert.equal(res.author, 'claude');
-  assert.equal(res.author_source, 'working_tree_host');
+  assert.equal(res.author_source, 'working_tree_declared');
   assert.equal(res.verified_commit_author, false);
   assert.notEqual(res.reviewer_family, 'anthropic');
   assert.match(res.packet.prompt, /export const extra = true;/);

@@ -81,6 +81,7 @@ export function resolveRuntimeConfig(env = process.env) {
       museOperatorClient: pick('museOperatorClient', 'COLLAB_HUB_MUSE_CLIENT'),
       musePublisherSocket: pick('musePublisherSocket', 'COLLAB_HUB_MUSE_SOCKET'),
       musePeerIp: pick('musePeerIp', 'COLLAB_HUB_MUSE_PEER_IP'),
+      codexCloudEnvId: pick('codexCloudEnvId', 'COLLAB_HUB_CODEX_CLOUD_ENV'),
       cliSessionProviders: localInt.cliSessionProviders && typeof localInt.cliSessionProviders === 'object' ? localInt.cliSessionProviders : {},
     },
   };
