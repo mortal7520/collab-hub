@@ -234,5 +234,16 @@ test('Task 5: sync-hosts emits clean 5-host manifests obeying Codex subdir rule,
   assert.ok(doc.hosts && doc.cloud_lanes && doc.oss_plugins);
   for (const h of ['claude', 'codex', 'gemini', 'antigravity', 'dsh']) assert.ok(h in doc.hosts);
   for (const c of ['codex-cloud', 'jules', 'muse', 'dots']) assert.ok(c in doc.cloud_lanes);
+
+  // Linked Gemini extensions use .gemini-extension-install.json instead of copying gemini-extension.json
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-home-'));
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'extensions', 'collab-hub'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'extensions', 'collab-hub', '.gemini-extension-install.json'), '{"type":"link"}', 'utf8');
+  const linkedDoc = JSON.parse(execFileSync(process.execPath, [cli, 'doctor'], {
+    env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, COLLAB_HUB_APP_ROOT: tmpDir, COLLAB_HUB_DB_PATH: path.join(tmpDir, 'v10.db') },
+    encoding: 'utf8', timeout: 8000, windowsHide: true,
+  }));
+  assert.equal(linkedDoc.hosts.gemini.extension_linked, true);
+  fs.rmSync(fakeHome, { recursive: true, force: true });
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

@@ -45,7 +45,8 @@ function detectHostPlugin(pluginId, home = os.homedir()) {
     const toml = fs.readFileSync(codexCfgPath, 'utf8').toLowerCase();
     if (toml.includes(`[plugins."${needle}"]`) || toml.includes(`[plugins."${baseName}@`)) hosts.push('codex');
   }
-  if (fs.existsSync(path.join(home, '.gemini', 'extensions', baseName, 'gemini-extension.json'))) hosts.push('gemini');
+  const hasGeminiExt = (n) => fs.existsSync(path.join(home, '.gemini', 'extensions', n, 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', n, '.gemini-extension-install.json'));
+  if (hasGeminiExt(baseName)) hosts.push('gemini');
   if (fs.existsSync(path.join(home, '.gemini', 'config', 'plugins', baseName))) hosts.push('antigravity');
   return { found: hosts.length > 0, hosts };
 }
@@ -241,8 +242,8 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
     },
     gemini: {
       cli: Boolean(findOnPath(['gemini'], env)),
-      extension_linked: fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', 'gemini-extension.json')),
-      jules_extension: fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', 'gemini-extension.json')),
+      extension_linked: fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', 'collab-hub', '.gemini-extension-install.json')),
+      jules_extension: fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', 'gemini-extension.json')) || fs.existsSync(path.join(home, '.gemini', 'extensions', 'gemini-cli-jules', '.gemini-extension-install.json')),
       hooks_configured: geminiCfg.includes('prompt-route') || geminiCfg.includes('BeforeAgent'),
     },
     antigravity: {

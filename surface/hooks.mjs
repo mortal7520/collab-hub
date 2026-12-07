@@ -103,12 +103,12 @@ function formatContextPayload(client, hookEventName, text) {
 
 function inspectDirtyCodeRepo(cwd) {
   try {
-    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true });
+    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const files = status.split(/\r?\n/).map((l) => l.slice(3).trim()).filter((f) => f && CODE_FILE_RE.test(f));
     if (!files.length) return null;
     let diffBody = '';
     try {
-      diffBody = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024 }).slice(0, 32768);
+      diffBody = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).slice(0, 32768);
     } catch { /* initial commit or detached HEAD without HEAD ref */ }
     return { files, diffHash: sha256Hex(`${status}\n${diffBody}`) };
   } catch { return null; }
