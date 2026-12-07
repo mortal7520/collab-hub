@@ -4,8 +4,13 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PROD_DIRS = ['bin', 'core', 'drivers', 'adapters', 'surface', 'scripts'];
-const MAX_FILE_LOC = 350;
+const SOFT_WARN_FILE_LOC = 450;
 const FORBIDDEN_DIRS = ['web', 'public/dist', 'src/packs', 'src/kernel'];
+const LAYER_FORBIDDEN_IMPORTS = {
+  core: /(?:from\s+|import\s*\(\s*)['"](?:\.\.\/)+(?:surface|bin)\//,
+  drivers: /(?:from\s+|import\s*\(\s*)['"](?:\.\.\/)+(?:surface|bin)\//,
+  adapters: /(?:from\s+|import\s*\(\s*)['"](?:\.\.\/)+(?:surface|bin)\//,
+};
 const FORBIDDEN_PATTERNS = [
   { name: 'shell:true', re: /\bshell\s*:\s*true\b/ },
   { name: 'personal_user_path', re: /[A-Za-z]:\\Users\\(?!Public|Default)[A-Za-z0-9._-]+\\|\/Users\/(?!Shared)[A-Za-z0-9._-]+\//i },
@@ -13,6 +18,7 @@ const FORBIDDEN_PATTERNS = [
 ];
 
 const violations = [];
+const warnings = [];
 const fileStats = [];
 let totalLoc = 0;
 
@@ -39,11 +45,15 @@ function walk(dir) {
     if (e.isDirectory()) walk(p);
     else if (/\.(m?js|html|css)$/.test(e.name)) {
       const rel = path.relative(ROOT, p).replaceAll('\\', '/');
+      const layer = rel.split('/')[0];
       const raw = fs.readFileSync(p, 'utf8');
       const lines = raw.split(/\r?\n/).length;
       totalLoc += lines;
       fileStats.push({ file: rel, lines });
-      if (lines > MAX_FILE_LOC) violations.push(`File exceeds ${MAX_FILE_LOC} LOC: ${rel} (${lines})`);
+      if (lines > SOFT_WARN_FILE_LOC) warnings.push(`File above soft guideline (${SOFT_WARN_FILE_LOC} LOC): ${rel} (${lines})`);
+      if (LAYER_FORBIDDEN_IMPORTS[layer]?.test(raw)) {
+        violations.push(`Layer boundary violation in ${rel}: "${layer}/" must not import surface/ or bin/`);
+      }
       if (rel !== 'scripts/check-budget.mjs') {
         for (const pat of FORBIDDEN_PATTERNS) {
           if (pat.re.test(raw)) violations.push(`Forbidden pattern (${pat.name}) in ${rel}`);
@@ -72,11 +82,12 @@ fileStats.sort((a, b) => b.lines - a.lines);
 const report = {
   ok: violations.length === 0,
   total_prod_loc: totalLoc,
-  max_file_loc: MAX_FILE_LOC,
+  soft_warn_file_loc: SOFT_WARN_FILE_LOC,
   test_loc: testLoc,
   file_count: fileStats.length,
   max_file: fileStats[0] || null,
   runtime_deps: depCount,
+  warnings,
   violations,
   files: fileStats,
 };

@@ -54,7 +54,8 @@ const DB_COMMANDS = Object.freeze({
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
       member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
       verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: f.spec || prompt,
-      reviewerMember: f.reviewer || 'auto', executeReview: Boolean(f['execute-review']), cfg,
+      reviewerMember: f.reviewer || 'auto', sandboxProfile: f.sandbox || null,
+      executeReview: Boolean(f['execute-review']), cfg,
     });
   },
   race: (db, sub, f, cfg) => {
@@ -62,7 +63,8 @@ const DB_COMMANDS = Object.freeze({
     if (!prompt) throw new Error('Usage: collab-hub race --prompt "..." [--members codex,claude] [--verify "..."]');
     return runEngineRace(db, {
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
-      members: parseList(f.members || 'codex,claude'), verifyCmd: typeof f.verify === 'string' ? f.verify : null, cfg,
+      members: parseList(f.members || 'codex,claude'), verifyCmd: typeof f.verify === 'string' ? f.verify : null,
+      sandboxProfile: f.sandbox || null, cfg,
     });
   },
   resume: async (db, sub, f, cfg) => {

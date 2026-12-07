@@ -4,7 +4,10 @@ import path from 'node:path';
 import { assertSafeGitRef, assertSafeId, makeError, resolveRuntimeConfig } from '../core/config.mjs';
 import { recordAudit } from '../core/db.mjs';
 import { requireApproval } from '../core/gates.mjs';
+import { releaseWindowsSrtWriteRoots, SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
+
+const PROTECTED_WRITE_PREFIXES = ['.claude', '.codex', '.gemini', '.git/hooks'];
 
 const WEAVE_CODE_EXTS = ['*.js', '*.mjs', '*.cjs', '*.ts', '*.tsx', '*.jsx', '*.py', '*.rs', '*.go', '*.java', '*.c', '*.cpp', '*.h', '*.json', '*.yaml', '*.yml', '*.toml'];
 const WEAVE_MARKER_BEGIN = '# BEGIN collab-hub-weave-transient';
@@ -12,8 +15,8 @@ const WEAVE_MARKER_END = '# END collab-hub-weave-transient';
 const WEAVE_SETUP_BEGIN = '# BEGIN collab-hub-weave-setup';
 const WEAVE_SETUP_END = '# END collab-hub-weave-setup';
 
-function git(repoDir, args, { env = process.env, allowFail = false } = {}) {
-  const r = spawnSync('git', args, { cwd: repoDir, env, encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+function git(repoDir, args, { env = process.env, input = undefined, allowFail = false } = {}) {
+  const r = spawnSync('git', args, { cwd: repoDir, env, input, encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   if (!r.error && r.status === 0) return { ok: true, code: 0, stdout: String(r.stdout || ''), stderr: String(r.stderr || '') };
   const msg = String(r.stderr || r.error?.message || r.stdout || `exit ${r.status}`).trim();
   if (allowFail) return { ok: false, code: r.status ?? 1, stdout: String(r.stdout || ''), stderr: msg };
@@ -107,6 +110,87 @@ export function createWorktree(repoDir, { taskId, member = 'worker', baseRef = '
     worktree_path: worktreePath, branch_name: branchName, base_ref: baseRef, base_sha: baseSha,
     weave_available: Boolean(getToolPath('weave-driver', cfg)),
   };
+}
+
+function isProtectedWorktreePath(relPath) {
+  const segs = String(relPath || '').replaceAll('\\', '/').split('/').filter(Boolean);
+  const norm = segs.map((s) => (process.platform === 'win32' ? s.replace(/[. ]+$/, '').toLowerCase() : s)).join('/');
+  return PROTECTED_WRITE_PREFIXES.some((p) => {
+    const cmp = process.platform === 'win32' ? p.toLowerCase() : p;
+    return norm === cmp || norm.startsWith(`${cmp}/`);
+  });
+}
+
+function parsePorcelainZ(raw) {
+  const files = [];
+  const parts = String(raw || '').split('\0');
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const p1 = entry.slice(3);
+    if (p1) files.push(p1);
+    if ((xy.includes('R') || xy.includes('C')) && i + 1 < parts.length) {
+      i += 1;
+      if (parts[i]) files.push(parts[i]);
+    }
+  }
+  return [...new Set(files)];
+}
+
+/**
+ * Snapshots uncommitted edits inside an isolated `collab/*` worktree onto its own branch
+ * using NUL-delimited `status --porcelain -z` and `--literal-pathspecs --pathspec-from-file=- --pathspec-file-nul`.
+ * Unstages everything before staging safe non-secret/non-protected files (prevents pre-staged secret commits),
+ * disables GPG signing (`commit.gpgsign=false`), and catches errors cleanly without corrupting completed tasks.
+ */
+export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 'worker', summary = '' } = {}) {
+  try {
+    if (!worktreePath || !fs.existsSync(worktreePath)) return { committed: false, reason: 'missing_worktree' };
+    const branch = git(worktreePath, ['symbolic-ref', '--short', 'HEAD'], { allowFail: true }).stdout.trim();
+    if (!branch.startsWith('collab/')) return { committed: false, reason: 'non_collab_branch', branch };
+    const st = git(worktreePath, ['status', '--porcelain', '-z', '--untracked-files=all'], { allowFail: true });
+    if (!st.ok || !st.stdout) return { committed: false, reason: 'clean', branch };
+
+    const safeFiles = [];
+    const skippedSecrets = [];
+    const skippedProtected = [];
+    for (const file of parsePorcelainZ(st.stdout)) {
+      const posix = file.replaceAll('\\', '/');
+      if (SECRET_FILE_RE.test(posix)) skippedSecrets.push(file);
+      else if (isProtectedWorktreePath(posix)) skippedProtected.push(file);
+      else safeFiles.push(file);
+    }
+
+    // Always clear any pre-staged secrets/protected entries from index before staging safeFiles (handles unborn HEAD too)
+    const resetRes = git(worktreePath, ['reset', '--quiet'], { allowFail: true });
+    if (!resetRes.ok) git(worktreePath, ['rm', '--cached', '-r', '--quiet', '--', '.'], { allowFail: true });
+    if (!safeFiles.length) {
+      const reason = skippedSecrets.length ? 'only_secrets' : (skippedProtected.length ? 'only_protected' : 'clean');
+      return { committed: false, reason, branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+    }
+
+    const addRes = git(worktreePath, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+      input: `${safeFiles.join('\0')}\0`, allowFail: true,
+    });
+    if (!addRes.ok) return { committed: false, reason: 'commit_failed', branch, error: addRes.stderr.slice(0, 240) };
+
+    const staged = git(worktreePath, ['diff', '--cached', '--name-only'], { allowFail: true }).stdout.trim();
+    if (!staged) return { committed: false, reason: 'nothing_staged', branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+
+    const title = String(summary || `snapshot ${member} worktree changes`).replace(/\s+/g, ' ').trim().slice(0, 72);
+    const msg = `chore(collab): ${title}\n\nCollabHub-Task: ${taskId}\nCollabHub-Author: ${member}`;
+    const cRes = git(worktreePath, [
+      '-c', `user.name=CollabHub (${member})`,
+      '-c', `user.email=${member}@collab-hub.local`,
+      '-c', 'commit.gpgsign=false',
+      'commit', '--no-verify', '-m', msg,
+    ], { allowFail: true });
+    if (!cRes.ok) return { committed: false, reason: 'commit_failed', branch, error: cRes.stderr.slice(0, 240) };
+    return { committed: true, branch, sha: getHeadSha(worktreePath, 'HEAD'), files: safeFiles, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+  } catch (err) {
+    return { committed: false, reason: 'commit_failed', error: String(err.message || err).slice(0, 240) };
+  }
 }
 
 export function mergeWorktree(db, {
@@ -208,6 +292,8 @@ export function removeWorktree(db, {
   if (deleteBranch && branchName) requireApproval(db, 'delete_branch', branchOpts);
   if (worktreePath && fs.existsSync(worktreePath)) {
     git(repoDir, ['worktree', 'remove', ...(dirty ? ['--force'] : []), worktreePath]);
+    const srtWinPath = process.platform === 'win32' ? getToolPath('srt-win') : null;
+    if (srtWinPath) releaseWindowsSrtWriteRoots({ srtWinPath, forgetRoots: [worktreePath] });
   }
   if (deleteBranch && branchName) git(repoDir, ['branch', '-D', branchName]);
   return { ok: true, removed_worktree: worktreePath, deleted_branch: Boolean(deleteBranch && branchName), was_dirty: dirty };

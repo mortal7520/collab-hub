@@ -1,13 +1,42 @@
 import { makeError, nowIso, parseRetryAfterSeconds, resolveRuntimeConfig } from '../core/config.mjs';
 import { getActiveCooldown, listAgents, setCooldown } from '../core/db.mjs';
 import { runProcess } from '../core/proc.mjs';
-import { extractCliErrorTail, probeOfficialCli, RATE_LIMIT_RE, runGeminiCliTurn, runOfficialCliTurn } from './cli.mjs';
+import { extractCliErrorTail, invalidateCliProbeCache, probeOfficialCli, RATE_LIMIT_RE, runGeminiCliTurn, runOfficialCliTurn } from './cli.mjs';
 import { probeCloudDriver, runCodexCloudTurn, runCodyncTurn, runDotsGithubTurn, runJulesCliTurn, runMagpieTurn } from './cloud.mjs';
 import { probeDshDriver, runDshBatonTurn, steerDshSession } from './dsh.mjs';
 import { probeMuseDriver, runMuseTailnetTurn } from './muse.mjs';
 
+const DOMAIN_PREFS = Object.freeze({
+  ui: ['claude', 'agy', 'codex', 'codync', 'dsh'],
+  backend: ['codex', 'claude', 'dsh', 'codync'],
+  writing: ['agy', 'claude', 'muse', 'codync'],
+  background: ['dsh', 'muse', 'codync', 'claude', 'codex'],
+});
+
+const DOMAIN_SIGNALS = Object.freeze({
+  ui: /\b(?:ui|ux|css|html|frontend|tailwind|animation|typography|webpage|styling)\b|审美|界面|前端|配色|排版|动效|视觉/g,
+  backend: /\b(?:backend|database|sqlite|sql|security|concurrency|mutex|race\s+condition|sandbox|kernel|refactor|transaction|lock)\b|后端|并发|安全|严谨|架构|内核|状态机|算法/g,
+  writing: /\b(?:copywriting|readme|changelog|blog|article|essay|documentation|prose)\b|文案|写作|润色|长文|文档/g,
+  background: /\b(?:wsl|linux|shell|bash|cron|cleanup|chore|smoke\s+test|batch|scrape)\b|杂活|后台|巡检|清理|脚本/g,
+});
+
+export function inferTaskDomain(prompt = '', role = 'implementer', requiredCapabilities = []) {
+  const caps = new Set((requiredCapabilities || []).map((c) => String(c).toLowerCase()));
+  if (caps.has('ui')) return 'ui';
+  if (caps.has('background') || caps.has('local_linux')) return 'background';
+  const txt = String(prompt || '').toLowerCase();
+  if (!txt) return role === 'researcher' ? 'writing' : (role === 'tester' ? 'background' : null);
+  let best = null;
+  let bestScore = 0;
+  for (const [dom, re] of Object.entries(DOMAIN_SIGNALS)) {
+    const score = (txt.match(re) || []).length;
+    if (score > bestScore) { bestScore = score; best = dom; }
+  }
+  return best;
+}
+
 export function selectEngine(db, {
-  member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [],
+  member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null,
 } = {}) {
   const now = nowIso();
   const banned = new Set(exclude || []);
@@ -31,19 +60,32 @@ export function selectEngine(db, {
     if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
     const check = isEligible(picked, false);
     if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
-    return { agent: picked, fallback_used: false, skipped: [] };
+    return { agent: picked, fallback_used: false, skipped: [], domain: null };
   }
 
+  const effDomain = domain || inferTaskDomain(prompt, role, requiredCapabilities);
+  const prefs = effDomain ? (DOMAIN_PREFS[effDomain] || []) : [];
+  const wantsLocal = intent === 'implement' && !requiredCapabilities.includes('remote_cloud');
+  const isLocalCapable = (a) => a.capabilities.some((c) => c === 'local_fs' || c === 'local_linux' || c === 'isolated_bot');
   const skipped = [];
   const sorted = [...agents].sort((a, b) => {
     const aRole = a.roles.includes(role) ? 0 : 1;
     const bRole = b.roles.includes(role) ? 0 : 1;
-    return (aRole - bRole) || (a.priority - b.priority);
+    if (aRole !== bRole) return aRole - bRole;
+    if (wantsLocal) {
+      const aLoc = isLocalCapable(a) ? 0 : 1;
+      const bLoc = isLocalCapable(b) ? 0 : 1;
+      if (aLoc !== bLoc) return aLoc - bLoc;
+    }
+    const aDom = prefs.indexOf(a.id);
+    const bDom = prefs.indexOf(b.id);
+    const domDiff = (aDom === -1 ? 99 : aDom) - (bDom === -1 ? 99 : bDom);
+    return domDiff || (a.priority - b.priority);
   });
 
   for (const a of sorted) {
     const check = isEligible(a, true);
-    if (check.ok) return { agent: a, fallback_used: skipped.length > 0, skipped };
+    if (check.ok) return { agent: a, fallback_used: skipped.length > 0, skipped, domain: effDomain };
     skipped.push({ id: a.id, reason: check.reason });
   }
   throw makeError('NO_AVAILABLE_ENGINE', `No eligible engine available (skipped: ${skipped.map((s) => `${s.id}:${s.reason}`).join(', ')})`);
@@ -72,7 +114,7 @@ const DRIVER_DISPATCH = Object.freeze({
   'codex-cloud': (_db, a, o) => runCodexCloudTurn({ ...o, envId: a.config?.env_id, branch: a.config?.branch }),
   'jules-cli': (_db, a, o) => runJulesCliTurn({ ...o, repoName: a.config?.repo_name }),
   'dots-github': (db, a, o) => runDotsGithubTurn(db, { ...o, approvalId: o.approvalId ?? a.config?.approval_id ?? null, dryRun: Boolean(o.dryRun || a.config?.dry_run), repoName: a.config?.repo_name }),
-  'codync-acp': (_db, a, o) => runCodyncTurn({ ...o, botName: a.config?.bot || null }),
+  'codync-acp': (_db, a, o) => runCodyncTurn({ ...o, botName: o.botName || null, defaultBot: a.config?.bot || null, roleBots: a.config?.role_bots || null }),
   'magpie-api': (_db, a, o) => runMagpieTurn(a, o),
   'generic-cli': (_db, a, o) => runGenericCli(a, o),
 });
@@ -90,6 +132,11 @@ export async function runEngineTurn(db, agent, opts = {}) {
     if (!handler) throw makeError('UNKNOWN_DRIVER', `Unsupported driver: ${agent.driver}`);
     return await handler(db, agent, fullOpts);
   } catch (err) {
+    if (err?.code === 'CLIENT_UNSUPPORTED') {
+      invalidateCliProbeCache(agent.id);
+      db.prepare("UPDATE agents SET status = 'needs_auth', fail_streak = 0, last_error = ?, last_probe_at = ? WHERE id = ?")
+        .run(String(err.message || 'client unsupported').slice(0, 200), nowIso(), agent.id);
+    }
     if (err?.is429 || err?.code === 'RATE_LIMITED' || RATE_LIMIT_RE.test(String(err?.message || ''))) {
       const parsed = Number(err.retry_after_s) || parseRetryAfterSeconds(err?.message || '') || 300;
       const cd = setCooldown(db, agent.id, parsed, err.message || 'HTTP 429 rate limited');
@@ -125,18 +172,38 @@ async function probeOneAgent(a, cfg) {
   if (a.driver === 'gemini-cli') return probeOfficialCli('gemini', cfg);
   if (a.driver === 'dsh-baton') return probeDshDriver(cfg);
   if (a.driver === 'muse-tailnet') return probeMuseDriver(cfg);
-  if (['codex-cloud', 'jules-cli', 'dots-github', 'codync-acp', 'magpie-api'].includes(a.driver)) return probeCloudDriver(a.driver, cfg);
+  if (['codex-cloud', 'jules-cli', 'dots-github', 'codync-acp', 'magpie-api'].includes(a.driver)) return probeCloudDriver(a.driver, cfg, a.config || {});
   return { status: a.enabled ? 'online' : 'offline', available: Boolean(a.enabled), detail: 'configured' };
 }
 
-export async function probeEngines(db, cfg = resolveRuntimeConfig()) {
+export async function probeEngines(db, cfg = resolveRuntimeConfig(), { concurrency = 2 } = {}) {
   const agents = listAgents(db);
   const now = nowIso();
   const upd = db.prepare('UPDATE agents SET status = ?, fail_streak = ?, last_probe_at = ?, last_error = ? WHERE id = ?');
   const results = [];
+  const probed = new Array(agents.length);
+  let cursor = 0;
 
-  const probed = await Promise.all(agents.map(async (a) => ({ a, r: await probeOneAgent(a, cfg) })));
+  // Bounded concurrency prevents 11-way subprocess probe storms on 16 GB RAM hosts; isolate per-agent probe errors
+  const workers = Array.from({ length: Math.min(Math.max(1, Number(concurrency) || 2), agents.length) }, async () => {
+    while (cursor < agents.length) {
+      const idx = cursor++;
+      const a = agents[idx];
+      try {
+        probed[idx] = { a, r: await probeOneAgent(a, cfg) };
+      } catch (err) {
+        probed[idx] = { a, r: { status: 'offline', available: false, detail: `probe error: ${String(err?.message || err).slice(0, 160)}` } };
+      }
+    }
+  });
+  await Promise.all(workers);
+
   for (const { a, r } of probed) {
+    // Preserve explicit CLIENT_UNSUPPORTED needs_auth state until API key / replacement auth is configured
+    if (a.driver === 'gemini-cli' && a.status === 'needs_auth' && /no longer supported/i.test(String(a.last_error || '')) && !process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY && r.status === 'online') {
+      results.push({ id: a.id, driver: a.driver, status: 'needs_auth', fail_streak: 0, detail: a.last_error });
+      continue;
+    }
     const isOk = r.status === 'online';
     const nextStreak = isOk ? 0 : (r.status === 'needs_auth' ? 0 : (a.fail_streak || 0) + 1);
     const nextStatus = r.status === 'needs_auth'

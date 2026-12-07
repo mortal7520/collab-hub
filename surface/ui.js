@@ -47,7 +47,16 @@ function renderEngines() {
     }
     return `<span class="badge ${v === 'ready' ? 'ok' : ''}">${esc(`${k}:${v}`)}</span>`;
   });
-  $('engineBar').innerHTML = [...enginePills, ...surfPills].join('');
+  const extraPills = [];
+  if (state.sandbox?.preferred_backend) {
+    const cls = state.sandbox.mode === 'os_enforced' ? 'ok' : 'warn';
+    extraPills.push(`<span class="badge ${cls}" title="${esc(JSON.stringify(state.sandbox))}">sandbox: ${esc(state.sandbox.preferred_backend)}</span>`);
+  }
+  if (state.ultra_burn?.available) {
+    const cls = state.ultra_burn.status === 'pass' ? 'ok' : 'warn';
+    extraPills.push(`<span class="badge ${cls}" title="${esc(state.ultra_burn.detail || '')}">ultra-burn: ${esc(state.ultra_burn.status)}</span>`);
+  }
+  $('engineBar').innerHTML = [...enginePills, ...extraPills, ...surfPills].join('');
 }
 
 function renderNeeds() {
@@ -60,15 +69,18 @@ function renderNeeds() {
   $('needsCount').textContent = String(pending.length + blocked.length);
 
   $('approvalsList').innerHTML = pending.length ? pending.map((a) => `
-    <div class="row">
-      <div>
-        <div><strong>${esc(a.action)}</strong> -> <code>${esc(a.target_id)}</code></div>
-        <div class="meta">${esc(a.summary)} | id=${esc(a.id)} | sha=${esc(String(a.payload_sha256 || '').slice(0, 12))}</div>
+    <div class="row" style="flex-direction:column;align-items:stretch">
+      <div style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+        <div>
+          <div><strong>${esc(a.action)}</strong> -> <code>${esc(a.target_id)}</code></div>
+          <div class="meta">${esc(a.summary)} | id=${esc(a.id)} | sha=${esc(String(a.payload_sha256 || '').slice(0, 12))}</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="primary" data-decide="approve" data-id="${esc(a.id)}">Approve</button>
+          <button class="danger" data-decide="reject" data-id="${esc(a.id)}">Reject</button>
+        </div>
       </div>
-      <div style="display:flex;gap:6px">
-        <button class="primary" data-decide="approve" data-id="${esc(a.id)}">Approve</button>
-        <button class="danger" data-decide="reject" data-id="${esc(a.id)}">Reject</button>
-      </div>
+      <details style="margin-top:6px"><summary class="meta" style="cursor:pointer">Inspect Tier-2 payload</summary><pre>${esc(JSON.stringify(a.payload || {}, null, 2))}</pre></details>
     </div>`).join('') : '<div class="empty">No pending Tier-2 approvals.</div>';
 
   $('blockedList').innerHTML = blocked.length ? blocked.map((t) => `
@@ -148,7 +160,10 @@ async function submitRun(execute) {
       method: 'POST',
       body: JSON.stringify({
         prompt, member: $('runMember').value, intent: $('runIntent').value,
-        file_sets: parseFileSets($('runFiles').value), execute,
+        file_sets: parseFileSets($('runFiles').value),
+        verify_cmd: $('runVerify')?.value.trim() || null,
+        sandbox_profile: $('runSandbox')?.value || null,
+        execute,
       }),
     });
     $('planPreview').style.display = 'block';

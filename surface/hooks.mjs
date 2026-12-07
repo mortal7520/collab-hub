@@ -19,6 +19,8 @@ const MEMBER_PATTERNS = [
   ['dots', new RegExp(`${DELEGATE_VERB}\\s*(?:openai\\s+)?dots\\b`, 'i')],
   ['codync', new RegExp(`${DELEGATE_VERB}\\s*codync\\b`, 'i')],
   ['dsh', new RegExp(`${DELEGATE_VERB}\\s*(?:wsl\\s+)?(?:dsh|deepseek\\s+harness)\\b`, 'i')],
+  ['agy', new RegExp(`${DELEGATE_VERB}\\s*(?:agy|antigravity)\\b`, 'i')],
+  ['magpie', new RegExp(`${DELEGATE_VERB}\\s*magpie\\b`, 'i')],
   ['gemini', new RegExp(`${DELEGATE_VERB}\\s*gemini\\b`, 'i')],
   ['claude', new RegExp(`${DELEGATE_VERB}\\s*claude\\b`, 'i')],
   ['codex', new RegExp(`${DELEGATE_VERB}\\s*codex\\b`, 'i')],
@@ -68,10 +70,11 @@ function runUltraBurnBrief(cfg, timeoutMs = 600) {
     let done = false;
     const finish = (txt) => { if (!done) { done = true; resolve(txt); } };
     const timer = setTimeout(() => finish(''), timeoutMs);
-    execFile(process.execPath, [advisor, '--brief'], { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' }, (err, stdout) => {
+    execFile(process.execPath, [advisor, '--probe', '--no-live'], { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' }, (err, stdout) => {
       clearTimeout(timer);
       if (err || !stdout) return finish('');
-      finish(String(stdout).trim().slice(0, 500));
+      const parsed = safeJsonParse(String(stdout).trim(), null);
+      finish(parsed?.detail ? `[Ultra Burn] ${String(parsed.detail).slice(0, 260)}` : String(stdout).trim().slice(0, 260));
     });
   });
 }
@@ -96,7 +99,10 @@ function readDbSummaryReadOnly(cfg) {
 }
 
 function formatContextPayload(client, hookEventName, text) {
-  if (!text) return '';
+  if (!text) return client === 'antigravity' ? '{}' : '';
+  if (client === 'antigravity') {
+    return JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] });
+  }
   if (client === 'claude' || client === 'gemini') {
     return JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } });
   }
@@ -126,23 +132,29 @@ function inspectDirtyCodeRepo(cwd) {
 }
 
 function handleStopHook({ client, stdinText, cwd, env }) {
+  const noop = client === 'antigravity' ? JSON.stringify({ decision: 'allow' }) : '';
   const mode = String(env.COLLAB_HUB_STOP_GATE || 'remind').trim().toLowerCase();
-  if (mode === 'off' || mode === '0' || mode === 'false') return '';
+  if (mode === 'off' || mode === '0' || mode === 'false') return noop;
+  if (client === 'antigravity' && mode !== 'block') return noop;
   const rawIn = String(stdinText || '').trim();
   const payload = safeJsonParse(rawIn, {});
-  if (payload?.stop_hook_active === true || /"stop_hook_active"\s*:\s*true/i.test(rawIn)) return '';
-  const workDir = String(payload?.cwd || cwd || process.cwd());
+  if (payload?.stop_hook_active === true || /"stop_hook_active"\s*:\s*true/i.test(rawIn)) return noop;
+  if (payload?.continuationActive === true || /"continuationActive"\s*:\s*true/i.test(rawIn)) return noop;
+  if (client === 'antigravity' && payload?.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') return noop;
+  const workDir = String(payload?.common?.cwd || payload?.cwd || payload?.workspacePaths?.[0] || payload?.workspaceRoots?.[0] || cwd || process.cwd());
   const dirty = inspectDirtyCodeRepo(workDir);
-  if (!dirty) return '';
+  if (!dirty) return noop;
 
-  const markerFile = path.join(os.tmpdir(), `collab-hub-stop-${sha256Hex(path.resolve(workDir)).slice(0, 12)}.txt`);
+  const markerKey = `${client}:${mode}:${path.resolve(workDir)}`;
+  const markerFile = path.join(os.tmpdir(), `collab-hub-stop-${sha256Hex(markerKey).slice(0, 12)}.txt`);
   try {
-    if (fs.existsSync(markerFile) && fs.readFileSync(markerFile, 'utf8').trim() === dirty.diffHash) return '';
+    if (fs.existsSync(markerFile) && fs.readFileSync(markerFile, 'utf8').trim() === dirty.diffHash) return noop;
     fs.writeFileSync(markerFile, dirty.diffHash, 'utf8');
   } catch { /* ignore temp marker failures */ }
 
   const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working --execute`' : '`collab-hub review --working --execute`';
   const msg = `[CollabHub] ${dirty.files.length} modified code file(s) detected (${dirty.files.slice(0, 3).join(', ')}). Consider running cross-family blind review via ${cmd} (toggle via COLLAB_HUB_STOP_GATE=remind|block|off).`;
+  if (client === 'antigravity') return JSON.stringify({ decision: 'continue', reason: msg });
   if (mode === 'block') return JSON.stringify({ decision: client === 'gemini' ? 'deny' : 'block', reason: msg });
   return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });
 }
@@ -150,27 +162,34 @@ function handleStopHook({ client, stdinText, cwd, env }) {
 export async function runHostHook(event, { client = 'claude', stdinText = '', cwd = process.cwd(), env = process.env, cfg = resolveRuntimeConfig() } = {}) {
   const guard = setTimeout(() => { process.exitCode = 0; }, HOOK_BUDGET_MS);
   guard.unref();
+  const emptyOut = client === 'antigravity' ? '{}' : '';
   try {
     const ev = String(event || 'session-start').toLowerCase();
-    if (ev === 'post-tool') return { ok: true, output: '' };
-    if (ev === 'prompt-route' || ev === 'user-prompt-submit' || ev === 'before-agent') {
-      if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: '' };
+    if (ev === 'post-tool') return { ok: true, output: emptyOut };
+    if (ev === 'prompt-route' || ev === 'user-prompt-submit' || ev === 'before-agent' || ev === 'pre-invocation') {
+      if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: emptyOut };
       const rawIn = String(stdinText || '').trim();
       const parsed = safeJsonParse(rawIn, null);
+      // Antigravity PreInvocation invocationNum is 0-indexed (0 = first call of turn, >=1 = post-tool continuation)
+      if (client === 'antigravity') {
+        const rawInv = parsed?.invocationNum ?? parsed?.invocation_num;
+        if (rawInv !== undefined && rawInv !== null && Number(rawInv) >= 1) return { ok: true, output: '{}' };
+        if (!parsed && /"invocation_?[Nn]um"\s*:\s*[1-9]\d*/.test(rawIn)) return { ok: true, output: '{}' };
+      }
       let prompt = '';
       if (parsed && typeof parsed === 'object') {
-        prompt = parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '';
+        prompt = parsed.lastUserInput ?? parsed.last_user_input ?? parsed.common?.lastUserInput ?? parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '';
       } else if (rawIn.startsWith('{')) {
         // Recover prompt prefix if oversized JSON stdin was truncated (never silently drop auto-route)
-        const m = /"(?:prompt|user_prompt|message)"\s*:\s*"((?:[^"\\]|\\.){1,4000})/i.exec(rawIn);
-        if (!m) return { ok: true, output: '' };
+        const m = /"(?:lastUserInput|last_user_input|prompt|user_prompt|message)"\s*:\s*"((?:[^"\\]|\\.){1,4000})/i.exec(rawIn);
+        if (!m) return { ok: true, output: emptyOut };
         prompt = safeJsonParse(`"${m[1]}"`, m[1]);
       } else {
         prompt = rawIn;
       }
       const hit = classifyPromptIntent(prompt, client);
-      if (!hit.matched) return { ok: true, output: '' };
-      const eventName = client === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit';
+      if (!hit.matched) return { ok: true, output: emptyOut };
+      const eventName = client === 'gemini' ? 'BeforeAgent' : (client === 'antigravity' ? 'PreInvocation' : 'UserPromptSubmit');
       return { ok: true, output: formatContextPayload(client, eventName, hit.directive) };
     }
     if (ev === 'stop' || ev === 'after-agent') {
@@ -185,7 +204,7 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
     if (ultra) lines.push(ultra);
     return { ok: true, output: formatContextPayload(client, 'SessionStart', lines.join('\n')) };
   } catch {
-    return { ok: true, output: '' };
+    return { ok: true, output: emptyOut };
   } finally {
     clearTimeout(guard);
   }

@@ -9,7 +9,7 @@
       "name": "collab-hub",
       "description": "Thin-shell multi-agent orchestrator wiring real MIT/Apache-2.0 OSS tools across local and cloud coding agents.",
       "source": "./",
-      "version": "11.0.0"
+      "version": "11.1.0"
     }
   ]
 }

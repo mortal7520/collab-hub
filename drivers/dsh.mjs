@@ -1,8 +1,12 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { makeError, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { promisify } from 'node:util';
+import { makeError, PKG_VERSION, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { killProcessTree } from '../core/proc.mjs';
+
+const execFileAsync = promisify(execFile);
+const DSH_PROBE_CACHE = new Map();
 
 const BATON_POOL = new Map();
 const DSH_TERMINAL_OK = new Set(['completed', 'done', 'succeeded', 'finished', 'idle', 'ended']);
@@ -79,7 +83,7 @@ function getBatonWorker(nodeExe, launcher) {
     });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
   });
-  entry.initialized = entry.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'collab-hub-v11', version: '11.0.0' } }, 15000)
+  entry.initialized = entry.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'collab-hub-v11', version: PKG_VERSION } }, 30000)
     .then(() => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
       releaseIfIdle();
@@ -163,8 +167,30 @@ export async function steerDshSession(task, message, cfg = resolveRuntimeConfig(
   return { ok: true, transport: 'dsh-baton:steer', result: r };
 }
 
-export function probeDshDriver(cfg = resolveRuntimeConfig()) {
+export async function probeDshDriver(cfg = resolveRuntimeConfig()) {
   const launcher = cfg?.integrations?.batonLauncher;
   if (!launcher || !fs.existsSync(launcher)) return { status: 'offline', available: false, detail: 'dsh-baton launcher not configured' };
+  const { wslDistro, wslUser, dshSocket } = cfg.integrations || {};
+  if (process.platform === 'win32' && wslDistro && wslUser) {
+    const cacheKey = `${wslDistro}:${wslUser}:${dshSocket || ''}`;
+    const hit = DSH_PROBE_CACHE.get(cacheKey);
+    if (hit && (Date.now() - hit.ts) < 60000) return hit.res;
+    try {
+      const checkScript = 'systemctl is-active dsh-web.service >/dev/null 2>&1 && { [ -z "$1" ] || test -S "$1"; } && echo LIVE';
+      const { stdout } = await execFileAsync(
+        'wsl.exe',
+        ['-d', wslDistro, '-u', wslUser, '--exec', '/bin/sh', '-c', checkScript, '_', String(dshSocket || '')],
+        { timeout: 6000, windowsHide: true, encoding: 'utf8' },
+      );
+      const live = String(stdout || '').includes('LIVE');
+      const res = live
+        ? { status: 'online', available: true, detail: 'dsh-baton + WSL dsh-web.service live' }
+        : { status: 'offline', available: false, detail: 'WSL dsh-web.service inactive or baton socket missing' };
+      DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), res });
+      return res;
+    } catch {
+      return { status: 'offline', available: false, detail: 'WSL dsh-web.service probe failed' };
+    }
+  }
   return { status: 'online', available: true, detail: 'dsh-baton launcher verified' };
 }

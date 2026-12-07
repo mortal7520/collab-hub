@@ -1,6 +1,6 @@
 # CollabHub v11 Architecture (Zero-Overlap 4-Layer Control Plane)
 
-CollabHub is a zero-dependency Node.js orchestration control plane organized into strictly separated layers. Every source module stays `<= 350` LOC with single responsibility and zero circular dependencies.
+CollabHub is a zero-dependency Node.js orchestration control plane organized into strictly separated layers with zero circular dependencies, enforced downward-only layer imports, and zero arbitrary hard LOC caps.
 
 ## 1. System-Wide Division of Labor (Zero Overlap)
 

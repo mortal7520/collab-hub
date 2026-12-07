@@ -1,14 +1,6 @@
 #!/usr/bin/env node
 import { ensureRuntimeDirs, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
-import { openDb } from '../core/db.mjs';
-import { probeSandbox } from '../core/sandbox.mjs';
-import { probeLocalSurfaces, runFleetDoctor, verifyTools } from '../core/tools.mjs';
-import { syncHosts } from '../scripts/sync-hosts.mjs';
 import { runHostHook, runStatuslineHud } from '../surface/hooks.mjs';
-import { createHttpServer } from '../surface/http.mjs';
-import { startMcpStdio } from '../surface/mcp.mjs';
-import { closeBatonPool } from '../drivers/dsh.mjs';
-import { runDbCommand } from './cli-commands.mjs';
 
 const BOOL_FLAGS = new Set([
   'execute', 'working', 'remove', 'check', 'verify', 'cancel', 'dry-run', 'compress',
@@ -18,8 +10,10 @@ const BOOL_FLAGS = new Set([
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
+  let passthrough = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    if (a === '--') { passthrough = argv.slice(i + 1); break; }
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
@@ -31,7 +25,7 @@ function parseArgs(argv) {
       }
     } else pos.push(a);
   }
-  return { cmd: pos[0] || 'help', sub: pos[1] || '', pos, flags };
+  return { cmd: pos[0] || 'help', sub: pos[1] || '', pos, flags, passthrough };
 }
 
 function out(obj) {
@@ -63,10 +57,10 @@ function readStdinBounded(idleMs = 180, maxMs = 450) {
   });
 }
 
-async function runFastCommand(cmd, sub, flags, cfg) {
+async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   if (cmd === 'hook') {
-    const ev = sub || 'session-start';
-    const needsStdin = ['prompt-route', 'user-prompt-submit', 'before-agent', 'stop', 'after-agent'].includes(ev);
+    const ev = String(sub || 'session-start').toLowerCase();
+    const needsStdin = ['prompt-route', 'user-prompt-submit', 'before-agent', 'pre-invocation', 'stop', 'after-agent'].includes(ev);
     const stdinText = needsStdin ? await readStdinBounded(180, 450) : '';
     const res = await runHostHook(ev, { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
     if (res.output) process.stdout.write(`${res.output}\n`);
@@ -82,14 +76,37 @@ async function runFastCommand(cmd, sub, flags, cfg) {
   }
   ensureRuntimeDirs(cfg);
   if (cmd === 'tools') {
+    const { probeLocalSurfaces, setToolSlotEnabled, verifyTools } = await import('../core/tools.mjs');
+    if (sub === 'disable' || sub === 'enable') {
+      if (!pos[2]) throw new Error(`Usage: collab-hub tools ${sub} <tool-name>`);
+      out(setToolSlotEnabled(pos[2], sub === 'enable', cfg));
+      return true;
+    }
     const report = verifyTools({ cfg, writeStatus: Boolean(flags.verify) });
     out({ ...report, local_surfaces: probeLocalSurfaces(cfg) });
     if (flags.verify && !report.ok) process.exitCode = 1;
     return true;
   }
-  if (cmd === 'doctor') { out({ version: PKG_VERSION, ...runFleetDoctor(cfg) }); return true; }
-  if (cmd === 'sandbox-check') { out({ version: PKG_VERSION, ...probeSandbox(cfg) }); return true; }
+  if (cmd === 'doctor') {
+    const { runFleetDoctor } = await import('../core/tools.mjs');
+    out({ version: PKG_VERSION, ...runFleetDoctor(cfg) });
+    return true;
+  }
+  if (cmd === 'sandbox-check') {
+    const { probeSandbox } = await import('../core/sandbox.mjs');
+    out({ version: PKG_VERSION, ...probeSandbox(cfg) });
+    return true;
+  }
+  if (cmd === 'sandbox-exec') {
+    const { runSandboxedCommand } = await import('../core/workflow.mjs');
+    const commandArgs = passthrough.length ? passthrough : pos.slice(1);
+    const res = await runSandboxedCommand({ cwd: flags.cwd || process.cwd(), commandArgs, sandboxProfile: flags.profile || 'strict', cfg });
+    out(res);
+    if (!res.ok) process.exitCode = res.code || 1;
+    return true;
+  }
   if (cmd === 'sync-hosts') {
+    const { syncHosts } = await import('../scripts/sync-hosts.mjs');
     const res = syncHosts({ check: Boolean(flags.check) });
     out(res);
     if (flags.check && !res.ok) process.exitCode = 1;
@@ -99,10 +116,17 @@ async function runFastCommand(cmd, sub, flags, cfg) {
 }
 
 async function main() {
-  const { cmd, sub, flags } = parseArgs(process.argv.slice(2));
+  const { cmd, sub, pos, flags, passthrough } = parseArgs(process.argv.slice(2));
   const cfg = resolveRuntimeConfig();
-  if (await runFastCommand(cmd, sub, flags, cfg)) return;
+  if (await runFastCommand(cmd, sub, pos, flags, passthrough, cfg)) return;
 
+  const [{ openDb }, { createHttpServer }, { startMcpStdio }, { closeBatonPool }, { runDbCommand }] = await Promise.all([
+    import('../core/db.mjs'),
+    import('../surface/http.mjs'),
+    import('../surface/mcp.mjs'),
+    import('../drivers/dsh.mjs'),
+    import('./cli-commands.mjs'),
+  ]);
   const db = openDb(cfg.dbPath);
   if (cmd === 'mcp') { startMcpStdio(db, cfg); return; }
   if (cmd === 'serve') {
@@ -124,7 +148,7 @@ async function main() {
   try {
     const result = await runDbCommand(db, cmd, sub, flags, cfg);
     if (result !== null) out(result);
-    else process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sync-hosts [--check] | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools --verify | import-v7 | muse-extract | hook | hud\n`);
+    else process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
   } finally {
     closeBatonPool();
     db.close();

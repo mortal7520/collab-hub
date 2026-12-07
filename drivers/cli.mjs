@@ -1,13 +1,25 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { findOnPath, makeError, parseRetryAfterSeconds, safeJsonParse } from '../core/config.mjs';
 import { runProcess } from '../core/proc.mjs';
-import {
-  buildIsolatedEnv, buildNativeBwrapArgs, buildWindowsSrtExecArgs, buildWslBwrapArgs,
-  grantWindowsSrtWriteRoots, pickSrtEnvOverlay, prepareSandboxExecution, releaseWindowsSrtWriteRoots,
-} from '../core/sandbox.mjs';
+import { applyOsSandboxWrapper, buildIsolatedEnv } from '../core/sandbox.mjs';
+
+export { applyOsSandboxWrapper };
+
+const execFileAsync = promisify(execFile);
+const CLI_PROBE_CACHE = new Map();
+const CLI_PROBE_TTL_MS = 5 * 60 * 1000;
+
+export function invalidateCliProbeCache(protocol = null) {
+  if (!protocol) { CLI_PROBE_CACHE.clear(); return; }
+  for (const k of CLI_PROBE_CACHE.keys()) {
+    if (k.startsWith(`${protocol}:`)) CLI_PROBE_CACHE.delete(k);
+  }
+}
 
 export const RATE_LIMIT_RE = /\b429\b|rate.?limit|usage\s+limit|too many requests|quota\s*(?:exceeded|exhausted|limit)|overloaded_error|resource.?exhausted|purchase\s+more\s+credits|try\s+again\s+at/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
@@ -79,48 +91,6 @@ function makeScratchDir(appRoot) {
 
 function cleanScratchDir(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1 }); } catch { /* ignore */ }
-}
-
-export function applyOsSandboxWrapper(exe, args, { sandboxProfile, cwd, scratchDir, env, cfg, probeResult = null, skipAclGrant = false } = {}) {
-  if (!sandboxProfile) return { exe, args, cleanup: null };
-  const prep = prepareSandboxExecution({ profileName: sandboxProfile, cwd, scratchDir, cfg, probeResult });
-  if (prep.backend === 'srt-win' && prep.srt_win) {
-    // Forward safe non-secret proxy/CA/config/TEMP vars via --env (never expose raw *_API_KEY on CLI command lines)
-    const envOverlay = pickSrtEnvOverlay(env);
-    let grantedRoots = [];
-    let cleanup = null;
-    if (prep.write_roots.length > 0 && prep.sandbox_sid) {
-      if (!skipAclGrant) {
-        grantWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, sandboxSid: prep.sandbox_sid, writeRoots: prep.write_roots, denyWrite: prep.deny_write });
-        cleanup = () => releaseWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, forgetRoots: [scratchDir] });
-      }
-      grantedRoots = prep.write_roots;
-    }
-    const built = buildWindowsSrtExecArgs({
-      srtWinPath: prep.srt_win,
-      commandArgs: [exe, ...args],
-      writeRestricted: true,
-      heldByPid: grantedRoots.length ? process.pid : null,
-      writeRoots: grantedRoots,
-      denyWrite: grantedRoots.length ? [] : prep.deny_write,
-      envOverlay,
-    });
-    return { ...built, cleanup };
-  }
-  if (prep.backend === 'bwrap') {
-    return { ...buildNativeBwrapArgs({ workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args] }), cleanup: null };
-  }
-  if (prep.backend === 'wsl-bwrap') {
-    return {
-      ...buildWslBwrapArgs({
-        distro: cfg?.integrations?.wslDistro || 'Ubuntu-24.04',
-        user: cfg?.integrations?.wslUser || '',
-        workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args],
-      }),
-      cleanup: null,
-    };
-  }
-  return { exe, args, cleanup: null };
 }
 
 function buildOfficialArgs(protocol, { intent = 'review', sessionId = null } = {}) {
@@ -229,7 +199,7 @@ export async function runOfficialCliTurn(protocol, {
   let finalCmd = null;
 
   try {
-    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
+    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg, isCloudCli: true, hasNativeSandbox: true, sourcePaths: [exe] });
     const res = await runProcess(finalCmd.exe, finalCmd.args, {
       cwd, env, trackKey, stepMs, totalMs, heartbeatMs,
       stdinText: protocol === 'agy' ? null : String(prompt || ''),
@@ -253,7 +223,7 @@ export async function runOfficialCliTurn(protocol, {
     if (state.err) throw state.err;
     if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, protocol), 'CLI_EXIT_FAILED');
     if (!state.completed && !state.text.trim()) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
-    return { ok: true, session_id: state.sessionId, text: state.text.trim() };
+    return { ok: true, session_id: state.sessionId, sandbox_enforcement: finalCmd?.enforcement || 'none', text: state.text.trim() };
   } finally {
     finalCmd?.cleanup?.();
     cleanScratchDir(scratch);
@@ -278,29 +248,47 @@ export async function runGeminiCliTurn({
   let finalCmd = null;
   try {
     const unwrapped = execRunner ? { exe, args } : unwrapWinNpmShim(exe, args);
-    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
+    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg, isCloudCli: true, hasNativeSandbox: false, sourcePaths: [exe] });
     const res = await runner(finalCmd.exe, finalCmd.args, { cwd, env, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
     if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, 'gemini'), 'CLI_EXIT_FAILED');
     const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
     const text = String(parsed?.response ?? parsed?.text ?? parsed?.result ?? res.stdout ?? '').trim();
-    return { ok: true, session_id: parsed?.session_id || sessionId || null, text: text.slice(0, 32000) };
+    return { ok: true, session_id: parsed?.session_id || sessionId || null, sandbox_enforcement: finalCmd?.enforcement || 'none', text: text.slice(0, 32000) };
   } finally {
     finalCmd?.cleanup?.();
     cleanScratchDir(scratch);
   }
 }
 
-export async function probeOfficialCli(protocol, cfg = null) {
-  const exe = protocol === 'gemini' ? findOnPath(['gemini'], process.env) : resolveOfficialCliBin(protocol, cfg);
+function isGeminiPersonalAuthSunset(env = process.env) {
+  if (env.GEMINI_API_KEY || env.GOOGLE_API_KEY) return false;
+  try {
+    const homeDir = env.HOME || env.USERPROFILE || os.homedir();
+    const settings = safeJsonParse(fs.readFileSync(path.join(homeDir, '.gemini', 'settings.json'), 'utf8'), null);
+    const authType = settings?.security?.auth?.selectedType || settings?.selectedAuthType || '';
+    return String(authType).toLowerCase() === 'oauth-personal';
+  } catch { return false; }
+}
+
+export async function probeOfficialCli(protocol, cfg = null, { force = false, env = process.env } = {}) {
+  const exe = protocol === 'gemini' ? findOnPath(['gemini'], env) : resolveOfficialCliBin(protocol, cfg, env);
   if (!exe) return { status: 'offline', available: false, detail: `${protocol} not found` };
+  if (protocol === 'gemini' && isGeminiPersonalAuthSunset(env)) {
+    return { status: 'needs_auth', available: false, path: exe, detail: 'gemini-cli oauth-personal deprecated by Google; use agy or set GEMINI_API_KEY' };
+  }
+  const cacheKey = `${protocol}:${exe}`;
+  const cached = CLI_PROBE_CACHE.get(cacheKey);
+  if (!force && cached && (Date.now() - cached.ts) < CLI_PROBE_TTL_MS) return cached.res;
+
   const w = unwrapWinNpmShim(exe, ['--version']);
   try {
-    const res = await runProcess(w.exe, w.args, { scheduleToStartMs: 6000, heartbeatMs: 12000, stepMs: 12000, totalMs: 12000 });
-    const version = (res.stdout || res.stderr || '').trim().split(/\r?\n/)[0].slice(0, 120);
-    return res.code === 0
-      ? { status: 'online', available: true, path: exe, detail: version || `${protocol} ready` }
-      : { status: 'offline', available: false, path: exe, detail: extractCliErrorTail(res, protocol) };
+    const { stdout, stderr } = await execFileAsync(w.exe, w.args, { timeout: 10000, windowsHide: true, encoding: 'utf8' });
+    const version = (stdout || stderr || '').trim().split(/\r?\n/)[0].slice(0, 120);
+    const res = { status: 'online', available: true, path: exe, detail: version || `${protocol} ready` };
+    CLI_PROBE_CACHE.set(cacheKey, { ts: Date.now(), res });
+    return res;
   } catch (err) {
-    return { status: 'offline', available: false, path: exe, detail: err.message };
+    const detail = String(err.stderr || err.stdout || err.message || `${protocol} probe failed`).trim().split(/\r?\n/).slice(-1)[0].slice(0, 200);
+    return { status: 'offline', available: false, path: exe, detail };
   }
 }

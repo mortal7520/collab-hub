@@ -235,12 +235,14 @@ export function runProcess(command, args = [], {
         abort('ON_SPAWN_FAILED', err.message);
         return;
       }
-      // Refine exact OS start_time asynchronously without blocking the event loop (P1-7)
-      getProcessStartTimeAsync(child.pid).then((exact) => {
-        if (exact && !settled && child.exitCode === null) {
-          try { onSpawn?.({ pid: child.pid, pid_start_time: exact, child, refined: true }); } catch { /* ignore */ }
-        }
-      }).catch(() => {});
+      // Refine exact OS start_time asynchronously only when a caller actually tracks spawn identity (avoids idle PowerShell spawns)
+      if (onSpawn) {
+        getProcessStartTimeAsync(child.pid).then((exact) => {
+          if (exact && !settled && child.exitCode === null) {
+            try { onSpawn({ pid: child.pid, pid_start_time: exact, child, refined: true }); } catch { /* ignore */ }
+          }
+        }).catch(() => {});
+      }
 
       if (stdinText !== null && stdinText !== undefined) {
         try { child.stdin.end(String(stdinText)); } catch (err) { abort('STDIN_WRITE_FAILED', err.message); }

@@ -5,7 +5,8 @@ import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { decideApproval, listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
-import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
+import { probeSandboxCached } from '../core/sandbox.mjs';
+import { probeLocalSurfaces, probeUltraBurnAsync, verifyTools } from '../core/tools.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, resumeOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
 import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
@@ -15,14 +16,50 @@ import { handleMcpJsonRpc } from './mcp.mjs';
 const UI_HTML_PATH = path.join(REPO_ROOT, 'surface', 'ui.html');
 const UI_JS_PATH = path.join(REPO_ROOT, 'surface', 'ui.js');
 
-function buildUsageLive(db) {
+async function buildUsageLive(db, cfg) {
   const agents = listAgents(db);
-  const completed = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status = 'completed'").get().n;
-  const active = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('running', 'dispatched')").get().n;
+  const since24h = new Date(Date.now() - 86400 * 1000).toISOString();
+  const since7d = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
+  const counts = db.prepare(`SELECT
+    COUNT(*) AS total,
+    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+    SUM(CASE WHEN status IN ('running', 'dispatched') THEN 1 ELSE 0 END) AS active,
+    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+    SUM(CASE WHEN status = 'ci_failed' THEN 1 ELSE 0 END) AS ci_failed,
+    SUM(CASE WHEN status = 'needs_human' THEN 1 ELSE 0 END) AS needs_human,
+    SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS tasks_24h,
+    SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS tasks_7d
+    FROM tasks`).get(since24h, since7d);
+  const perMember = new Map(
+    db.prepare(`SELECT member, COUNT(*) AS total,
+      SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+      SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today
+      FROM tasks GROUP BY member`).all(since24h).map((r) => [r.member, r]),
+  );
+  const outcomes = Number(counts.completed || 0) + Number(counts.failed || 0) + Number(counts.ci_failed || 0) + Number(counts.needs_human || 0);
+  const successRatePct = outcomes > 0 ? Math.round((Number(counts.completed || 0) / outcomes) * 100) : null;
+  const ultraBurn = await probeUltraBurnAsync(cfg);
   return {
     generated_at: nowIso(), version: PKG_VERSION,
-    totals: { today_tokens: 0, total_7d_tokens: 0, est_cost_usd_7d: 0, est_cache_savings_usd_7d: 0, mcp_calls_total: completed + active, cache_hit_rate_pct: 0 },
-    agents: agents.map((a) => ({ agent_id: a.id, status: a.status, today_tokens: 0 })),
+    totals: {
+      tasks_total: Number(counts.total || 0),
+      tasks_24h: Number(counts.tasks_24h || 0),
+      tasks_7d: Number(counts.tasks_7d || 0),
+      completed: Number(counts.completed || 0),
+      active: Number(counts.active || 0),
+      failed: Number(counts.failed || 0),
+      ci_failed: Number(counts.ci_failed || 0),
+      needs_human: Number(counts.needs_human || 0),
+      success_rate_pct: successRatePct,
+    },
+    ...(ultraBurn.available ? { ultra_burn: ultraBurn } : {}),
+    agents: agents.map((a) => {
+      const m = perMember.get(a.id);
+      return {
+        agent_id: a.id, status: a.status,
+        tasks_total: Number(m?.total || 0), tasks_completed: Number(m?.completed || 0), tasks_24h: Number(m?.today || 0),
+      };
+    }),
   };
 }
 
@@ -43,18 +80,20 @@ async function handleGetRoutes(ctx, req, res, p, url) {
     return true;
   }
   if (p === '/api/status') {
-    const mail = await checkMailHubAvailable(cfg);
+    const [mail, ultraBurn] = await Promise.all([checkMailHubAvailable(cfg), probeUltraBurnAsync(cfg)]);
     const verify = url.searchParams.get('verify_tools') === '1' ? verifyTools({ cfg, writeStatus: false }) : null;
     sendJson(res, 200, {
       ok: true, version: PKG_VERSION, ts: nowIso(), paired: isPaired(req),
       agents: listAgents(db), local_surfaces: probeLocalSurfaces(cfg),
+      sandbox: probeSandboxCached(cfg, process.env, { skipWsl: true }),
+      ...(ultraBurn.available ? { ultra_burn: ultraBurn } : {}),
       cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
       approvals: listApprovals(db, { limit: 40 }), tasks: listTasks(db, { limit: 40 }),
       audit_chain: verifyAuditChain(db), mail_hub: mail, ...(verify ? { tools: verify } : {}),
     });
     return true;
   }
-  if (p === '/api/usage/live') { sendJson(res, 200, buildUsageLive(db)); return true; }
+  if (p === '/api/usage/live') { sendJson(res, 200, await buildUsageLive(db, cfg)); return true; }
   if (p === '/api/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     res.write(`event: hello\ndata: ${JSON.stringify({ ts: nowIso(), version: PKG_VERSION })}\n\n`);

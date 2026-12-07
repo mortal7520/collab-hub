@@ -137,7 +137,7 @@ async function pollOneDispatchedTask(db, agent, t, cfg, polledList, testExecutor
   }
 }
 
-export function startReconciler(db, cfg = resolveRuntimeConfig(), { intervalMs = 15000, probeEveryTicks = 4 } = {}) {
+export function startReconciler(db, cfg = resolveRuntimeConfig(), { intervalMs = 15000, probeEveryTicks = 20, remotePollEveryTicks = 4 } = {}) {
   let tickCount = 0;
   let stopped = false;
   let running = false;
@@ -148,7 +148,9 @@ export function startReconciler(db, cfg = resolveRuntimeConfig(), { intervalMs =
     try {
       tickCount += 1;
       const shouldProbe = tickCount === 1 || tickCount % probeEveryTicks === 0;
-      await reconcileOnce(db, { pollRemote: shouldProbe && tickCount > 1, cfg });
+      const hasDispatched = tickCount > 1 && tickCount % remotePollEveryTicks === 0
+        && Boolean(db.prepare("SELECT 1 FROM tasks WHERE status = 'dispatched' LIMIT 1").get());
+      await reconcileOnce(db, { pollRemote: hasDispatched, cfg });
       if (shouldProbe) await probeEngines(db, cfg).catch(() => {});
     } catch {
       /* keep background reconciler alive on transient SQLite busy/IO error */

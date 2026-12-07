@@ -1,12 +1,24 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { assertSafeGitRev, findOnPath, makeError, parseRetryAfterSeconds, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { requireApproval } from '../core/gates.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { assertMagpieOAuthClean, getToolPath, hasGeminiExtension } from '../core/tools.mjs';
 import { extractCliErrorTail, RATE_LIMIT_RE, resolveOfficialCliBin, unwrapWinNpmShim } from './cli.mjs';
+
+const execFileAsync = promisify(execFile);
+const JULES_AUTH_CACHE = { ts: 0, res: null };
+const CODYNC_ROLE_BOTS = Object.freeze({
+  implementer: 'Coder',
+  tester: 'Coder',
+  reviewer: 'Reviewer',
+  planner: 'Reviewer',
+  researcher: 'Researcher',
+  synthesizer: 'Researcher',
+});
 
 const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SAFE_EXT_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
@@ -173,17 +185,28 @@ export async function runDotsGithubTurn(db, {
   return { ok: true, external_id: num, reattached: false, pending_remote: Boolean(num), dry_run: false, text: url.slice(0, 4000) };
 }
 
-export async function runMagpieTurn(agent, { prompt, stepMs = 60000 } = {}) {
-  const guard = assertMagpieOAuthClean(agent.config?.magpie_config_paths || null);
-  if (!guard.ok) throw makeError('MAGPIE_OAUTH_FORBIDDEN', `Refusing Magpie execution: ${guard.violations[0]?.reason}`);
-  const baseUrl = String(agent.config?.base_url || process.env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317').replace(/\/+$/, '');
+function assertLoopbackMagpieUrl(rawUrl) {
+  const baseUrl = String(rawUrl || 'http://127.0.0.1:8317').replace(/\/+$/, '');
   const u = new URL(baseUrl);
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) {
     throw makeError('MAGPIE_NON_LOOPBACK_FORBIDDEN', 'Magpie gateway URL must be loopback');
   }
+  return baseUrl;
+}
+
+function resolveMagpieApiKey(agentConfig = {}, env = process.env) {
+  const configuredEnv = agentConfig?.api_key_env;
+  return String((configuredEnv && env[configuredEnv]) || env.MAGPIE_API_KEY || '').trim();
+}
+
+export async function runMagpieTurn(agent, { prompt, stepMs = 60000, env = process.env } = {}) {
+  const guard = assertMagpieOAuthClean(agent.config?.magpie_config_paths || null);
+  if (!guard.ok) throw makeError('MAGPIE_OAUTH_FORBIDDEN', `Refusing Magpie execution: ${guard.violations[0]?.reason}`);
+  const baseUrl = assertLoopbackMagpieUrl(agent.config?.base_url || env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317');
+  const apiKey = resolveMagpieApiKey(agent.config, env);
   const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(agent.config?.api_key_env && process.env[agent.config.api_key_env] ? { Authorization: `Bearer ${process.env[agent.config.api_key_env]}` } : {}) },
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
     body: JSON.stringify({ model: agent.config?.model || 'auto', messages: [{ role: 'user', content: String(prompt || '') }] }),
     signal: AbortSignal.timeout(Math.min(stepMs, 60000)),
   }).catch((e) => { throw makeError('MAGPIE_GATEWAY_UNAVAILABLE', `Magpie local gateway unavailable at ${baseUrl}: ${e.message}`); });
@@ -196,14 +219,24 @@ export async function runMagpieTurn(agent, { prompt, stepMs = 60000 } = {}) {
   return { ok: true, text: String(data?.choices?.[0]?.message?.content || '').trim() };
 }
 
-export async function runCodyncTurn({ cwd, prompt, botName = null, externalId = null, trackKey = null, onSpawn = null, cfg = resolveRuntimeConfig(), stepMs = 180000, totalMs = 300000, execRunner = null } = {}) {
+export async function runCodyncTurn({
+  cwd, prompt, role = 'implementer', botName = null, defaultBot = null, roleBots = null, externalId = null,
+  trackKey = null, onSpawn = null, cfg = resolveRuntimeConfig(), stepMs = 180000, totalMs = 300000, execRunner = null,
+} = {}) {
   if (externalId) {
     throw makeError('CODYNC_REATTACH_UNSUPPORTED', `Codync reply ${externalId} already recorded; inspect Codync chat instead of resending`);
   }
   const bin = execRunner ? 'codync-host' : (getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env));
   if (!bin) throw makeError('CODYNC_NOT_INSTALLED', 'Codync host binary not installed (install leepokai/Codync for isolated persistent bots)');
   const runner = execRunner || defaultExec;
-  const targetBot = String(botName || process.env.COLLAB_HUB_CODYNC_BOT || '').trim();
+  const rawExplicit = String(botName || '').trim();
+  const rawDefault = String(defaultBot || process.env.COLLAB_HUB_CODYNC_BOT || '').trim();
+  const autoRequested = rawExplicit.toLowerCase() === 'auto' || (!rawExplicit && rawDefault.toLowerCase() === 'auto');
+  let targetBot = '';
+  if (rawExplicit && rawExplicit.toLowerCase() !== 'auto') targetBot = rawExplicit;
+  else if (roleBots && roleBots[role]) targetBot = String(roleBots[role]).trim();
+  else if (autoRequested) targetBot = CODYNC_ROLE_BOTS[role] || 'Coder';
+  else if (rawDefault) targetBot = rawDefault;
   if (!targetBot) {
     const st = await runner(bin, ['status'], { cwd, stepMs: 10000, totalMs: 15000 });
     throw makeError('CODYNC_BOT_REQUIRED', `Specify Codync bot name via agent.config.bot or COLLAB_HUB_CODYNC_BOT (host status: ${String(st.stdout || st.stderr || '').trim().slice(0, 120)})`);
@@ -214,24 +247,78 @@ export async function runCodyncTurn({ cwd, prompt, botName = null, externalId = 
   if (res.code !== 0) throw makeError(res.code === 3 ? 'CODYNC_HOST_OFFLINE' : 'CODYNC_TURN_FAILED', extractCliErrorTail(res, 'codync-host'));
   const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
   const text = String(parsed?.reply ?? parsed?.text ?? parsed?.message ?? res.stdout ?? '').trim();
-  return { ok: true, external_id: parsed?.replyId || parsed?.entryId || null, text: text.slice(0, 32000) };
+  return { ok: true, bot: targetBot, external_id: parsed?.replyId || parsed?.entryId || null, text: text.slice(0, 32000) };
 }
 
 async function isLoopbackListening(urlStr) {
   try {
-    const res = await fetch(urlStr, { signal: AbortSignal.timeout(1200) });
+    const res = await fetch(urlStr, { redirect: 'error', signal: AbortSignal.timeout(2000) });
     return res.status > 0;
   } catch { return false; }
+}
+
+export async function probeMagpieGateway(baseUrl, apiKeyEnv = null, env = process.env) {
+  let cleanUrl;
+  try {
+    cleanUrl = assertLoopbackMagpieUrl(baseUrl);
+  } catch (err) {
+    return { status: 'offline', available: false, detail: err.message };
+  }
+  const key = resolveMagpieApiKey({ api_key_env: apiKeyEnv }, env);
+  try {
+    const res = await fetch(`${cleanUrl}/v1/models`, {
+      redirect: 'error',
+      headers: key ? { Authorization: `Bearer ${key}` } : {},
+      signal: AbortSignal.timeout(2500),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { status: 'needs_auth', available: false, detail: `magpie gateway at ${cleanUrl} requires API key (HTTP ${res.status}); set ${apiKeyEnv || 'MAGPIE_API_KEY'}` };
+    }
+    if (res.ok) return { status: 'online', available: true, detail: `magpie gateway authenticated (${cleanUrl})` };
+    return { status: 'offline', available: false, detail: `magpie gateway HTTP ${res.status}` };
+  } catch {
+    return { status: 'offline', available: false, detail: 'magpie-cli installed (local :8317 gateway stopped)' };
+  }
+}
+
+async function probeJulesAuth(exe) {
+  const authFile = path.join(os.homedir(), '.jules', 'cache', 'oauth_creds.json');
+  const cfgAuth = path.join(os.homedir(), '.config', 'jules');
+  let hasCfgDir = false;
+  try { hasCfgDir = fs.existsSync(cfgAuth) && fs.statSync(cfgAuth).isDirectory() && fs.readdirSync(cfgAuth).length > 0; } catch { /* ignore */ }
+  if (fs.existsSync(authFile) || hasCfgDir) {
+    return { status: 'online', available: true, detail: 'jules CLI authenticated' };
+  }
+  const cacheTtl = JULES_AUTH_CACHE.res?.status === 'online' ? 10 * 60 * 1000 : 30 * 1000;
+  if (JULES_AUTH_CACHE.res && (Date.now() - JULES_AUTH_CACHE.ts) < cacheTtl) return JULES_AUTH_CACHE.res;
+  try {
+    const w = unwrapWinNpmShim(exe, ['remote', 'list', '--repo']);
+    const { stdout, stderr } = await execFileAsync(w.exe, w.args, { timeout: 8000, windowsHide: true, encoding: 'utf8' });
+    const out = `${stdout || ''}\n${stderr || ''}`;
+    const unauth = /did you forget to login|not authenticated|run\s+[`'"]?jules login|please sign in|unauthorized|authentication required/i.test(out);
+    const hasRepoOrEmpty = /(?:^|\s)[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:\s|$)/m.test(out) || /no repositories found/i.test(out);
+    const res = !unauth && hasRepoOrEmpty
+      ? { status: 'online', available: true, detail: 'jules CLI authenticated (credential store)' }
+      : { status: 'needs_auth', available: false, detail: 'run `jules login` to authenticate Google Jules CLI' };
+    JULES_AUTH_CACHE.ts = Date.now();
+    JULES_AUTH_CACHE.res = res;
+    return res;
+  } catch {
+    const res = { status: 'needs_auth', available: false, detail: 'run `jules login` to authenticate Google Jules CLI' };
+    JULES_AUTH_CACHE.ts = Date.now();
+    JULES_AUTH_CACHE.res = res;
+    return res;
+  }
 }
 
 /**
  * Honest 3-state probe (P1-1): `online` | `needs_auth` | `offline` — NEVER fake-green!
  */
-export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig()) {
+export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig(), agentConfig = {}) {
   if (driver === 'codex-cloud') {
     const exe = resolveOfficialCliBin('codex', cfg) || findOnPath(['codex'], process.env);
     if (!exe) return { status: 'offline', available: false, detail: 'codex CLI missing' };
-    const hasEnv = Boolean(cfg?.integrations?.codexCloudEnvId || process.env.COLLAB_HUB_CODEX_CLOUD_ENV);
+    const hasEnv = Boolean(agentConfig?.env_id || cfg?.integrations?.codexCloudEnvId || process.env.COLLAB_HUB_CODEX_CLOUD_ENV);
     return hasEnv
       ? { status: 'online', available: true, detail: 'codex cloud ready (env configured)' }
       : { status: 'needs_auth', available: false, detail: 'set COLLAB_HUB_CODEX_CLOUD_ENV or integrations.codexCloudEnvId' };
@@ -240,12 +327,7 @@ export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig()) {
     const exe = findOnPath(['jules'], process.env);
     const ext = hasGeminiExtension(os.homedir(), 'gemini-cli-jules');
     if (!exe) return ext ? { status: 'needs_auth', available: false, detail: 'gemini-cli-jules extension only (install & login @google/jules)' } : { status: 'offline', available: false, detail: 'jules CLI missing' };
-    const authFile = path.join(os.homedir(), '.jules', 'cache', 'oauth_creds.json');
-    const cfgAuth = path.join(os.homedir(), '.config', 'jules');
-    const hasCreds = fs.existsSync(authFile) || (fs.existsSync(cfgAuth) && fs.readdirSync(cfgAuth).length > 0);
-    return hasCreds
-      ? { status: 'online', available: true, detail: 'jules CLI authenticated' }
-      : { status: 'needs_auth', available: false, detail: 'run `jules login` to authenticate Google Jules CLI' };
+    return probeJulesAuth(exe);
   }
   if (driver === 'dots-github') {
     const exe = findOnPath(['gh'], process.env);
@@ -266,14 +348,11 @@ export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig()) {
       : { status: 'offline', available: false, detail: 'Codync not installed' };
   }
   if (driver === 'magpie-api') {
-    const oauth = assertMagpieOAuthClean();
+    const oauth = assertMagpieOAuthClean(agentConfig?.magpie_config_paths || null);
     if (!oauth.ok) return { status: 'offline', available: false, detail: 'BLOCKED: oauth detected in magpie config' };
     const bin = getToolPath('magpie-cli', cfg);
     if (!bin) return { status: 'offline', available: false, detail: 'magpie-cli missing' };
-    const live = await isLoopbackListening(process.env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317');
-    return live
-      ? { status: 'online', available: true, detail: 'magpie local gateway live' }
-      : { status: 'offline', available: false, detail: 'magpie-cli installed (local :8317 gateway stopped)' };
+    return probeMagpieGateway(agentConfig?.base_url || process.env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317', agentConfig?.api_key_env || null);
   }
   return { status: 'offline', available: false, detail: `unknown driver: ${driver}` };
 }

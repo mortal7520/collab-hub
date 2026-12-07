@@ -78,6 +78,7 @@ export function resolveRuntimeConfig(env = process.env) {
       batonLauncher: pick('batonLauncher', 'COLLAB_HUB_BATON_LAUNCHER'),
       wslDistro: pick('wslDistro', 'COLLAB_HUB_WSL_DISTRO'),
       wslUser: pick('wslUser', 'COLLAB_HUB_WSL_USER'),
+      dshSocket: pick('dshSocket', 'COLLAB_HUB_DSH_SOCKET'),
       museOperatorClient: pick('museOperatorClient', 'COLLAB_HUB_MUSE_CLIENT'),
       musePublisherSocket: pick('musePublisherSocket', 'COLLAB_HUB_MUSE_SOCKET'),
       musePeerIp: pick('musePeerIp', 'COLLAB_HUB_MUSE_PEER_IP'),

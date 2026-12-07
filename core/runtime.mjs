@@ -10,7 +10,7 @@ export const SERVER_BOOT_ID = `boot_${randomUUID().replace(/-/g, '').slice(0, 10
 const BREAKER_WINDOW_MS = 5 * 60 * 1000;
 const BREAKER_MAX_RESTARTS = 3;
 const TERMINAL_STATES = new Set(['completed', 'cancelled']);
-const PAUSE_ERROR_CODES = new Set(['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN', 'APPROVAL_REQUIRED', 'RATE_LIMITED', 'ENGINE_UNAVAILABLE', 'NO_AVAILABLE_ENGINE']);
+const PAUSE_ERROR_CODES = new Set(['REMOTE_WAIT_TIMEOUT', 'REMOTE_NEEDS_HUMAN', 'APPROVAL_REQUIRED', 'RATE_LIMITED', 'ENGINE_UNAVAILABLE', 'NO_AVAILABLE_ENGINE', 'CLIENT_UNSUPPORTED']);
 
 function normPathKey(p) {
   return String(p || '').trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
@@ -39,12 +39,13 @@ export function planExecution(db, {
 } = {}) {
   const disjoint = areFileSetsDisjoint(fileSets);
   if (!disjoint || !leasesAvailable) {
-    const chosen = selectEngine(db, { member, role, intent, requiredCapabilities });
+    const chosen = selectEngine(db, { member, role, intent, requiredCapabilities, prompt });
     return {
       mode: 'single_agent',
       reason: !Array.isArray(fileSets) || fileSets.length < 2
         ? 'default_single_agent'
         : (!disjoint ? 'overlapping_file_sets_collapsed_to_single_agent' : 'mail_leases_unavailable'),
+      domain: chosen.domain || null,
       required_capabilities: requiredCapabilities,
       workers: [{ index: 0, member: chosen.agent.id, family: chosen.agent.family, files: fileSets.flat().filter(Boolean) }],
       prompt_preview: String(prompt || '').slice(0, 120),
@@ -55,8 +56,8 @@ export function planExecution(db, {
   const used = [];
   for (let i = 0; i < Math.min(fileSets.length, 4); i += 1) {
     let pick;
-    try { pick = selectEngine(db, { member: 'auto', role, intent, exclude: used, requiredCapabilities }); }
-    catch { pick = selectEngine(db, { member: 'auto', role, intent, requiredCapabilities }); }
+    try { pick = selectEngine(db, { member: 'auto', role, intent, exclude: used, requiredCapabilities, prompt }); }
+    catch { pick = selectEngine(db, { member: 'auto', role, intent, requiredCapabilities, prompt }); }
     used.push(pick.agent.id);
     workers.push({ index: i, member: pick.agent.id, family: pick.agent.family, files: fileSets[i] });
   }
@@ -83,7 +84,7 @@ export function createTask(db, {
 } = {}) {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
-  const chosen = selectEngine(db, { member, role, intent, requiredCapabilities });
+  const chosen = selectEngine(db, { member, role, intent, requiredCapabilities, prompt });
   const now = nowIso();
   const cappedCi = Math.max(1, Math.min(MAX_CI_ROUNDS, Number(maxCiRounds) || MAX_CI_ROUNDS));
 
@@ -229,8 +230,8 @@ export async function executeTask(db, taskId, {
     let agent = null;
     try {
       agent = attempt === 0
-        ? selectEngine(db, { member: activeMember, role: task.role, intent: effIntent, requiredCapabilities: reqCaps }).agent
-        : selectEngine(db, { member: 'auto', role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps }).agent;
+        ? selectEngine(db, { member: activeMember, role: task.role, intent: effIntent, requiredCapabilities: reqCaps, prompt: task.prompt }).agent
+        : selectEngine(db, { member: 'auto', role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps, prompt: task.prompt }).agent;
       activeMember = agent.id;
       tried.push(agent.id);
       if (agent.id !== task.member) {
@@ -248,7 +249,7 @@ export async function executeTask(db, taskId, {
       turnResult = step.output;
       break;
     } catch (err) {
-      if (err.is429 && canFailover && attempt + 1 < maxAttempts) continue;
+      if ((err.is429 || err.code === 'CLIENT_UNSUPPORTED') && canFailover && attempt + 1 < maxAttempts) continue;
       return recordTaskFailure(db, taskId, err, { canFailover, agentId: agent?.id || activeMember });
     }
   }

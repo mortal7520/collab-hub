@@ -1,6 +1,6 @@
 {
   "name": "collab-hub",
-  "version": "11.0.0",
+  "version": "11.1.0",
   "description": "Zero-dependency, modular multi-agent orchestration control plane wiring real MIT/Apache-2.0 OSS tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman, sandbox-runtime, Codync).",
   "type": "module",
   "license": "MIT",

@@ -19,20 +19,30 @@ function prepareSemRange(baseRef, headRef, cfg) {
   return { semBin, range: `${baseRef}..${headRef}` };
 }
 
-export function runSemDiff(repoDir, { baseRef = 'HEAD~1', headRef = 'HEAD', cfg = resolveRuntimeConfig() } = {}) {
-  const { semBin, range } = prepareSemRange(baseRef, headRef, cfg);
+export function runSemDiff(repoDir, { baseRef = 'HEAD~1', headRef = 'HEAD', workingTree = false, cfg = resolveRuntimeConfig() } = {}) {
+  const semBin = getToolPath('sem', cfg);
   if (!semBin) return { ok: false, skipped: true, reason: 'sem binary unavailable' };
+  let range = 'WORKING_TREE';
+  const diffArgs = ['diff', '--json'];
+  if (!workingTree) {
+    assertSafeGitRev(baseRef);
+    assertSafeGitRev(headRef);
+    range = `${baseRef}..${headRef}`;
+    diffArgs.splice(1, 0, '--from', baseRef, '--to', headRef);
+  }
   try {
-    const diffRaw = execFileSync(semBin, ['diff', '--from', baseRef, '--to', headRef, '--json'], {
+    const diffRaw = execFileSync(semBin, diffArgs, {
       cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
     });
     let impact = null;
-    try {
-      const impRaw = execFileSync(semBin, ['impact', '--diff', range, '--tests', '--json'], {
-        cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      impact = safeJsonParse(impRaw, { raw: impRaw.trim().slice(0, 4000) });
-    } catch { /* impact is optional */ }
+    if (!workingTree) {
+      try {
+        const impRaw = execFileSync(semBin, ['impact', '--diff', range, '--tests', '--json'], {
+          cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        impact = safeJsonParse(impRaw, { raw: impRaw.trim().slice(0, 4000) });
+      } catch { /* impact is optional */ }
+    }
     return { ok: true, tool: 'sem', range, diff: safeJsonParse(diffRaw, { raw: diffRaw.trim().slice(0, 8000) }), impact };
   } catch (err) {
     return { ok: false, tool: 'sem', range, error: String(err.stderr || err.message || '').trim().slice(0, 240) };
@@ -89,12 +99,12 @@ export async function checkWriteHubFactLock({ draftText = '', evidenceText = '',
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'verify', text: String(draftText).slice(0, 24000), evidence_text: String(evidenceText).slice(0, 24000) }),
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return { ok: false, skipped: true, reason: `HTTP ${res.status}` };
     const data = safeJsonParse(await res.text(), null);
     if (!data) return { ok: false, skipped: true, reason: 'invalid_json' };
-    return { ok: true, tool: 'writehub:fact-lock', passed: data.passed !== false && Number(data.blocking_count || 0) === 0, ...data };
+    return { ...data, ok: true, tool: 'writehub:fact-lock', passed: data.passed !== false && Number(data.blocking_count || 0) === 0 };
   } catch (err) {
     return { ok: false, skipped: true, reason: `WriteHub unavailable (${err.message})` };
   }
@@ -174,6 +184,7 @@ export function buildBlindReviewPacket({
     stat = [wtStat, untrackedStatus ? `Status:\n${untrackedStatus}` : ''].filter(Boolean).join('\n');
     const trackedDiff = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }) : '';
     rawDiff = [trackedDiff, readUntrackedDiffs(repoDir)].filter(Boolean).join('\n');
+    sem = hasHead ? runSemDiff(repoDir, { workingTree: true, cfg }) : sem;
     fallow = hasHead ? runFallowCheck(repoDir, { changedSince: 'HEAD', cfg }) : fallow;
   } else {
     assertSafeGitRev(baseRef);

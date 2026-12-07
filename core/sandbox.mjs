@@ -196,29 +196,46 @@ function probeWindowsSrt(cfg = null, env = process.env) {
 function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {}) {
   if (process.platform !== 'win32') {
     const bwrap = findOnPath(['bwrap']);
-    return { available: Boolean(bwrap), bwrap: Boolean(bwrap), unshare: Boolean(findOnPath(['unshare'])), os_enforced: Boolean(bwrap) };
+    return { available: Boolean(bwrap), bwrap: Boolean(bwrap), bwrap_path: bwrap || null, unshare: Boolean(findOnPath(['unshare'])), os_enforced: Boolean(bwrap) };
   }
   const distro = cfg?.integrations?.wslDistro || 'Ubuntu-24.04';
   const user = cfg?.integrations?.wslUser || '';
-  if (skipWsl) return { distro, user: user || null, bwrap: false, unshare: false, os_enforced: false, skipped: true };
+  if (skipWsl) return { distro, user: user || null, bwrap: false, bwrap_path: null, unshare: false, os_enforced: false, skipped: true };
   try {
-    const wslArgs = ['-d', distro, ...(user ? ['-u', user] : []), '--exec', '/bin/sh', '-c', 'PATH="$HOME/.local/bin:$PATH"; command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true'];
-    const out = execFileSync('wsl.exe', wslArgs, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    const bwrap = out.includes('BWRAP=1');
+    const wslArgs = ['-d', distro, ...(user ? ['-u', user] : []), '--exec', '/bin/sh', '-c', 'PATH="$HOME/.local/bin:$PATH"; B=$(command -v bwrap 2>/dev/null || true); [ -n "$B" ] && echo "BWRAP_PATH=$B"; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true'];
+    const out = execFileSync('wsl.exe', wslArgs, { encoding: 'utf8', timeout: 4000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const m = /^BWRAP_PATH=(.+)$/m.exec(out);
+    const bwrapPath = m ? m[1].trim() : null;
+    const bwrap = Boolean(bwrapPath);
     const unshare = out.includes('UNSHARE=1');
-    return { distro, user: user || null, bwrap, unshare, os_enforced: bwrap || unshare };
+    return { distro, user: user || null, bwrap, bwrap_path: bwrapPath, unshare, os_enforced: bwrap || unshare };
   } catch {
-    return { distro, user: user || null, bwrap: false, unshare: false, os_enforced: false };
+    return { distro, user: user || null, bwrap: false, bwrap_path: null, unshare: false, os_enforced: false };
   }
 }
+
+export function canWindowsSrtAccessPath(targetPath, env = process.env) {
+  if (process.platform !== 'win32' || !targetPath) return true;
+  const profile = env.USERPROFILE || os.homedir();
+  if (!profile) return true;
+  try {
+    return !isInsideRoot(resolveCanonicalPath(profile), resolveCanonicalPath(targetPath));
+  } catch {
+    const prof = path.resolve(profile).toLowerCase().replace(/[\\/]+$/, '');
+    const tgt = path.resolve(targetPath).toLowerCase().replace(/[\\/]+$/, '');
+    return tgt !== prof && !tgt.startsWith(`${prof}${path.sep}`);
+  }
+}
+
+const SANDBOX_PROBE_CACHE = new Map();
 
 export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, opts = {}) {
   const policy = loadSandboxPolicy();
   const win = probeWindowsSrt(cfg, env);
   const wsl = probeWslSandbox(cfg, opts);
   const preferred = process.platform === 'win32'
-    ? (win.os_enforced ? 'srt-win' : (wsl.bwrap ? 'wsl-bwrap' : (wsl.unshare ? 'wsl-unshare' : 'env-only')))
-    : (wsl.bwrap ? 'bwrap' : (wsl.unshare ? 'unshare' : 'env-only'));
+    ? (win.os_enforced ? 'srt-win' : (wsl.bwrap ? 'wsl-bwrap' : 'env-only'))
+    : (wsl.bwrap ? 'bwrap' : 'env-only');
   return {
     mode: preferred === 'env-only' ? 'process_only' : 'os_enforced',
     preferred_backend: preferred,
@@ -226,6 +243,15 @@ export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, op
     wsl,
     policy: { readBoundary: policy.readBoundary, privateTmp: policy.privateTmp, protectedWritePrefixes: policy.protectedWritePrefixes },
   };
+}
+
+export function probeSandboxCached(cfg = resolveRuntimeConfig(), env = process.env, opts = {}, ttlMs = 30000) {
+  const key = `${cfg?.appRoot || ''}:${Boolean(opts.skipWsl)}`;
+  const hit = SANDBOX_PROBE_CACHE.get(key);
+  if (hit && (Date.now() - hit.ts) < ttlMs) return hit.res;
+  const res = probeSandbox(cfg, env, opts);
+  SANDBOX_PROBE_CACHE.set(key, { ts: Date.now(), res });
+  return res;
 }
 
 export function buildWindowsSrtExecArgs({
@@ -246,7 +272,7 @@ export function buildWindowsSrtExecArgs({
   return { exe: srtWinPath, args };
 }
 
-export function grantWindowsSrtWriteRoots({ srtWinPath, sandboxSid, writeRoots = [], denyWrite = [], holderPid = process.pid } = {}) {
+function grantWindowsSrtWriteRoots({ srtWinPath, sandboxSid, writeRoots = [], denyWrite = [], holderPid = process.pid } = {}) {
   const roots = [...new Set(writeRoots.map((r) => path.resolve(r)))];
   if (!srtWinPath || !sandboxSid || !roots.length) return { ok: false, roots: [] };
   const payload = { write: roots, ...(denyWrite.length ? { denyWrite: denyWrite.map((p) => path.resolve(p)) } : {}) };
@@ -277,11 +303,11 @@ export function buildNativeBwrapArgs({ workspaceDir, scratchDir = null, networkD
   return { exe: 'bwrap', args };
 }
 
-export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = '', workspaceDir, scratchDir = null, networkDeny = false, commandArgs = [] } = {}) {
+export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = '', bwrapPath = 'bwrap', workspaceDir, scratchDir = null, networkDeny = false, commandArgs = [] } = {}) {
   const wslWork = toWslPath(path.resolve(workspaceDir || process.cwd()));
   const wslScratch = scratchDir ? toWslPath(path.resolve(scratchDir)) : null;
   const args = [
-    '-d', distro, ...(user ? ['-u', user] : []), '--exec', 'bwrap',
+    '-d', distro, ...(user ? ['-u', user] : []), '--exec', bwrapPath || 'bwrap',
     '--unshare-pid', '--unshare-ipc', '--unshare-uts',
     ...(networkDeny ? ['--unshare-net'] : []),
     '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
@@ -294,8 +320,18 @@ export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = '', workspac
 
 export function prepareSandboxExecution({ profileName = 'implement', cwd = process.cwd(), scratchDir = os.tmpdir(), cfg = resolveRuntimeConfig(), probeResult = null } = {}) {
   const policy = loadSandboxPolicy();
-  const profile = policy.profiles[profileName] || policy.profiles.implement;
-  const probe = probeResult || probeSandbox(cfg, process.env, { skipWsl: process.platform === 'win32' });
+  const profile = Object.prototype.hasOwnProperty.call(policy.profiles, profileName) ? policy.profiles[profileName] : null;
+  if (!profile) {
+    throw makeError('INVALID_SANDBOX_PROFILE', `Unknown sandbox profile "${profileName}" (allowed: ${Object.keys(policy.profiles).join(', ')})`);
+  }
+  let probe = probeResult;
+  if (!probe) {
+    probe = probeSandbox(cfg, process.env, { skipWsl: process.platform === 'win32' });
+    // On Windows, fall back to probing WSL bwrap when native srt-win is not provisioned
+    if (process.platform === 'win32' && !probe.windows_srt?.os_enforced) {
+      probe = probeSandbox(cfg, process.env, { skipWsl: false });
+    }
+  }
   if (profile.requireOsEnforcement && probe.mode !== 'os_enforced') {
     throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${profileName}" requires OS enforcement, but active backend is "${probe.preferred_backend}" (run srt-win install or install WSL bubblewrap)`);
   }
@@ -305,11 +341,87 @@ export function prepareSandboxExecution({ profileName = 'implement', cwd = proce
   return {
     mode: probe.mode, backend: probe.preferred_backend, profile: profileName,
     write_boundary: profile.writeBoundary, network: profile.network,
+    require_os_enforcement: Boolean(profile.requireOsEnforcement),
     srt_win: probe.windows_srt?.srt_win || null, sandbox_sid: probe.windows_srt?.sandbox_sid || null,
+    wsl_bwrap_path: probe.wsl?.bwrap_path || 'bwrap',
     deny_write: denyWrite, write_roots: profile.writeBoundary === 'none' ? [] : allowWrite,
     srt_settings: {
       network: { allowedDomains: profile.network === 'deny' ? [] : ['*'], deniedDomains: [] },
       filesystem: { denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'], allowWrite, denyWrite: allProtectedPaths },
     },
   };
+}
+
+export function applyOsSandboxWrapper(exe, args, {
+  sandboxProfile, cwd, scratchDir, env, cfg, probeResult = null, skipAclGrant = false,
+  isCloudCli = false, hasNativeSandbox = false, sourcePaths = [],
+} = {}) {
+  if (!sandboxProfile) return { exe, args, cleanup: null, enforcement: 'none' };
+  const prep = prepareSandboxExecution({ profileName: sandboxProfile, cwd, scratchDir, cfg, probeResult });
+  const cliFallback = () => {
+    if (prep.require_os_enforcement) {
+      throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${sandboxProfile}" requires OS enforcement and refuses silent downgrade for cloud CLI "${path.basename(String(exe))}" (use --sandbox implement|review for cloud CLIs, and strict for verify_cmd/sandbox-exec)`);
+    }
+    return { exe, args, cleanup: null, enforcement: hasNativeSandbox ? 'native_cli_sandbox' : 'process_only' };
+  };
+
+  if (prep.backend === 'srt-win' && prep.srt_win) {
+    // Cloud CLIs depend on USERPROFILE OAuth stores or *_API_KEY env stripped by srt-sandbox SID
+    if (isCloudCli) return cliFallback();
+    const resolvedExe = path.isAbsolute(String(exe || '')) ? exe : (findOnPath([exe], env) || exe);
+    const checkList = [resolvedExe, cwd, ...(scratchDir ? [scratchDir] : []), ...(Array.isArray(sourcePaths) ? sourcePaths.filter(Boolean) : [])];
+    const pathsAccessible = checkList.every((p) => canWindowsSrtAccessPath(p, env));
+    if (!skipAclGrant && !pathsAccessible) {
+      if (prep.require_os_enforcement) {
+        throw makeError('SANDBOX_PATH_INACCESSIBLE', 'Windows srt-sandbox cannot access executables, workspaces, or scratch dirs inside USERPROFILE; run in a workspace outside USERPROFILE (e.g. D:\\workspace)');
+      }
+      return { exe, args, cleanup: null, enforcement: 'process_only' };
+    }
+    const envOverlay = pickSrtEnvOverlay(env);
+    let grantedRoots = [];
+    let cleanup = null;
+    if (prep.write_roots.length > 0 && prep.sandbox_sid) {
+      if (!skipAclGrant) {
+        grantWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, sandboxSid: prep.sandbox_sid, writeRoots: prep.write_roots, denyWrite: prep.deny_write });
+        cleanup = () => releaseWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, forgetRoots: [scratchDir] });
+      }
+      grantedRoots = prep.write_roots;
+    }
+    const built = buildWindowsSrtExecArgs({
+      srtWinPath: prep.srt_win,
+      commandArgs: [exe, ...args],
+      writeRestricted: true,
+      heldByPid: grantedRoots.length ? process.pid : null,
+      writeRoots: grantedRoots,
+      denyWrite: grantedRoots.length ? [] : prep.deny_write,
+      envOverlay,
+    });
+    return { ...built, cleanup, enforcement: 'os_enforced:srt-win' };
+  }
+  if (prep.backend === 'bwrap') {
+    return { ...buildNativeBwrapArgs({ workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args] }), cleanup: null, enforcement: 'os_enforced:bwrap' };
+  }
+  if (prep.backend === 'wsl-bwrap') {
+    if (isCloudCli && process.platform === 'win32') return cliFallback();
+    if (process.platform === 'win32' && /\.(?:exe|cmd|bat)$/i.test(String(exe || ''))) {
+      if (prep.require_os_enforcement) {
+        throw makeError('SANDBOX_OS_UNAVAILABLE', `Cannot execute Windows binary "${exe}" inside WSL bwrap under strict profile`);
+      }
+      return { exe, args, cleanup: null, enforcement: 'process_only' };
+    }
+    return {
+      ...buildWslBwrapArgs({
+        distro: cfg?.integrations?.wslDistro || 'Ubuntu-24.04',
+        user: cfg?.integrations?.wslUser || '',
+        bwrapPath: prep.wsl_bwrap_path || 'bwrap',
+        workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args],
+      }),
+      cleanup: null,
+      enforcement: 'os_enforced:wsl-bwrap',
+    };
+  }
+  if (prep.require_os_enforcement) {
+    throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${sandboxProfile}" requires OS enforcement, but backend "${prep.backend}" has no active OS wrapper`);
+  }
+  return { exe, args, cleanup: null, enforcement: 'process_only' };
 }

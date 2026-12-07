@@ -135,7 +135,7 @@ export async function probeMuseDriver(cfg = resolveRuntimeConfig()) {
   }
   if (process.platform === 'win32') {
     try {
-      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 3500, windowsHide: true });
+      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 8000, windowsHide: true });
       return { status: 'online', available: true, detail: 'muse tailnet Unix socket live' };
     } catch {
       return { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };

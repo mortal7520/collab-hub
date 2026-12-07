@@ -90,7 +90,7 @@
           <div class="form-grid">
             <input id="runFiles" placeholder="Optional disjoint file sets: a.mjs; b.mjs" />
             <select id="runMember">
-              <option value="auto">auto (priority)</option>
+              <option value="auto">auto (domain-aware)</option>
               <option value="codex">codex</option>
               <option value="claude">claude</option>
               <option value="gemini">gemini</option>
@@ -111,6 +111,15 @@
               <button id="btnPlan">Plan</button>
               <button id="btnExec" class="primary">Run</button>
             </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="runVerify" placeholder="Optional verify_cmd (e.g. node --test)" style="flex:1;min-width:220px" />
+            <select id="runSandbox">
+              <option value="">sandbox: default</option>
+              <option value="implement">sandbox: implement</option>
+              <option value="strict">sandbox: strict (OS WFP/SID)</option>
+              <option value="review">sandbox: review (read-only)</option>
+            </select>
           </div>
           <pre id="planPreview" style="display:none"></pre>
         </div>

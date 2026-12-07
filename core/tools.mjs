@@ -1,27 +1,73 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { findOnPath, nowIso, REPO_ROOT, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
 import { probeSandbox } from './sandbox.mjs';
+
+const execFileAsync = promisify(execFile);
+const ULTRA_BURN_CACHE = new Map();
 
 const OAUTH_PROXY_KEY_RE = /(?:antigravity|agy|claude[-_ ]?oauth|codex[-_ ]?oauth|chatgpt[-_ ]?oauth|google[-_ ]?oauth|consumer[-_ ]?oauth|refresh[_-]?token|oauth[_-]?token)/i;
 
 const DEFAULT_LICENSE_DENYLIST = ['GPL-2.0', 'GPL-3.0', 'AGPL-3.0', 'LGPL-2.1', 'LGPL-3.0', 'SSPL-1.0', 'BUSL-1.1', 'EPL-2.0', 'COMMONS-CLAUSE'];
 
-function loadToolsManifest(manifestPath = path.join(REPO_ROOT, 'tools.json')) {
-  const parsed = safeJsonParse(fs.readFileSync(manifestPath, 'utf8'), null);
+function loadToolsOverlay(cfg = resolveRuntimeConfig()) {
+  const dataDir = cfg?.dataDir || resolveRuntimeConfig().dataDir;
+  const overlayPath = path.join(dataDir, 'tools-overlay.json');
+  const parsed = safeJsonParse(readTextSafe(overlayPath), null);
+  return {
+    path: overlayPath,
+    disabled: Array.isArray(parsed?.disabled) ? parsed.disabled.map(String) : [],
+    generation: Number(parsed?.generation || 0),
+  };
+}
+
+export function setToolSlotEnabled(toolName, enabled, cfg = resolveRuntimeConfig(), manifestPath = path.join(REPO_ROOT, 'tools.json')) {
+  const rawManifest = safeJsonParse(fs.readFileSync(manifestPath, 'utf8'), null);
+  const exists = rawManifest?.tools?.some((t) => t.name === toolName);
+  if (!exists) throw new Error(`Unknown tool slot in tools.json: "${toolName}"`);
+  const cur = loadToolsOverlay(cfg);
+  const set = new Set(cur.disabled);
+  const wasEnabled = !set.has(toolName);
+  if (wasEnabled === Boolean(enabled)) {
+    return { ok: true, changed: false, tool: toolName, enabled: Boolean(enabled), overlay_path: cur.path, generation: cur.generation, disabled: [...set].sort() };
+  }
+  if (enabled) set.delete(toolName);
+  else set.add(toolName);
+  const next = { schema_version: 1, generation: cur.generation + 1, updated_at: nowIso(), disabled: [...set].sort() };
+  fs.mkdirSync(path.dirname(cur.path), { recursive: true });
+  const tmp = `${cur.path}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, cur.path);
+  try {
+    fs.mkdirSync(cfg.statusDir, { recursive: true });
+    const entry = { ts: next.updated_at, generation: next.generation, action: enabled ? 'enable' : 'disable', tool: toolName };
+    fs.appendFileSync(path.join(cfg.statusDir, 'tools-changelog.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch { /* non-fatal */ }
+  return { ok: true, changed: true, tool: toolName, enabled: Boolean(enabled), overlay_path: cur.path, generation: next.generation, disabled: next.disabled };
+}
+
+function loadToolsManifest(manifestPath = path.join(REPO_ROOT, 'tools.json'), cfg = resolveRuntimeConfig()) {
+  const rawText = fs.readFileSync(manifestPath, 'utf8');
+  const parsed = safeJsonParse(rawText, null);
   if (!parsed || !Array.isArray(parsed.tools)) throw new Error(`Invalid tools manifest: ${manifestPath}`);
-  const disabled = new Set(String(process.env.COLLAB_HUB_DISABLE_TOOLS || '').split(',').map((s) => s.trim()).filter(Boolean));
+  const overlay = loadToolsOverlay(cfg);
+  const envDisabled = new Set(String(process.env.COLLAB_HUB_DISABLE_TOOLS || '').split(',').map((s) => s.trim()).filter(Boolean));
+  const overlayDisabled = new Set(overlay.disabled);
   const rawDeny = Array.isArray(parsed.license_denylist) ? parsed.license_denylist : [];
   return {
     schema_version: parsed.schema_version || 1,
+    manifest_sha256: sha256Hex(rawText),
+    observed_generation: overlay.generation,
     license_denylist: [...new Set([...DEFAULT_LICENSE_DENYLIST, ...rawDeny])],
     tools: parsed.tools.map((t) => ({
       ...t,
       kind: t.kind || 'binary',
-      enabled: t.enabled !== false && !disabled.has(t.name),
-      disabled_by_env: disabled.has(t.name),
+      enabled: t.enabled !== false && !envDisabled.has(t.name) && !overlayDisabled.has(t.name),
+      disabled_by_env: envDisabled.has(t.name),
+      disabled_by_overlay: overlayDisabled.has(t.name),
     })),
   };
 }
@@ -60,10 +106,10 @@ function resolveToolBinary(tool, cfg = resolveRuntimeConfig(), env = process.env
   if (env[overrideKey] && fs.existsSync(env[overrideKey])) return env[overrideKey];
   const exe = process.platform === 'win32' && !path.extname(tool.binary) ? `${tool.binary}.exe` : tool.binary;
   for (const loc of (tool.search || ['app_bin', 'path'])) {
-    if (loc === 'app_bin') {
+    if (loc === 'app_bin' && cfg?.appRoot) {
       const p = path.join(cfg.appRoot, 'bin', exe);
       if (fs.existsSync(p)) return p;
-    } else if (loc.startsWith('sibling:')) {
+    } else if (loc.startsWith('sibling:') && cfg?.appRoot) {
       const rel = loc.slice('sibling:'.length);
       const p = path.resolve(cfg.appRoot, '..', rel, exe);
       if (fs.existsSync(p)) return p;
@@ -113,7 +159,7 @@ export function verifyTools({
   writeStatus = true,
   magpieConfigPaths = null,
 } = {}) {
-  const manifest = loadToolsManifest(manifestPath);
+  const manifest = loadToolsManifest(manifestPath, cfg);
   const results = [];
   let coreFailures = 0;
   let licenseViolations = 0;
@@ -170,6 +216,8 @@ export function verifyTools({
   const magpieOAuth = assertMagpieOAuthClean(magpieConfigPaths);
   const report = {
     verified_at: nowIso(),
+    manifest_sha256: manifest.manifest_sha256,
+    observed_generation: manifest.observed_generation,
     ok: coreFailures === 0 && licenseViolations === 0 && magpieOAuth.ok,
     core_failures: coreFailures,
     license_violations: licenseViolations,
@@ -198,7 +246,11 @@ export function probeLocalSurfaces(cfg = resolveRuntimeConfig(), env = process.e
     const p = path.resolve(cfg.appRoot, '..', rel, exe);
     return fs.existsSync(p) ? p : null;
   };
-  const disabled = new Set(String(env.COLLAB_HUB_DISABLE_TOOLS || '').split(',').map((s) => s.trim()).filter(Boolean));
+  const overlayDisabled = loadToolsOverlay(cfg).disabled;
+  const disabled = new Set([
+    ...String(env.COLLAB_HUB_DISABLE_TOOLS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    ...overlayDisabled,
+  ]);
   const home = os.homedir();
   const pluginState = (name, check) => (disabled.has(name) ? 'detached' : (check() ? 'ready' : 'unavailable'));
   return {
@@ -218,10 +270,41 @@ export function probeLocalSurfaces(cfg = resolveRuntimeConfig(), env = process.e
 }
 
 export function getToolPath(name, cfg = resolveRuntimeConfig()) {
-  const manifest = loadToolsManifest();
+  const manifest = loadToolsManifest(path.join(REPO_ROOT, 'tools.json'), cfg);
   const tool = manifest.tools.find((t) => t.name === name);
   if (!tool || !tool.enabled) return null;
   return resolveToolBinary(tool, cfg);
+}
+
+function probeUltraBurn(cfg = resolveRuntimeConfig()) {
+  if (!cfg?.appRoot) return { available: false, status: 'not_installed' };
+  const advisor = path.join(cfg.appRoot, 'local', 'ultra-burn-advisor.mjs');
+  if (!fs.existsSync(advisor)) return { available: false, status: 'not_installed' };
+  try {
+    // Always pass --no-live so probe NEVER calls back into :5290 HTTP server (prevents self-deadlock)
+    const out = execFileSync(process.execPath, [advisor, '--probe', '--no-live'], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const parsed = safeJsonParse(String(out || '').trim(), null);
+    return parsed ? { available: true, ...parsed } : { available: true, status: 'pass', detail: String(out || '').trim().slice(0, 180) };
+  } catch (err) {
+    return { available: true, status: 'error', detail: String(err.message || err).slice(0, 140) };
+  }
+}
+
+export async function probeUltraBurnAsync(cfg = resolveRuntimeConfig(), { ttlMs = 60000 } = {}) {
+  if (!cfg?.appRoot) return { available: false, status: 'not_installed' };
+  const advisor = path.join(cfg.appRoot, 'local', 'ultra-burn-advisor.mjs');
+  if (!fs.existsSync(advisor)) return { available: false, status: 'not_installed' };
+  const cached = ULTRA_BURN_CACHE.get(advisor);
+  if (cached && (Date.now() - cached.ts) < ttlMs) return cached.res;
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [advisor, '--probe', '--no-live'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    const parsed = safeJsonParse(String(stdout || '').trim(), null);
+    const res = parsed ? { available: true, ...parsed } : { available: true, status: 'pass', detail: String(stdout || '').trim().slice(0, 180) };
+    ULTRA_BURN_CACHE.set(advisor, { ts: Date.now(), res });
+    return res;
+  } catch (err) {
+    return { available: true, status: 'error', detail: String(err.message || err).slice(0, 140) };
+  }
 }
 
 export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) {
@@ -259,7 +342,7 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
     },
     antigravity: {
       cli: Boolean(findOnPath(['agy'], env) || (env.LOCALAPPDATA && fs.existsSync(path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')))),
-      hooks_prompt_route: agyHooks.includes('prompt-route'),
+      hooks_prompt_route: agyHooks.includes('PreInvocation') || agyHooks.includes('pre-invocation') || agyHooks.includes('prompt-route'),
       hooks_stop: agyHooks.includes('hook stop'),
     },
     dsh: {
@@ -277,12 +360,14 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
   const surfaces = probeLocalSurfaces(cfg, env);
   const toolsReport = verifyTools({ cfg, writeStatus: false });
   const sandbox = probeSandbox(cfg, env, { skipWsl: true });
+  const ultraBurn = probeUltraBurn(cfg);
   return {
     checked_at: nowIso(),
     hosts,
     cloud_lanes,
     oss_plugins: surfaces.oss_plugins,
     local_surfaces: surfaces,
+    ...(ultraBurn.available ? { ultra_burn: ultraBurn } : {}),
     sandbox,
     tools_ok: toolsReport.ok,
     tools_summary: toolsReport.summary,

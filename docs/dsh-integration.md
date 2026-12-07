@@ -1,4 +1,4 @@
-# CollabHub v11.0.0 — WSL DSH Integration
+# CollabHub v11.1.0 — WSL DSH Integration
 
 DSH connects bidirectionally to CollabHub via `dsh-baton` (Windows -> WSL) and the `collab-hub` CLI (WSL -> Windows).
 
