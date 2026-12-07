@@ -112,7 +112,16 @@ function inspectDirtyCodeRepo(cwd) {
     try {
       diffBody = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).slice(0, 32768);
     } catch { /* unborn HEAD */ }
-    return { files, diffHash: sha256Hex(`${status}\n${diffBody}`) };
+    const untrackedDigest = status.split(/\r?\n/)
+      .filter((l) => l.startsWith('?? '))
+      .map((l) => l.slice(3).trim())
+      .filter((f) => f && CODE_FILE_RE.test(f))
+      .slice(0, 8)
+      .map((f) => {
+        try { return `${f}:${fs.readFileSync(path.join(cwd, f), 'utf8').slice(0, 4096)}`; }
+        catch { return f; }
+      }).join('\n');
+    return { files, diffHash: sha256Hex(`${status}\n${diffBody}\n${untrackedDigest}`) };
   } catch { return null; }
 }
 
@@ -148,10 +157,17 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
       if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: '' };
       const rawIn = String(stdinText || '').trim();
       const parsed = safeJsonParse(rawIn, null);
-      if (parsed === null && rawIn.startsWith('{')) return { ok: true, output: '' };
-      const prompt = typeof parsed === 'object' && parsed !== null
-        ? (parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '')
-        : rawIn;
+      let prompt = '';
+      if (parsed && typeof parsed === 'object') {
+        prompt = parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '';
+      } else if (rawIn.startsWith('{')) {
+        // Recover prompt prefix if oversized JSON stdin was truncated (never silently drop auto-route)
+        const m = /"(?:prompt|user_prompt|message)"\s*:\s*"((?:[^"\\]|\\.){1,4000})/i.exec(rawIn);
+        if (!m) return { ok: true, output: '' };
+        prompt = safeJsonParse(`"${m[1]}"`, m[1]);
+      } else {
+        prompt = rawIn;
+      }
       const hit = classifyPromptIntent(prompt, client);
       if (!hit.matched) return { ok: true, output: '' };
       const eventName = client === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit';

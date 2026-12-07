@@ -135,8 +135,8 @@ export async function probeEngines(db, cfg = resolveRuntimeConfig()) {
   const upd = db.prepare('UPDATE agents SET status = ?, fail_streak = ?, last_probe_at = ?, last_error = ? WHERE id = ?');
   const results = [];
 
-  for (const a of agents) {
-    const r = await probeOneAgent(a, cfg);
+  const probed = await Promise.all(agents.map(async (a) => ({ a, r: await probeOneAgent(a, cfg) })));
+  for (const { a, r } of probed) {
     const isOk = r.status === 'online';
     const nextStreak = isOk ? 0 : (r.status === 'needs_auth' ? 0 : (a.fail_streak || 0) + 1);
     const nextStatus = r.status === 'needs_auth'

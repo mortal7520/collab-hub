@@ -6,6 +6,7 @@ import { findOnPath, makeError, REPO_ROOT, resolveRuntimeConfig, safeJsonParse, 
 
 export const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*|runtime\.json)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
 const DRIVE_RELATIVE_RE = /^[a-zA-Z]:(?![\\/])/;
+const WIN_SHORT_NAME_RE = /~[0-9]+(?:\.[^/]+)?$/;
 
 const HOST_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
@@ -109,11 +110,15 @@ export function validateSandboxPath(targetPath, workspaceRoot, { mode = 'read', 
     throw makeError('SANDBOX_SECRET_PROTECTED', `Access to secret-pattern path blocked: "${relPosix}"`);
   }
   if (mode === 'write') {
-    const cmpRel = process.platform === 'win32' ? relPosix.toLowerCase() : relPosix;
+    const rawSegs = relPosix.split('/').filter(Boolean);
+    if (process.platform === 'win32' && rawSegs.some((seg) => WIN_SHORT_NAME_RE.test(seg))) {
+      throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows 8.3 short-name write path rejected: "${relPosix}"`);
+    }
+    const normRel = rawSegs.map((seg) => (process.platform === 'win32' ? seg.replace(/[. ]+$/, '').toLowerCase() : seg)).join('/');
     for (const prefix of policy.protectedWritePrefixes || []) {
       const p = String(prefix).replaceAll('\\', '/').replace(/\/+$/, '');
       const cmpP = process.platform === 'win32' ? p.toLowerCase() : p;
-      if (cmpRel === cmpP || cmpRel.startsWith(`${cmpP}/`)) {
+      if (normRel === cmpP || normRel.startsWith(`${cmpP}/`)) {
         throw makeError('SANDBOX_WRITE_PROTECTED', `Write to protected agent/git path blocked: "${relPosix}"`);
       }
     }
@@ -197,7 +202,7 @@ function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {})
   const user = cfg?.integrations?.wslUser || '';
   if (skipWsl) return { distro, user: user || null, bwrap: false, unshare: false, os_enforced: false, skipped: true };
   try {
-    const wslArgs = ['-d', distro, ...(user ? ['-u', user] : []), '--exec', '/bin/sh', '-c', 'command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true'];
+    const wslArgs = ['-d', distro, ...(user ? ['-u', user] : []), '--exec', '/bin/sh', '-c', 'PATH="$HOME/.local/bin:$PATH"; command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true'];
     const out = execFileSync('wsl.exe', wslArgs, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const bwrap = out.includes('BWRAP=1');
     const unshare = out.includes('UNSHARE=1');
@@ -294,7 +299,8 @@ export function prepareSandboxExecution({ profileName = 'implement', cwd = proce
   if (profile.requireOsEnforcement && probe.mode !== 'os_enforced') {
     throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${profileName}" requires OS enforcement, but active backend is "${probe.preferred_backend}" (run srt-win install or install WSL bubblewrap)`);
   }
-  const denyWrite = (policy.protectedWritePrefixes || []).map((p) => path.join(path.resolve(cwd), p)).filter((p) => fs.existsSync(p));
+  const allProtectedPaths = (policy.protectedWritePrefixes || []).map((p) => path.join(path.resolve(cwd), p));
+  const denyWrite = allProtectedPaths.filter((p) => fs.existsSync(p));
   const allowWrite = profile.writeBoundary === 'none' ? [path.resolve(scratchDir)] : [path.resolve(cwd), path.resolve(scratchDir)];
   return {
     mode: probe.mode, backend: probe.preferred_backend, profile: profileName,
@@ -303,7 +309,7 @@ export function prepareSandboxExecution({ profileName = 'implement', cwd = proce
     deny_write: denyWrite, write_roots: profile.writeBoundary === 'none' ? [] : allowWrite,
     srt_settings: {
       network: { allowedDomains: profile.network === 'deny' ? [] : ['*'], deniedDomains: [] },
-      filesystem: { denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'], allowWrite, denyWrite },
+      filesystem: { denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'], allowWrite, denyWrite: allProtectedPaths },
     },
   };
 }

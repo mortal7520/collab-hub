@@ -227,14 +227,17 @@ export function getToolPath(name, cfg = resolveRuntimeConfig()) {
 export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) {
   const home = os.homedir();
   const claudeTxt = readTextSafe(path.join(home, '.claude', 'settings.json'));
+  const claudeJsonTxt = readTextSafe(path.join(home, '.claude.json'));
   const codexCfg = readTextSafe(path.join(home, '.codex', 'config.toml'));
   const codexHooks = readTextSafe(path.join(home, '.codex', 'hooks.json'));
   const geminiCfg = readTextSafe(path.join(home, '.gemini', 'settings.json'));
   const agyHooks = readTextSafe(path.join(home, '.gemini', 'config', 'plugins', 'collab-hub-default', 'hooks.json'));
+  const codexPlugInstalled = detectHostPlugin('collab-hub', home).hosts.includes('codex');
 
   const hosts = {
     claude: {
       cli: Boolean(findOnPath(['claude'], env)),
+      mcp: claudeTxt.includes('collab-hub') || claudeJsonTxt.includes('collab-hub') || detectHostPlugin('collab-hub', home).hosts.includes('claude'),
       hooks_prompt_route: claudeTxt.includes('prompt-route'),
       hooks_stop: claudeTxt.includes('hook stop'),
       codex_plugin: detectHostPlugin('codex@openai-codex', home).found,
@@ -242,16 +245,17 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
     },
     codex: {
       cli: Boolean(findOnPath(['codex'], env)),
-      mcp: codexCfg.includes('[mcp_servers.collab-hub]'),
+      mcp: /\[mcp_servers\.(?:"collab-hub"|collab-hub)\]/.test(codexCfg) || codexPlugInstalled,
       hooks_prompt_route: codexHooks.includes('prompt-route'),
       hooks_stop: codexHooks.includes('hook stop'),
-      plugin_installed: detectHostPlugin('collab-hub', home).hosts.includes('codex'),
+      plugin_installed: codexPlugInstalled,
     },
     gemini: {
       cli: Boolean(findOnPath(['gemini'], env)),
       extension_linked: hasGeminiExtension(home, 'collab-hub'),
       jules_extension: hasGeminiExtension(home, 'gemini-cli-jules'),
-      hooks_configured: geminiCfg.includes('prompt-route') || geminiCfg.includes('BeforeAgent'),
+      hooks_configured: geminiCfg.includes('collab-hub') && (geminiCfg.includes('prompt-route') || geminiCfg.includes('BeforeAgent')),
+      hooks_stop: geminiCfg.includes('collab-hub') && (geminiCfg.includes('hook stop') || geminiCfg.includes('AfterAgent')),
     },
     antigravity: {
       cli: Boolean(findOnPath(['agy'], env) || (env.LOCALAPPDATA && fs.existsSync(path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')))),

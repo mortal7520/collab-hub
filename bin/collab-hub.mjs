@@ -7,6 +7,7 @@ import { syncHosts } from '../scripts/sync-hosts.mjs';
 import { runHostHook, runStatuslineHud } from '../surface/hooks.mjs';
 import { createHttpServer } from '../surface/http.mjs';
 import { startMcpStdio } from '../surface/mcp.mjs';
+import { closeBatonPool } from '../drivers/dsh.mjs';
 import { runDbCommand } from './cli-commands.mjs';
 
 const BOOL_FLAGS = new Set([
@@ -37,7 +38,7 @@ function out(obj) {
   process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
 }
 
-function readStdinBounded(timeoutMs = 180) {
+function readStdinBounded(idleMs = 180, maxMs = 450) {
   if (process.stdin.isTTY) return Promise.resolve('');
   return new Promise((resolve) => {
     let data = '';
@@ -45,14 +46,17 @@ function readStdinBounded(timeoutMs = 180) {
     const finish = () => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
       process.stdin.pause();
       resolve(data);
     };
-    const timer = setTimeout(finish, timeoutMs);
-    timer.unref();
+    const idleTimer = setTimeout(() => { if (!data.length) finish(); }, idleMs);
+    const hardTimer = setTimeout(finish, maxMs);
+    idleTimer.unref();
+    hardTimer.unref();
     process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => { data += chunk; if (data.length > 65536) finish(); });
+    process.stdin.on('data', (chunk) => { data += chunk; if (data.length > 262144) finish(); });
     process.stdin.on('end', finish);
     process.stdin.on('error', finish);
     process.stdin.resume();
@@ -63,7 +67,7 @@ async function runFastCommand(cmd, sub, flags, cfg) {
   if (cmd === 'hook') {
     const ev = sub || 'session-start';
     const needsStdin = ['prompt-route', 'user-prompt-submit', 'before-agent', 'stop', 'after-agent'].includes(ev);
-    const stdinText = needsStdin ? await readStdinBounded(180) : '';
+    const stdinText = needsStdin ? await readStdinBounded(180, 450) : '';
     const res = await runHostHook(ev, { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
     if (res.output) process.stdout.write(`${res.output}\n`);
     process.exit(0);
@@ -122,6 +126,7 @@ async function main() {
     if (result !== null) out(result);
     else process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sync-hosts [--check] | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools --verify | import-v7 | muse-extract | hook | hud\n`);
   } finally {
+    closeBatonPool();
     db.close();
   }
 }

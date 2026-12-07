@@ -16,12 +16,13 @@ import { createTask, executeTask, getTask } from '../core/runtime.mjs';
 import { buildNativeBwrapArgs, buildWindowsSrtExecArgs, buildWslBwrapArgs, pickSrtEnvOverlay, prepareSandboxExecution, validateSandboxPath } from '../core/sandbox.mjs';
 import { resumeOrchestratedTask, runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
 import { applyOsSandboxWrapper, extractCliErrorTail, runGeminiCliTurn } from '../drivers/cli.mjs';
-import { probeCloudDriver, runJulesCliTurn } from '../drivers/cloud.mjs';
+import { probeCloudDriver, runCodexCloudTurn, runJulesCliTurn } from '../drivers/cloud.mjs';
 import { runDshBatonTurn, steerDshSession } from '../drivers/dsh.mjs';
 import { steerEngine } from '../drivers/index.mjs';
 import { runMuseTailnetTurn } from '../drivers/muse.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 import { createWorktree, removeWorktree, setupGitWeaveRepo } from '../adapters/vcs.mjs';
+import { runHostHook } from '../surface/hooks.mjs';
 import { createHttpServer } from '../surface/http.mjs';
 
 function makeGitRepo(prefix) {
@@ -781,6 +782,65 @@ test('Pass-2 re-review fixes: native Linux bwrap, Windows srt-win env/write-root
     db.close();
     fs.rmSync(wtDir, { recursive: true, force: true });
     fs.rmSync(scratchDir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Dogfood gap fixes: Muse delivered/answered, DSH interrupted, Win trailing-dot/8.3 sandbox, cloud title false-match, and untracked/truncated hooks', async () => {
+  const { dir } = makeGitRepo('ch-v11-dogfood-');
+  try {
+    // G1: Muse delivered -> pending_remote, answered -> done
+    const museDelivered = await runMuseTailnetTurn({
+      externalId: 't_muse_deliv', pollOnly: true,
+      operatorCaller: async () => ({ task_id: 't_muse_deliv', request_id: 'req_1', upstream: { status: 'delivered', reply: null } }),
+    });
+    assert.equal(museDelivered.pending_remote, true);
+
+    const museAnswered = await runMuseTailnetTurn({
+      externalId: 't_muse_ans', pollOnly: true,
+      operatorCaller: async () => ({ task_id: 't_muse_ans', request_id: 'req_2', upstream: { status: 'answered', reply: { generation: 1, body: 'Muse audit ok' } } }),
+    });
+    assert.equal(museAnswered.pending_remote, false);
+    assert.equal(museAnswered.text, 'Muse audit ok');
+
+    // G2: DSH interrupted maps cleanly to DSH_RUN_FAILED
+    await assert.rejects(
+      () => runDshBatonTurn({ externalId: 'hrun_1', pollOnly: true, rpcCaller: async () => ({ state: 'interrupted', error: 'user interrupted' }) }),
+      (e) => e.code === 'DSH_RUN_FAILED',
+    );
+
+    // G3: Windows trailing-dot and 8.3 short-name write bypasses blocked
+    if (process.platform === 'win32') {
+      assert.throws(() => validateSandboxPath('.claude./settings.json', dir, { mode: 'write' }), (e) => e.code === 'SANDBOX_WRITE_PROTECTED');
+      assert.throws(() => validateSandboxPath('CLAUDE~1/settings.json', dir, { mode: 'write' }), (e) => e.code === 'SANDBOX_PATH_FORBIDDEN');
+    }
+
+    // G4: Cloud status parsing ignores prompt/title words like "failed" or "ready" when actual status is running
+    const codexRunning = await runCodexCloudTurn({
+      cwd: dir, externalId: 'task_title_1', pollOnly: true,
+      execRunner: async () => ({ code: 0, stdout: 'Title: fix failed tests and get ready\nStatus: running\n', stderr: '' }),
+    });
+    assert.equal(codexRunning.pending_remote, true);
+
+    const julesRunning = await runJulesCliTurn({
+      cwd: dir, externalId: 'sess_title_1', pollOnly: true,
+      execRunner: async () => ({ code: 0, stdout: 'sess_title_1   fix failed tests ready   IN_PROGRESS\n', stderr: '' }),
+    });
+    assert.equal(julesRunning.pending_remote, true);
+
+    // G5: Stop hook hashes untracked code file content so second edit re-triggers reminder; truncated JSON prompt still routes
+    const newFile = path.join(dir, 'fresh.mjs');
+    fs.writeFileSync(newFile, 'export const v = 1;\n', 'utf8');
+    const s1 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
+    assert.ok(s1.output.length > 0);
+    fs.writeFileSync(newFile, 'export const v = 2;\n', 'utf8');
+    const s2 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
+    assert.ok(s2.output.length > 0, 'Modifying untracked code file content MUST invalidate stop diffHash');
+
+    const truncated = '{"prompt":"请用跨模型盲审 review 一下改动 ' + 'x'.repeat(200);
+    const routed = await runHostHook('prompt-route', { client: 'claude', cwd: dir, stdinText: truncated, env: { ...process.env, COLLAB_HUB_AUTO_ROUTE: '1' } });
+    assert.ok(routed.output.length > 0, 'Truncated oversized JSON stdin MUST still recover prompt intent');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

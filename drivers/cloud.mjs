@@ -10,8 +10,30 @@ import { extractCliErrorTail, RATE_LIMIT_RE, resolveOfficialCliBin, unwrapWinNpm
 
 const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SAFE_EXT_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
-const REMOTE_DONE_RE = /\b(?:completed|succeeded|finished|ready|done|merged|closed)\b/i;
-const REMOTE_FAIL_RE = /\b(?:failed|errored|cancelled|canceled)\b/i;
+const REMOTE_DONE_RE = /^(?:completed|succeeded|finished|ready|done|merged|closed)$/i;
+const REMOTE_FAIL_RE = /^(?:failed|errored|cancelled|canceled)$/i;
+
+function extractRemoteStatusToken(text, { singleLine = false } = {}) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  const explicit = /(?:^|\r?\n)\s*(?:status|state)\s*[:=]\s*([A-Za-z_-]+)/i.exec(raw);
+  if (explicit) return explicit[1].toLowerCase();
+  if (singleLine) {
+    const cols = raw.split(/\t+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
+    const hit = [...cols].reverse().find((c) => REMOTE_DONE_RE.test(c) || REMOTE_FAIL_RE.test(c) || /^(?:running|pending|queued|in_progress)$/i.test(c));
+    if (hit) return hit.toLowerCase();
+    const lastWord = raw.split(/\s+/).at(-1) || '';
+    if (REMOTE_DONE_RE.test(lastWord) || REMOTE_FAIL_RE.test(lastWord)) return lastWord.toLowerCase();
+    return '';
+  }
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const l of lines) {
+    if (REMOTE_DONE_RE.test(l) || REMOTE_FAIL_RE.test(l)) return l.toLowerCase();
+    const m = /^\[([A-Za-z_-]+)\]/.exec(l);
+    if (m && (REMOTE_DONE_RE.test(m[1]) || REMOTE_FAIL_RE.test(m[1]))) return m[1].toLowerCase();
+  }
+  return '';
+}
 
 function resolveGitRepoSlug(cwd) {
   try {
@@ -54,10 +76,11 @@ export async function runCodexCloudTurn({
     const st = await runner(exe, ['cloud', 'status', String(externalId)], { cwd, trackKey, onSpawn, stepMs: pollOnly ? 15000 : stepMs, totalMs: pollOnly ? 20000 : totalMs });
     checkCliExit(st, 'codex cloud status');
     const stTxt = String(st.stdout || '').trim();
-    if (REMOTE_FAIL_RE.test(stTxt)) throw makeError('CODEX_CLOUD_FAILED', `Codex Cloud task ${externalId} failed: ${stTxt.slice(0, 200)}`);
+    const stToken = extractRemoteStatusToken(stTxt);
+    if (REMOTE_FAIL_RE.test(stToken)) throw makeError('CODEX_CLOUD_FAILED', `Codex Cloud task ${externalId} failed: ${stTxt.slice(0, 200)}`);
     const diff = pollOnly ? { code: 1, stdout: '' } : await runner(exe, ['cloud', 'diff', String(externalId)], { cwd, stepMs: 45000, totalMs: 60000 }).catch(() => ({ code: 1, stdout: '' }));
     const hasDiff = diff.code === 0 && Boolean(String(diff.stdout || '').trim());
-    const done = hasDiff || REMOTE_DONE_RE.test(stTxt);
+    const done = hasDiff || REMOTE_DONE_RE.test(stToken);
     const out = [stTxt, hasDiff ? `\n--- DIFF ---\n${String(diff.stdout).trim().slice(0, 16000)}` : ''].join('\n').trim();
     return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, diff_available: hasDiff, text: out.slice(0, 32000) };
   }
@@ -95,8 +118,9 @@ export async function runJulesCliTurn({
     const out = String(res.stdout || '').trim();
     const line = out.split(/\r?\n/).find((l) => l.includes(String(externalId)));
     if (!line) return { ok: true, external_id: String(externalId), reattached: true, pending_remote: true, text: `Jules session ${externalId} not yet listed` };
-    if (REMOTE_FAIL_RE.test(line)) throw makeError('JULES_FAILED', `Jules session ${externalId} failed: ${line.slice(0, 200)}`);
-    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(line), text: line.slice(0, 32000) };
+    const lineStatus = extractRemoteStatusToken(line, { singleLine: true });
+    if (REMOTE_FAIL_RE.test(lineStatus)) throw makeError('JULES_FAILED', `Jules session ${externalId} failed: ${line.slice(0, 200)}`);
+    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(lineStatus), text: line.slice(0, 32000) };
   }
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll jules without external_id');
   if (!execRunner && unwrapWinNpmShim(exe, []).isShellShim) {

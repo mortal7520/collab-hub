@@ -62,7 +62,8 @@ export function extractCliErrorTail(res, label = 'CLI') {
 function makeCliError(detail, fallbackCode = 'CLI_EXIT_FAILED') {
   const is429 = RATE_LIMIT_RE.test(detail);
   const retryAfter = is429 ? parseRetryAfterSeconds(detail) : null;
-  return makeError(is429 ? 'RATE_LIMITED' : fallbackCode, detail, {
+  const unsupported = /no longer supported for gemini code assist/i.test(detail);
+  return makeError(is429 ? 'RATE_LIMITED' : (unsupported ? 'CLIENT_UNSUPPORTED' : fallbackCode), detail, {
     is429,
     ...(retryAfter ? { retry_after_s: retryAfter } : {}),
   });
@@ -294,7 +295,7 @@ export async function probeOfficialCli(protocol, cfg = null) {
   if (!exe) return { status: 'offline', available: false, detail: `${protocol} not found` };
   const w = unwrapWinNpmShim(exe, ['--version']);
   try {
-    const res = await runProcess(w.exe, w.args, { scheduleToStartMs: 4000, heartbeatMs: 6000, stepMs: 6000, totalMs: 6000 });
+    const res = await runProcess(w.exe, w.args, { scheduleToStartMs: 6000, heartbeatMs: 12000, stepMs: 12000, totalMs: 12000 });
     const version = (res.stdout || res.stderr || '').trim().split(/\r?\n/)[0].slice(0, 120);
     return res.code === 0
       ? { status: 'online', available: true, path: exe, detail: version || `${protocol} ready` }

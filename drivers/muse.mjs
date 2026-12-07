@@ -7,8 +7,8 @@ import { runProcess } from '../core/proc.mjs';
 
 const execFileAsync = promisify(execFile);
 const MUSE_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled', 'expired']);
-const MUSE_RUNNING = new Set(['pending', 'queued', 'running', 'in_progress', 'dispatched', 'accepted', 'waiting']);
-const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied']);
+const MUSE_RUNNING = new Set(['pending', 'queued', 'running', 'in_progress', 'dispatched', 'accepted', 'waiting', 'delivered', 'claimed', 'processing', 'started']);
+const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied', 'answered']);
 
 async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRuntimeConfig()) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations;

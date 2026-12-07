@@ -7,7 +7,7 @@ import { killProcessTree } from '../core/proc.mjs';
 const BATON_POOL = new Map();
 const DSH_TERMINAL_OK = new Set(['completed', 'done', 'succeeded', 'finished', 'idle', 'ended']);
 const DSH_RUNNING = new Set(['running', 'pending', 'queued', 'in_progress', 'dispatched']);
-const DSH_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled']);
+const DSH_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted', 'timed_out']);
 let exitHookInstalled = false;
 
 function destroyBaton(key, entry) {
@@ -20,6 +20,10 @@ function destroyBaton(key, entry) {
   entry.pending.clear();
   try { entry.rl?.close(); } catch { /* ignore */ }
   killProcessTree(entry.child);
+}
+
+export function closeBatonPool() {
+  for (const [k, e] of [...BATON_POOL]) destroyBaton(k, e);
 }
 
 function getBatonWorker(nodeExe, launcher) {
@@ -36,7 +40,16 @@ function getBatonWorker(nodeExe, launcher) {
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => { if (entry.pending.size === 0) destroyBaton(key, entry); }, 90000).unref();
   };
-  const releaseIfIdle = () => { if (entry.pending.size === 0) { child.unref(); resetIdle(); } };
+  const releaseIfIdle = () => {
+    if (entry.pending.size === 0) {
+      entry.rl?.pause();
+      child.stdout?.unref?.();
+      child.stderr?.unref?.();
+      child.stdin?.unref?.();
+      child.unref();
+      resetIdle();
+    }
+  };
   child.on('exit', () => destroyBaton(key, entry));
   child.on('error', () => destroyBaton(key, entry));
   entry.rl = readline.createInterface({ input: child.stdout });
@@ -52,6 +65,8 @@ function getBatonWorker(nodeExe, launcher) {
   entry.rpc = (method, params, timeoutMs = 45000) => new Promise((resolve, reject) => {
     if (entry.closed) return reject(makeError('BATON_CLOSED', 'Baton worker closed'));
     child.ref();
+    child.stdout?.ref?.();
+    entry.rl?.resume();
     const id = entry.nextId++;
     const timer = setTimeout(() => {
       entry.pending.delete(id);
