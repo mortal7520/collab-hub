@@ -1,10 +1,63 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { nowIso, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
+import { nowIso, PKG_VERSION, resolveRuntimeConfig, safeJsonParse, sha256Hex } from '../core/config.mjs';
 
 const HOOK_BUDGET_MS = 1100;
+const CODE_FILE_RE = /\.(?:m?js|cjs|tsx?|jsx|py|go|rs|java|kt|cs|cpp|cc|c|h|hpp|rb|php|sh|ps1|sql|html|css|scss|vue|svelte|json|toml|ya?ml)$/i;
+const REVIEW_RE = /\b(?:code\s*review|adversarial[\s-]*review|blind[\s-]*review|audit\s+this|security\s+review|find\s+bugs?)\b|审查|盲审|挑刺|找\s*bug|代码审计|\breview\b.*(?:代码|改动|diff|pr|分支|修改)|(?:代码|改动|diff|pr|分支|修改).*\breview\b/i;
+const DEBATE_RE = /\b(?:consensus|ask-all|deliberation|second\s+opinion)\b|多模型(?:讨论|辩论|合议|评审)|架构(?:辩论|合议|评审)/i;
+const PARALLEL_RE = /并行(?:修改|处理|开发|跑|执行)|同时(?:修改|处理|跑)|disjoint\s+file[_\s-]*sets|split\s+across\s+agents/i;
+
+const MEMBER_PATTERNS = [
+  ['codex-cloud', /\bcodex[\s-]*cloud\b/i],
+  ['jules', /\b(?:google\s+)?jules\b/i],
+  ['muse', /\b(?:meta\s+)?muse\b/i],
+  ['dots', /\b(?:openai\s+)?dots\b/i],
+  ['dsh', /\b(?:wsl\s+)?dsh\b|deepseek\s+harness/i],
+  ['gemini', /(?:交给|委派给?|让|派给?|丢给)\s*gemini\b|\bdelegate\s+to\s+gemini\b/i],
+  ['claude', /(?:交给|委派给?|让|派给?|丢给)\s*claude\b|\bdelegate\s+to\s+claude\b/i],
+  ['codex', /(?:交给|委派给?|让|派给?|丢给)\s*codex\b|\bdelegate\s+to\s+codex\b/i],
+];
+
+export function classifyPromptIntent(promptText, client = 'claude') {
+  const text = String(promptText || '').trim();
+  if (!text || text.length < 4) return { matched: false, kind: null, directive: '', target_member: null };
+
+  if (DEBATE_RE.test(text)) {
+    return {
+      matched: true, kind: 'deliberation', target_member: null,
+      directive: '[CollabHub Auto-Route] Multi-model debate detected: use `deliberation` (`/consensus` or `/ask-all`) for read-only architectural panel; reserve `collab_run` for code execution/worktrees.',
+    };
+  }
+  for (const [member, re] of MEMBER_PATTERNS) {
+    if (re.test(text)) {
+      const gateNote = member === 'dots' ? ' (note: live GitHub issue publish requires Tier-2 external_send approval or dry_run)' : '';
+      return {
+        matched: true, kind: 'delegate', target_member: member,
+        directive: `[CollabHub Auto-Route] Target engine "${member}" detected: delegate via \`collab_run(member="${member}", execute=true)\` for durable checkpoints & non-duplicating resume${gateNote}.`,
+      };
+    }
+  }
+  if (PARALLEL_RE.test(text)) {
+    return {
+      matched: true, kind: 'delegate', target_member: 'auto',
+      directive: '[CollabHub Auto-Route] Parallel multi-file task detected: call `collab_run` with strictly disjoint `file_sets` so CollabHub allocates worktrees + `mcp-agent-mail` file leases automatically.',
+    };
+  }
+  if (REVIEW_RE.test(text)) {
+    const toolHint = client === 'claude'
+      ? 'use `/codex:adversarial-review` for fast Claude↔Codex checks or `collab_review(working_tree=true, execute=true)` for cross-family blind review'
+      : 'run `collab_review(working_tree=true, execute=true)` (or `collab-hub review --working --execute`) for cross-family blind review';
+    return {
+      matched: true, kind: 'review', target_member: null,
+      directive: `[CollabHub Auto-Route] Review intent detected: ${toolHint}.`,
+    };
+  }
+  return { matched: false, kind: null, directive: '', target_member: null };
+}
 
 function runUltraBurnBrief(cfg, timeoutMs = 600) {
   const advisor = path.join(cfg.appRoot, 'local', 'ultra-burn-advisor.mjs');
@@ -21,10 +74,6 @@ function runUltraBurnBrief(cfg, timeoutMs = 600) {
   });
 }
 
-/**
- * P1-11: Strictly READ-ONLY SQLite open with 100ms busy_timeout — zero DDL writes,
- * zero 5-second lock stall, guaranteed <1.5s fail-open exit 0!
- */
 function readDbSummaryReadOnly(cfg) {
   const empty = { agents_online: 0, agents_total: 0, active_tasks: 0, pending_approvals: 0, cooldowns: 0 };
   if (!cfg.dbPath || !fs.existsSync(cfg.dbPath)) return empty;
@@ -38,35 +87,82 @@ function readDbSummaryReadOnly(cfg) {
     const cooldowns = db.prepare('SELECT COUNT(*) AS n FROM cooldowns WHERE until_at > ?').get(nowIso()).n;
     return {
       agents_online: agents.filter((a) => a.status === 'online').length,
-      agents_total: agents.length,
-      active_tasks: active,
-      pending_approvals: pending,
-      cooldowns,
+      agents_total: agents.length, active_tasks: active, pending_approvals: pending, cooldowns,
     };
-  } catch {
-    return empty;
-  } finally {
-    try { db?.close(); } catch { /* ignore */ }
-  }
+  } catch { return empty; }
+  finally { try { db?.close(); } catch { /* ignore */ } }
 }
 
-export async function runHostHook(event, { client = 'claude', cfg = resolveRuntimeConfig() } = {}) {
+function formatContextPayload(client, hookEventName, text) {
+  if (!text) return '';
+  if (client === 'claude' || client === 'gemini') {
+    return JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } });
+  }
+  return JSON.stringify({ additionalContext: text });
+}
+
+function inspectDirtyCodeRepo(cwd) {
+  try {
+    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true });
+    const files = status.split(/\r?\n/).map((l) => l.slice(3).trim()).filter((f) => f && CODE_FILE_RE.test(f));
+    if (!files.length) return null;
+    let diffBody = '';
+    try {
+      diffBody = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024 }).slice(0, 32768);
+    } catch { /* initial commit or detached HEAD without HEAD ref */ }
+    return { files, diffHash: sha256Hex(`${status}\n${diffBody}`) };
+  } catch { return null; }
+}
+
+function handleStopHook({ client, stdinText, cwd, env }) {
+  const mode = String(env.COLLAB_HUB_STOP_GATE || 'remind').trim().toLowerCase();
+  if (mode === 'off' || mode === '0' || mode === 'false') return '';
+  const payload = safeJsonParse(String(stdinText || '').trim(), {});
+  if (payload?.stop_hook_active === true) return '';
+  const workDir = String(payload?.cwd || cwd || process.cwd());
+  const dirty = inspectDirtyCodeRepo(workDir);
+  if (!dirty) return '';
+
+  const markerFile = path.join(os.tmpdir(), `collab-hub-stop-${sha256Hex(path.resolve(workDir)).slice(0, 12)}.txt`);
+  try {
+    if (fs.existsSync(markerFile) && fs.readFileSync(markerFile, 'utf8').trim() === dirty.diffHash) return '';
+    fs.writeFileSync(markerFile, dirty.diffHash, 'utf8');
+  } catch { /* ignore temp marker failures */ }
+
+  const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working --execute`' : '`collab-hub review --working --execute`';
+  const msg = `[CollabHub] ${dirty.files.length} modified code file(s) detected (${dirty.files.slice(0, 3).join(', ')}). Consider running cross-family blind review via ${cmd} (toggle via COLLAB_HUB_STOP_GATE=remind|block|off).`;
+  if (mode === 'block') return JSON.stringify({ decision: 'block', reason: msg });
+  return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });
+}
+
+export async function runHostHook(event, { client = 'claude', stdinText = '', cwd = process.cwd(), env = process.env, cfg = resolveRuntimeConfig() } = {}) {
   const guard = setTimeout(() => { process.exitCode = 0; }, HOOK_BUDGET_MS);
   guard.unref();
   try {
-    if (event === 'stop' || event === 'post-tool') return { ok: true, output: '' };
+    const ev = String(event || 'session-start').toLowerCase();
+    if (ev === 'post-tool') return { ok: true, output: '' };
+    if (ev === 'prompt-route' || ev === 'user-prompt-submit' || ev === 'before-agent') {
+      if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: '' };
+      const parsed = safeJsonParse(String(stdinText || '').trim(), null);
+      const prompt = typeof parsed === 'object' && parsed !== null
+        ? (parsed.prompt ?? parsed.user_prompt ?? parsed.message ?? '')
+        : String(stdinText || '');
+      const hit = classifyPromptIntent(prompt, client);
+      if (!hit.matched) return { ok: true, output: '' };
+      const eventName = client === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit';
+      return { ok: true, output: formatContextPayload(client, eventName, hit.directive) };
+    }
+    if (ev === 'stop' || ev === 'after-agent') {
+      return { ok: true, output: handleStopHook({ client, stdinText, cwd, env }) };
+    }
     const summary = readDbSummaryReadOnly(cfg);
     const ultra = await runUltraBurnBrief(cfg, 650);
     const lines = [
       `[CollabHub v${PKG_VERSION} | client=${client} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | approvals=${summary.pending_approvals} | cooldowns=${summary.cooldowns}]`,
-      'Tools (6): collab_status, collab_run, collab_poll, collab_steer, collab_approve, collab_review. Tier-2 approvals require human UI/TTY.',
+      'Tools (6): collab_status, collab_run, collab_poll, collab_steer, collab_approve, collab_review (--working supported). Auto-route active (COLLAB_HUB_AUTO_ROUTE=0 to disable).',
     ];
     if (ultra) lines.push(ultra);
-    const text = lines.join('\n');
-    const payload = client === 'claude'
-      ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } })
-      : JSON.stringify({ additionalContext: text });
-    return { ok: true, output: payload };
+    return { ok: true, output: formatContextPayload(client, 'SessionStart', lines.join('\n')) };
   } catch {
     return { ok: true, output: '' };
   } finally {

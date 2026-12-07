@@ -32,12 +32,37 @@ function out(obj) {
   process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
 }
 
+function readStdinBounded(timeoutMs = 180) {
+  if (process.stdin.isTTY) return Promise.resolve('');
+  return new Promise((resolve) => {
+    let data = '';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      resolve(data);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => { data += chunk; if (data.length > 65536) finish(); });
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
+    process.stdin.resume();
+  });
+}
+
 async function main() {
   const { cmd, sub, flags } = parseArgs(process.argv.slice(2));
   const cfg = resolveRuntimeConfig();
 
   if (cmd === 'hook') {
-    const res = await runHostHook(sub || 'session-start', { client: flags.client || 'claude', cfg });
+    const ev = sub || 'session-start';
+    const needsStdin = ['prompt-route', 'user-prompt-submit', 'before-agent', 'stop', 'after-agent'].includes(ev);
+    const stdinText = needsStdin ? await readStdinBounded(180) : '';
+    const res = await runHostHook(ev, { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
     if (res.output) process.stdout.write(`${res.output}\n`);
     process.exit(0);
   }

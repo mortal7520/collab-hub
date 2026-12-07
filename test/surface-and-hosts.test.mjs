@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { REPO_ROOT } from '../core/config.mjs';
 import { openDb } from '../core/db.mjs';
 import { createHttpServer } from '../surface/http.mjs';
+import { classifyPromptIntent, runHostHook } from '../surface/hooks.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
 
 test('Gate #2: hooks exit 0 in <1.5s read-only when server is offline, statusline prints cleanly, and MCP stays compact', async () => {
@@ -104,4 +105,87 @@ test('P0-2: HTTP rejects DNS-rebinding Host, text/plain POST /mcp, wrong-port Or
     await new Promise((r) => server.close(r));
     db.close();
   }
+});
+
+test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilingual prompts, dedup, block opt-in, and malformed stdin', async () => {
+  // Bilingual intent classification
+  const revClaude = classifyPromptIntent('帮我 review 一下刚才改的代码找 bug', 'claude');
+  assert.equal(revClaude.matched, true);
+  assert.equal(revClaude.kind, 'review');
+  assert.match(revClaude.directive, /codex:adversarial-review|collab_review/i);
+
+  const revCodex = classifyPromptIntent('please audit this diff for security regressions', 'codex');
+  assert.equal(revCodex.matched, true);
+  assert.equal(revCodex.kind, 'review');
+  assert.match(revCodex.directive, /collab_review/i);
+
+  const debate = classifyPromptIntent('多模型讨论一下这个架构方案，跑个 consensus', 'gemini');
+  assert.equal(debate.matched, true);
+  assert.equal(debate.kind, 'deliberation');
+  assert.match(debate.directive, /deliberation|consensus/i);
+
+  for (const [text, target] of [
+    ['把这个任务丢给 codex cloud 后台跑', 'codex-cloud'],
+    ['交给 jules 帮我补全单元测试', 'jules'],
+    ['让 muse 帮我做一下竞品调研', 'muse'],
+    ['把这个 issue 交给 dots 异步跟进', 'dots'],
+    ['并行修改 core 和 surface 这两个模块', 'auto'],
+  ]) {
+    const del = classifyPromptIntent(text, 'antigravity');
+    assert.equal(del.matched, true, `expected match for: ${text}`);
+    assert.equal(del.kind, 'delegate');
+    assert.equal(del.target_member, target);
+  }
+
+  // Normal single-turn chat produces zero token overhead
+  assert.equal(classifyPromptIntent('解释一下 SQLite WAL 模式的工作原理', 'claude').matched, false);
+
+  // Kill-switch COLLAB_HUB_AUTO_ROUTE=0 disables prompt routing
+  const offRes = await runHostHook('prompt-route', {
+    client: 'claude', stdinText: JSON.stringify({ prompt: '帮我 review 代码' }), env: { ...process.env, COLLAB_HUB_AUTO_ROUTE: '0' },
+  });
+  assert.equal(offRes.ok, true);
+  assert.equal(offRes.output, '');
+
+  // Malformed JSON stdin & non-git directory fail-open
+  const badJson = await runHostHook('prompt-route', { client: 'codex', stdinText: '{not-valid-json', env: { ...process.env } });
+  assert.equal(badJson.ok, true);
+  const nonGitStop = await runHostHook('stop', { client: 'claude', cwd: os.tmpdir(), stdinText: '{broken', env: { ...process.env } });
+  assert.equal(nonGitStop.ok, true);
+  assert.equal(nonGitStop.output, '');
+
+  // Dirty git repo Stop hook: remind once per diff hash, suppress repeat & stop_hook_active, support opt-in block
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-stop-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'T'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 2;\n', 'utf8');
+
+  const stop1 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
+  assert.equal(stop1.ok, true);
+  assert.ok(stop1.output.length > 0, 'first stop on dirty code should emit non-blocking reminder');
+  assert.match(stop1.output, /review --working|codex:review/i);
+
+  // Repeat stop on identical diff hash MUST be suppressed (anti-loop)
+  const stop2 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
+  assert.equal(stop2.output, '', 'repeat stop on same diff hash must not loop');
+
+  // stop_hook_active: true MUST ALWAYS suppress even in block mode
+  const activeStop = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: JSON.stringify({ stop_hook_active: true }), env: { ...process.env, COLLAB_HUB_STOP_GATE: 'block' } });
+  assert.equal(activeStop.output, '');
+
+  // Opt-in block mode on fresh dirty change returns decision: "block"
+  fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 3;\n', 'utf8');
+  const blocked = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'block' } });
+  assert.equal(JSON.parse(blocked.output).decision, 'block');
+
+  // COLLAB_HUB_STOP_GATE=off suppresses completely
+  fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 4;\n', 'utf8');
+  const offStop = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'off' } });
+  assert.equal(offStop.output, '');
+
+  fs.rmSync(dir, { recursive: true, force: true });
 });
