@@ -186,7 +186,7 @@ export async function runCodyncTurn({ cwd, prompt, botName = null, externalId = 
   }
   const timeoutSec = Math.max(30, Math.min(1800, Math.round(stepMs / 1000)));
   const args = ['send', '--bot', targetBot, '--file', '-', '--wait', '--timeout', String(timeoutSec), '--json'];
-  const res = await runner(bin, args, { cwd, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
+  const res = await runner(bin, args, { cwd, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs, heartbeatMs: stepMs });
   if (res.code !== 0) throw makeError(res.code === 3 ? 'CODYNC_HOST_OFFLINE' : 'CODYNC_TURN_FAILED', extractCliErrorTail(res, 'codync-host'));
   const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
   const text = String(parsed?.reply ?? parsed?.text ?? parsed?.message ?? res.stdout ?? '').trim();
