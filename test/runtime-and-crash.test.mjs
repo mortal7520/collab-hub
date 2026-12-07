@@ -257,3 +257,38 @@ test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, 
   assert.equal(jul.external_id, 'jul_42');
   db.close();
 });
+
+test('Task 3: workingTree blind review works ad-hoc cross-family while preserving strict tracked-task verification', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-wt-rev-'));
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['config', 'user.name', 'T'], { cwd: dir, windowsHide: true });
+  fs.writeFileSync(path.join(dir, 'app.mjs'), 'export const v = 1;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, windowsHide: true });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, windowsHide: true });
+  // Make uncommitted working-tree change on normal main branch
+  fs.writeFileSync(path.join(dir, 'app.mjs'), 'export const v = 2;\nexport const extra = true;\n', 'utf8');
+
+  const db = openDb(':memory:');
+  // Strict committed review STILL rejects untracked main branch!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, workingTree: false, authorMember: 'claude', spec: 'update v' }), (e) => e.code === 'AUTHOR_UNVERIFIABLE');
+  // Combining workingTree with taskId MUST be rejected so tracked verification can never be bypassed!
+  const bound = createTask(db, { id: 't_bound', prompt: 'x', member: 'codex', branchName: 'main' });
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, workingTree: true, taskId: bound.id, authorMember: 'claude', spec: 'x' }), (e) => e.code === 'INVALID_REVIEW_MODE');
+  // Same-family and ambiguous-family MUST still be rejected in workingTree mode!
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'claude', reviewerMember: 'claude', spec: 'x' }), (e) => e.code === 'SAME_FAMILY_REVIEW_FORBIDDEN');
+  await assert.rejects(() => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'dsh', spec: 'x' }), (e) => e.code === 'AMBIGUOUS_AUTHOR_FAMILY');
+
+  // Ad-hoc working-tree cross-family review succeeds transparently!
+  const res = await runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'claude', spec: 'Add extra flag', execute: false });
+  assert.equal(res.ok, true);
+  assert.equal(res.author, 'claude');
+  assert.equal(res.author_source, 'working_tree_host');
+  assert.equal(res.verified_commit_author, false);
+  assert.notEqual(res.reviewer_family, 'anthropic');
+  assert.match(res.packet.prompt, /export const extra = true;/);
+  assert.equal(res.packet.contains_author_transcript, false);
+
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

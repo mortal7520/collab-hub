@@ -139,7 +139,7 @@ async function main() {
     } else if (cmd === 'external-send') {
       out(requireApproval(db, 'external_send', { targetId: flags.target || sub || 'external', summary: flags.summary || 'External send', payload: { message: flags.message || '' }, approvalId: flags.approval || null, actor: 'cli', surface: 'cli' }));
     } else if (cmd === 'review') {
-      out(await runBlindReview(db, { repoDir: flags.repo || cfg.workspaceRoot, baseRef: flags.base || 'HEAD~1', headRef: flags.head || 'HEAD', taskId: flags.task || null, spec: flags.spec || '', authorMember: flags.author || null, reviewerMember: flags.reviewer || 'auto', compressDiff: Boolean(flags.compress), verifyFactLock: Boolean(flags['fact-lock']), execute: Boolean(flags.execute), cfg }));
+      out(await runBlindReview(db, { repoDir: flags.repo || cfg.workspaceRoot, baseRef: flags.base || 'HEAD~1', headRef: flags.head || 'HEAD', taskId: flags.task || null, workingTree: Boolean(flags.working), spec: flags.spec || '', authorMember: flags.author || null, reviewerMember: flags.reviewer || 'auto', compressDiff: Boolean(flags.compress), verifyFactLock: Boolean(flags['fact-lock']), execute: Boolean(flags.execute), cfg }));
     } else {
       process.stdout.write(`CollabHub v${PKG_VERSION} — Thin Shell Multi-Agent Orchestrator\nCommands: serve | mcp | status | run | resume | poll | steer | approve | merge | remove-worktree | review | reconcile | tools --verify | import-v7 | hook | hud\n`);
     }

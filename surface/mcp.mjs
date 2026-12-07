@@ -100,6 +100,7 @@ const MCP_TOOLS = Object.freeze([
         base_ref: { type: 'string' },
         head_ref: { type: 'string' },
         task_id: { type: 'string' },
+        working_tree: { type: 'boolean', description: 'Review uncommitted working-tree diff cross-family without a tracked task_id.' },
         spec: { type: 'string' },
         author_member: { type: 'string' },
         reviewer_member: { type: 'string' },
@@ -204,7 +205,7 @@ async function dispatchMcpTool(db, name, args = {}, cfg = resolveRuntimeConfig()
   if (name === 'collab_review') {
     return runBlindReview(db, {
       repoDir: args.repo_dir, baseRef: args.base_ref || 'HEAD~1', headRef: args.head_ref || 'HEAD',
-      taskId: args.task_id || null, spec: args.spec || '', authorMember: args.author_member || null,
+      taskId: args.task_id || null, workingTree: Boolean(args.working_tree), spec: args.spec || '', authorMember: args.author_member || null,
       reviewerMember: args.reviewer_member || 'auto', compressDiff: Boolean(args.compress_diff),
       verifyFactLock: Boolean(args.verify_fact_lock), execute: Boolean(args.execute), cfg,
     });

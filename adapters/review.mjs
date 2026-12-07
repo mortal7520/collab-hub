@@ -230,30 +230,51 @@ export function retrieveCavemanHandle(handle, cfg = resolveRuntimeConfig()) {
   return { ok: !r.error && r.status === 0, handle, text: String(r.stdout || ''), error: r.status === 0 ? null : String(r.stderr || '').trim().slice(0, 200) };
 }
 
+function detectHostAuthorMember(env = process.env) {
+  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return 'claude';
+  if (env.CODEX_SANDBOX || env.CODEX_THREAD_ID || env.CODEX_CI) return 'codex';
+  if (env.GEMINI_CLI || env.GEMINI_CLI_SYSTEM_SETTINGS_PATH) return 'gemini';
+  if (env.ANTIGRAVITY_AGENT || env.AGY_SESSION_ID) return 'agy';
+  return null;
+}
+
 function buildBlindReviewPacket({
-  repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '',
+  repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', workingTree = false,
   authorFamily = '', reviewerFamily = '', compressDiff = false, maxDiffChars = 24000,
   cfg = resolveRuntimeConfig(),
 } = {}) {
   if (authorFamily && reviewerFamily) assertCrossFamily(authorFamily, reviewerFamily);
-  assertSafeGitRev(baseRef);
-  assertSafeGitRev(headRef);
+  let range = 'WORKING_TREE..HEAD';
+  let stat = '';
+  let rawDiff = '';
+  let sem = { ok: false, skipped: true, reason: 'working_tree' };
+  let cert = { ok: false, skipped: true, reason: 'working_tree' };
+  let fallow = { ok: false, skipped: true, reason: 'working_tree' };
 
-  let effectiveBase = baseRef;
-  try {
-    const mb = execFileSync('git', ['merge-base', baseRef, headRef], { cwd: repoDir, encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
-    if (mb) effectiveBase = mb;
-  } catch { /* single-branch HEAD~1..HEAD has direct ancestor */ }
-
-  const range = `${effectiveBase}..${headRef}`;
-  const stat = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', range], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
-  const rawDiff = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', range], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  if (workingTree) {
+    const wtStat = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
+    const untracked = execFileSync('git', ['status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
+    stat = [wtStat, untracked ? `Status:\n${untracked}` : ''].filter(Boolean).join('\n');
+    rawDiff = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    fallow = runFallowCheck(repoDir, { changedSince: 'HEAD', cfg });
+  } else {
+    assertSafeGitRev(baseRef);
+    assertSafeGitRev(headRef);
+    let effectiveBase = baseRef;
+    try {
+      const mb = execFileSync('git', ['merge-base', baseRef, headRef], { cwd: repoDir, encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
+      if (mb) effectiveBase = mb;
+    } catch { /* single-branch HEAD~1..HEAD has direct ancestor */ }
+    range = `${effectiveBase}..${headRef}`;
+    stat = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', range], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
+    rawDiff = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', range], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    sem = runSemDiff(repoDir, { baseRef: effectiveBase, headRef, cfg });
+    cert = runSemCertify(repoDir, { baseRef: effectiveBase, headRef, cfg });
+    fallow = runFallowCheck(repoDir, { changedSince: effectiveBase, cfg });
+  }
   const diffTruncated = rawDiff.length > maxDiffChars;
   const clippedDiff = diffTruncated ? `${rawDiff.slice(0, maxDiffChars)}\n... [truncated ${rawDiff.length - maxDiffChars} chars]` : rawDiff;
   const diffView = compressDiff ? compressReadOnlyDiff(clippedDiff, cfg) : { compressed: false, text: clippedDiff };
-  const sem = runSemDiff(repoDir, { baseRef: effectiveBase, headRef, cfg });
-  const cert = runSemCertify(repoDir, { baseRef: effectiveBase, headRef, cfg });
-  const fallow = runFallowCheck(repoDir, { changedSince: effectiveBase, cfg });
 
   const prompt = [
     '# Independent Blind Review (Zero Author Transcript)',
@@ -285,13 +306,25 @@ function buildBlindReviewPacket({
 }
 
 export async function runBlindReview(db, {
-  repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', taskId = null,
+  repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', taskId = null, workingTree = false,
   authorMember = null, reviewerMember = 'auto', compressDiff = false,
   execute = false, verifyFactLock = false, testExecutor = null, cfg = resolveRuntimeConfig(),
 } = {}) {
   const agents = listAgents(db);
-  assertSafeGitRev(headRef);
-  const { author, author_source } = resolveServerAuthor(db, repoDir, { taskId, headRef, authorMember, agents });
+  let author;
+  let author_source;
+  if (workingTree) {
+    if (taskId) throw makeError('INVALID_REVIEW_MODE', 'working_tree review cannot be combined with tracked task_id verification', { status_code: 400 });
+    const detected = String(authorMember || detectHostAuthorMember() || '').trim().toLowerCase();
+    if (!detected) throw makeError('AUTHOR_UNVERIFIABLE', 'Working-tree review requires --author <claude|codex|gemini|agy> or a detected host environment', { status_code: 403 });
+    author = agents.find((a) => a.id === detected);
+    if (!author) throw makeError('UNKNOWN_AUTHOR', `Unknown author "${detected}"`);
+    author_source = 'working_tree_host';
+  } else {
+    assertSafeGitRev(headRef);
+    ({ author, author_source } = resolveServerAuthor(db, repoDir, { taskId, headRef, authorMember, agents }));
+  }
+  const verifiedCommitAuthor = !workingTree;
   const authorFamily = author.family;
   if (AMBIGUOUS_FAMILIES.has(authorFamily)) {
     throw makeError('AMBIGUOUS_AUTHOR_FAMILY', `Author "${author.id}" has ambiguous family "${authorFamily}" and cannot guarantee cross-family separation`);
@@ -309,11 +342,11 @@ export async function runBlindReview(db, {
   }
 
   const packet = buildBlindReviewPacket({
-    repoDir, baseRef, headRef, spec, authorFamily, reviewerFamily: reviewer.family, compressDiff, cfg,
+    repoDir, baseRef, headRef, spec, workingTree, authorFamily, reviewerFamily: reviewer.family, compressDiff, cfg,
   });
 
   if (!execute) {
-    return { ok: true, executed: false, author: author.id, author_source, author_family: authorFamily, reviewer: reviewer.id, reviewer_family: reviewer.family, packet };
+    return { ok: true, executed: false, author: author.id, author_source, verified_commit_author: verifiedCommitAuthor, author_family: authorFamily, reviewer: reviewer.id, reviewer_family: reviewer.family, packet };
   }
 
   const turn = await runEngineTurn(db, reviewer, {
@@ -321,7 +354,7 @@ export async function runBlindReview(db, {
   });
   const factLock = verifyFactLock ? await checkWriteHubFactLock({ draftText: turn.text, evidenceText: `${packet.stat}\n${packet.prompt}` }) : null;
   return {
-    ok: true, executed: true, author: author.id, author_source, author_family: authorFamily,
+    ok: true, executed: true, author: author.id, author_source, verified_commit_author: verifiedCommitAuthor, author_family: authorFamily,
     reviewer: reviewer.id, reviewer_family: reviewer.family,
     sem_ok: packet.sem.ok, diff_truncated: packet.diff_truncated,
     contains_author_transcript: false,
