@@ -643,10 +643,20 @@ test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, m
 
     // Minor #18: explicit reviewerMember on cooldown is rejected by runBlindReview
     setCooldown(db, 'claude', 600, 'test review cooldown');
-    await assert.rejects(
-      () => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'codex', reviewerMember: 'claude', execute: false, cfg: baseCfg }),
-      (e) => e.code === 'ENGINE_UNAVAILABLE',
-    );
+    const hostKeys = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_THREAD_ID', 'CODEX_CI', 'GEMINI_CLI', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH', 'ANTIGRAVITY_AGENT', 'AGY_SESSION_ID'];
+    const savedHostEnv = Object.fromEntries(hostKeys.map((k) => [k, process.env[k]]));
+    for (const k of hostKeys) delete process.env[k];
+    try {
+      await assert.rejects(
+        () => runBlindReview(db, { repoDir: dir, workingTree: true, authorMember: 'codex', reviewerMember: 'claude', execute: false, cfg: baseCfg }),
+        (e) => e.code === 'ENGINE_UNAVAILABLE',
+      );
+    } finally {
+      for (const k of hostKeys) {
+        if (savedHostEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedHostEnv[k];
+      }
+    }
 
     // Minor #20: CLI boolean flag --remove does not swallow positional repo path
     const cliOut = execFileSync(process.execPath, [path.resolve('bin/collab-hub.mjs'), 'git-setup', '--remove', dir], {
@@ -743,7 +753,23 @@ test('Pass-2 re-review fixes: native Linux bwrap, Windows srt-win env/write-root
     assert.equal(execCwd, resumedOk.worktree_path);
     assert.notEqual(execCwd, path.resolve(dir));
 
-    // 4. Resuming a failed task clears finished_at when the resumed attempt pauses in needs_human
+    // 4. Resuming completed, cancelled, or already-running tasks MUST reject BEFORE touching mail leases or worktrees
+    const callsBeforeGuards = mail.calls.length;
+    mail.setConflictPaths(['src/a.mjs']);
+    await assert.rejects(() => resumeOrchestratedTask(db, resumedOk.id, { cfg }), (e) => e.code === 'TASK_ALREADY_TERMINAL');
+    assert.equal(getTask(db, resumedOk.id).status, 'completed', 'Completed task MUST NOT be overwritten by markLeaseBlocked');
+
+    const cancelledTask = createTask(db, { prompt: 'cancelled', member: 'codex', projectDir: dir, fileSets: [['src/a.mjs']], wantWorktree: true });
+    db.prepare("UPDATE tasks SET status = 'cancelled' WHERE id = ?").run(cancelledTask.id);
+    await assert.rejects(() => resumeOrchestratedTask(db, cancelledTask.id, { cfg }), (e) => e.code === 'TASK_ALREADY_TERMINAL');
+    assert.equal(getTask(db, cancelledTask.id).worktree_path, null, 'Cancelled task resume MUST NOT create orphan worktree');
+
+    const runningTask = createTask(db, { prompt: 'running', member: 'codex', projectDir: dir, fileSets: [['src/a.mjs']], wantWorktree: true });
+    db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(runningTask.id);
+    await assert.rejects(() => resumeOrchestratedTask(db, runningTask.id, { cfg }), (e) => e.code === 'TASK_ALREADY_RUNNING');
+    assert.equal(mail.calls.length, callsBeforeGuards, 'Rejected resumes MUST NOT touch mcp-agent-mail leases');
+
+    // 5. Resuming a failed task clears finished_at when the resumed attempt pauses in needs_human
     const failedTask = createTask(db, { prompt: 'failed then paused', member: 'codex', projectDir: dir });
     db.prepare("UPDATE tasks SET status = 'failed', finished_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(failedTask.id);
     setCooldown(db, 'codex', 600, 'pause on resume');

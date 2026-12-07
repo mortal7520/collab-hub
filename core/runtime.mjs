@@ -177,6 +177,17 @@ function recordTaskFailure(db, taskId, err, { canFailover = true, agentId = null
   return getTask(db, taskId);
 }
 
+export function assertTaskResumable(task) {
+  if (TERMINAL_STATES.has(task.status)) {
+    throw makeError('TASK_ALREADY_TERMINAL', `Task "${task.id}" is already ${task.status} and cannot be re-executed`, { status_code: 409 });
+  }
+  const canReattachRemote = task.status === 'running' && task.boot_id && task.boot_id !== SERVER_BOOT_ID && Boolean(task.external_id);
+  if (task.status === 'running' && !canReattachRemote) {
+    throw makeError('TASK_ALREADY_RUNNING', `Task "${task.id}" is already running`, { status_code: 409 });
+  }
+  return { canReattachRemote };
+}
+
 /**
  * CAS-protected execution (Critical #5 fixed: selectEngine & ciRunner throws NEVER strand tasks in `running`).
  */
@@ -186,13 +197,7 @@ export async function executeTask(db, taskId, {
 } = {}) {
   const task = getTask(db, taskId);
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
-  if (TERMINAL_STATES.has(task.status)) {
-    throw makeError('TASK_ALREADY_TERMINAL', `Task "${taskId}" is already ${task.status} and cannot be re-executed`, { status_code: 409 });
-  }
-  const canReattachRemote = task.status === 'running' && task.boot_id && task.boot_id !== SERVER_BOOT_ID && Boolean(task.external_id);
-  if (task.status === 'running' && !canReattachRemote) {
-    throw makeError('TASK_ALREADY_RUNNING', `Task "${taskId}" is already running`, { status_code: 409 });
-  }
+  const { canReattachRemote } = assertTaskResumable(task);
 
   const isRemoteReattach = (task.status === 'dispatched' || canReattachRemote) && Boolean(task.external_id);
   if (!isRemoteReattach) {

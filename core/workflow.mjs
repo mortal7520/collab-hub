@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { runProcess } from './proc.mjs';
-import { attachTaskWorktree, createTask, executeTask, getTask, planExecution } from './runtime.mjs';
+import { assertTaskResumable, attachTaskWorktree, createTask, executeTask, getTask, planExecution } from './runtime.mjs';
 import { validateSandboxPath } from './sandbox.mjs';
 import { unwrapWinNpmShim } from '../drivers/cli.mjs';
 import { acquireMailFileLease, checkMailHubAvailable, releaseMailFileLease } from '../adapters/mail.mjs';
@@ -89,7 +89,7 @@ function markLeaseBlocked(db, taskId, lease) {
   const detail = lease.conflicts?.length
     ? `Mail file lease conflict on ${JSON.stringify(lease.conflicts).slice(0, 260)}`
     : `Mail file lease unavailable (${lease.reason || 'unknown'})`;
-  db.prepare("UPDATE tasks SET status = 'needs_human', error_code = 'MAIL_LEASE_CONFLICT', error_message = ?, updated_at = ? WHERE id = ?")
+  db.prepare("UPDATE tasks SET status = 'needs_human', error_code = 'MAIL_LEASE_CONFLICT', error_message = ?, updated_at = ? WHERE id = ? AND status NOT IN ('completed', 'cancelled', 'running')")
     .run(detail, nowIso(), taskId);
   return { ...getTask(db, taskId), lease_acquired: false, lease_conflicts: lease.conflicts || [] };
 }
@@ -168,11 +168,13 @@ export async function resumeOrchestratedTask(db, taskId, {
 } = {}) {
   const task = getTask(db, taskId);
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
+  assertTaskResumable(task);
   const effVerify = verifyCmd || task.constraints?.verify_cmd || null;
   const ciRunner = buildVerifyCiRunner(effVerify);
   const flatFiles = (Array.isArray(task.file_set) ? task.file_set : []).flat().filter(Boolean);
   const strictLease = Boolean(task.batch_id || task.error_code === 'MAIL_LEASE_CONFLICT');
   let lease = { ok: false, skipped: true };
+  let skipLeaseRelease = false;
 
   try {
     if (flatFiles.length) {
@@ -187,8 +189,11 @@ export async function resumeOrchestratedTask(db, taskId, {
       intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover,
       sandboxProfile: sandboxProfile || task.constraints?.sandbox_profile || null,
     });
+  } catch (err) {
+    if (err?.code === 'TASK_ALREADY_RUNNING' || err?.code === 'TASK_STATE_CONFLICT') skipLeaseRelease = true;
+    throw err;
   } finally {
-    if (lease.ok || lease.granted?.length) {
+    if (!skipLeaseRelease && (lease.ok || lease.granted?.length)) {
       await releaseMailFileLease(cfg, { projectDir: task.project_dir, paths: flatFiles, agentName: `CollabHub-${task.id}` }).catch(() => {});
     }
   }
