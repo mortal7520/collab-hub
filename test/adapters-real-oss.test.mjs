@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { REPO_ROOT, resolveRuntimeConfig } from '../core/config.mjs';
 import { openDb } from '../core/db.mjs';
 import { decideApproval } from '../core/gates.mjs';
-import { getToolPath, verifyTools } from '../core/tools.mjs';
+import { getToolPath, probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
 import { acquireMailFileLease, createWorktree, mergeWorktree, previewMergeWithWeave, releaseMailFileLease } from '../adapters/vcs.mjs';
 import { checkWriteHubFactLock, compressReadOnlyDiff, retrieveCavemanHandle, runFallowCheck, runSemCertify, runSemDiff } from '../adapters/review.mjs';
 
@@ -147,4 +147,48 @@ test('Local asset gem: WriteHub :5292 /api/fact-lock check (fail-open when offli
   const res = await checkWriteHubFactLock({ draftText: 'Throughput rose 500%.', evidenceText: 'Throughput stayed 100 req/s.' });
   if (res.skipped) { t.skip(`WriteHub :5292 skipped: ${res.reason}`); return; }
   assert.equal(res.ok, true);
+});
+
+test('Task 1: tools manifest rejects Commons-Clause, supports npm_cli/host_plugin optional slots, and probes oss_plugins', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-tools-'));
+  const badManifest = path.join(dir, 'bad-tools.json');
+  fs.writeFileSync(badManifest, JSON.stringify({
+    schema_version: 2,
+    tools: [{ name: 'bad-switch', role: 'optional', kind: 'npm_cli', binary: 'bad-switch', version: '1.0.0', license: 'Apache-2.0 WITH Commons-Clause', upstream: 'https://example.invalid/bad' }],
+  }), 'utf8');
+  const badReport = verifyTools({ manifestPath: badManifest, writeStatus: false });
+  assert.equal(badReport.license_violations, 1);
+  assert.equal(badReport.ok, false);
+
+  const okManifest = path.join(dir, 'ok-tools.json');
+  fs.writeFileSync(okManifest, JSON.stringify({
+    schema_version: 2,
+    tools: [
+      { name: 'opt-plugin', role: 'optional', kind: 'host_plugin', plugin_id: 'nonexistent-plugin@test', version: '1.0.0', license: 'Apache-2.0', upstream: 'https://example.invalid/p' },
+      { name: 'opt-npm', role: 'optional', kind: 'npm_cli', binary: 'nonexistent-cli-xyz', version: '1.0.0', license: 'MIT', upstream: 'https://example.invalid/n' },
+    ],
+  }), 'utf8');
+  const okReport = verifyTools({ manifestPath: okManifest, writeStatus: false });
+  assert.equal(okReport.license_violations, 0);
+  assert.equal(okReport.ok, true);
+  assert.equal(okReport.tools[0].status, 'missing');
+  assert.equal(okReport.tools[1].status, 'missing');
+
+  const prevDisable = process.env.COLLAB_HUB_DISABLE_TOOLS;
+  process.env.COLLAB_HUB_DISABLE_TOOLS = 'opt-plugin';
+  try {
+    const detReport = verifyTools({ manifestPath: okManifest, writeStatus: false });
+    assert.equal(detReport.tools[0].status, 'detached');
+    assert.equal(detReport.ok, true);
+  } finally {
+    if (prevDisable === undefined) delete process.env.COLLAB_HUB_DISABLE_TOOLS;
+    else process.env.COLLAB_HUB_DISABLE_TOOLS = prevDisable;
+  }
+
+  const surfaces = probeLocalSurfaces(resolveRuntimeConfig());
+  assert.ok(surfaces.oss_plugins && typeof surfaces.oss_plugins === 'object');
+  for (const key of ['cc_safety_net', 'codex_plugin_cc', 'deliberation', 'codync', 'jules_extension']) {
+    assert.ok(key in surfaces.oss_plugins, `missing oss_plugins.${key}`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 });

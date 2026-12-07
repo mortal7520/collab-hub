@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "license_denylist": ["GPL-2.0", "GPL-3.0", "AGPL-3.0", "LGPL-2.1", "LGPL-3.0", "SSPL-1.0", "BUSL-1.1", "EPL-2.0"],
+  "schema_version": 2,
+  "license_denylist": ["GPL-2.0", "GPL-3.0", "AGPL-3.0", "LGPL-2.1", "LGPL-3.0", "SSPL-1.0", "BUSL-1.1", "EPL-2.0", "COMMONS-CLAUSE"],
   "tools": [
     {
       "name": "weave-driver",
@@ -144,6 +144,54 @@
       "license": "MIT",
       "upstream": "https://github.com/AMAP-ML/LongHorizon-Harness",
       "purpose": "Optional Manager/Executor/Auditor long-horizon multi-hour task harness"
+    },
+    {
+      "name": "cc-safety-net",
+      "role": "optional",
+      "kind": "npm_cli",
+      "enabled": true,
+      "binary": "cc-safety-net",
+      "search": ["path"],
+      "version": "2.9.1",
+      "version_args": ["--version"],
+      "license": "MIT",
+      "upstream": "https://github.com/kenryu42/cc-safety-net",
+      "purpose": "Pre-execution destructive-command and secret-read hook across AGY, Claude, Codex, Gemini CLI, and DSH"
+    },
+    {
+      "name": "codex-plugin-cc",
+      "role": "optional",
+      "kind": "host_plugin",
+      "plugin_id": "codex@openai-codex",
+      "enabled": true,
+      "version": "1.0.0",
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/openai/codex-plugin-cc",
+      "purpose": "Official OpenAI plugin inside Claude Code for /codex:review, /codex:adversarial-review, and /codex:rescue"
+    },
+    {
+      "name": "deliberation",
+      "role": "optional",
+      "kind": "host_plugin",
+      "plugin_id": "deliberation",
+      "enabled": true,
+      "version": "4.7.1",
+      "license": "MIT",
+      "upstream": "https://github.com/antonbabenko/deliberation",
+      "purpose": "Read-only cross-vendor /consensus and /ask-all deliberation panel (official CLI/API auth only)"
+    },
+    {
+      "name": "codync",
+      "role": "optional",
+      "kind": "binary",
+      "enabled": true,
+      "binary": "codync-host",
+      "search": ["app_bin", "path"],
+      "version": "latest",
+      "version_args": ["--version"],
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/leepokai/Codync",
+      "purpose": "Optional local-first ACP bot host and encrypted remote assistant relay for ChatGPT/Dots/mobile"
     }
   ]
 }

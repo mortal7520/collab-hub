@@ -26,7 +26,7 @@ const depCount = Object.keys(pkg.dependencies || {}).length;
 if (depCount > 0) violations.push(`Runtime npm dependencies must be 0, found ${depCount}`);
 
 const toolsJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools.json'), 'utf8'));
-const deny = toolsJson.license_denylist || [];
+const deny = [...new Set([...(toolsJson.license_denylist || []), 'COMMONS-CLAUSE'])];
 for (const t of toolsJson.tools || []) {
   if (deny.some((d) => String(t.license || '').toUpperCase().includes(d.toUpperCase()))) {
     violations.push(`Denied copyleft license in tools.json: ${t.name} (${t.license})`);
