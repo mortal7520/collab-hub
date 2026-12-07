@@ -187,31 +187,25 @@ export function removeWorktree(db, {
 } = {}) {
   const dirty = isWorktreeDirty(worktreePath);
   if (deleteBranch && branchName) assertSafeGitRef(branchName);
-  // Pre-validate that second approval exists BEFORE consuming the first when both dirty-remove and branch-delete are requested
-  if (dirty && deleteBranch && branchName && approvalId && !branchApprovalId) {
-    requireApproval(db, 'delete_branch', {
-      targetId: branchName,
-      summary: `Delete git branch ${branchName}`,
-      payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
-      approvalId: null, actor, surface,
-    });
+  const dirtyOpts = {
+    targetId: worktreePath,
+    summary: `Force-remove dirty worktree ${path.basename(worktreePath)}`,
+    payload: { repo_dir: path.resolve(repoDir), worktree_path: path.resolve(worktreePath) },
+    approvalId, actor, surface,
+  };
+  const branchOpts = {
+    targetId: branchName,
+    summary: `Delete git branch ${branchName}`,
+    payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
+    approvalId: dirty ? branchApprovalId : (branchApprovalId || approvalId), actor, surface,
+  };
+  // Pre-validate BOTH approvals before consuming either (prevents burning approvalId on any invalid/missing/expired branchApprovalId)
+  if (dirty && deleteBranch && branchName) {
+    requireApproval(db, 'delete_dirty_worktree', { ...dirtyOpts, validateOnly: true });
+    requireApproval(db, 'delete_branch', { ...branchOpts, validateOnly: true });
   }
-  if (dirty) {
-    requireApproval(db, 'delete_dirty_worktree', {
-      targetId: worktreePath,
-      summary: `Force-remove dirty worktree ${path.basename(worktreePath)}`,
-      payload: { repo_dir: path.resolve(repoDir), worktree_path: path.resolve(worktreePath) },
-      approvalId, actor, surface,
-    });
-  }
-  if (deleteBranch && branchName) {
-    requireApproval(db, 'delete_branch', {
-      targetId: branchName,
-      summary: `Delete git branch ${branchName}`,
-      payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
-      approvalId: dirty ? branchApprovalId : (branchApprovalId || approvalId), actor, surface,
-    });
-  }
+  if (dirty) requireApproval(db, 'delete_dirty_worktree', dirtyOpts);
+  if (deleteBranch && branchName) requireApproval(db, 'delete_branch', branchOpts);
   if (worktreePath && fs.existsSync(worktreePath)) {
     git(repoDir, ['worktree', 'remove', ...(dirty ? ['--force'] : []), worktreePath]);
   }

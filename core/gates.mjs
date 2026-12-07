@@ -150,6 +150,29 @@ export function decideApproval(db, approvalId, { decision, verifiedActor, note =
   return { ...updated, payload: safeJsonParse(updated.payload_json, {}) };
 }
 
+function assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now }) {
+  if (!row) throw makeError('APPROVAL_NOT_FOUND', `Approval "${approvalId}" not found`, { status_code: 403 });
+  if (row.action !== String(action) || row.target_id !== String(targetId)) {
+    throw makeError('APPROVAL_SCOPE_MISMATCH', `Approval "${approvalId}" does not match action="${action}" target="${targetId}"`, { status_code: 403 });
+  }
+  if (row.payload_sha256 !== expectedHash) {
+    throw makeError('APPROVAL_PAYLOAD_MISMATCH', `Approval "${approvalId}" payload hash mismatch (request mutated after approval)`, { status_code: 403 });
+  }
+  if (row.status !== 'approved') {
+    throw makeError('APPROVAL_NOT_APPROVED', `Approval "${approvalId}" status is "${row.status}", expected "approved"`, { status_code: 403 });
+  }
+  if (!VERIFIED_HUMAN_ACTORS.has(String(row.decided_by || ''))) {
+    throw makeError('UNVERIFIED_APPROVER', `Approval "${approvalId}" was not decided by a verified human channel`, { status_code: 403 });
+  }
+  if (row.consumed_at) {
+    throw makeError('APPROVAL_ALREADY_CONSUMED', `Approval "${approvalId}" was already consumed at ${row.consumed_at}`, { status_code: 403 });
+  }
+  if (row.expires_at <= now) {
+    db.prepare("UPDATE approvals SET status = 'expired' WHERE id = ?").run(row.id);
+    throw makeError('APPROVAL_EXPIRED', `Approval "${approvalId}" expired at ${row.expires_at}`, { status_code: 403 });
+  }
+}
+
 /**
  * Code-level fail-closed gate required before ANY Tier-2 action across MCP, HTTP, and CLI.
  * Consumes approval and appends audit row atomically inside ONE SQLite transaction (P1-12).
@@ -161,6 +184,7 @@ export function requireApproval(db, action, {
   approvalId = null,
   actor = 'system',
   surface = 'unknown',
+  validateOnly = false,
 } = {}) {
   const tier = classifyActionTier(action);
   if (tier < 2) return { allowed: true, tier, approval: null };
@@ -182,28 +206,15 @@ export function requireApproval(db, action, {
     });
   }
 
+  if (validateOnly) {
+    const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(String(approvalId));
+    assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now });
+    return { allowed: true, tier: 2, approval: row, validated_only: true };
+  }
+
   return runInTx(db, () => {
     const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(String(approvalId));
-    if (!row) throw makeError('APPROVAL_NOT_FOUND', `Approval "${approvalId}" not found`, { status_code: 403 });
-    if (row.action !== String(action) || row.target_id !== String(targetId)) {
-      throw makeError('APPROVAL_SCOPE_MISMATCH', `Approval "${approvalId}" does not match action="${action}" target="${targetId}"`, { status_code: 403 });
-    }
-    if (row.payload_sha256 !== expectedHash) {
-      throw makeError('APPROVAL_PAYLOAD_MISMATCH', `Approval "${approvalId}" payload hash mismatch (request mutated after approval)`, { status_code: 403 });
-    }
-    if (row.status !== 'approved') {
-      throw makeError('APPROVAL_NOT_APPROVED', `Approval "${approvalId}" status is "${row.status}", expected "approved"`, { status_code: 403 });
-    }
-    if (!VERIFIED_HUMAN_ACTORS.has(String(row.decided_by || ''))) {
-      throw makeError('UNVERIFIED_APPROVER', `Approval "${approvalId}" was not decided by a verified human channel`, { status_code: 403 });
-    }
-    if (row.consumed_at) {
-      throw makeError('APPROVAL_ALREADY_CONSUMED', `Approval "${approvalId}" was already consumed at ${row.consumed_at}`, { status_code: 403 });
-    }
-    if (row.expires_at <= now) {
-      db.prepare("UPDATE approvals SET status = 'expired' WHERE id = ?").run(row.id);
-      throw makeError('APPROVAL_EXPIRED', `Approval "${approvalId}" expired at ${row.expires_at}`, { status_code: 403 });
-    }
+    assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now });
     const res = db.prepare("UPDATE approvals SET status = 'consumed', consumed_at = ? WHERE id = ? AND status = 'approved' AND consumed_at IS NULL")
       .run(now, row.id);
     if (res.changes !== 1) throw makeError('APPROVAL_RACE_CONFLICT', `Approval "${approvalId}" could not be atomically consumed`, { status_code: 409 });

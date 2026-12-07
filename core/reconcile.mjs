@@ -55,7 +55,7 @@ export async function reconcileOnce(db, {
     }
 
     const ownerDead = Boolean(t.owner_pid && t.owner_pid !== process.pid);
-    const alive = t.pid ? await isAlive(t.pid, t.pid_start_time) : false;
+    const alive = t.pid ? await isAlive(t.pid, t.pid_start_time, { failSafeOnProbeError: !ownerDead && !staleBoot }) : false;
     const ageMs = Date.now() - Date.parse(t.updated_at || now);
 
     if ((ownerDead || staleBoot) && t.pid && alive) {
@@ -87,7 +87,7 @@ export async function reconcileOnce(db, {
     if (s.owner_pid && s.owner_pid !== process.pid && await isSiblingOwnerAlive(s, currentBootId, isAlive)) continue;
     const ownerDead = Boolean(s.owner_pid && s.owner_pid !== process.pid);
     const staleBoot = Boolean(s.boot_id && currentBootId && s.boot_id !== currentBootId);
-    const alive = s.pid ? await isAlive(s.pid, s.pid_start_time) : false;
+    const alive = s.pid ? await isAlive(s.pid, s.pid_start_time, { failSafeOnProbeError: !ownerDead && !staleBoot }) : false;
     const ageMs = Date.now() - Date.parse(s.started_at || now);
     if ((s.pid && !alive) || ownerDead || staleBoot || (!s.pid && ageMs > 300_000)) {
       const upd = db.prepare("UPDATE steps SET status = 'orphaned', pid = NULL, pid_start_time = NULL, finished_at = ? WHERE id = ? AND status = 'running' AND pid IS ?")

@@ -79,7 +79,7 @@ export function createTask(db, {
   id = null, title = '', prompt = '', member = 'auto', role = 'implementer', intent = 'implement',
   projectDir = process.cwd(), fileSets = [], requiredCapabilities = [], worktreePath = null,
   branchName = null, baseRef = null, batchId = null, parentId = null, maxCiRounds = MAX_CI_ROUNDS,
-  pinned = null, verifyCmd = null, sandboxProfile = null,
+  pinned = null, verifyCmd = null, sandboxProfile = null, wantWorktree = false,
 } = {}) {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
@@ -95,6 +95,7 @@ export function createTask(db, {
   kvSet(db, `constraints:${taskId}`, {
     intent, role, required_capabilities: requiredCapabilities,
     original_member: chosen.agent.id, pinned: isPinned,
+    ...(wantWorktree ? { want_worktree: true } : {}),
     ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
     ...(sandboxProfile ? { sandbox_profile: sandboxProfile } : {}),
   });
@@ -206,7 +207,7 @@ export async function executeTask(db, taskId, {
   const owner = await getSelfIdentityAsync();
   const claim = canReattachRemote
     ? db.prepare("UPDATE tasks SET boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, updated_at = ? WHERE id = ? AND status = 'running' AND boot_id = ?").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId, task.boot_id)
-    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human', 'dispatched', 'failed')").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId);
+    : db.prepare("UPDATE tasks SET status = 'running', boot_id = ?, owner_pid = ?, owner_pid_start_time = ?, error_code = NULL, error_message = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND status IN ('created', 'orphaned', 'ci_failed', 'needs_human', 'dispatched', 'failed')").run(SERVER_BOOT_ID, owner.pid, owner.start_time, nowIso(), taskId);
   if (claim.changes !== 1) throw makeError('TASK_STATE_CONFLICT', `Task "${taskId}" state changed concurrently`, { status_code: 409 });
 
   const frozen = task.constraints || {};

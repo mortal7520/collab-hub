@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { findOnPath, makeError, parseRetryAfterSeconds, safeJsonParse } from '../core/config.mjs';
 import { runProcess } from '../core/proc.mjs';
-import { buildIsolatedEnv, buildWindowsSrtExecArgs, buildWslBwrapArgs, prepareSandboxExecution } from '../core/sandbox.mjs';
+import {
+  buildIsolatedEnv, buildNativeBwrapArgs, buildWindowsSrtExecArgs, buildWslBwrapArgs,
+  grantWindowsSrtWriteRoots, pickSrtEnvOverlay, prepareSandboxExecution, releaseWindowsSrtWriteRoots,
+} from '../core/sandbox.mjs';
 
 export const RATE_LIMIT_RE = /\b429\b|rate.?limit|usage\s+limit|too many requests|quota\s*(?:exceeded|exhausted|limit)|overloaded_error|resource.?exhausted|purchase\s+more\s+credits|try\s+again\s+at/i;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
@@ -77,27 +80,46 @@ function cleanScratchDir(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1 }); } catch { /* ignore */ }
 }
 
-function applyOsSandboxWrapper(exe, args, { sandboxProfile, cwd, scratchDir, env, cfg }) {
-  if (!sandboxProfile) return { exe, args };
-  const prep = prepareSandboxExecution({ profileName: sandboxProfile, cwd, scratchDir, cfg });
+export function applyOsSandboxWrapper(exe, args, { sandboxProfile, cwd, scratchDir, env, cfg, probeResult = null, skipAclGrant = false } = {}) {
+  if (!sandboxProfile) return { exe, args, cleanup: null };
+  const prep = prepareSandboxExecution({ profileName: sandboxProfile, cwd, scratchDir, cfg, probeResult });
   if (prep.backend === 'srt-win' && prep.srt_win) {
-    return buildWindowsSrtExecArgs({
+    // Forward safe non-secret proxy/CA/config/TEMP vars via --env (never expose raw *_API_KEY on CLI command lines)
+    const envOverlay = pickSrtEnvOverlay(env);
+    let grantedRoots = [];
+    let cleanup = null;
+    if (prep.write_roots.length > 0 && prep.sandbox_sid) {
+      if (!skipAclGrant) {
+        grantWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, sandboxSid: prep.sandbox_sid, writeRoots: prep.write_roots, denyWrite: prep.deny_write });
+        cleanup = () => releaseWindowsSrtWriteRoots({ srtWinPath: prep.srt_win, forgetRoots: [scratchDir] });
+      }
+      grantedRoots = prep.write_roots;
+    }
+    const built = buildWindowsSrtExecArgs({
       srtWinPath: prep.srt_win,
       commandArgs: [exe, ...args],
-      denyWrite: prep.deny_write,
-      envOverlay: { TEMP: scratchDir, TMP: scratchDir, TMPDIR: scratchDir },
+      writeRestricted: true,
+      heldByPid: grantedRoots.length ? process.pid : null,
+      writeRoots: grantedRoots,
+      denyWrite: grantedRoots.length ? [] : prep.deny_write,
+      envOverlay,
     });
+    return { ...built, cleanup };
+  }
+  if (prep.backend === 'bwrap') {
+    return { ...buildNativeBwrapArgs({ workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args] }), cleanup: null };
   }
   if (prep.backend === 'wsl-bwrap') {
-    return buildWslBwrapArgs({
-      distro: cfg?.integrations?.wslDistro || 'Ubuntu-24.04',
-      user: cfg?.integrations?.wslUser || '',
-      workspaceDir: cwd,
-      networkDeny: prep.network === 'deny',
-      commandArgs: [exe, ...args],
-    });
+    return {
+      ...buildWslBwrapArgs({
+        distro: cfg?.integrations?.wslDistro || 'Ubuntu-24.04',
+        user: cfg?.integrations?.wslUser || '',
+        workspaceDir: cwd, scratchDir, networkDeny: prep.network === 'deny', commandArgs: [exe, ...args],
+      }),
+      cleanup: null,
+    };
   }
-  return { exe, args, env };
+  return { exe, args, cleanup: null };
 }
 
 function buildOfficialArgs(protocol, { intent = 'review', sessionId = null } = {}) {
@@ -202,10 +224,11 @@ export async function runOfficialCliTurn(protocol, {
   const env = buildIsolatedEnv(protocol, scratch);
   const args = buildOfficialArgs(protocol, { intent, sessionId });
   const unwrapped = unwrapWinNpmShim(exe, args);
-  const finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
   const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
+  let finalCmd = null;
 
   try {
+    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
     const res = await runProcess(finalCmd.exe, finalCmd.args, {
       cwd, env, trackKey, stepMs, totalMs, heartbeatMs,
       stdinText: protocol === 'agy' ? null : String(prompt || ''),
@@ -231,6 +254,7 @@ export async function runOfficialCliTurn(protocol, {
     if (!state.completed && !state.text.trim()) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
     return { ok: true, session_id: state.sessionId, text: state.text.trim() };
   } finally {
+    finalCmd?.cleanup?.();
     cleanScratchDir(scratch);
   }
 }
@@ -250,15 +274,17 @@ export async function runGeminiCliTurn({
   }
   const scratch = makeScratchDir(cfg?.appRoot);
   const env = buildIsolatedEnv('gemini', scratch);
+  let finalCmd = null;
   try {
     const unwrapped = execRunner ? { exe, args } : unwrapWinNpmShim(exe, args);
-    const finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
+    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg });
     const res = await runner(finalCmd.exe, finalCmd.args, { cwd, env, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
     if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, 'gemini'), 'CLI_EXIT_FAILED');
     const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
     const text = String(parsed?.response ?? parsed?.text ?? parsed?.result ?? res.stdout ?? '').trim();
     return { ok: true, session_id: parsed?.session_id || sessionId || null, text: text.slice(0, 32000) };
   } finally {
+    finalCmd?.cleanup?.();
     cleanScratchDir(scratch);
   }
 }

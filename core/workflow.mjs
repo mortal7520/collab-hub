@@ -73,14 +73,14 @@ export async function createOrchestratedRun(db, {
     const tasks = plan.workers.map((w) => createTask(db, {
       title: title ? `${title} [${w.index + 1}/${plan.workers.length}]` : '',
       prompt, member: w.member, role, intent, projectDir: dir,
-      fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: false, verifyCmd, sandboxProfile,
+      fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: false, verifyCmd, sandboxProfile, wantWorktree,
     }));
     return { plan, batch_id: batchId, tasks, task: tasks[0], _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent } };
   }
 
   const task = createTask(db, {
     title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent,
-    projectDir: dir, fileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile,
+    projectDir: dir, fileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
   });
   return { plan, task, _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent, flatFiles: fileSets.flat().filter(Boolean) } };
 }
@@ -124,7 +124,7 @@ export async function executeOrchestratedRun(db, created, {
         });
         return { ...done, lease_acquired: Boolean(lease.ok) };
       } finally {
-        if (lease.ok) await releaseMailFileLease(cfg, { projectDir: dir, paths: workerFiles, agentName: `CollabHub-${t.id}` }).catch(() => {});
+        if (lease.ok || lease.granted?.length) await releaseMailFileLease(cfg, { projectDir: dir, paths: workerFiles, agentName: `CollabHub-${t.id}` }).catch(() => {});
       }
     }));
     return { plan, batch_id: created.batch_id, tasks: settled, task: settled[0] };
@@ -145,7 +145,7 @@ export async function executeOrchestratedRun(db, created, {
     const done = await executeTask(db, task.id, { intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover, sandboxProfile });
     return { plan, task: done, lease_acquired: Boolean(lease.ok) };
   } finally {
-    if (lease.ok) await releaseMailFileLease(cfg, { projectDir: dir, paths: flatFiles, agentName: `CollabHub-${task.id}` }).catch(() => {});
+    if (lease.ok || lease.granted?.length) await releaseMailFileLease(cfg, { projectDir: dir, paths: flatFiles, agentName: `CollabHub-${task.id}` }).catch(() => {});
   }
 }
 
@@ -159,8 +159,8 @@ export async function runOrchestratedTask(db, opts = {}) {
 }
 
 /**
- * Unified resume helper (Important #6): restores persisted `verify_cmd` and `sandbox_profile`
- * so CI Round 2 and sandbox policies ALWAYS run on resumed tasks across MCP, HTTP, and CLI.
+ * Unified resume helper: restores persisted `verify_cmd`, `sandbox_profile`, Law #2 mail leases,
+ * and missing git worktree (e.g. after `MAIL_LEASE_CONFLICT`) across MCP, HTTP, and CLI.
  */
 export async function resumeOrchestratedTask(db, taskId, {
   intent = null, approvalId = null, dryRun = false, allowFailover = null,
@@ -170,10 +170,28 @@ export async function resumeOrchestratedTask(db, taskId, {
   if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${taskId}`);
   const effVerify = verifyCmd || task.constraints?.verify_cmd || null;
   const ciRunner = buildVerifyCiRunner(effVerify);
-  return executeTask(db, taskId, {
-    intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover,
-    sandboxProfile: sandboxProfile || task.constraints?.sandbox_profile || null,
-  });
+  const flatFiles = (Array.isArray(task.file_set) ? task.file_set : []).flat().filter(Boolean);
+  const strictLease = Boolean(task.batch_id || task.error_code === 'MAIL_LEASE_CONFLICT');
+  let lease = { ok: false, skipped: true };
+
+  try {
+    if (flatFiles.length) {
+      lease = await acquireMailFileLease(cfg, { projectDir: task.project_dir, paths: flatFiles, agentName: `CollabHub-${task.id}` });
+      if (!lease.ok && (strictLease || lease.conflicts?.length)) return markLeaseBlocked(db, task.id, lease);
+    }
+    if (!task.worktree_path && task.constraints?.want_worktree && isGitRepo(task.project_dir)) {
+      const wt = createWorktree(task.project_dir, { taskId: task.id, member: task.member, cfg });
+      attachTaskWorktree(db, task.id, { worktreePath: wt.worktree_path, branchName: wt.branch_name, baseRef: wt.base_ref });
+    }
+    return await executeTask(db, taskId, {
+      intent, approvalId, dryRun, ciRunner, testExecutor, cfg, allowFailover,
+      sandboxProfile: sandboxProfile || task.constraints?.sandbox_profile || null,
+    });
+  } finally {
+    if (lease.ok || lease.granted?.length) {
+      await releaseMailFileLease(cfg, { projectDir: task.project_dir, paths: flatFiles, agentName: `CollabHub-${task.id}` }).catch(() => {});
+    }
+  }
 }
 
 export async function runDelegatePipeline(db, {

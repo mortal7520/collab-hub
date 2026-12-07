@@ -19,14 +19,16 @@ async function mailRpc(cfg, method, params, sessionId = null) {
   return { ok: res.ok && !parsed?.error, status: res.status, sessionId: nextSid, result: parsed?.result || null, error: parsed?.error || null };
 }
 
-function extractLeaseConflicts(result) {
-  if (!result) return [];
+function extractLeaseOutcome(result) {
+  if (!result) return { granted: [], conflicts: [] };
   const sc = result.structuredContent;
-  if (Array.isArray(sc?.conflicts) && sc.conflicts.length) return sc.conflicts;
   const text = (result.content || []).map((c) => c.text || '').join('\n').trim();
   const parsed = safeJsonParse(text, null);
-  if (Array.isArray(parsed?.conflicts) && parsed.conflicts.length) return parsed.conflicts;
-  return [];
+  const src = (sc && typeof sc === 'object') ? sc : (parsed && typeof parsed === 'object' ? parsed : {});
+  return {
+    granted: Array.isArray(src.granted) ? src.granted : [],
+    conflicts: Array.isArray(src.conflicts) ? src.conflicts : [],
+  };
 }
 
 export async function checkMailHubAvailable(cfg = resolveRuntimeConfig()) {
@@ -53,12 +55,13 @@ export async function acquireMailFileLease(cfg = resolveRuntimeConfig(), { proje
       name: 'file_reservation_paths',
       arguments: { project_key: humanKey, agent_name: agentName, paths, ttl_seconds: ttlSeconds, exclusive: true, reason: 'collab-hub-v11 disjoint worktree' },
     }, init.sessionId);
-    const conflicts = extractLeaseConflicts(res.result);
+    const { granted, conflicts } = extractLeaseOutcome(res.result);
     const ok = Boolean(res.ok && !res.result?.isError && conflicts.length === 0);
     return {
       ok,
       tool: 'mcp-agent-mail:file_reservation_paths',
       session_id: init.sessionId,
+      granted,
       conflicts,
       ...(conflicts.length ? { reason: 'lease_conflict' } : {}),
       result: res.result,
