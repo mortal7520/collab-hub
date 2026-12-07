@@ -9,16 +9,16 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C022%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C650%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
 
-CollabHub 用一个本机控制面协同调度多个编码智能体（`claude`、`codex`、`agy`、WSL `dsh`、`muse` 以及 API-Key 网关）。自身代码只保留**三件事**：
+CollabHub 用一个本机控制面协同调度 **10 个本地与云端编码引擎**（`codex`、`claude`、`gemini`、WSL `dsh`、`agy`、`codex-cloud`、`muse`、`jules`、`dots` 以及 API-Key `magpie`），并通过单一源码生成器 [`scripts/sync-hosts.mjs`](scripts/sync-hosts.mjs) 直接向 Claude Code、Codex CLI、Gemini CLI、Antigravity 与 WSL DSH 输出原生插件和 Hook，让你在任意 Agent 直接对话时自动激活协作。自身代码只保留**三件事**：
 
-1. **持久执行与崩溃恢复** — SQLite 步骤检查点（`v10.db`）、4 类超时进程监管、15 秒异步对账器（清理上一次崩溃遗留的本地子进程，绝不盲目重发远端任务）。
-2. **代码级安全闸门** — 高危操作默认拒绝、配对浏览器 + Windows Hello（`UserConsentVerifier`）人工放行、服务端校验作者身份的跨家族盲审。
-3. **极简对外接口** — 6 个 MCP 工具、10 条本机 HTTP 路由、零构建 2 视图 Web UI，以及 1.5 秒内必退出的只读宿主 Hook。
+1. **持久执行与崩溃恢复** — SQLite 步骤检查点（`v10.db`）、4 类超时进程监管、15 秒异步对账器（清理上一次崩溃遗留的本地子进程，绝不盲目重发远端云任务 `dsh`/`muse`/`codex-cloud`/`jules`/`dots`）。
+2. **代码级安全闸门** — 高危操作默认拒绝、配对浏览器 + Windows Hello（`UserConsentVerifier`）人工放行、服务端校验作者身份的跨家族盲审（并支持日常无摩擦 `--working` 工作区跨家族盲审），底层命令与密钥安全交给 `cc-safety-net`。
+3. **零摩擦多宿主入口** — 6 个 MCP 工具、10 条本机 HTTP 路由、零构建 2 视图 Web UI、`<20ms` 中英文 `UserPromptSubmit`/`BeforeAgent` 意图路由、防死循环 `Stop`/`AfterAgent` 审查提醒，以及接入 CI 漂移校验的五端原生插件清单。
 
 其余能力（实体级语义合并、28 语言树解析 Diff、死代码与克隆体检、邮箱与文件租约、API 故障转移、只读 Diff 压缩）全部交给成熟维护的 MIT / Apache-2.0 上游二进制执行，并在 [`tools.json`](tools.json) 中统一校验 SHA-256 与 SPDX 许可证。
 
@@ -30,7 +30,7 @@ CollabHub 用一个本机控制面协同调度多个编码智能体（`claude`�
 
 | 维度 | 旧版单体（`legacy/v7-monolith`） | CollabHub v10（`main`） | 变化 |
 |---|---:|---:|---|
-| 生产代码行数 | 53,155 行（194 个 `src/` + 44 个 `web/src/`） | **4,022 行**（19 个文件，单文件上限 332 行） | **-92.4%** |
+| 生产代码行数 | 53,155 行（194 个 `src/` + 44 个 `web/src/`） | **4,650 行**（21 个文件，单文件上限 365 行） | **-91.3%** |
 | 运行时 npm 依赖 | React / Vite / Shiki 打包（2.25 MiB `public/dist/`） | **0 依赖**（原生 Node.js 22+ ESM + 零构建 UI） | **归零** |
 | SQLite 数据表 | 59 张表（`hub.db`） | **7 张表**（全新 `v10.db`，只读迁移旧库） | **-88.1%** |
 | MCP 工具数 | 57 个（4 套 profile） | **6 个** | **-89.5%** |
@@ -43,24 +43,24 @@ CollabHub 用一个本机控制面协同调度多个编码智能体（`claude`�
 
 ```mermaid
 flowchart LR
-  subgraph Clients["客户端与人工入口"]
-    CLI["CLI / 宿主 Hook / 状态栏 HUD"]
-    MCPClients["Claude Code / Codex / Antigravity (MCP)"]
+  subgraph Clients["全宿主直接对话与人工入口"]
+    CLI["CLI / 意图路由与防循环 Stop Hook / HUD"]
+    MCPClients["Claude Code / Codex / Gemini CLI / Antigravity / WSL DSH"]
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10 极简薄壳 (4,022 LOC, 0 npm 依赖)"]
-    Surface["surface/ (6 个 MCP 工具, 10 条 HTTP 路由, 只读 Hook)"]
+  subgraph Shell["CollabHub v10.1 极简薄壳 (4,650 LOC, 0 npm 依赖)"]
+    Surface["surface/ (6 个 MCP 工具, 10 条 HTTP 路由, 意图路由 Hook)"]
     Gates["core/gates.mjs (Tier-2 闸门 + Windows Hello 校验)"]
-    Runtime["core/runtime.mjs + reconcile.mjs (v10.db + 15s 异步对账)"]
-    Adapters["adapters/vcs.mjs + adapters/review.mjs"]
+    Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]
+    Adapters["adapters/vcs.mjs + adapters/review.mjs (提交态与 --working)"]
   end
 
-  subgraph OSS["真实串联的 MIT / Apache-2.0 开源工具 (tools.json)"]
+  subgraph OSS["真实串联的 MIT / Apache-2.0 开源生态 (tools.json)"]
     VCS["git worktree + weave 0.7.1 (失败回退 3-way) + jj"]
     Review["sem 0.30.1 + fallow 3.54.0 + ast-grep + caveman"]
-    Mail["mcp-agent-mail :5291 (文件租约与邮箱)"]
-    Engines["官方 CLI (claude, codex, agy) + dsh-baton + magpie (仅 API Key)"]
+    Plugins["cc-safety-net 2.9.1 + codex-plugin-cc + deliberation 4.7.1"]
+    Engines["claude/codex/gemini/agy + dsh-baton + codex-cloud + jules + muse + dots + magpie"]
   end
 
   CLI --> Surface
@@ -72,7 +72,7 @@ flowchart LR
   Gates --> Adapters
   Adapters --> VCS
   Adapters --> Review
-  Adapters --> Mail
+  Surface --> Plugins
   Runtime --> Engines
 ```
 
@@ -94,6 +94,10 @@ flowchart LR
 | [`cass`](https://github.com/Dicklesworthstone/coding_agent_session_search) | 可选 | `0.11.0` | MIT | 跨客户端只读历史会话检索 |
 | [`JuliusBrussee/caveman`](https://github.com/JuliusBrussee/caveman) | 可选 | `5.1.0` | Apache-2.0 | 可选只读代码 Diff 压缩与 `retrieve <handle>` 无损取回（严禁压缩规范、指令与闸门） |
 | [`LongHorizon-Harness`](https://github.com/AMAP-ML/LongHorizon-Harness) | 可选 | `0.1.8` | MIT | 长周期多小时任务的 Manager / Executor / Auditor 运行器（`collab-hub long-horizon`） |
+| [`kenryu42/cc-safety-net`](https://github.com/kenryu42/cc-safety-net) | 可选 | `2.9.1` | MIT | 覆盖 Antigravity / Claude Code / Codex / Gemini CLI / WSL DSH 的执行前破坏性命令与密钥防护 |
+| [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) | 可选 | `1.0.x` | Apache-2.0 | Claude Code 原生 Codex 插件（`/codex:review`、`/codex:adversarial-review`、`/codex:rescue`） |
+| [`antonbabenko/deliberation`](https://github.com/antonbabenko/deliberation) | 可选 | `4.7.1` | MIT | 只读多厂商架构合议面板 `/consensus` 与 `/ask-all`（仅使用官方 CLI / API Key） |
+| [`leepokai/Codync`](https://github.com/leepokai/Codync) | 可选 | `latest` | Apache-2.0 | 可选本地优先 ACP Bot 宿主与加密远端助手桥（供 ChatGPT/Dots/手机远程协作） |
 
 ---
 
@@ -119,13 +123,15 @@ flowchart LR
 git clone https://github.com/mortal7520/collab-hub.git
 cd collab-hub
 
-# 1. 校验体积红线（<=5,000 生产行、单文件 <=400 行、0 运行时依赖）
+# 1. 校验体积红线（<=5,000 生产行、单文件 <=400 行、0 运行时依赖）与五端插件清单同步
 npm run check:budget
+npm run sync:hosts:check
 
 # 2. 运行测试套件
 npm test
 
-# 3. 校验已安装的开源二进制、SHA-256 与 SPDX 许可证
+# 3. 体检 5 个本地宿主、4 条云端通道与全部开源工具
+npm run doctor
 npm run tools:verify
 
 # 4. 启动本机 Web UI + HTTP API + Streamable HTTP MCP（127.0.0.1:5290）
@@ -176,7 +182,10 @@ MCP 客户端配置示例（Claude Code / Codex / Antigravity）：
 collab-hub serve [--port 5290]                 # 启动本机 HTTP + Web UI + /mcp + 15s 对账
 collab-hub mcp                                 # 启动 stdio MCP 服务（6 个工具）
 collab-hub status                              # 输出引擎、冷却、审批、任务与审计链状态
-collab-hub tools --verify                      # 校验 tools.json 二进制、SHA-256、许可证与 OAuth 禁令
+collab-hub doctor                              # 一键体检 5 个本地宿主、4 条云端通道与开源插件槽位
+collab-hub sync-hosts [--check]                # 生成或漂移校验 Claude/Codex/Gemini/AGY/DSH 原生清单
+collab-hub tools --verify                      # 校验 tools.json 二进制、插件、SHA-256、许可证与 OAuth 禁令
+collab-hub review --working --execute          # 对当前未提交工作区发起跨家族盲审
 collab-hub run --prompt "..." [--execute]      # 规划或执行任务（默认单引擎）
 collab-hub resume <task_id>                    # 从检查点续跑，或重挂远端 DSH / Muse 任务
 collab-hub review --repo . --task <task_id>    # 构建或执行服务端校验作者的跨家族盲审

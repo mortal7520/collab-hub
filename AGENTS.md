@@ -1,6 +1,6 @@
-# CollabHub v10 — Thin Shell Index
+# CollabHub v10.1 — Universal Thin Shell Index
 
-CollabHub v10 is a zero-runtime-dependency (< 5,000 LOC) orchestration thin shell wiring real MIT/Apache-2.0 open-source tools (`git worktree`, `weave`, `sem`, `fallow`, `ast-grep`, `mcp-agent-mail`, `magpie`, `jj`, `caveman`).
+CollabHub v10.1 is a zero-runtime-dependency (`<= 5,000` prod LOC) orchestration thin shell wiring real MIT/Apache-2.0 open-source tools (`git worktree`, `weave`, `sem`, `fallow`, `ast-grep`, `mcp-agent-mail`, `magpie`, `jj`, `caveman`, `cc-safety-net`, `codex-plugin-cc`, `deliberation`) across 10 local and cloud engines (`codex`, `claude`, `gemini`, `dsh`, `agy`, `codex-cloud`, `muse`, `jules`, `magpie`, `dots`).
 
 ## Hard Rules
 1. **Budget**: Total production LOC `<= 5,000`, every file `<= 400` LOC, `0` npm runtime deps (`npm run check:budget`).
@@ -11,8 +11,9 @@ CollabHub v10 is a zero-runtime-dependency (< 5,000 LOC) orchestration thin shel
 6. **Zero OAuth Proxying**: Consumer OAuth accounts use official CLIs only; `magpie-cli` refuses to start if OAuth tokens appear in its config.
 
 ## Layout
-- `tools.json` — Declarative OSS binary manifest (`collab-hub tools --verify`).
-- `core/` — `config`, `db` (7 tables in `v10.db`), `import-v7`, `tools`, `proc`, `cli-drivers`, `engines`, `gates`, `runtime`, `reconcile`.
-- `adapters/` — `vcs` (`git worktree` + `weave` + `jj`), `review` (`sem` + `fallow` + optional read-only `caveman`).
-- `surface/` — `mcp` (6 tools), `http` (10 routes), `hooks` (<1.5s fail-open), `ui.html` + `ui.js` (2 views).
+- `tools.json` — Declarative OSS binary & plugin manifest (`collab-hub tools --verify`, `collab-hub doctor`).
+- `core/` — `config`, `db` (7 tables, 10 seeded engines in `v10.db`), `import-v7`, `tools`, `proc`, `cli-drivers`, `cloud-drivers`, `engines`, `gates`, `runtime`, `reconcile`.
+- `adapters/` — `vcs` (`git worktree` + `weave` + `jj`), `review` (`sem` + `fallow` + optional read-only `caveman`, committed & `--working` modes).
+- `surface/` — `mcp` (6 tools), `http` (10 routes), `hooks` (`<1.5s` fail-open SessionStart + `<20ms` bilingual intent router + anti-loop Stop nudge), `ui.html` + `ui.js` (2 views).
+- `scripts/` — `check-budget.mjs`, `sync-hosts.mjs` (canonical 5-host manifest generator + CI drift gate).
 - `test/` — Behavioral, crash-recovery, gate-matrix, and real-OSS-binary tests (`npm test`).

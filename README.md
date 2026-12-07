@@ -9,16 +9,16 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C022%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C650%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
 
-CollabHub coordinates coding agents (`claude`, `codex`, `agy`, WSL `dsh`, `muse`, and API-key gateways) from a single local control plane. It keeps **only three responsibilities** inside its own codebase:
+CollabHub coordinates **10 local and cloud coding engines** (`codex`, `claude`, `gemini`, WSL `dsh`, `agy`, `codex-cloud`, `muse`, `jules`, `dots`, and API-key `magpie`) from a single local control plane and ships **native auto-activating plugins and hooks** (`scripts/sync-hosts.mjs`) into Claude Code, Codex CLI, Gemini CLI, Antigravity, and WSL DSH. It keeps **only three responsibilities** inside its own codebase:
 
-1. **Durable execution and recovery** — SQLite step checkpoints (`v10.db`), 4-timeout process supervision, and a 15-second async reconciler that cleans up crashed local children without blindly resending remote runs.
-2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations, paired browser authentication with Windows Hello (`UserConsentVerifier`), and server-derived cross-family blind review.
-3. **Minimal surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI, and sub-second read-only host hooks.
+1. **Durable execution and recovery** — SQLite step checkpoints (`v10.db`), 4-timeout process supervision, and a 15-second async reconciler that cleans up crashed local children without blindly resending remote cloud runs (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`).
+2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations (paired browser + Windows Hello `UserConsentVerifier`), strict server-derived cross-family blind review (plus ad-hoc `--working` working-tree cross-family review), and zero-overlap pre-execution safety via `cc-safety-net`.
+3. **Zero-friction multi-host surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI, `<20ms` `UserPromptSubmit`/`BeforeAgent` bilingual intent-routing hooks, anti-loop `Stop`/`AfterAgent` review reminders, and canonical 5-host plugin manifests verified in CI.
 
 Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent mailboxes, file leases, API failover, and read-only diff compression — is delegated to maintained upstream MIT / Apache-2.0 binaries verified by SHA-256 and SPDX license policy in [`tools.json`](tools.json).
 
@@ -30,7 +30,7 @@ Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.
 
 | Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v10 (`main`) | Change |
 |---|---:|---:|---|
-| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,022 LOC** (19 files, max 332 LOC/file) | **-92.4%** |
+| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,650 LOC** (21 files, max 365 LOC/file) | **-91.3%** |
 | Runtime npm dependencies | Bundled React / Vite / Shiki (2.25 MiB `public/dist/`) | **0** (native Node.js 22+ ESM + zero-build UI) | **-100%** |
 | SQLite schema | 59 tables (`hub.db`) | **7 tables** (`v10.db`, read-only migration from `hub.db`) | **-88.1%** |
 | MCP surface | 57 tools across 4 profiles | **6 tools** | **-89.5%** |
@@ -43,24 +43,24 @@ Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.
 
 ```mermaid
 flowchart LR
-  subgraph Clients["Agent & Human Surfaces"]
-    CLI["CLI / Host Hooks / Statusline"]
-    MCPClients["Claude Code / Codex / Antigravity (MCP)"]
+  subgraph Clients["Direct-Chat Hosts & Human Surfaces"]
+    CLI["CLI / Prompt-Route & Anti-Loop Stop Hooks / HUD"]
+    MCPClients["Claude Code / Codex / Gemini CLI / Antigravity / WSL DSH"]
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v10 Thin Shell (4,022 LOC, 0 npm deps)"]
-    Surface["surface/ (6 MCP tools, 10 HTTP routes, read-only hooks)"]
+  subgraph Shell["CollabHub v10.1 Thin Shell (4,650 LOC, 0 npm deps)"]
+    Surface["surface/ (6 MCP tools, 10 HTTP routes, intent-routing hooks)"]
     Gates["core/gates.mjs (Tier-2 Approval + Windows Hello UV)"]
-    Runtime["core/runtime.mjs + reconcile.mjs (SQLite v10.db, 15s async reconciler)"]
-    Adapters["adapters/vcs.mjs + adapters/review.mjs"]
+    Runtime["core/runtime.mjs + cloud-drivers.mjs + reconcile.mjs (v10.db)"]
+    Adapters["adapters/vcs.mjs + adapters/review.mjs (committed & --working)"]
   end
 
   subgraph OSS["Wired MIT / Apache-2.0 Upstream Tools (tools.json)"]
     VCS["git worktree + weave 0.7.1 (+ 3-way fallback) + jj"]
     Review["sem 0.30.1 + fallow 3.54.0 + ast-grep + caveman"]
-    Mail["mcp-agent-mail :5291 (advisory file leases)"]
-    Engines["Official CLIs (claude, codex, agy) + dsh-baton + magpie (API keys only)"]
+    Plugins["cc-safety-net 2.9.1 + codex-plugin-cc + deliberation 4.7.1"]
+    Engines["claude/codex/gemini/agy + dsh-baton + codex-cloud + jules + muse + dots + magpie"]
   end
 
   CLI --> Surface
@@ -72,7 +72,7 @@ flowchart LR
   Gates --> Adapters
   Adapters --> VCS
   Adapters --> Review
-  Adapters --> Mail
+  Surface --> Plugins
   Runtime --> Engines
 ```
 
@@ -94,6 +94,10 @@ Every external binary is declared in [`tools.json`](tools.json) and checked at r
 | [`cass`](https://github.com/Dicklesworthstone/coding_agent_session_search) | Optional | `0.11.0` | MIT | Read-only cross-client coding session history search |
 | [`JuliusBrussee/caveman`](https://github.com/JuliusBrussee/caveman) | Optional | `5.1.0` | Apache-2.0 | Opt-in read-only diff compression with lossless `retrieve <handle>` recovery (never compresses specs, instructions, or gates) |
 | [`LongHorizon-Harness`](https://github.com/AMAP-ML/LongHorizon-Harness) | Optional | `0.1.8` | MIT | Manager/Executor/Auditor runner for multi-hour tasks (`collab-hub long-horizon`) |
+| [`kenryu42/cc-safety-net`](https://github.com/kenryu42/cc-safety-net) | Optional | `2.9.1` | MIT | Pre-execution destructive-command and secret-read guard across Antigravity, Claude Code, Codex, Gemini CLI, and WSL DSH |
+| [`openai/codex-plugin-cc`](https://github.com/openai/codex-plugin-cc) | Optional | `1.0.x` | Apache-2.0 | Native Claude Code plugin for `/codex:review`, `/codex:adversarial-review`, and `/codex:rescue` using local Codex auth |
+| [`antonbabenko/deliberation`](https://github.com/antonbabenko/deliberation) | Optional | `4.7.1` | MIT | Read-only cross-vendor `/consensus` & `/ask-all` architectural deliberation panel (official CLI/API keys only) |
+| [`leepokai/Codync`](https://github.com/leepokai/Codync) | Optional | `latest` | Apache-2.0 | Optional local-first ACP bot host and encrypted remote assistant bridge for ChatGPT/Dots/mobile |
 
 ---
 
@@ -119,13 +123,15 @@ Requires **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, zero `npm instal
 git clone https://github.com/mortal7520/collab-hub.git
 cd collab-hub
 
-# 1. Verify code budget (<5,000 prod LOC, <=400 LOC/file, 0 runtime deps)
+# 1. Verify code budget (<5,000 prod LOC, <=400 LOC/file, 0 runtime deps) and host manifest sync
 npm run check:budget
+npm run sync:hosts:check
 
 # 2. Run test suite
 npm test
 
-# 3. Verify installed OSS binaries, SHA-256 digests, and SPDX licenses
+# 3. Inspect all 5 local hosts, 4 cloud lanes, and verified OSS tools
+npm run doctor
 npm run tools:verify
 
 # 4. Start loopback Web UI + HTTP API + Streamable HTTP MCP on 127.0.0.1:5290
@@ -176,7 +182,10 @@ Example MCP client config (Claude Code, Codex, or Antigravity):
 collab-hub serve [--port 5290]                 # Run loopback HTTP + Web UI + /mcp + 15s reconciler
 collab-hub mcp                                 # Run stdio MCP server (6 tools)
 collab-hub status                              # Print engines, cooldowns, approvals, tasks, audit chain
-collab-hub tools --verify                      # Verify tools.json binaries, SHA-256, SPDX, Magpie OAuth guard
+collab-hub doctor                              # Audit all 5 local hosts, 4 cloud lanes, and OSS plugin slots
+collab-hub sync-hosts [--check]                # Generate or drift-check Claude/Codex/Gemini/AGY/DSH manifests
+collab-hub tools --verify                      # Verify tools.json binaries, plugins, SHA-256, SPDX, OAuth guard
+collab-hub review --working --execute          # Ad-hoc cross-family blind review of uncommitted working tree
 collab-hub run --prompt "..." [--execute]      # Plan or run a task (single-agent default)
 collab-hub resume <task_id>                    # Replay checkpoints or re-attach remote DSH/Muse run
 collab-hub review --repo . --task <task_id>    # Build/run server-verified cross-family blind review

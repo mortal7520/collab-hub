@@ -1,5 +1,20 @@
 # Changelog
 
+## v10.1.0 (2026-12-07)
+
+Universal direct-chat auto-activation and deep MIT / Apache-2.0 open-source ecosystem unification across all 5 local hosts and 4 cloud lanes (`4,650 / 5,000` prod LOC, 21 files, max `365` LOC/file, `0` runtime npm deps, `0` fallow issues/clones).
+
+### Multi-Host Auto-Activation & OSS Slots
+- **Canonical 5-host generator (`scripts/sync-hosts.mjs` + CI drift gate)**: Generates native manifests from one source (`docs/tool-guide.md`) for Claude Code (`.claude-plugin/`), Codex CLI (`.agents/plugins/marketplace.json` + strict subdirectory `plugins/collab-hub/.codex-plugin/` obeying `openai/codex#17066`), Gemini CLI (`gemini-extension.json`), Antigravity (`.agents/skills/` + `.gemini/skills/` + `.agents/mcp.json`), and WSL DSH (`docs/dsh-integration.md`).
+- **Declarative OSS ecosystem (`tools.json` v2 + `collab-hub doctor`)**: Added `COMMONS-CLAUSE` to the license denylist and registered non-overlapping optional slots for `kenryu42/cc-safety-net` (`2.9.1`, MIT), `openai/codex-plugin-cc` (Apache-2.0), `antonbabenko/deliberation` (`4.7.1`, MIT), and optional `leepokai/Codync` (Apache-2.0).
+- **Direct-chat hooks (`surface/hooks.mjs`)**: Added `<20ms` bilingual `UserPromptSubmit`/`BeforeAgent` intent routing (with `COLLAB_HUB_AUTO_ROUTE=0` kill switch) and anti-loop diff-hash-deduped `Stop`/`AfterAgent` cross-family review reminders (`COLLAB_HUB_STOP_GATE=remind|block|off`).
+
+### Full-Fleet Cloud Drivers & Zero-Friction Blind Review
+- **10 seeded engines (`core/cloud-drivers.mjs`, `core/db.mjs`, `core/reconcile.mjs`)**: Added `gemini` (`gemini-cli`), `codex-cloud` (`codex cloud exec/status/diff`), `jules` (`@google/jules` / `gemini-cli-jules`), and `dots` (`dots-github` async GitHub bus gated by Tier-2 `external_send` approval), all protected from false orphaning on restart.
+- **Ad-hoc working-tree blind review (`adapters/review.mjs`)**: Added `--working` / `working_tree: true` cross-family blind review for uncommitted changes (transparently marked `verified_commit_author: false`, still enforcing cross-family & non-ambiguous family checks, and forbidding combination with tracked `task_id` verification).
+
+---
+
 ## v10.0.0 (2026-12-06)
 
 Radical thin-shell rebuild cutting production code by 92.4% (`53,155 -> 4,022 LOC`, 19 files, max 332 LOC/file, 0 runtime npm dependencies) while wiring maintained MIT / Apache-2.0 upstream binaries in [`tools.json`](tools.json). The legacy monolith remains archived intact at Git tag `legacy/v7-monolith`.
