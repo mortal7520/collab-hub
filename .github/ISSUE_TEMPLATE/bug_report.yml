@@ -1,18 +1,25 @@
 name: Bug Report
-description: Report a reproducible issue in CollabHub v3.0
+description: Report a bug, gate bypass, or regression in CollabHub v10
 labels: ["bug"]
 body:
-  - type: input
-    id: env
+  - type: textarea
+    id: summary
     attributes:
-      label: OS, Node.js version & AI Client(s)
-      placeholder: "e.g. macOS 15, Node 22.14, Claude Code + Cursor"
+      label: What happened?
+      description: Describe the unexpected behavior and include exact error codes or output.
     validations:
       required: true
   - type: textarea
-    id: steps
+    id: repro
     attributes:
-      label: Steps to reproduce & output
-      placeholder: "Paste sanitized output from `npx collab-hub doctor` or test failure..."
+      label: Steps to reproduce
+      description: Exact commands, OS (Windows / WSL / Linux / macOS), and Node.js version.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit SHA or version
+      placeholder: "v10.0.0 / 5b62ce2"
     validations:
       required: true

@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: CollabHub Live Interactive Demo
-    url: https://mortal7520.github.io/collab-hub/
-    about: Try the live UI and 6-tab Cockpit right in your browser (zero install)
+  - name: Security Vulnerability Report
+    url: https://github.com/mortal7520/collab-hub/security/advisories/new
+    about: Report gate bypasses, CSRF, or local privilege issues privately instead of in a public issue.
+  - name: Architecture & Wired Toolchain (README)
+    url: https://github.com/mortal7520/collab-hub#readme
+    about: Review the 6 engineering laws, tools.json manifest, and 6-tool MCP surface before opening an issue.

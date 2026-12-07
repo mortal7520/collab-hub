@@ -1,0 +1,24 @@
+name: Tool Integration / Enhancement
+description: Propose wiring a maintained MIT / Apache-2.0 upstream tool or improving the thin shell
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Concrete problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Existing upstream OSS tool (if applicable)
+      description: Include upstream repo URL, pinned version, license (must be MIT / Apache-2.0 / BSD / ISC), and Windows/Linux compatibility.
+  - type: checkboxes
+    id: budget
+    attributes:
+      label: Thin-shell constraints
+      options:
+        - label: Fits within the <=5,000 prod LOC / <=400 LOC per file / 0 runtime npm deps budget
+          required: true
+        - label: Does not weaken Tier-2 human approval gates or proxy consumer OAuth
+          required: true

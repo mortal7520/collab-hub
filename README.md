@@ -1,26 +1,229 @@
-# CollabHub v10 — Ultra-Lean Thin Shell (`< 5,000 LOC`)
+<div align="center">
 
-CollabHub v10 replaces the legacy 53,000-line monolith (`legacy/v7-monolith` tag) with an auditable, zero-runtime-dependency **thin shell (`< 5,000 LOC`)** that delegates real work to maintained MIT / Apache-2.0 open-source tools instead of reimplementing them.
+# CollabHub
 
-## Wired Open-Source Stack (`tools.json`)
-- **Isolation & Semantic Merge**: `git worktree` + [Ataraxy-Labs/weave](https://github.com/Ataraxy-Labs/weave) (`MIT OR Apache-2.0`, configured as Git merge driver with standard 3-way fallback) + optional [jj-vcs/jj](https://github.com/jj-vcs/jj) (`Apache-2.0`, `jj op undo`).
-- **Semantic Diff & Code Hygiene**: [Ataraxy-Labs/sem](https://github.com/Ataraxy-Labs/sem) (`Apache-2.0`) + [fallow-rs/fallow](https://github.com/fallow-rs/fallow) (`MIT`) + [ast-grep](https://github.com/ast-grep/ast-grep) (`MIT`).
-- **Mailboxes & File Leases**: [mcp_agent_mail_rust](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) (`:5291`).
-- **API-Key / Local Model Failover**: [yetone/magpie](https://github.com/yetone/magpie) (`MIT`) — strictly refuses consumer OAuth tokens; official CLIs (`codex`, `claude`, `agy`) run via native process supervision only.
-- **Optional Read-Only Context Compression**: [JuliusBrussee/caveman](https://github.com/JuliusBrussee/caveman) (`Apache-2.0`) — read-only code diffs only, never instructions or safety gates.
+**A 4,000-line, zero-dependency multi-agent orchestration thin shell built on real MIT / Apache-2.0 open-source tools.**
 
-## 6 Engineering Invariants
-1. **Code-Level Tier-2 Approval Gates** (`core/gates.mjs`): `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` fail closed across CLI, HTTP, and MCP unless backed by a payload-hashed human approval.
-2. **Single-Agent Default** (`core/runtime.mjs`): Defaults to 1 engine; parallelizes only when strictly disjoint `file_sets` and advisory leases are present.
-3. **Hard 2-Round CI Cap**: Stops automatically in `needs_human` before round 3.
-4. **Independent Cross-Family Blind Review** (`adapters/review.mjs`): Passes `(spec, git diff, sem diff)` with zero author transcript and rejects same-family reviewers.
-5. **Durable Checkpoints & 15s Reconciler**: SQLite `steps` replay (`v10.db`, 7 tables), 4-timeout process runner (`core/proc.mjs`), and `pid + start_time` orphan detection.
-6. **Zero OAuth Proxying**: Startup guard blocks Magpie if any consumer OAuth token pattern appears in its config.
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
+[![Production LOC](https://img.shields.io/badge/prod_LOC-4%2C022%20%2F%205%2C000-informational.svg)](scripts/check-budget.mjs)
+[![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
+
+</div>
+
+CollabHub coordinates coding agents (`claude`, `codex`, `agy`, WSL `dsh`, `muse`, and API-key gateways) from a single local control plane. It keeps **only three responsibilities** inside its own codebase:
+
+1. **Durable execution and recovery** — SQLite step checkpoints (`v10.db`), 4-timeout process supervision, and a 15-second async reconciler that cleans up crashed local children without blindly resending remote runs.
+2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations, paired browser authentication with Windows Hello (`UserConsentVerifier`), and server-derived cross-family blind review.
+3. **Minimal surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI, and sub-second read-only host hooks.
+
+Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent mailboxes, file leases, API failover, and read-only diff compression — is delegated to maintained upstream MIT / Apache-2.0 binaries verified by SHA-256 and SPDX license policy in [`tools.json`](tools.json).
+
+---
+
+## Why v10 Deleted 53,000 Lines
+
+Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)) accumulated custom reimplementations of AST parsers, graph engines, a 2.25 MiB React bundle, 59 SQLite tables, and 57 MCP tools. Version 10 tore all of that down and rebuilt around a strict hard budget enforced in CI by [`scripts/check-budget.mjs`](scripts/check-budget.mjs):
+
+| Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v10 (`main`) | Change |
+|---|---:|---:|---|
+| Production code | 53,155 LOC (194 `src/` + 44 `web/src/` files) | **4,022 LOC** (19 files, max 332 LOC/file) | **-92.4%** |
+| Runtime npm dependencies | Bundled React / Vite / Shiki (2.25 MiB `public/dist/`) | **0** (native Node.js 22+ ESM + zero-build UI) | **-100%** |
+| SQLite schema | 59 tables (`hub.db`) | **7 tables** (`v10.db`, read-only migration from `hub.db`) | **-88.1%** |
+| MCP surface | 57 tools across 4 profiles | **6 tools** | **-89.5%** |
+| HTTP API | 215 routes | **10 routes** | **-95.3%** |
+| Static hygiene (`fallow`) | Custom scripts | **0 dead code, 0 clone groups** | CI-checked |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients["Agent & Human Surfaces"]
+    CLI["CLI / Host Hooks / Statusline"]
+    MCPClients["Claude Code / Codex / Antigravity (MCP)"]
+    Browser["Web UI (Needs You / Runs)"]
+  end
+
+  subgraph Shell["CollabHub v10 Thin Shell (4,022 LOC, 0 npm deps)"]
+    Surface["surface/ (6 MCP tools, 10 HTTP routes, read-only hooks)"]
+    Gates["core/gates.mjs (Tier-2 Approval + Windows Hello UV)"]
+    Runtime["core/runtime.mjs + reconcile.mjs (SQLite v10.db, 15s async reconciler)"]
+    Adapters["adapters/vcs.mjs + adapters/review.mjs"]
+  end
+
+  subgraph OSS["Wired MIT / Apache-2.0 Upstream Tools (tools.json)"]
+    VCS["git worktree + weave 0.7.1 (+ 3-way fallback) + jj"]
+    Review["sem 0.30.1 + fallow 3.54.0 + ast-grep + caveman"]
+    Mail["mcp-agent-mail :5291 (advisory file leases)"]
+    Engines["Official CLIs (claude, codex, agy) + dsh-baton + magpie (API keys only)"]
+  end
+
+  CLI --> Surface
+  MCPClients --> Surface
+  Browser -->|"POST /api/pair + HttpOnly cookie"| Surface
+  Surface --> Gates
+  Surface --> Runtime
+  Runtime --> Adapters
+  Gates --> Adapters
+  Adapters --> VCS
+  Adapters --> Review
+  Adapters --> Mail
+  Runtime --> Engines
+```
+
+---
+
+## Wired Open-Source Toolchain
+
+Every external binary is declared in [`tools.json`](tools.json) and checked at runtime with `collab-hub tools --verify` (SHA-256 verification, version probe, copyleft denylist blocking GPL/AGPL/LGPL/SSPL/BUSL/EPL, and Magpie OAuth config guard).
+
+| Tool | Role | Version | License | Purpose in CollabHub |
+|---|---|---:|---|---|
+| [`Ataraxy-Labs/weave`](https://github.com/Ataraxy-Labs/weave) (`weave`, `weave-driver`) | Core | `0.7.1` | MIT / Apache-2.0 | Transient code-scoped Git semantic merge driver + `weave preview`, with automatic revert to standard `git merge` 3-way fallback on driver error |
+| [`Ataraxy-Labs/sem`](https://github.com/Ataraxy-Labs/sem) | Core | `0.30.1` | Apache-2.0 | 28-language tree-sitter semantic diff (`sem diff`), review certificate (`sem certify`), and affected test discovery (`sem impact --tests`) |
+| [`mcp_agent_mail_rust`](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) | Core | `0.3.41` | MIT | Local mailbox server (`:5291`) providing advisory file leases before parallel disjoint worktree execution |
+| [`yetone/magpie`](https://github.com/yetone/magpie) | Core | `0.1.5859` | MIT | Loopback API-key / local model router with 429 failover; refuses execution if any consumer OAuth token pattern appears in config |
+| [`fallow-rs/fallow`](https://github.com/fallow-rs/fallow) | CI | `3.54.0` | MIT | Incremental review audit (`fallow audit --changed-since`) plus repo-wide dead-code and clone checks |
+| [`ast-grep`](https://github.com/ast-grep/ast-grep) | CI | `0.51.3` | MIT | Structural AST code search and lint rules |
+| [`jj-vcs/jj`](https://github.com/jj-vcs/jj) | Optional | `0.48.0` | Apache-2.0 | Operator-facing atomic undo (`jj op log` / `jj op undo`) |
+| [`cass`](https://github.com/Dicklesworthstone/coding_agent_session_search) | Optional | `0.11.0` | MIT | Read-only cross-client coding session history search |
+| [`JuliusBrussee/caveman`](https://github.com/JuliusBrussee/caveman) | Optional | `5.1.0` | Apache-2.0 | Opt-in read-only diff compression with lossless `retrieve <handle>` recovery (never compresses specs, instructions, or gates) |
+| [`LongHorizon-Harness`](https://github.com/AMAP-ML/LongHorizon-Harness) | Optional | `0.1.8` | MIT | Manager/Executor/Auditor runner for multi-hour tasks (`collab-hub long-horizon`) |
+
+---
+
+## Six Engineering Laws
+
+1. **Fail-Closed Tier-2 Human Approvals** — `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` require an explicit, payload-hashed approval consumed atomically in the same SQLite transaction as the SHA-256 hash-chained audit row.
+   - **Zero agent self-approval**: MCP `collab_approve` exposes listing and gated execution only (calling `decide` returns `MCP_SELF_APPROVAL_FORBIDDEN`). CLI approval decisions are removed (`CLI_APPROVAL_REMOVED`), blocking PTY agent bypasses.
+   - **Browser pairing + OS presence**: `GET /` sets no cookies and writes no token files. Humans pair the Web UI via `POST /api/pair` (one-time TTY console code or Windows Hello `UserConsentVerifier`), receiving an `HttpOnly; SameSite=Strict` cookie. `/api/pair`, `/api/approvals`, `/api/gate`, and `/api/review` enforce exact-port `Host`, exact-port `Origin`, `Sec-Fetch-Site: same-origin`, `X-CollabHub-CSRF: 1`, and `Content-Type: application/json`. On Windows, approvals verify live physical presence via `UserConsentVerifier` with a strict unavailable-enum allowlist (all unexpected errors fail closed).
+   - **TOCTOU head pinning**: `merge_worktree` validates `refs/heads/<baseRef>` before consuming approval, hashes the exact `head_sha`, and merges that exact SHA (`git merge --no-ff <headSha>`). Pushing a commit after approval invalidates the approval immediately.
+2. **Single-Agent Default** — `planExecution` defaults to 1 engine. Parallel worktrees are allowed only when declared `file_sets` are strictly disjoint and `mcp-agent-mail` leases are available. Original `required_capabilities` are frozen in SQLite so failover never drops capability requirements.
+3. **Hard 2-Round CI Cap** — `MAX_CI_ROUNDS = 2`. Round 3 never executes; the task stops in `needs_human`.
+4. **Server-Derived Cross-Family Blind Review** — `collab_review` derives the commit author strictly from server state (`task_id` verified against `tasks.branch_name^{commit}` SHA, `collab/<member>/...` branch, or unambiguous git author/trailer metadata), rejects caller spoofing and multi-vendor ambiguous families (`dsh`/`magpie`), passes `(spec, git diff --no-ext-diff --no-textconv, sem diff, fallow audit)` with zero author transcript, and blocks same-family reviewers.
+5. **Durable Checkpoints and 15-Second Async Reconciler** — Completed steps replay from SQLite without re-running. On restart (`boot_id` mismatch), surviving local child trees are terminated asynchronously via `killProcessTreeAsync` and marked `orphaned`; remote async tasks (`dsh-baton`, `muse-tailnet`) persist `external_id` immediately upon dispatch and re-attach via cursor/poll on `resume` without resending.
+6. **Zero Consumer OAuth Proxying** — Official CLIs (`claude`, `codex`, `agy` ACP plan-only) run under native process supervision only. `magpie-cli` refuses to start if consumer OAuth token fields are detected in its config.
+
+---
 
 ## Quick Start
+
+Requires **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, zero `npm install` needed) and `git`.
+
 ```bash
-node scripts/check-budget.mjs        # Enforce <5,000 prod LOC, <=400/file, 0 npm deps
-node bin/collab-hub.mjs tools --verify
-node bin/collab-hub.mjs serve --port 5290
+git clone https://github.com/mortal7520/collab-hub.git
+cd collab-hub
+
+# 1. Verify code budget (<5,000 prod LOC, <=400 LOC/file, 0 runtime deps)
+npm run check:budget
+
+# 2. Run test suite
 npm test
+
+# 3. Verify installed OSS binaries, SHA-256 digests, and SPDX licenses
+npm run tools:verify
+
+# 4. Start loopback Web UI + HTTP API + Streamable HTTP MCP on 127.0.0.1:5290
+node bin/collab-hub.mjs serve --port 5290
 ```
+
+When started in an interactive terminal, `serve` prints a single-use pairing code to the console (never written to disk or non-TTY service logs). Open `http://127.0.0.1:5290` to pair with the code or Windows Hello.
+
+### Upgrading from Legacy v7 (`hub.db`)
+
+CollabHub v10 uses a fresh `v10.db` and never writes to legacy `hub.db`. To copy active tasks, cooldowns, and verified memory notes read-only (marking legacy approvals `expired_legacy` so stale approvals cannot be replayed):
+
+```bash
+node bin/collab-hub.mjs import-v7
+```
+
+---
+
+## MCP & CLI Reference
+
+### 6 MCP Tools (`node bin/collab-hub.mjs mcp` or `POST http://127.0.0.1:5290/mcp`)
+
+| Tool | Purpose |
+|---|---|
+| `collab_status` | Live engine health, active cooldowns, pending approvals, recent tasks, SHA-256 audit chain status, and optional `reconcile` / `verify_tools` |
+| `collab_run` | Plan or execute a task (single-agent default; disjoint `file_sets` for parallel) or resume an interrupted task via `resume_task_id` |
+| `collab_poll` | Inspect one task with step checkpoints (`task_id`) or list recent tasks |
+| `collab_steer` | Send steering guidance (persisted in `steps`) or cancel a running task |
+| `collab_approve` | List approvals or execute a Tier-2 gated action (`merge_worktree`, `delete_dirty_worktree`, `delete_branch`, `external_send`) with an existing human `approval_id`; deciding approvals via MCP is blocked |
+| `collab_review` | Build or run an independent cross-family blind review packet (`repo_dir`, optional `task_id` / `base_ref` / `head_ref` / `spec`) |
+
+Example MCP client config (Claude Code, Codex, or Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "collab-hub": {
+      "command": "node",
+      "args": ["/path/to/collab-hub/bin/collab-hub.mjs", "mcp"]
+    }
+  }
+}
+```
+
+### Key CLI Commands
+
+```bash
+collab-hub serve [--port 5290]                 # Run loopback HTTP + Web UI + /mcp + 15s reconciler
+collab-hub mcp                                 # Run stdio MCP server (6 tools)
+collab-hub status                              # Print engines, cooldowns, approvals, tasks, audit chain
+collab-hub tools --verify                      # Verify tools.json binaries, SHA-256, SPDX, Magpie OAuth guard
+collab-hub run --prompt "..." [--execute]      # Plan or run a task (single-agent default)
+collab-hub resume <task_id>                    # Replay checkpoints or re-attach remote DSH/Muse run
+collab-hub review --repo . --task <task_id>    # Build/run server-verified cross-family blind review
+collab-hub preview --repo . --branch <branch>  # Preview merge via weave before requesting approval
+collab-hub affected-tests --repo .             # List affected tests via sem impact --tests
+collab-hub approve list                        # Read-only pending approval list (decisions require Web UI)
+collab-hub reconcile                           # Run one async orphan/cooldown/expiry pass
+collab-hub hud --format statusline             # Sub-second read-only statusline HUD
+```
+
+---
+
+## Project Layout
+
+```text
+collab-hub/
+├── tools.json              # Declarative OSS binary manifest (versions, SHA-256, SPDX)
+├── bin/collab-hub.mjs      # CLI entrypoint
+├── core/
+│   ├── config.mjs          # Runtime paths, safe ref/ID validators, hashing
+│   ├── db.mjs              # 7-table SQLite schema (v10.db) + SHA-256 audit chain
+│   ├── import-v7.mjs       # Read-only, idempotent importer from legacy hub.db
+│   ├── tools.mjs           # Binary resolution, SHA-256/SPDX check, Magpie OAuth guard
+│   ├── proc.mjs            # 4-timeout process runner + async PID/start_time & tree kill
+│   ├── cli-drivers.mjs     # Official CLI drivers (claude, codex, agy ACP) + 429 detection
+│   ├── engines.mjs         # Engine priority router, warm DSH pool, Muse poll, Magpie gateway
+│   ├── gates.mjs           # Tier-2 fail-closed gates + Windows Hello UserConsentVerifier
+│   ├── runtime.mjs         # CAS task state machine, step checkpoints, MAX_CI_ROUNDS = 2
+│   └── reconcile.mjs       # 15s async reconciler (kills prior-boot orphans, preserves remote)
+├── adapters/
+│   ├── vcs.mjs             # git worktree, transient weave driver + 3-way fallback, mail leases
+│   └── review.mjs          # Server-derived cross-family blind review (sem, fallow, caveman)
+├── surface/
+│   ├── mcp.mjs             # 6-tool JSON-RPC MCP server (stdio + Streamable HTTP)
+│   ├── http.mjs            # 10-route loopback HTTP server, pairing, strict browser CSRF guards
+│   ├── hooks.mjs           # <1.5s read-only fail-open host hooks & statusline HUD
+│   ├── ui.html             # Zero-build 2-view Web UI (Needs You / Runs)
+│   └── ui.js               # Same-origin SSE + pairing & approval controls
+├── scripts/check-budget.mjs # CI gate: <=5,000 prod LOC, <=400/file, 0 deps, 0 copyleft
+└── test/                   # Gates, crash-recovery, host-surface, and real-OSS-binary tests
+```
+
+---
+
+## Security & Contributing
+
+- Threat model, loopback hardening, and vulnerability reporting: see [`SECURITY.md`](SECURITY.md).
+- Contribution rules and hard code-budget gates: see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Release history: see [`CHANGELOG.md`](CHANGELOG.md).
+- License: [MIT](LICENSE).

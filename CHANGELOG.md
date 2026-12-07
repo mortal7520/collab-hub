@@ -1,5 +1,21 @@
 # Changelog
 
+## v10.0.0 (2026-12-06)
+
+Radical thin-shell rebuild cutting production code by 92.4% (`53,155 -> 4,022 LOC`, 19 files, max 332 LOC/file, 0 runtime npm dependencies) while wiring maintained MIT / Apache-2.0 upstream binaries in [`tools.json`](tools.json). The legacy monolith remains archived intact at Git tag `legacy/v7-monolith`.
+
+### Architecture & Open-Source Stack
+- **Thin-shell control plane**: Replaced 59 SQLite tables, 215 HTTP routes, 57 MCP tools, and the 2.25 MiB React bundle with 7 SQLite tables (`v10.db`), 10 loopback HTTP routes, 6 MCP tools (`collab_status`, `collab_run`, `collab_poll`, `collab_steer`, `collab_approve`, `collab_review`), and a zero-build 2-view Web UI (`Needs You` / `Runs`).
+- **Real OSS binary adapters (`tools.json` + `collab-hub tools --verify`)**: Wired `Ataraxy-Labs/weave` `0.7.1` (transient code-scoped Git merge driver + `weave preview` + true standard Git 3-way fallback), `Ataraxy-Labs/sem` `0.30.1` (`sem diff` / `sem certify` / `sem impact --tests`, ignoring GNU Parallel `/usr/bin/sem`), `fallow-rs/fallow` `3.54.0` (`dead-code`, `dupes`, `audit --changed-since`), `ast-grep` `0.51.3`, `mcp-agent-mail` `0.3.41` (`:5291` live advisory file leases), `yetone/magpie` `0.1.5859` (loopback API-key gateway with consumer OAuth refusal guard), `jj` `0.48.0`, `cass` `0.11.0`, `caveman-engine` `5.1.0` (opt-in read-only diff compression + lossless `retrieve`), and `lh-harness` `0.1.8`.
+- **Safe read-only migration**: Added idempotent `collab-hub import-v7` that copies legacy tasks, cooldowns, and verified memory notes from `hub.db` without mutating a single byte of `hub.db`, marking historical pending approvals `expired_legacy`.
+
+### Security & Reliability Hardening
+- **Fail-closed Tier-2 human approvals**: Blocked self-approval across MCP (`MCP_SELF_APPROVAL_FORBIDDEN`) and CLI (`CLI_APPROVAL_REMOVED`, closing PTY bypasses). Removed cookie minting from `GET /`, removed token files on disk, and added one-time TTY console pairing plus OS-level Windows Hello (`UserConsentVerifier`, strict unavailable-enum allowlist) via `POST /api/pair` -> `HttpOnly; SameSite=Strict` cookie. Enforced exact-port `Host`, exact-port `Origin`, `Sec-Fetch-Site: same-origin`, `X-CollabHub-CSRF: 1`, and `application/json` on browser mutations, plus `refs/heads/<baseRef>` check and `head_sha` TOCTOU pinning on `merge_worktree`.
+- **Server-derived cross-family blind review**: Bound `task_id` to `tasks.branch_name^{commit}` SHA, rejected caller-declared author spoofing and ambiguous multi-vendor families (`dsh`/`magpie`), enforced `--no-ext-diff --no-textconv` on `git diff`, and omitted author transcripts from review packets.
+- **Durable recovery & async reconciliation**: Added CAS state guards, SQLite step checkpoint replay, `MAX_CI_ROUNDS = 2`, 4-timeout process supervision (`core/proc.mjs`), non-blocking 15s reconciler with `killProcessTreeAsync`, and immediate `external_id` persistence + cursor/poll re-attach for remote `dsh-baton` and `muse-tailnet` tasks across hub restarts.
+
+---
+
 ## v8.0.0 (2026-12-04)
 
 - Start and resume provider-native CLI sessions from the command line or an existing Desktop MCP connection. Dispatch receipts track retries and the original provider session.

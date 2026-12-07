@@ -1,9 +1,31 @@
 {
   "name": "collab-hub",
   "version": "10.0.0",
-  "description": "Ultra-lean (<5,000 LOC) multi-agent orchestration thin shell wiring real MIT/Apache-2.0 open-source tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman).",
+  "description": "4,000-line, zero-dependency multi-agent orchestration thin shell wiring real MIT/Apache-2.0 tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman).",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mortal7520/collab-hub.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mortal7520/collab-hub/issues"
+  },
+  "homepage": "https://github.com/mortal7520/collab-hub#readme",
+  "keywords": [
+    "multi-agent",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "git-worktree",
+    "semantic-merge",
+    "code-review",
+    "sqlite",
+    "local-first",
+    "zero-dependency"
+  ],
   "engines": {
     "node": ">=22.13.0"
   },
