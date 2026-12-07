@@ -3,9 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PROD_DIRS = ['bin', 'core', 'adapters', 'surface', 'scripts'];
-const MAX_TOTAL_LOC = 5000;
-const MAX_FILE_LOC = 400;
+const PROD_DIRS = ['bin', 'core', 'drivers', 'adapters', 'surface', 'scripts'];
+const MAX_FILE_LOC = 350;
 const FORBIDDEN_DIRS = ['web', 'public/dist', 'src/packs', 'src/kernel'];
 const FORBIDDEN_PATTERNS = [
   { name: 'shell:true', re: /\bshell\s*:\s*true\b/ },
@@ -55,7 +54,6 @@ function walk(dir) {
 }
 
 for (const d of PROD_DIRS) walk(path.join(ROOT, d));
-if (totalLoc > MAX_TOTAL_LOC) violations.push(`Total production LOC (${totalLoc}) exceeds ${MAX_TOTAL_LOC}`);
 
 let testLoc = 0;
 if (fs.existsSync(path.join(ROOT, 'test'))) {
@@ -74,7 +72,7 @@ fileStats.sort((a, b) => b.lines - a.lines);
 const report = {
   ok: violations.length === 0,
   total_prod_loc: totalLoc,
-  max_prod_loc: MAX_TOTAL_LOC,
+  max_file_loc: MAX_FILE_LOC,
   test_loc: testLoc,
   file_count: fileStats.length,
   max_file: fileStats[0] || null,

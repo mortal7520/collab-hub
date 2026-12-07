@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findOnPath, nowIso, REPO_ROOT, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
+import { probeSandbox } from './sandbox.mjs';
 
 const OAUTH_PROXY_KEY_RE = /(?:antigravity|agy|claude[-_ ]?oauth|codex[-_ ]?oauth|chatgpt[-_ ]?oauth|google[-_ ]?oauth|consumer[-_ ]?oauth|refresh[_-]?token|oauth[_-]?token)/i;
 
@@ -271,12 +272,14 @@ export function runFleetDoctor(cfg = resolveRuntimeConfig(), env = process.env) 
 
   const surfaces = probeLocalSurfaces(cfg, env);
   const toolsReport = verifyTools({ cfg, writeStatus: false });
+  const sandbox = probeSandbox(cfg, env, { skipWsl: true });
   return {
     checked_at: nowIso(),
     hosts,
     cloud_lanes,
     oss_plugins: surfaces.oss_plugins,
     local_surfaces: surfaces,
+    sandbox,
     tools_ok: toolsReport.ok,
     tools_summary: toolsReport.summary,
   };

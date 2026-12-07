@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "readBoundary": "workspace",
+  "privateTmp": true,
+  "protectedWritePrefixes": [
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".git/hooks"
+  ],
+  "profiles": {
+    "review": {
+      "writeBoundary": "none",
+      "network": "deny",
+      "requireOsEnforcement": false
+    },
+    "implement": {
+      "writeBoundary": "workspace",
+      "network": "allow",
+      "requireOsEnforcement": false
+    },
+    "strict": {
+      "writeBoundary": "workspace",
+      "network": "deny",
+      "requireOsEnforcement": true
+    }
+  }
+}

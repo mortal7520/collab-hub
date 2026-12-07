@@ -8,8 +8,9 @@ import { REPO_ROOT, resolveRuntimeConfig } from '../core/config.mjs';
 import { openDb } from '../core/db.mjs';
 import { decideApproval } from '../core/gates.mjs';
 import { getToolPath, probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { acquireMailFileLease, createWorktree, mergeWorktree, previewMergeWithWeave, releaseMailFileLease } from '../adapters/vcs.mjs';
-import { checkWriteHubFactLock, compressReadOnlyDiff, retrieveCavemanHandle, runFallowCheck, runSemCertify, runSemDiff } from '../adapters/review.mjs';
+import { acquireMailFileLease, releaseMailFileLease } from '../adapters/mail.mjs';
+import { createWorktree, mergeWorktree, previewMergeWithWeave } from '../adapters/vcs.mjs';
+import { checkWriteHubFactLock, compressReadOnlyDiff, retrieveCavemanHandle, runFallowCheck, runSemCertify, runSemDiff } from '../adapters/diff.mjs';
 
 function makeGitRepo(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

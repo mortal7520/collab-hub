@@ -85,6 +85,17 @@ export async function getProcessStartTimeAsync(pid) {
   } catch { return null; }
 }
 
+let selfIdentityPromise = null;
+
+export function getSelfIdentityAsync() {
+  if (!selfIdentityPromise) {
+    selfIdentityPromise = getProcessStartTimeAsync(process.pid)
+      .then((startTime) => ({ pid: process.pid, start_time: startTime || nowIso() }))
+      .catch(() => ({ pid: process.pid, start_time: nowIso() }));
+  }
+  return selfIdentityPromise;
+}
+
 /**
  * Non-blocking PID + start_time identity check (fast process.kill(pid, 0) pre-check avoids spawning PowerShell on dead PIDs).
  */

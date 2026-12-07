@@ -1,0 +1,141 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { makeError, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { killProcessTree } from '../core/proc.mjs';
+
+const BATON_POOL = new Map();
+const DSH_TERMINAL_OK = new Set(['completed', 'done', 'succeeded', 'finished', 'idle', 'ended']);
+const DSH_RUNNING = new Set(['running', 'pending', 'queued', 'in_progress', 'dispatched']);
+const DSH_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled']);
+let exitHookInstalled = false;
+
+function destroyBaton(key, entry) {
+  if (!entry) return;
+  if (key && BATON_POOL.get(key) === entry) BATON_POOL.delete(key);
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  if (entry.closed) return;
+  entry.closed = true;
+  for (const w of entry.pending.values()) w.reject(makeError('BATON_CLOSED', 'DSH baton worker closed'));
+  entry.pending.clear();
+  try { entry.rl?.close(); } catch { /* ignore */ }
+  killProcessTree(entry.child);
+}
+
+function getBatonWorker(nodeExe, launcher) {
+  const key = `${nodeExe}::${launcher}`;
+  const cur = BATON_POOL.get(key);
+  if (cur && !cur.closed && cur.child.exitCode === null) return cur;
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once('exit', () => { for (const [k, e] of [...BATON_POOL]) destroyBaton(k, e); });
+  }
+  const child = spawn(nodeExe, [launcher], { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+  const entry = { key, child, pending: new Map(), nextId: 1, closed: false, rl: null, idleTimer: null, initialized: null };
+  const resetIdle = () => {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => { if (entry.pending.size === 0) destroyBaton(key, entry); }, 90000).unref();
+  };
+  child.on('exit', () => destroyBaton(key, entry));
+  child.on('error', () => destroyBaton(key, entry));
+  entry.rl = readline.createInterface({ input: child.stdout });
+  entry.rl.on('line', (line) => {
+    const msg = safeJsonParse(line.trim());
+    if (!msg || msg.id === undefined || !entry.pending.has(msg.id)) return;
+    const w = entry.pending.get(msg.id);
+    entry.pending.delete(msg.id);
+    if (entry.pending.size === 0) { child.unref(); resetIdle(); }
+    if (msg.error) w.reject(makeError('BATON_RPC_ERROR', msg.error.message || 'Baton error'));
+    else w.resolve(msg.result);
+  });
+  entry.rpc = (method, params, timeoutMs = 45000) => new Promise((resolve, reject) => {
+    if (entry.closed) return reject(makeError('BATON_CLOSED', 'Baton worker closed'));
+    child.ref();
+    const id = entry.nextId++;
+    const timer = setTimeout(() => {
+      entry.pending.delete(id);
+      reject(makeError('BATON_TIMEOUT', `Baton ${method} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    entry.pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  entry.initialized = entry.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'collab-hub-v11', version: '11.0.0' } }, 15000)
+    .then(() => {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+      resetIdle();
+    });
+  BATON_POOL.set(key, entry);
+  return entry;
+}
+
+async function callDshBaton(toolName, args, cfg = resolveRuntimeConfig(), timeoutMs = 60000) {
+  const { nodeExe, batonLauncher } = cfg.integrations;
+  if (!batonLauncher || !fs.existsSync(batonLauncher)) throw makeError('DSH_UNCONFIGURED', 'dsh-baton launcher not configured');
+  const worker = getBatonWorker(nodeExe, batonLauncher);
+  await worker.initialized;
+  const raw = await worker.rpc('tools/call', { name: toolName, arguments: args }, timeoutMs);
+  if (raw?.isError) throw makeError('DSH_ERROR', (raw.content || []).map((c) => c.text || '').join('\n') || 'DSH tool error');
+  const txt = (raw?.content || []).map((c) => c.text || '').join('\n');
+  return raw?.structuredContent || safeJsonParse(txt, { raw_text: txt });
+}
+
+/**
+ * Fixed P0-2 DSH wire protocol: dsh_send strictly requires `{ cwd, message }` (NOT `prompt`)!
+ */
+export async function runDshBatonTurn({
+  cwd, prompt, sessionId = null, externalId = null, cfg = resolveRuntimeConfig(),
+  onExternalRef = null, stepMs = 180000, pollOnly = false, rpcCaller = null,
+} = {}) {
+  const call = rpcCaller || ((tool, args, t) => callDshBaton(tool, args, cfg, t));
+  let runId = externalId || null;
+  let sid = sessionId || null;
+
+  if (!runId) {
+    if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll DSH task without run_id');
+    const sendArgs = { cwd, message: String(prompt || ''), ...(sid ? { session_id: sid, mode: 'followup' } : {}) };
+    const sent = await call('dsh_send', sendArgs, 60000);
+    runId = sent?.run_id || null;
+    sid = sent?.session_id || sid;
+    if (runId || sid) onExternalRef?.({ external_id: runId, session_id: sid });
+    if (!runId) {
+      if (sent?.final_text) return { ok: true, session_id: sid, external_id: null, reattached: false, text: String(sent.final_text).slice(0, 32000) };
+      throw makeError('DSH_MISSING_RUN_ID', 'dsh_send did not return a run_id or final_text');
+    }
+  }
+
+  const deadline = pollOnly ? Date.now() + 1 : Date.now() + Math.max(45000, Number(stepMs) || 180000);
+  let cursor = null;
+  while (true) {
+    const waited = await call('dsh_wait', { run_id: runId, ...(cursor ? { cursor } : {}) }, pollOnly ? 15000 : 60000);
+    if (waited?.cursor) cursor = waited.cursor;
+    if (waited?.needs_input) throw makeError('REMOTE_NEEDS_HUMAN', `DSH run ${runId} paused waiting for human input`, { external_id: runId });
+    const st = String(waited?.state || waited?.status || '').toLowerCase();
+    if (DSH_FAILED.has(st)) {
+      throw makeError('DSH_RUN_FAILED', `DSH run ${runId} ended with state=${st}: ${String(waited?.error || waited?.final_text || '').slice(0, 200)}`);
+    }
+    if (DSH_TERMINAL_OK.has(st) || (!st && Boolean(waited?.final_text || waited?.reply))) {
+      return { ok: true, session_id: sid, external_id: runId, reattached: Boolean(externalId), pending_remote: false, text: String(waited?.final_text || waited?.reply || JSON.stringify(waited)).slice(0, 32000) };
+    }
+    if (Boolean(waited?.timed_out) || DSH_RUNNING.has(st)) {
+      if (pollOnly) return { ok: true, session_id: sid, external_id: runId, reattached: true, pending_remote: true, text: `DSH run ${runId} still ${st || 'running'}` };
+      if (Date.now() < deadline) continue;
+      throw makeError('REMOTE_WAIT_TIMEOUT', `DSH run ${runId} still running after ${stepMs}ms (re-attach via resume without re-sending)`, { external_id: runId });
+    }
+    throw makeError('DSH_UNKNOWN_STATE', `DSH run ${runId} returned unrecognized state="${st}"`);
+  }
+}
+
+export async function steerDshSession(task, message, cfg = resolveRuntimeConfig(), rpcCaller = null) {
+  const call = rpcCaller || ((tool, args, t) => callDshBaton(tool, args, cfg, t));
+  const r = await call('dsh_send', { session_id: task.session_id, cwd: task.project_dir, message: String(message || ''), mode: 'steer' }, 30000);
+  return { ok: true, transport: 'dsh-baton:steer', result: r };
+}
+
+export function probeDshDriver(cfg = resolveRuntimeConfig()) {
+  const launcher = cfg?.integrations?.batonLauncher;
+  if (!launcher || !fs.existsSync(launcher)) return { status: 'offline', available: false, detail: 'dsh-baton launcher not configured' };
+  return { status: 'online', available: true, detail: 'dsh-baton launcher verified' };
+}

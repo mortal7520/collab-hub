@@ -1,0 +1,216 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findOnPath, makeError, REPO_ROOT, resolveRuntimeConfig, safeJsonParse, toWslPath } from './config.mjs';
+
+const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.|$)|id_rsa|id_ed25519|.*credentials.*|runtime\.json)|(?:\.pem|\.key|\.p12|\.pfx)$/i;
+const WINDOWS_ADS_RE = /^([a-zA-Z]:)?[^:]*:/;
+
+const HOST_ENV_KEYS = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
+  'HOMEDRIVE', 'HOMEPATH', 'SystemRoot', 'windir', 'SystemDrive', 'COMSPEC', 'PATHEXT',
+  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'APPDATA', 'LOCALAPPDATA',
+  'LANG', 'LC_ALL', 'TZ', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'CLAUDE_CODE_GIT_BASH_PATH',
+];
+
+const ACCOUNT_ENV = {
+  codex: ['CODEX_HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+  claude: ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'],
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_CLOUD_PROJECT'],
+  agy: [],
+  codync: [],
+};
+
+const DEFAULT_POLICY = Object.freeze({
+  schema_version: 1,
+  readBoundary: 'workspace',
+  privateTmp: true,
+  protectedWritePrefixes: ['.claude', '.codex', '.gemini', '.git/hooks'],
+  profiles: {
+    review: { writeBoundary: 'none', network: 'deny', requireOsEnforcement: false },
+    implement: { writeBoundary: 'workspace', network: 'allow', requireOsEnforcement: false },
+    strict: { writeBoundary: 'workspace', network: 'deny', requireOsEnforcement: true },
+  },
+});
+
+function loadSandboxPolicy(policyPath = path.join(REPO_ROOT, 'sandbox.json')) {
+  try {
+    const parsed = safeJsonParse(fs.readFileSync(policyPath, 'utf8'), null);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        ...DEFAULT_POLICY,
+        ...parsed,
+        protectedWritePrefixes: Array.isArray(parsed.protectedWritePrefixes) ? parsed.protectedWritePrefixes : DEFAULT_POLICY.protectedWritePrefixes,
+        profiles: { ...DEFAULT_POLICY.profiles, ...(parsed.profiles || {}) },
+      };
+    }
+  } catch { /* fall back to default policy */ }
+  return DEFAULT_POLICY;
+}
+
+function resolveCanonicalPath(p) {
+  const abs = path.resolve(p);
+  if (fs.existsSync(abs)) return fs.realpathSync(abs);
+  let cur = abs;
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  return path.join(fs.realpathSync(cur), ...tail);
+}
+
+function isInsideRoot(rootCanon, targetCanon) {
+  const norm = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+  const rel = path.relative(norm(rootCanon), norm(targetCanon));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function validateSandboxPath(targetPath, workspaceRoot, { mode = 'read', policy = loadSandboxPolicy() } = {}) {
+  const raw = String(targetPath || '').trim();
+  if (!raw || raw.includes('\0')) throw makeError('SANDBOX_PATH_INVALID', 'Empty or NUL-containing sandbox path');
+  if (/^(?:\\\\|\/\/)/.test(raw)) throw makeError('SANDBOX_PATH_FORBIDDEN', `UNC or device path rejected: "${raw}"`);
+  if (process.platform === 'win32' && WINDOWS_ADS_RE.test(raw.slice(2))) {
+    throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows Alternate Data Stream syntax rejected: "${raw}"`);
+  }
+
+  const rootCanon = resolveCanonicalPath(workspaceRoot);
+  const resolved = path.isAbsolute(raw) ? raw : path.resolve(rootCanon, raw);
+  const targetCanon = resolveCanonicalPath(resolved);
+  if (!isInsideRoot(rootCanon, targetCanon)) {
+    throw makeError('SANDBOX_PATH_ESCAPE', `Path "${raw}" escapes workspace boundary "${rootCanon}"`);
+  }
+
+  const relPosix = path.relative(rootCanon, targetCanon).replaceAll('\\', '/');
+  if (mode === 'write') {
+    for (const prefix of policy.protectedWritePrefixes || []) {
+      const p = String(prefix).replaceAll('\\', '/').replace(/\/+$/, '');
+      if (relPosix === p || relPosix.startsWith(`${p}/`)) {
+        throw makeError('SANDBOX_WRITE_PROTECTED', `Write to protected agent/git path blocked: "${relPosix}"`);
+      }
+    }
+    if (SECRET_FILE_RE.test(relPosix)) {
+      throw makeError('SANDBOX_SECRET_PROTECTED', `Write to secret-pattern path blocked: "${relPosix}"`);
+    }
+  }
+  return { ok: true, canonical: targetCanon, relative: relPosix };
+}
+
+export function buildIsolatedEnv(protocol, scratchDir, env = process.env) {
+  const out = {};
+  for (const k of [...HOST_ENV_KEYS, ...(ACCOUNT_ENV[protocol] || [])]) {
+    if (env[k] !== undefined) out[k] = env[k];
+  }
+  if (scratchDir) {
+    out.TEMP = scratchDir;
+    out.TMP = scratchDir;
+    out.TMPDIR = scratchDir;
+  }
+  return out;
+}
+
+function findSrtWinExe(srtBin, env = process.env) {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const candidates = [];
+  if (srtBin) {
+    const dir = path.dirname(srtBin);
+    candidates.push(path.join(dir, 'node_modules', '@anthropic-ai', 'sandbox-runtime', 'vendor', 'srt-win', arch, 'srt-win.exe'));
+  }
+  if (env.APPDATA) {
+    candidates.push(path.join(env.APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'sandbox-runtime', 'vendor', 'srt-win', arch, 'srt-win.exe'));
+  }
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function probeWindowsSrt(env = process.env) {
+  if (process.platform !== 'win32') return { installed: false, os_enforced: false, status: 'non_windows' };
+  const srtBin = findOnPath(['srt'], env);
+  const srtWin = findSrtWinExe(srtBin, env);
+  if (!srtBin && !srtWin) return { installed: false, os_enforced: false, status: 'not_installed', install_hint: 'npm install -g @anthropic-ai/sandbox-runtime' };
+  if (!srtWin) return { installed: true, os_enforced: false, path: srtBin, status: 'missing_srt_win_binary' };
+  try {
+    const out = execFileSync(srtWin, ['status'], { encoding: 'utf8', timeout: 2000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const parsed = safeJsonParse(String(out || '').trim(), null);
+    const provisioned = Boolean(parsed?.user?.user?.exists && parsed?.user?.cred_present);
+    const seclogon = parsed?.user?.seclogon || 'unknown';
+    return {
+      installed: true, os_enforced: provisioned, path: srtBin, srt_win: srtWin, seclogon,
+      status: provisioned ? 'os_enforced' : 'needs_uac_install',
+      install_hint: provisioned ? null : 'npx @anthropic-ai/sandbox-runtime windows-install',
+    };
+  } catch (err) {
+    const detail = String(err.stderr || err.stdout || err.message || '').trim().slice(0, 200);
+    return { installed: true, os_enforced: false, path: srtBin, srt_win: srtWin, status: 'probe_error', detail, install_hint: 'npx @anthropic-ai/sandbox-runtime windows-install' };
+  }
+}
+
+function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {}) {
+  if (process.platform !== 'win32') {
+    const bwrap = findOnPath(['bwrap']);
+    return { available: Boolean(bwrap), bwrap: Boolean(bwrap), unshare: Boolean(findOnPath(['unshare'])), os_enforced: Boolean(bwrap) };
+  }
+  const distro = cfg?.integrations?.wslDistro || 'Ubuntu-24.04';
+  const user = cfg?.integrations?.wslUser || 'mortal';
+  if (skipWsl) return { distro, user, bwrap: false, unshare: false, os_enforced: false, skipped: true };
+  try {
+    const out = execFileSync('wsl.exe', [
+      '-d', distro, '-u', user, '--exec', '/bin/sh', '-c',
+      'command -v bwrap >/dev/null 2>&1 && echo BWRAP=1; /usr/bin/unshare -rm /bin/echo UNSHARE=1 2>/dev/null || true',
+    ], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const bwrap = out.includes('BWRAP=1');
+    const unshare = out.includes('UNSHARE=1');
+    return { distro, user, bwrap, unshare, os_enforced: bwrap || unshare };
+  } catch {
+    return { distro, user, bwrap: false, unshare: false, os_enforced: false };
+  }
+}
+
+export function probeSandbox(cfg = resolveRuntimeConfig(), env = process.env, opts = {}) {
+  const policy = loadSandboxPolicy();
+  const win = probeWindowsSrt(env);
+  const wsl = probeWslSandbox(cfg, opts);
+  const preferred = win.os_enforced ? 'srt-win' : (wsl.bwrap ? 'wsl-bwrap' : (wsl.unshare ? 'wsl-unshare' : 'env-only'));
+  return {
+    mode: preferred === 'env-only' ? 'process_only' : 'os_enforced',
+    preferred_backend: preferred,
+    windows_srt: win,
+    wsl,
+    policy: { readBoundary: policy.readBoundary, privateTmp: policy.privateTmp, protectedWritePrefixes: policy.protectedWritePrefixes },
+  };
+}
+
+export function buildWslBwrapArgs({ distro = 'Ubuntu-24.04', user = 'mortal', workspaceDir, networkDeny = false, commandArgs = [] } = {}) {
+  const wslWork = toWslPath(path.resolve(workspaceDir || process.cwd()));
+  const args = [
+    '-d', distro, '-u', user, '--exec', 'bwrap',
+    '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+    ...(networkDeny ? ['--unshare-net'] : []),
+    '--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+    '--tmpfs', '/tmp', '--bind', wslWork, wslWork, '--chdir', wslWork,
+    '--', ...commandArgs,
+  ];
+  return { exe: 'wsl.exe', args };
+}
+
+export function prepareSandboxExecution({ profileName = 'implement', cwd = process.cwd(), scratchDir = os.tmpdir(), cfg = resolveRuntimeConfig(), probeResult = null } = {}) {
+  const policy = loadSandboxPolicy();
+  const profile = policy.profiles[profileName] || policy.profiles.implement;
+  const probe = probeResult || probeSandbox(cfg);
+  if (profile.requireOsEnforcement && probe.mode !== 'os_enforced') {
+    throw makeError('SANDBOX_OS_UNAVAILABLE', `Sandbox profile "${profileName}" requires OS enforcement, but active backend is "${probe.preferred_backend}" (run srt-win install or install WSL bubblewrap)`);
+  }
+  const srtSettings = {
+    network: { allowedDomains: profile.network === 'deny' ? [] : ['*'], deniedDomains: [] },
+    filesystem: {
+      denyRead: ['~/.ssh', '~/.aws', '~/.gnupg'],
+      allowWrite: profile.writeBoundary === 'none' ? [scratchDir] : [path.resolve(cwd), scratchDir],
+      denyWrite: (policy.protectedWritePrefixes || []).map((p) => path.join(path.resolve(cwd), p)),
+    },
+  };
+  return { mode: probe.mode, backend: probe.preferred_backend, profile: profileName, network: profile.network, srt_settings: srtSettings };
+}

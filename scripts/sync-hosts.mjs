@@ -102,9 +102,7 @@ export function buildHostArtifacts(rootDir = DEFAULT_ROOT) {
       version,
       description: SHORT_DESC,
       contextFileName: 'docs/tool-guide.md',
-      mcpServers: {
-        'collab-hub': { command: 'node', args: ['${extensionPath}/bin/collab-hub.mjs', 'mcp'] },
-      },
+      mcpServers: stdMcp.mcpServers,
     }),
 
     // 4. Antigravity (AGY) & cross-agent .agents / .gemini skills + project MCP

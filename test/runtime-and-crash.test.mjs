@@ -7,8 +7,9 @@ import assert from 'node:assert/strict';
 import { decideApproval } from '../core/gates.mjs';
 import { resolveRuntimeConfig } from '../core/config.mjs';
 import { listAgents, openDb, setCooldown } from '../core/db.mjs';
-import { runCodexCloudTurn, runDotsGithubTurn, runGeminiCliTurn, runJulesCliTurn } from '../core/cloud-drivers.mjs';
-import { runEngineTurn, selectEngine } from '../core/engines.mjs';
+import { runGeminiCliTurn } from '../drivers/cli.mjs';
+import { runCodexCloudTurn, runDotsGithubTurn, runJulesCliTurn } from '../drivers/cloud.mjs';
+import { runEngineTurn, selectEngine } from '../drivers/index.mjs';
 import { getProcessStartTimeAsync, killProcessTree, snapshotWindowsProcessTree } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { advanceCiRound, cancelTask, createTask, executeTask, getTask, MAX_CI_ROUNDS, planExecution, runDurableStep } from '../core/runtime.mjs';
@@ -113,7 +114,7 @@ test('Law #6: Magpie refuses startup when consumer OAuth pattern exists in confi
 
 test('P1-4 CAS state machine + 429 cooldown failover + P1-5 remote task protection', async () => {
   const db = openDb(':memory:');
-  const task = createTask(db, { prompt: 'do work', member: 'codex' });
+  const task = createTask(db, { prompt: 'do work', member: 'auto' });
   const calls = [];
   const done = await executeTask(db, task.id, {
     testExecutor: async (agent) => {
@@ -176,7 +177,8 @@ test('Gate #6 + P1-6: prior-boot surviving child is killed on restart, marked or
   db.prepare("UPDATE tasks SET status = 'running', boot_id = 'boot_old_crashed', pid = ?, pid_start_time = ? WHERE id = ?").run(pid, startTime, task.id);
   db.prepare("INSERT INTO steps (id, task_id, step_key, kind, status, input_hash, output_json, pid, pid_start_time, attempts, started_at) VALUES ('s_run', ?, 'step2', 'exec', 'running', 'h', '{}', ?, ?, 1, ?)").run(task.id, pid, startTime, new Date().toISOString());
 
-  // Reconciler on NEW boot detects stale boot_id, kills surviving tree, and marks orphaned!
+  // Reconciler on NEW boot (dead/absent owner_pid) detects stale boot_id, kills surviving tree, and marks orphaned!
+  db.prepare('UPDATE tasks SET owner_pid = NULL, owner_pid_start_time = NULL WHERE id = ?').run(task.id);
   const rec = await reconcileOnce(db, { currentBootId: 'boot_new_restarted' });
   await new Promise((r) => setTimeout(r, 400));
   assert.ok(rec.killed_survivors.some((k) => k.pid === pid), 'reconciler must terminate surviving child from crashed prior boot');
@@ -197,7 +199,7 @@ test('Gate #6 + P1-6: prior-boot surviving child is killed on restart, marked or
 test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, and enforces Dots Tier-2 gate', async () => {
   const db = openDb(':memory:');
   const ids = listAgents(db).map((a) => a.id).sort();
-  assert.deepEqual(ids, ['agy', 'claude', 'codex', 'codex-cloud', 'dots', 'dsh', 'gemini', 'jules', 'magpie', 'muse']);
+  assert.deepEqual(ids, ['agy', 'claude', 'codex', 'codex-cloud', 'codync', 'dots', 'dsh', 'gemini', 'jules', 'magpie', 'muse']);
   const byId = new Map(listAgents(db).map((a) => [a.id, a]));
   assert.equal(byId.get('gemini').family, 'google');
   assert.equal(byId.get('jules').family, 'google');

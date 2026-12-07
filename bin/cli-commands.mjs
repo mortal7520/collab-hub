@@ -1,0 +1,112 @@
+import { makeError, PKG_VERSION } from '../core/config.mjs';
+import { listAgents, verifyAuditChain } from '../core/db.mjs';
+import { listApprovals, requireApproval } from '../core/gates.mjs';
+import { importFromLegacyHub } from '../core/import-v7.mjs';
+import { runProcess } from '../core/proc.mjs';
+import { reconcileOnce } from '../core/reconcile.mjs';
+import { cancelTask, executeTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { probeSandbox } from '../core/sandbox.mjs';
+import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
+import { runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
+import { extractMuseToolsEnvelope } from '../drivers/muse.mjs';
+import { retrieveCavemanHandle, selectAffectedTests } from '../adapters/diff.mjs';
+import { runBlindReview } from '../adapters/review.mjs';
+import { mergeWorktree, previewMergeWithWeave, removeWorktree, setupGitWeaveRepo } from '../adapters/vcs.mjs';
+
+function parseFileSets(raw) {
+  return raw ? String(raw).split(';').map((g) => g.split(',').map((s) => s.trim()).filter(Boolean)).filter((g) => g.length > 0) : [];
+}
+
+function parseList(raw) {
+  return raw ? String(raw).split(',').map((s) => s.trim()).filter(Boolean) : [];
+}
+
+const DB_COMMANDS = Object.freeze({
+  status: (db, _sub, _f, cfg) => ({
+    version: PKG_VERSION, db: cfg.dbPath,
+    agents: listAgents(db), local_surfaces: probeLocalSurfaces(cfg), sandbox: probeSandbox(cfg),
+    cooldowns: db.prepare('SELECT * FROM cooldowns').all(),
+    pending_approvals: listApprovals(db, { status: 'pending', limit: 20 }),
+    recent_tasks: listTasks(db, { limit: 15 }),
+    audit_chain: verifyAuditChain(db),
+  }),
+  reconcile: (db, _sub, f, cfg) => reconcileOnce(db, { pollRemote: Boolean(f['poll-remote']), cfg }),
+  'import-v7': (db, _sub, f, cfg) => importFromLegacyHub(db, f.from || cfg.legacyDbPath),
+  run: (db, sub, f, cfg) => {
+    const prompt = String(f.prompt || sub || '').trim();
+    if (!prompt) throw new Error('Usage: collab-hub run --prompt "..." [--member auto] [--intent review|implement] [--verify "..."] [--execute]');
+    return runOrchestratedTask(db, {
+      prompt, title: f.title || '', member: f.member || 'auto',
+      role: f.role || 'implementer', intent: f.intent || 'implement',
+      projectDir: f.cwd || cfg.workspaceRoot, fileSets: parseFileSets(f['file-sets']),
+      requiredCapabilities: parseList(f.caps),
+      useWorktree: f['no-worktree'] ? false : (f.worktree ? true : null),
+      verifyCmd: f.verify || null, allowFailover: f['allow-failover'] ? true : null,
+      execute: Boolean(f.execute), approvalId: f.approval || null, dryRun: Boolean(f['dry-run']), cfg,
+    });
+  },
+  delegate: (db, sub, f, cfg) => {
+    const prompt = String(f.prompt || sub || '').trim();
+    if (!prompt) throw new Error('Usage: collab-hub delegate --prompt "..." [--repo <dir>] [--member auto] [--verify "..."]');
+    return runDelegatePipeline(db, {
+      repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
+      member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
+      verifyCmd: f.verify || null, spec: f.spec || prompt,
+      reviewerMember: f.reviewer || 'auto', executeReview: Boolean(f['execute-review']), cfg,
+    });
+  },
+  race: (db, sub, f, cfg) => {
+    const prompt = String(f.prompt || sub || '').trim();
+    if (!prompt) throw new Error('Usage: collab-hub race --prompt "..." [--members codex,claude] [--verify "..."]');
+    return runEngineRace(db, {
+      repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
+      members: parseList(f.members || 'codex,claude'), verifyCmd: f.verify || null, cfg,
+    });
+  },
+  resume: async (db, sub, f, cfg) => {
+    if (!sub) throw new Error('Usage: collab-hub resume <task_id>');
+    return {
+      resumed: true,
+      task: await executeTask(db, sub, {
+        intent: f.intent || null, approvalId: f.approval || null,
+        dryRun: Boolean(f['dry-run']), allowFailover: f['allow-failover'] ? true : null, cfg,
+      }),
+    };
+  },
+  poll: (db, sub, f) => (sub ? { task: getTask(db, sub) } : { tasks: listTasks(db, { limit: Number(f.limit) || 25 }) }),
+  steer: (db, sub, f, cfg) => (f.cancel ? { task: cancelTask(db, sub, f.reason || 'cancelled_via_cli') } : steerTask(db, sub, String(f.message || ''), cfg)),
+  approve: (db, sub, f) => {
+    if ((sub === 'list' || !sub) && !f.decision) return { approvals: listApprovals(db, { limit: 50 }) };
+    throw makeError('CLI_APPROVAL_REMOVED', 'CLI approval decisions are disabled to prevent PTY agent self-approval; decide approvals in the paired Web UI with Windows Hello.', { status_code: 403 });
+  },
+  merge: (db, sub, f, cfg) => mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub, baseRef: f.base || 'main', approvalId: f.approval || null, actor: 'cli', surface: 'cli', cfg }),
+  preview: (_db, sub, f, cfg) => previewMergeWithWeave(f.repo || cfg.workspaceRoot, f.branch || sub, cfg),
+  'git-setup': (_db, sub, f, cfg) => setupGitWeaveRepo(f.repo || sub || cfg.workspaceRoot, { remove: Boolean(f.remove), cfg }),
+  'affected-tests': (_db, _sub, f, cfg) => selectAffectedTests(f.repo || cfg.workspaceRoot, { baseRef: f.base || 'HEAD~1', headRef: f.head || 'HEAD', cfg }),
+  retrieve: (_db, sub, _f, cfg) => retrieveCavemanHandle(sub, cfg),
+  'muse-extract': (_db, sub, f, cfg) => {
+    if (!f.file && !sub) throw new Error('Usage: collab-hub muse-extract --file <tincan_task.json>');
+    return extractMuseToolsEnvelope(f.file || sub, cfg);
+  },
+  'long-horizon': async (_db, sub, f, cfg) => {
+    const bin = getToolPath('lh-harness', cfg);
+    if (!bin) throw makeError('LH_HARNESS_NOT_FOUND', 'lh-harness binary not installed');
+    const taskText = String(f.task || sub || '').trim();
+    if (!taskText) throw new Error('Usage: collab-hub long-horizon --task "..." [--manager claude_code] [--executor codex] [--cwd <dir>]');
+    const r = await runProcess(bin, ['run', '--task', taskText, '--manager-agent', String(f.manager || 'claude_code'), '--executor-agent', String(f.executor || 'codex')], { cwd: f.cwd || cfg.workspaceRoot, totalMs: 600000, stepMs: 600000, heartbeatMs: 120000 });
+    return { ok: r.code === 0, tool: 'lh-harness', stdout: r.stdout.slice(-8000), stderr: r.stderr.slice(-2000) };
+  },
+  'remove-worktree': (db, sub, f, cfg) => removeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, worktreePath: f.path || sub, branchName: f.branch || null, deleteBranch: Boolean(f['delete-branch']), approvalId: f.approval || null, branchApprovalId: f['branch-approval'] || null, actor: 'cli', surface: 'cli' }),
+  'external-send': (db, sub, f) => requireApproval(db, 'external_send', { targetId: f.target || sub || 'external', summary: f.summary || 'External send', payload: { message: f.message || '' }, approvalId: f.approval || null, actor: 'cli', surface: 'cli' }),
+  review: (db, _sub, f, cfg) => runBlindReview(db, {
+    repoDir: f.repo || cfg.workspaceRoot, baseRef: f.base || 'HEAD~1', headRef: f.head || 'HEAD',
+    taskId: f.task || null, workingTree: Boolean(f.working), spec: f.spec || '',
+    authorMember: f.author || null, reviewerMember: f.reviewer || 'auto',
+    compressDiff: Boolean(f.compress), verifyFactLock: Boolean(f['fact-lock']), execute: Boolean(f.execute), cfg,
+  }),
+});
+
+export async function runDbCommand(db, cmd, sub, flags, cfg) {
+  const fn = DB_COMMANDS[cmd];
+  return fn ? fn(db, sub, flags, cfg) : null;
+}

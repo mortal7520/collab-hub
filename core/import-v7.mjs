@@ -33,7 +33,8 @@ export function importFromLegacyHub(targetDb, legacyDbPath) {
           (id, action, tier, target_id, summary, payload_json, payload_sha256, status, expires_at, created_at)
           VALUES (?, ?, 2, ?, ?, ?, ?, 'expired_legacy', ?, ?)`);
         for (const r of rows) {
-          const id = `legacy_${r.id || sha256Hex(JSON.stringify(r)).slice(0, 12)}`;
+          const rawId = r.approval_id ?? r.id ?? sha256Hex(JSON.stringify(r)).slice(0, 12);
+          const id = `legacy_${String(rawId)}`;
           const payloadJson = boundedJson(r.payload_json || r.resume_payload_json || '{}', 16384);
           const payloadHash = r.payload_sha256 || sha256Hex(payloadJson);
           const expires = r.expires_at || new Date(Date.now() + 24 * 3600 * 1000).toISOString();
@@ -59,7 +60,8 @@ export function importFromLegacyHub(targetDb, legacyDbPath) {
           (id, title, prompt, member, role, project_dir, status, batch_id, worktree_path, branch_name, external_id, session_id, error_code, error_message, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, 'imported_legacy', ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
         for (const r of rows) {
-          const id = `legacy_${String(r.id)}`;
+          const rawId = r.task_id ?? r.id ?? sha256Hex(JSON.stringify(r)).slice(0, 12);
+          const id = `legacy_${String(rawId)}`;
           const res = ins.run(
             id,
             String(r.title || '').slice(0, 240),

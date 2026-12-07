@@ -3,19 +3,17 @@ import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs
 import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, createTask, executeTask, getTask, listTasks, planExecution, steerTask } from '../core/runtime.mjs';
+import { cancelTask, executeTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { checkMailHubAvailable, mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
+import { runOrchestratedTask } from '../core/workflow.mjs';
+import { checkMailHubAvailable } from '../adapters/mail.mjs';
+import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 
-/**
- * STRICTLY 6 HIGH-SIGNAL MCP TOOLS.
- * P0-1 SECURITY RULE: MCP NEVER exposes approval `decide` — agents cannot self-approve Tier-2 actions!
- */
 const MCP_TOOLS = Object.freeze([
   {
     name: 'collab_status',
-    description: 'Inspect fleet engines, local surfaces, cooldowns, pending Tier-2 approvals, recent runs, and verified OSS tools.',
+    description: 'Inspect fleet engines (3-state honest health), local surfaces, cooldowns, pending Tier-2 approvals, recent runs, and verified OSS tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -26,19 +24,22 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'collab_run',
-    description: 'Plan (single-agent default; parallel only on disjoint file_sets), execute a durable task, or resume an orphaned/failed task.',
+    description: 'Plan or execute a durable task with automatic git worktree isolation, disjoint file_sets parallelism + mcp-agent-mail leases, <=2 CI verify_cmd rounds, or resume by task_id.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string' },
-        resume_task_id: { type: 'string', description: 'Resume an existing orphaned, ci_failed, or needs_human task from its SQLite step checkpoint.' },
+        resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
         title: { type: 'string' },
-        member: { type: 'string', description: 'Engine id or "auto".' },
+        member: { type: 'string', description: 'Engine id or "auto". Pinned members refuse silent cross-family failover unless allow_failover=true.' },
         role: { type: 'string', enum: ['implementer', 'planner', 'reviewer', 'tester', 'researcher', 'synthesizer'] },
         intent: { type: 'string', enum: ['review', 'implement'] },
         project_dir: { type: 'string' },
         file_sets: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
         required_capabilities: { type: 'array', items: { type: 'string' } },
+        use_worktree: { type: 'boolean', description: 'Create isolated git worktree (defaults true for implement in git repos).' },
+        verify_cmd: { type: 'string', description: 'Optional shell-free verification command run up to MAX_CI_ROUNDS=2.' },
+        allow_failover: { type: 'boolean', description: 'Allow 429 failover even when member is explicitly pinned.' },
         execute: { type: 'boolean', description: 'When false (default), returns plan/task without spawning.' },
         approval_id: { type: 'string', description: 'Optional human-granted Tier-2 external_send approval_id for cloud/Dots dispatch.' },
         dry_run: { type: 'boolean', description: 'When true, generates cloud/Dots handoff packet without publishing externally.' },
@@ -73,7 +74,7 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'collab_approve',
-    description: 'List pending Tier-2 approvals or invoke a Tier-2 gated action using an approval_id granted by a human via Web UI or interactive TTY (agents cannot self-approve).',
+    description: 'List pending Tier-2 approvals or invoke a Tier-2 gated action using an approval_id granted by a human via Web UI (agents cannot self-approve).',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -114,107 +115,113 @@ const MCP_TOOLS = Object.freeze([
   },
 ]);
 
-async function dispatchMcpTool(db, name, args = {}, cfg = resolveRuntimeConfig()) {
-  if (name === 'collab_status') {
-    const rec = args.reconcile ? await reconcileOnce(db) : null;
-    const tools = args.verify_tools ? verifyTools({ cfg, writeStatus: false }) : null;
-    const mail = await checkMailHubAvailable(cfg);
-    return {
-      version: PKG_VERSION,
-      agents: listAgents(db),
-      local_surfaces: probeLocalSurfaces(cfg),
-      cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
-      pending_approvals: listApprovals(db, { status: 'pending', limit: 20 }),
-      recent_tasks: listTasks(db, { limit: 15 }),
-      audit_chain: verifyAuditChain(db),
-      mail_hub: mail,
-      ...(rec ? { reconcile: rec } : {}),
-      ...(tools ? { tools } : {}),
-    };
-  }
-
-  if (name === 'collab_run') {
-    if (args.resume_task_id) {
-      const resumed = await executeTask(db, String(args.resume_task_id), { intent: args.intent || null, approvalId: args.approval_id || null, dryRun: Boolean(args.dry_run), cfg });
-      return { resumed: true, task: resumed };
-    }
-    if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
-    const mail = Array.isArray(args.file_sets) && args.file_sets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
-    const reqCaps = Array.isArray(args.required_capabilities) ? args.required_capabilities : [];
-    const plan = planExecution(db, {
-      prompt: args.prompt, member: args.member || 'auto', role: args.role || 'implementer',
-      intent: args.intent || 'implement', fileSets: args.file_sets || [], requiredCapabilities: reqCaps, leasesAvailable: mail.ok,
-    });
-    const task = createTask(db, {
-      title: args.title || '', prompt: args.prompt, member: plan.workers[0].member,
-      role: args.role || 'implementer', intent: args.intent || 'implement',
-      projectDir: args.project_dir || cfg.workspaceRoot, fileSets: args.file_sets || [],
-      requiredCapabilities: reqCaps, maxCiRounds: args.max_ci_rounds || 2,
-    });
-    if (args.execute) {
-      const done = await executeTask(db, task.id, { intent: args.intent || 'implement', approvalId: args.approval_id || null, dryRun: Boolean(args.dry_run), cfg });
-      return { plan, task: done };
-    }
-    return { plan, task };
-  }
-
-  if (name === 'collab_poll') {
-    if (args.task_id) {
-      const task = getTask(db, args.task_id);
-      if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
-      return { task };
-    }
-    return { tasks: listTasks(db, { status: args.status || null, limit: args.limit || 25 }) };
-  }
-
-  if (name === 'collab_steer') {
-    if (args.cancel) return { task: cancelTask(db, args.task_id, args.message || 'cancelled_via_mcp') };
-    if (!args.message) throw makeError('MISSING_MESSAGE', 'Provide message or cancel=true');
-    return steerTask(db, args.task_id, args.message, cfg);
-  }
-
-  if (name === 'collab_approve') {
-    if (args.action === 'decide') {
-      throw makeError('MCP_SELF_APPROVAL_FORBIDDEN', 'Agents cannot decide approvals via MCP; human must approve in Web UI or interactive TTY');
-    }
-    if (args.action === 'list') return { approvals: listApprovals(db, { limit: 50 }) };
-    if (args.action === 'merge_worktree') {
-      return mergeWorktree(db, {
-        repoDir: args.repo_dir || cfg.workspaceRoot, branchName: args.branch_name,
-        baseRef: args.base_ref || 'main', approvalId: args.approval_id || null,
-        actor: 'mcp', surface: 'mcp', cfg,
-      });
-    }
-    if (args.action === 'delete_dirty_worktree' || args.action === 'delete_branch') {
-      return removeWorktree(db, {
-        repoDir: args.repo_dir || cfg.workspaceRoot, worktreePath: args.worktree_path || '',
-        branchName: args.branch_name || null, deleteBranch: args.action === 'delete_branch',
-        approvalId: args.approval_id || null, branchApprovalId: args.branch_approval_id || null,
-        actor: 'mcp', surface: 'mcp',
-      });
-    }
-    if (args.action === 'external_send') {
-      const gate = requireApproval(db, 'external_send', {
-        targetId: args.target_id || 'external', summary: args.note || 'External send',
-        payload: args.payload || {}, approvalId: args.approval_id || null,
-        actor: 'mcp', surface: 'mcp',
-      });
-      return { ok: true, allowed: true, approval_id: gate.approval?.id };
-    }
-    throw makeError('UNKNOWN_ACTION', `Unsupported approval action: ${args.action}`);
-  }
-
-  if (name === 'collab_review') {
-    return runBlindReview(db, {
-      repoDir: args.repo_dir, baseRef: args.base_ref || 'HEAD~1', headRef: args.head_ref || 'HEAD',
-      taskId: args.task_id || null, workingTree: Boolean(args.working_tree), spec: args.spec || '', authorMember: args.author_member || null,
-      reviewerMember: args.reviewer_member || 'auto', compressDiff: Boolean(args.compress_diff),
-      verifyFactLock: Boolean(args.verify_fact_lock), execute: Boolean(args.execute), cfg,
-    });
-  }
-
-  throw makeError('UNKNOWN_TOOL', `Unknown MCP tool: ${name}`);
+async function handleStatus(db, args, cfg) {
+  const rec = args.reconcile ? await reconcileOnce(db, { cfg }) : null;
+  const tools = args.verify_tools ? verifyTools({ cfg, writeStatus: false }) : null;
+  const mail = await checkMailHubAvailable(cfg);
+  return {
+    version: PKG_VERSION,
+    agents: listAgents(db),
+    local_surfaces: probeLocalSurfaces(cfg),
+    cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
+    pending_approvals: listApprovals(db, { status: 'pending', limit: 20 }),
+    recent_tasks: listTasks(db, { limit: 15 }),
+    audit_chain: verifyAuditChain(db),
+    mail_hub: mail,
+    ...(rec ? { reconcile: rec } : {}),
+    ...(tools ? { tools } : {}),
+  };
 }
+
+async function handleRun(db, args, cfg) {
+  if (args.resume_task_id) {
+    const resumed = await executeTask(db, String(args.resume_task_id), {
+      intent: args.intent || null, approvalId: args.approval_id || null,
+      dryRun: Boolean(args.dry_run),
+      allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
+      cfg,
+    });
+    return { resumed: true, task: resumed };
+  }
+  if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
+  return runOrchestratedTask(db, {
+    prompt: args.prompt, title: args.title || '', member: args.member || 'auto',
+    role: args.role || 'implementer', intent: args.intent || 'implement',
+    projectDir: args.project_dir || cfg.workspaceRoot,
+    fileSets: args.file_sets || [],
+    requiredCapabilities: Array.isArray(args.required_capabilities) ? args.required_capabilities : [],
+    useWorktree: args.use_worktree !== undefined ? Boolean(args.use_worktree) : null,
+    verifyCmd: args.verify_cmd || null,
+    allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
+    maxCiRounds: args.max_ci_rounds || 2,
+    execute: Boolean(args.execute),
+    approvalId: args.approval_id || null,
+    dryRun: Boolean(args.dry_run),
+    cfg,
+  });
+}
+
+function handlePoll(db, args) {
+  if (args.task_id) {
+    const task = getTask(db, args.task_id);
+    if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
+    return { task };
+  }
+  return { tasks: listTasks(db, { status: args.status || null, limit: args.limit || 25 }) };
+}
+
+async function handleSteer(db, args, cfg) {
+  if (args.cancel) return { task: cancelTask(db, args.task_id, args.message || 'cancelled_via_mcp') };
+  if (!args.message) throw makeError('MISSING_MESSAGE', 'Provide message or cancel=true');
+  return steerTask(db, args.task_id, args.message, cfg);
+}
+
+function handleApprove(db, args, cfg) {
+  if (args.action === 'decide') {
+    throw makeError('MCP_SELF_APPROVAL_FORBIDDEN', 'Agents cannot decide approvals via MCP; human must approve in Web UI');
+  }
+  if (args.action === 'list') return { approvals: listApprovals(db, { limit: 50 }) };
+  if (args.action === 'merge_worktree') {
+    return mergeWorktree(db, {
+      repoDir: args.repo_dir || cfg.workspaceRoot, branchName: args.branch_name,
+      baseRef: args.base_ref || 'main', approvalId: args.approval_id || null, actor: 'mcp', surface: 'mcp', cfg,
+    });
+  }
+  if (args.action === 'delete_dirty_worktree' || args.action === 'delete_branch') {
+    return removeWorktree(db, {
+      repoDir: args.repo_dir || cfg.workspaceRoot, worktreePath: args.worktree_path || '',
+      branchName: args.branch_name || null, deleteBranch: args.action === 'delete_branch',
+      approvalId: args.approval_id || null, branchApprovalId: args.branch_approval_id || null, actor: 'mcp', surface: 'mcp',
+    });
+  }
+  if (args.action === 'external_send') {
+    const gate = requireApproval(db, 'external_send', {
+      targetId: args.target_id || 'external', summary: args.note || 'External send',
+      payload: args.payload || {}, approvalId: args.approval_id || null, actor: 'mcp', surface: 'mcp',
+    });
+    return { ok: true, allowed: true, approval_id: gate.approval?.id };
+  }
+  throw makeError('UNKNOWN_ACTION', `Unsupported approval action: ${args.action}`);
+}
+
+function handleReview(db, args, cfg) {
+  return runBlindReview(db, {
+    repoDir: args.repo_dir, baseRef: args.base_ref || 'HEAD~1', headRef: args.head_ref || 'HEAD',
+    taskId: args.task_id || null, workingTree: Boolean(args.working_tree), spec: args.spec || '',
+    authorMember: args.author_member || null, reviewerMember: args.reviewer_member || 'auto',
+    compressDiff: Boolean(args.compress_diff), verifyFactLock: Boolean(args.verify_fact_lock),
+    execute: Boolean(args.execute), cfg,
+  });
+}
+
+const TOOL_HANDLERS = Object.freeze({
+  collab_status: handleStatus,
+  collab_run: handleRun,
+  collab_poll: handlePoll,
+  collab_steer: handleSteer,
+  collab_approve: handleApprove,
+  collab_review: handleReview,
+});
 
 export async function handleMcpJsonRpc(db, msg, cfg = resolveRuntimeConfig()) {
   if (!msg || typeof msg !== 'object') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
@@ -225,27 +232,20 @@ export async function handleMcpJsonRpc(db, msg, cfg = resolveRuntimeConfig()) {
   if (msg.method === 'initialize') {
     return {
       jsonrpc: '2.0', id,
-      result: {
-        protocolVersion: msg.params?.protocolVersion || '2025-11-25',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'collab-hub', version: PKG_VERSION },
-      },
+      result: { protocolVersion: msg.params?.protocolVersion || '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'collab-hub', version: PKG_VERSION } },
     };
   }
-  if (msg.method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
-  }
+  if (msg.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
   if (msg.method === 'tools/call') {
     try {
-      const data = await dispatchMcpTool(db, msg.params?.name, msg.params?.arguments || {}, cfg);
+      const fn = TOOL_HANDLERS[msg.params?.name];
+      if (!fn) throw makeError('UNKNOWN_TOOL', `Unknown MCP tool: ${msg.params?.name}`);
+      const data = await fn(db, msg.params?.arguments || {}, cfg);
       return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data } };
     } catch (err) {
       return {
         jsonrpc: '2.0', id,
-        result: {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: true, code: err.code || 'TOOL_ERROR', message: err.message, approval_id: err.approval_id || null }) }],
-        },
+        result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: true, code: err.code || 'TOOL_ERROR', message: err.message, approval_id: err.approval_id || null }) }] },
       };
     }
   }

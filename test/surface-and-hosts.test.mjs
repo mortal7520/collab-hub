@@ -27,7 +27,7 @@ test('Gate #2: hooks exit 0 in <1.5s read-only when server is offline, statuslin
     const t0 = Date.now();
     const out = execFileSync(process.execPath, [cli, ...args], { env, encoding: 'utf8', timeout: 1500, windowsHide: true });
     assert.ok(Date.now() - t0 < 1500);
-    if (args[0] === 'hud') assert.match(out, /CollabHub v10/);
+    if (args[0] === 'hud') assert.match(out, /CollabHub v11/);
     if (args[1] === 'session-start') assert.ok(JSON.parse(out.trim()));
   }
 

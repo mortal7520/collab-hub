@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   external_id TEXT,
   session_id TEXT,
   boot_id TEXT,
+  owner_pid INTEGER,
+  owner_pid_start_time TEXT,
   ci_round INTEGER NOT NULL DEFAULT 0,
   max_ci_rounds INTEGER NOT NULL DEFAULT 2,
   pid INTEGER,
@@ -45,6 +47,8 @@ CREATE TABLE IF NOT EXISTS steps (
   output_json TEXT NOT NULL DEFAULT '{}',
   pid INTEGER,
   pid_start_time TEXT,
+  owner_pid INTEGER,
+  owner_pid_start_time TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   started_at TEXT,
   finished_at TEXT,
@@ -120,6 +124,7 @@ const DEFAULT_AGENTS = Object.freeze([
   { id: 'claude', name: 'Claude CLI', driver: 'claude-cli', family: 'anthropic', priority: 20, roles: ['implementer', 'planner', 'reviewer', 'synthesizer'], capabilities: ['local_fs', 'coding', 'review', 'ui', 'synthesis'] },
   { id: 'gemini', name: 'Gemini CLI', driver: 'gemini-cli', family: 'google', priority: 25, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['local_fs', 'coding', 'review', 'research'] },
   { id: 'dsh', name: 'WSL DSH', driver: 'dsh-baton', family: 'multi', priority: 30, roles: ['tester', 'implementer', 'reviewer', 'researcher'], capabilities: ['local_linux', 'testing', 'coding', 'background'] },
+  { id: 'codync', name: 'Codync Bot Host', driver: 'codync-acp', family: 'multi', priority: 35, roles: ['implementer', 'planner', 'researcher'], capabilities: ['isolated_bot', 'coding', 'remote_relay'] },
   { id: 'agy', name: 'AGY ACP', driver: 'agy-acp', family: 'google', priority: 40, roles: ['reviewer', 'planner', 'researcher', 'synthesizer'], capabilities: ['review', 'planning', 'research', 'synthesis'] },
   { id: 'codex-cloud', name: 'Codex Cloud', driver: 'codex-cloud', family: 'openai', priority: 45, roles: ['implementer', 'reviewer', 'tester'], capabilities: ['remote_cloud', 'coding', 'pr_diff'] },
   { id: 'muse', name: 'Muse Cloud', driver: 'muse-tailnet', family: 'muse', priority: 50, roles: ['researcher', 'reviewer', 'planner', 'synthesizer'], capabilities: ['research', 'review', 'remote_cloud'] },
@@ -133,9 +138,14 @@ export function openDb(dbPath) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
-  // Safe additive column check for existing v10.db instances
-  const cols = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
-  if (!cols.has('boot_id')) db.exec('ALTER TABLE tasks ADD COLUMN boot_id TEXT');
+  // Safe additive column checks for existing v10.db instances
+  const taskCols = new Set(db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
+  if (!taskCols.has('boot_id')) db.exec('ALTER TABLE tasks ADD COLUMN boot_id TEXT');
+  if (!taskCols.has('owner_pid')) db.exec('ALTER TABLE tasks ADD COLUMN owner_pid INTEGER');
+  if (!taskCols.has('owner_pid_start_time')) db.exec('ALTER TABLE tasks ADD COLUMN owner_pid_start_time TEXT');
+  const stepCols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => c.name));
+  if (!stepCols.has('owner_pid')) db.exec('ALTER TABLE steps ADD COLUMN owner_pid INTEGER');
+  if (!stepCols.has('owner_pid_start_time')) db.exec('ALTER TABLE steps ADD COLUMN owner_pid_start_time TEXT');
   seedDefaultAgents(db);
   return db;
 }
@@ -178,7 +188,7 @@ export function getActiveCooldown(db, member, channel = 'default', now = nowIso(
 }
 
 export function setCooldown(db, member, seconds, reason = 'rate_limited', channel = 'default') {
-  const sec = Math.max(10, Math.min(86400, Math.round(Number(seconds) || 120)));
+  const sec = Math.max(10, Math.min(7 * 86400, Math.round(Number(seconds) || 120)));
   const until = new Date(Date.now() + sec * 1000).toISOString();
   const ts = nowIso();
   db.prepare(`INSERT INTO cooldowns (member, channel, reason, until_at, updated_at) VALUES (?, ?, ?, ?, ?)

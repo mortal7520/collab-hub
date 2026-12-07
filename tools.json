@@ -186,12 +186,25 @@
       "kind": "binary",
       "enabled": true,
       "binary": "codync-host",
-      "search": ["app_bin", "path"],
-      "version": "latest",
+      "search": ["sibling:Codync", "app_bin", "path"],
+      "version": "2.57.2",
       "version_args": ["--version"],
       "license": "Apache-2.0",
       "upstream": "https://github.com/leepokai/Codync",
-      "purpose": "Optional local-first ACP bot host and encrypted remote assistant relay for ChatGPT/Dots/mobile"
+      "purpose": "Local-first persistent ACP bot host, @name group chat, and encrypted remote assistant relay"
+    },
+    {
+      "name": "sandbox-runtime",
+      "role": "optional",
+      "kind": "npm_cli",
+      "enabled": true,
+      "binary": "srt",
+      "search": ["path"],
+      "version": "0.0.83",
+      "version_args": ["--version"],
+      "license": "Apache-2.0",
+      "upstream": "https://github.com/anthropics/sandbox-runtime",
+      "purpose": "OS-level filesystem and network sandbox (Windows srt-win WFP/SID + Linux bwrap)"
     }
   ]
 }

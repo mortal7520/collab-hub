@@ -2,29 +2,16 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { assertSafeGitRev, findOnPath, makeError, resolveRuntimeConfig, safeJsonParse } from './config.mjs';
-import { RATE_LIMIT_RE, resolveOfficialCliBin } from './cli-drivers.mjs';
-import { requireApproval } from './gates.mjs';
-import { runProcess } from './proc.mjs';
-import { hasGeminiExtension } from './tools.mjs';
+import { assertSafeGitRev, findOnPath, makeError, parseRetryAfterSeconds, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { requireApproval } from '../core/gates.mjs';
+import { runProcess } from '../core/proc.mjs';
+import { assertMagpieOAuthClean, getToolPath, hasGeminiExtension } from '../core/tools.mjs';
+import { extractCliErrorTail, RATE_LIMIT_RE, resolveOfficialCliBin, unwrapWinNpmShim } from './cli.mjs';
 
 const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SAFE_EXT_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
 const REMOTE_DONE_RE = /\b(?:completed|succeeded|finished|ready|done|merged|closed)\b/i;
 const REMOTE_FAIL_RE = /\b(?:failed|errored|cancelled|canceled)\b/i;
-
-function unwrapWinNpmShim(exe, args) {
-  if (process.platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(exe)) return { exe, args, isShellShim: false };
-  try {
-    const raw = fs.readFileSync(exe, 'utf8');
-    const m = /"%dp0%\\([^"]+\.(?:m?js|cjs))"/i.exec(raw) || /"%~dp0\\([^"]+\.(?:m?js|cjs))"/i.exec(raw);
-    if (m) {
-      const script = path.resolve(path.dirname(exe), m[1]);
-      if (fs.existsSync(script)) return { exe: process.execPath, args: [script, ...args], isShellShim: false };
-    }
-  } catch { /* fall through */ }
-  return { exe: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', exe, ...args], isShellShim: true };
-}
 
 function resolveGitRepoSlug(cwd) {
   try {
@@ -47,36 +34,16 @@ function defaultExec(exe, args, opts = {}) {
 
 function checkCliExit(res, label) {
   if (res.code === 0) return;
-  const detail = String(res.stderr || res.stdout || `${label} exit ${res.code}`).trim().slice(0, 240);
+  const detail = extractCliErrorTail(res, label);
   const is429 = RATE_LIMIT_RE.test(detail);
-  throw makeError(is429 ? 'RATE_LIMITED' : 'CLI_EXIT_FAILED', detail, { is429 });
-}
-
-export async function runGeminiCliTurn({
-  cwd, prompt, intent = 'review', sessionId = null, trackKey = null,
-  onSpawn = null, stepMs = 180000, totalMs = 300000, execRunner = null,
-} = {}) {
-  const runner = execRunner || defaultExec;
-  const exe = execRunner ? 'gemini' : findOnPath(['gemini'], process.env);
-  if (!exe) throw makeError('CLI_NOT_FOUND', 'Official gemini CLI executable not found');
-  const mode = intent === 'implement' ? 'auto_edit' : 'plan';
-  // Pass prompt strictly via stdin (never argv) to prevent Windows cmd.exe injection and 8KB/newline truncation
-  const args = ['-p', '', '--approval-mode', mode, '-o', 'json'];
-  if (sessionId) {
-    if (!SAFE_EXT_ID_RE.test(String(sessionId))) throw makeError('INVALID_SESSION_ID', `Unsafe Gemini session id: "${sessionId}"`);
-    args.push('--resume', String(sessionId));
-  }
-  const res = await runner(exe, args, { cwd, stdinText: String(prompt || ''), trackKey, onSpawn, stepMs, totalMs });
-  checkCliExit(res, 'gemini');
-  const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
-  const text = String(parsed?.response ?? parsed?.text ?? parsed?.result ?? res.stdout ?? '').trim();
-  return { ok: true, session_id: parsed?.session_id || sessionId || null, text: text.slice(0, 32000) };
+  const retryAfter = is429 ? parseRetryAfterSeconds(detail) : null;
+  throw makeError(is429 ? 'RATE_LIMITED' : 'CLI_EXIT_FAILED', detail, { is429, ...(retryAfter ? { retry_after_s: retryAfter } : {}) });
 }
 
 export async function runCodexCloudTurn({
   cwd, prompt, externalId = null, cfg = resolveRuntimeConfig(), trackKey = null,
   onSpawn = null, onExternalRef = null, stepMs = 120000, totalMs = 180000,
-  envId = null, branch = null, execRunner = null,
+  envId = null, branch = null, pollOnly = false, execRunner = null,
 } = {}) {
   const runner = execRunner || defaultExec;
   const exe = execRunner ? 'codex' : (resolveOfficialCliBin('codex', cfg) || findOnPath(['codex'], process.env));
@@ -84,16 +51,17 @@ export async function runCodexCloudTurn({
 
   if (externalId) {
     if (!SAFE_EXT_ID_RE.test(String(externalId))) throw makeError('INVALID_EXTERNAL_ID', `Unsafe Codex Cloud task id: "${externalId}"`);
-    const st = await runner(exe, ['cloud', 'status', String(externalId)], { cwd, trackKey, onSpawn, stepMs, totalMs });
+    const st = await runner(exe, ['cloud', 'status', String(externalId)], { cwd, trackKey, onSpawn, stepMs: pollOnly ? 15000 : stepMs, totalMs: pollOnly ? 20000 : totalMs });
     checkCliExit(st, 'codex cloud status');
     const stTxt = String(st.stdout || '').trim();
     if (REMOTE_FAIL_RE.test(stTxt)) throw makeError('CODEX_CLOUD_FAILED', `Codex Cloud task ${externalId} failed: ${stTxt.slice(0, 200)}`);
-    const diff = await runner(exe, ['cloud', 'diff', String(externalId)], { cwd, stepMs: 45000, totalMs: 60000 }).catch(() => ({ code: 1, stdout: '' }));
+    const diff = pollOnly ? { code: 1, stdout: '' } : await runner(exe, ['cloud', 'diff', String(externalId)], { cwd, stepMs: 45000, totalMs: 60000 }).catch(() => ({ code: 1, stdout: '' }));
     const hasDiff = diff.code === 0 && Boolean(String(diff.stdout || '').trim());
     const done = hasDiff || REMOTE_DONE_RE.test(stTxt);
     const out = [stTxt, hasDiff ? `\n--- DIFF ---\n${String(diff.stdout).trim().slice(0, 16000)}` : ''].join('\n').trim();
     return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, diff_available: hasDiff, text: out.slice(0, 32000) };
   }
+  if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll codex-cloud without external_id');
 
   const targetEnv = String(envId ?? cfg?.integrations?.codexCloudEnvId ?? process.env.COLLAB_HUB_CODEX_CLOUD_ENV ?? '').trim();
   if (!targetEnv) throw makeError('CODEX_CLOUD_ENV_REQUIRED', 'Set COLLAB_HUB_CODEX_CLOUD_ENV or integrations.codexCloudEnvId (run `codex cloud` to list environments)');
@@ -114,7 +82,7 @@ export async function runCodexCloudTurn({
 
 export async function runJulesCliTurn({
   cwd, prompt, externalId = null, trackKey = null, onSpawn = null,
-  onExternalRef = null, stepMs = 120000, totalMs = 180000, repoName = null, execRunner = null,
+  onExternalRef = null, stepMs = 120000, totalMs = 180000, repoName = null, pollOnly = false, execRunner = null,
 } = {}) {
   const runner = execRunner || defaultExec;
   const exe = execRunner ? 'jules' : findOnPath(['jules'], process.env);
@@ -122,14 +90,14 @@ export async function runJulesCliTurn({
 
   if (externalId) {
     if (!SAFE_EXT_ID_RE.test(String(externalId))) throw makeError('INVALID_EXTERNAL_ID', `Unsafe Jules session id: "${externalId}"`);
-    const res = await runner(exe, ['remote', 'list', '--session'], { cwd, trackKey, stepMs: 45000, totalMs: 60000 });
+    const res = await runner(exe, ['remote', 'list', '--session'], { cwd, trackKey, stepMs: pollOnly ? 15000 : 45000, totalMs: pollOnly ? 20000 : 60000 });
     checkCliExit(res, 'jules remote list');
     const out = String(res.stdout || '').trim();
     const line = out.split(/\r?\n/).find((l) => l.includes(String(externalId))) || out;
     if (REMOTE_FAIL_RE.test(line)) throw makeError('JULES_FAILED', `Jules session ${externalId} failed: ${line.slice(0, 200)}`);
     return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(line), text: out.slice(0, 32000) };
   }
-
+  if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll jules without external_id');
   if (!execRunner && unwrapWinNpmShim(exe, []).isShellShim) {
     throw makeError('UNSAFE_SHIM_EXEC', 'Refusing to pass untrusted prompt through cmd.exe .cmd shim for jules');
   }
@@ -145,7 +113,7 @@ export async function runJulesCliTurn({
 
 export async function runDotsGithubTurn(db, {
   cwd, prompt, externalId = null, approvalId = null, dryRun = false,
-  repoName = null, onExternalRef = null, stepMs = 45000, execRunner = null,
+  repoName = null, onExternalRef = null, stepMs = 45000, pollOnly = false, execRunner = null,
 } = {}) {
   const slug = assertRepoSlug(repoName || resolveGitRepoSlug(cwd));
   const runner = execRunner || defaultExec;
@@ -154,22 +122,22 @@ export async function runDotsGithubTurn(db, {
     if (!/^\d{1,10}$/.test(String(externalId))) throw makeError('INVALID_EXTERNAL_ID', `Expected numeric GitHub issue number for Dots re-attach (got "${externalId}")`);
     const exe = execRunner ? 'gh' : findOnPath(['gh'], process.env);
     if (!exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
-    const res = await runner(exe, ['issue', 'view', String(externalId), '--repo', slug, '--json', 'number,state,title,url,comments'], { cwd, stepMs, totalMs: stepMs });
+    const res = await runner(exe, ['issue', 'view', String(externalId), '--repo', slug, '--json', 'number,state,title,url,comments'], { cwd, stepMs: pollOnly ? 15000 : stepMs, totalMs: pollOnly ? 20000 : stepMs });
     checkCliExit(res, 'gh issue view');
     const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
     const done = String(parsed?.state || '').toUpperCase() === 'CLOSED' || (Array.isArray(parsed?.comments) && parsed.comments.length > 0);
     return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, dry_run: false, text: String(res.stdout || '').trim().slice(0, 32000) };
   }
+  if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll dots without issue number');
 
   const title = `[CollabHub -> Dots] ${String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 72)}`;
-  const body = `## Delegated Cloud Task (OpenAI Dots via GitHub Bus)\n\n${String(prompt || '').trim()}\n\n_Created by CollabHub v10.1 (Tier-2 external_send gated). Reply on this issue or open a PR referencing it._`;
+  const body = `## Delegated Cloud Task (OpenAI Dots via GitHub Bus)\n\n${String(prompt || '').trim()}\n\n_Created by CollabHub v11 (Tier-2 external_send gated). Reply on this issue or open a PR referencing it._`;
   if (dryRun) {
     return { ok: true, external_id: null, reattached: false, pending_remote: false, dry_run: true, text: JSON.stringify({ repo: slug, title, body, note: 'Dry-run handoff packet; pass Tier-2 external_send approval to publish via gh issue create' }, null, 2) };
   }
 
   const exe = execRunner ? 'gh' : findOnPath(['gh'], process.env);
   if (approvalId && !exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH (approval preserved)');
-  // Law #1: Outbound GitHub issue publication MUST pass Tier-2 human approval!
   requireApproval(db, 'external_send', { targetId: `github:${slug}`, summary: title, payload: { repo: slug, title, body }, approvalId, actor: 'engine:dots', surface: 'runtime' });
   if (!exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
   const res = await runner(exe, ['issue', 'create', '--repo', slug, '--title', title, '--body', body], { cwd, stepMs, totalMs: stepMs });
@@ -180,24 +148,95 @@ export async function runDotsGithubTurn(db, {
   return { ok: true, external_id: num, reattached: false, pending_remote: Boolean(num), dry_run: false, text: url.slice(0, 4000) };
 }
 
-export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig()) {
-  if (driver === 'gemini-cli') {
-    const exe = findOnPath(['gemini'], process.env);
-    return exe ? { available: true, detail: `gemini ready (${path.basename(exe)})` } : { available: false, detail: 'gemini CLI missing' };
+export async function runMagpieTurn(agent, { prompt, stepMs = 60000 } = {}) {
+  const guard = assertMagpieOAuthClean(agent.config?.magpie_config_paths || null);
+  if (!guard.ok) throw makeError('MAGPIE_OAUTH_FORBIDDEN', `Refusing Magpie execution: ${guard.violations[0]?.reason}`);
+  const baseUrl = String(agent.config?.base_url || process.env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317').replace(/\/+$/, '');
+  const u = new URL(baseUrl);
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) {
+    throw makeError('MAGPIE_NON_LOOPBACK_FORBIDDEN', 'Magpie gateway URL must be loopback');
   }
+  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(agent.config?.api_key_env && process.env[agent.config.api_key_env] ? { Authorization: `Bearer ${process.env[agent.config.api_key_env]}` } : {}) },
+    body: JSON.stringify({ model: agent.config?.model || 'auto', messages: [{ role: 'user', content: String(prompt || '') }] }),
+    signal: AbortSignal.timeout(Math.min(stepMs, 60000)),
+  }).catch((e) => { throw makeError('MAGPIE_GATEWAY_UNAVAILABLE', `Magpie local gateway unavailable at ${baseUrl}: ${e.message}`); });
+  if (res.status === 429) {
+    const ra = parseRetryAfterSeconds(res.headers.get('retry-after') || '');
+    throw makeError('RATE_LIMITED', 'Magpie gateway returned HTTP 429', { is429: true, ...(ra ? { retry_after_s: ra } : {}) });
+  }
+  if (!res.ok) throw makeError('MAGPIE_HTTP_ERROR', `Magpie HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  return { ok: true, text: String(data?.choices?.[0]?.message?.content || '').trim() };
+}
+
+export async function runCodyncTurn({ cwd, prompt, cfg = resolveRuntimeConfig(), stepMs = 60000, execRunner = null } = {}) {
+  const bin = execRunner ? 'codync-host' : (getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env));
+  if (!bin) throw makeError('CODYNC_NOT_INSTALLED', 'Codync host binary not installed (install leepokai/Codync for isolated persistent bots)');
+  const runner = execRunner || defaultExec;
+  const res = await runner(bin, ['status', '--json'], { cwd, stepMs: Math.min(stepMs, 15000), totalMs: 20000 });
+  if (res.code !== 0) throw makeError('CODYNC_UNAVAILABLE', extractCliErrorTail(res, 'codync'));
+  return { ok: true, text: `Codync bot host active (${String(res.stdout || '').trim().slice(0, 400)}). Use Codync UI/team MCP to dispatch persistent bot threads for: ${String(prompt || '').slice(0, 200)}` };
+}
+
+async function isLoopbackListening(urlStr) {
+  try {
+    const res = await fetch(urlStr, { signal: AbortSignal.timeout(1200) });
+    return res.status > 0;
+  } catch { return false; }
+}
+
+/**
+ * Honest 3-state probe (P1-1): `online` | `needs_auth` | `offline` — NEVER fake-green!
+ */
+export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig()) {
   if (driver === 'codex-cloud') {
     const exe = resolveOfficialCliBin('codex', cfg) || findOnPath(['codex'], process.env);
+    if (!exe) return { status: 'offline', available: false, detail: 'codex CLI missing' };
     const hasEnv = Boolean(cfg?.integrations?.codexCloudEnvId || process.env.COLLAB_HUB_CODEX_CLOUD_ENV);
-    return exe ? { available: true, detail: hasEnv ? 'codex cloud ready (env configured)' : 'codex cloud CLI ready (set COLLAB_HUB_CODEX_CLOUD_ENV for exec)' } : { available: false, detail: 'codex CLI missing' };
+    return hasEnv
+      ? { status: 'online', available: true, detail: 'codex cloud ready (env configured)' }
+      : { status: 'needs_auth', available: false, detail: 'set COLLAB_HUB_CODEX_CLOUD_ENV or integrations.codexCloudEnvId' };
   }
   if (driver === 'jules-cli') {
     const exe = findOnPath(['jules'], process.env);
     const ext = hasGeminiExtension(os.homedir(), 'gemini-cli-jules');
-    return exe ? { available: true, detail: 'jules CLI ready' } : (ext ? { available: true, detail: 'gemini-cli-jules extension ready (install @google/jules for direct CLI)' } : { available: false, detail: 'jules missing' });
+    if (!exe) return ext ? { status: 'needs_auth', available: false, detail: 'gemini-cli-jules extension only (install & login @google/jules)' } : { status: 'offline', available: false, detail: 'jules CLI missing' };
+    const authFile = path.join(os.homedir(), '.jules', 'cache', 'oauth_creds.json');
+    const cfgAuth = path.join(os.homedir(), '.config', 'jules');
+    const hasCreds = fs.existsSync(authFile) || (fs.existsSync(cfgAuth) && fs.readdirSync(cfgAuth).length > 0);
+    return hasCreds
+      ? { status: 'online', available: true, detail: 'jules CLI authenticated' }
+      : { status: 'needs_auth', available: false, detail: 'run `jules login` to authenticate Google Jules CLI' };
   }
   if (driver === 'dots-github') {
     const exe = findOnPath(['gh'], process.env);
-    return exe ? { available: true, detail: 'gh CLI ready (GitHub async bus for OpenAI Dots, Tier-2 gated)' } : { available: false, detail: 'gh CLI missing' };
+    if (!exe) return { status: 'offline', available: false, detail: 'gh CLI missing' };
+    const ghHosts = path.join(os.homedir(), 'AppData', 'Roaming', 'GitHub CLI', 'hosts.yml');
+    const ghUnix = path.join(os.homedir(), '.config', 'gh', 'hosts.yml');
+    const authed = Boolean(process.env.GH_TOKEN || process.env.GITHUB_TOKEN || fs.existsSync(ghHosts) || fs.existsSync(ghUnix));
+    return authed
+      ? { status: 'online', available: true, detail: 'gh CLI ready (GitHub bus for Dots, Tier-2 gated)' }
+      : { status: 'needs_auth', available: false, detail: 'run `gh auth login` for Dots GitHub bus' };
   }
-  return { available: false, detail: `unknown cloud driver: ${driver}` };
+  if (driver === 'codync-acp') {
+    const bin = getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env);
+    const live = await isLoopbackListening(cfg?.integrations?.codyncHostUrl || 'http://127.0.0.1:19222');
+    if (live) return { status: 'online', available: true, detail: 'Codync host live' };
+    return bin
+      ? { status: 'needs_auth', available: false, detail: 'Codync installed (start Codync app/host to activate)' }
+      : { status: 'offline', available: false, detail: 'Codync not installed' };
+  }
+  if (driver === 'magpie-api') {
+    const oauth = assertMagpieOAuthClean();
+    if (!oauth.ok) return { status: 'offline', available: false, detail: 'BLOCKED: oauth detected in magpie config' };
+    const bin = getToolPath('magpie-cli', cfg);
+    if (!bin) return { status: 'offline', available: false, detail: 'magpie-cli missing' };
+    const live = await isLoopbackListening(process.env.MAGPIE_BASE_URL || 'http://127.0.0.1:8317');
+    return live
+      ? { status: 'online', available: true, detail: 'magpie local gateway live' }
+      : { status: 'offline', available: false, detail: 'magpie-cli installed (local :8317 gateway stopped)' };
+  }
+  return { status: 'offline', available: false, detail: `unknown driver: ${driver}` };
 }

@@ -17,6 +17,7 @@ const MEMBER_PATTERNS = [
   ['jules', new RegExp(`${DELEGATE_VERB}\\s*(?:google\\s+)?jules\\b`, 'i')],
   ['muse', new RegExp(`${DELEGATE_VERB}\\s*(?:meta\\s+)?muse\\b`, 'i')],
   ['dots', new RegExp(`${DELEGATE_VERB}\\s*(?:openai\\s+)?dots\\b`, 'i')],
+  ['codync', new RegExp(`${DELEGATE_VERB}\\s*codync\\b`, 'i')],
   ['dsh', new RegExp(`${DELEGATE_VERB}\\s*(?:wsl\\s+)?(?:dsh|deepseek\\s+harness)\\b`, 'i')],
   ['gemini', new RegExp(`${DELEGATE_VERB}\\s*gemini\\b`, 'i')],
   ['claude', new RegExp(`${DELEGATE_VERB}\\s*claude\\b`, 'i')],
@@ -38,14 +39,14 @@ export function classifyPromptIntent(promptText, client = 'claude') {
       const gateNote = member === 'dots' ? ' (note: live GitHub issue publish requires Tier-2 external_send approval or dry_run)' : '';
       return {
         matched: true, kind: 'delegate', target_member: member,
-        directive: `[CollabHub Auto-Route] Target engine "${member}" detected: delegate via \`collab_run(member="${member}", execute=true)\` for durable checkpoints & non-duplicating resume${gateNote}.`,
+        directive: `[CollabHub Auto-Route] Target engine "${member}" detected: delegate via \`collab_run(member="${member}", execute=true)\` for durable checkpoints & pinned-family execution${gateNote}.`,
       };
     }
   }
   if (PARALLEL_RE.test(text)) {
     return {
       matched: true, kind: 'delegate', target_member: 'auto',
-      directive: '[CollabHub Auto-Route] Parallel multi-file task detected: call `collab_run` with strictly disjoint `file_sets` so CollabHub allocates worktrees + `mcp-agent-mail` file leases automatically.',
+      directive: '[CollabHub Auto-Route] Parallel multi-file task detected: call `collab_run` with strictly disjoint `file_sets` so CollabHub spawns parallel git worktrees + `mcp-agent-mail` file leases.',
     };
   }
   if (REVIEW_RE.test(text)) {
@@ -104,13 +105,13 @@ function formatContextPayload(client, hookEventName, text) {
 
 function inspectDirtyCodeRepo(cwd) {
   try {
-    const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const status = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const files = status.split(/\r?\n/).map((l) => l.slice(3).trim()).filter((f) => f && CODE_FILE_RE.test(f));
     if (!files.length) return null;
     let diffBody = '';
     try {
-      diffBody = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).slice(0, 32768);
-    } catch { /* initial commit or detached HEAD without HEAD ref */ }
+      diffBody = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).slice(0, 32768);
+    } catch { /* unborn HEAD */ }
     return { files, diffHash: sha256Hex(`${status}\n${diffBody}`) };
   } catch { return null; }
 }
@@ -133,7 +134,7 @@ function handleStopHook({ client, stdinText, cwd, env }) {
 
   const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working --execute`' : '`collab-hub review --working --execute`';
   const msg = `[CollabHub] ${dirty.files.length} modified code file(s) detected (${dirty.files.slice(0, 3).join(', ')}). Consider running cross-family blind review via ${cmd} (toggle via COLLAB_HUB_STOP_GATE=remind|block|off).`;
-  if (mode === 'block') return JSON.stringify({ decision: 'block', reason: msg });
+  if (mode === 'block') return JSON.stringify({ decision: client === 'gemini' ? 'deny' : 'block', reason: msg });
   return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });
 }
 
@@ -163,7 +164,7 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
     const ultra = await runUltraBurnBrief(cfg, 650);
     const lines = [
       `[CollabHub v${PKG_VERSION} | client=${client} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | approvals=${summary.pending_approvals} | cooldowns=${summary.cooldowns}]`,
-      'Tools (6): collab_status, collab_run, collab_poll, collab_steer, collab_approve, collab_review (--working supported). Auto-route active (COLLAB_HUB_AUTO_ROUTE=0 to disable).',
+      'Tools (6): collab_status, collab_run (worktree+lease+CI), collab_poll, collab_steer, collab_approve, collab_review (--working supported). Auto-route active (COLLAB_HUB_AUTO_ROUTE=0 to disable).',
     ];
     if (ultra) lines.push(ultra);
     return { ok: true, output: formatContextPayload(client, 'SessionStart', lines.join('\n')) };

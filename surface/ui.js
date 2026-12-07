@@ -34,7 +34,7 @@ function setView(view) {
 
 function renderEngines() {
   const enginePills = (state.agents || []).map((a) => {
-    const cls = a.status === 'online' ? 'ok' : (a.status === 'degraded' ? 'warn' : 'err');
+    const cls = a.status === 'online' ? 'ok' : (['degraded', 'needs_auth'].includes(a.status) ? 'warn' : 'err');
     return `<span class="badge ${cls}" title="${esc(a.last_error || a.driver)}">${esc(a.id)}: ${esc(a.status)}</span>`;
   });
   const surf = state.local_surfaces || {};
@@ -101,7 +101,7 @@ function renderRuns() {
           <div>
             <strong>${esc(t.title || t.id)}</strong>
             <span class="badge ${cls}">${esc(t.status)}</span>
-            <span class="meta">${esc(t.id)} | ${esc(t.member)} | ci ${t.ci_round}/${t.max_ci_rounds}</span>
+            <span class="meta">${esc(t.id)} | ${esc(t.member)} | ci ${t.ci_round}/${t.max_ci_rounds}${t.branch_name ? ` | ${esc(t.branch_name)}` : ''}</span>
           </div>
           <div style="display:flex;gap:6px">
             ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">Resume</button>` : ''}

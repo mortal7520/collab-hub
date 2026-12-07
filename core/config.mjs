@@ -81,7 +81,9 @@ export function resolveRuntimeConfig(env = process.env) {
       museOperatorClient: pick('museOperatorClient', 'COLLAB_HUB_MUSE_CLIENT'),
       musePublisherSocket: pick('musePublisherSocket', 'COLLAB_HUB_MUSE_SOCKET'),
       musePeerIp: pick('musePeerIp', 'COLLAB_HUB_MUSE_PEER_IP'),
+      museToolsCli: pick('museToolsCli', 'COLLAB_HUB_MUSE_TOOLS_CLI'),
       codexCloudEnvId: pick('codexCloudEnvId', 'COLLAB_HUB_CODEX_CLOUD_ENV'),
+      codyncHostUrl: pick('codyncHostUrl', 'COLLAB_HUB_CODYNC_URL', 'http://127.0.0.1:19222'),
       cliSessionProviders: localInt.cliSessionProviders && typeof localInt.cliSessionProviders === 'object' ? localInt.cliSessionProviders : {},
     },
   };
@@ -117,6 +119,26 @@ export function assertSafeGitRev(val) {
     throw makeError('INVALID_GIT_REF', `Unsafe git rev: "${val}"`);
   }
   return val;
+}
+
+export function parseRetryAfterSeconds(text, nowMs = Date.now()) {
+  const raw = String(text || '');
+  const clamp = (sec) => Math.max(60, Math.min(7 * 86400, Math.round(sec)));
+  const rel = /retry[-_\s]+after[:=\s]+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds|m|min|minutes|h|hr|hours)?\b/i.exec(raw)
+    || /try\s+again\s+in\s+(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes|h|hr|hours)\b/i.exec(raw);
+  if (rel) {
+    const val = Number(rel[1]);
+    const unit = String(rel[2] || 's').toLowerCase();
+    const mult = unit.startsWith('ms') ? 0.001 : (unit.startsWith('h') ? 3600 : (unit.startsWith('m') ? 60 : 1));
+    if (Number.isFinite(val) && val > 0) return clamp(val * mult);
+  }
+  const at = /try\s+again\s+at\s+([A-Za-z0-9,:\s+-]{6,48}?)(?:\.|$|\n)/i.exec(raw);
+  if (at) {
+    const cleaned = at[1].replace(/\b(\d{1,2})(?:st|nd|rd|th)\b/gi, '$1').trim();
+    const targetMs = Date.parse(cleaned);
+    if (Number.isFinite(targetMs) && targetMs > nowMs) return clamp((targetMs - nowMs) / 1000);
+  }
+  return null;
 }
 
 export function findOnPath(names, env = process.env) {
