@@ -27,15 +27,21 @@ function withOverlayLock(lockPath, fn, { timeoutMs = 2500 } = {}) {
   const deadline = Date.now() + Math.max(50, Number(timeoutMs) || 2500);
   const lockDb = new DatabaseSync(lockDbPath);
   try {
-    lockDb.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 50;');
+    let initialized = false;
     let locked = false;
     while (!locked) {
       try {
+        if (!initialized) {
+          lockDb.exec('PRAGMA busy_timeout = 50;');
+          lockDb.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;');
+          initialized = true;
+        }
         lockDb.exec('BEGIN IMMEDIATE');
         locked = true;
       } catch (err) {
         const msg = String(err?.message || err || '');
-        if (!/locked|busy/i.test(msg)) throw err;
+        const code = String(err?.errstr || err?.code || '');
+        if (!/locked|busy/i.test(`${msg} ${code}`)) throw err;
         if (Date.now() >= deadline) throw new Error(`Timed out acquiring tools overlay lock: ${lockDbPath}`);
         sleepSyncMs(15);
       }
