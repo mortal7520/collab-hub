@@ -4,21 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { assertSafeGitRev, findOnPath, makeError, parseRetryAfterSeconds, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { DEFAULT_CODYNC_ROLE_BOTS } from '../core/db.mjs';
 import { requireApproval } from '../core/gates.mjs';
 import { runProcess } from '../core/proc.mjs';
-import { assertMagpieOAuthClean, getToolPath, hasGeminiExtension } from '../core/tools.mjs';
+import { assertMagpieOAuthClean, getToolPath, hasGeminiExtension, isToolEnabled } from '../core/tools.mjs';
 import { extractCliErrorTail, RATE_LIMIT_RE, resolveOfficialCliBin, unwrapWinNpmShim } from './cli.mjs';
 
 const execFileAsync = promisify(execFile);
 const JULES_AUTH_CACHE = { ts: 0, res: null };
-const CODYNC_ROLE_BOTS = Object.freeze({
-  implementer: 'Coder',
-  tester: 'Coder',
-  reviewer: 'Reviewer',
-  planner: 'Reviewer',
-  researcher: 'Researcher',
-  synthesizer: 'Researcher',
-});
+const CODYNC_ROLE_BOTS = DEFAULT_CODYNC_ROLE_BOTS;
 
 const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SAFE_EXT_ID_RE = /^[A-Za-z0-9._:-]{2,120}$/;
@@ -94,7 +88,7 @@ export async function runCodexCloudTurn({
     const hasDiff = diff.code === 0 && Boolean(String(diff.stdout || '').trim());
     const done = hasDiff || REMOTE_DONE_RE.test(stToken);
     const out = [stTxt, hasDiff ? `\n--- DIFF ---\n${String(diff.stdout).trim().slice(0, 16000)}` : ''].join('\n').trim();
-    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, diff_available: hasDiff, text: out.slice(0, 32000) };
+    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, diff_available: hasDiff, workspace_shared: false, changes_applied_locally: false, text: out.slice(0, 32000) };
   }
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll codex-cloud without external_id');
 
@@ -132,7 +126,7 @@ export async function runJulesCliTurn({
     if (!line) return { ok: true, external_id: String(externalId), reattached: true, pending_remote: true, text: `Jules session ${externalId} not yet listed` };
     const lineStatus = extractRemoteStatusToken(line, { singleLine: true });
     if (REMOTE_FAIL_RE.test(lineStatus)) throw makeError('JULES_FAILED', `Jules session ${externalId} failed: ${line.slice(0, 200)}`);
-    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(lineStatus), text: line.slice(0, 32000) };
+    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !REMOTE_DONE_RE.test(lineStatus), workspace_shared: false, changes_applied_locally: false, text: line.slice(0, 32000) };
   }
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll jules without external_id');
   if (!execRunner && unwrapWinNpmShim(exe, []).isShellShim) {
@@ -163,7 +157,7 @@ export async function runDotsGithubTurn(db, {
     checkCliExit(res, 'gh issue view');
     const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
     const done = String(parsed?.state || '').toUpperCase() === 'CLOSED' || (Array.isArray(parsed?.comments) && parsed.comments.length > 0);
-    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, dry_run: false, text: String(res.stdout || '').trim().slice(0, 32000) };
+    return { ok: true, external_id: String(externalId), reattached: true, pending_remote: !done, dry_run: false, workspace_shared: false, changes_applied_locally: false, text: String(res.stdout || '').trim().slice(0, 32000) };
   }
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll dots without issue number');
 
@@ -199,6 +193,19 @@ function resolveMagpieApiKey(agentConfig = {}, env = process.env) {
   return String((configuredEnv && env[configuredEnv]) || env.MAGPIE_API_KEY || '').trim();
 }
 
+function parseHttpRetryAfterHeader(headerVal, nowMs = Date.now()) {
+  const raw = String(headerVal || '').trim();
+  if (!raw) return null;
+  const clamp = (sec) => Math.max(60, Math.min(7 * 86400, Math.round(sec)));
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? clamp(n) : null;
+  }
+  const targetMs = Date.parse(raw);
+  if (Number.isFinite(targetMs) && targetMs > nowMs) return clamp((targetMs - nowMs) / 1000);
+  return parseRetryAfterSeconds(raw, nowMs);
+}
+
 export async function runMagpieTurn(agent, { prompt, stepMs = 60000, env = process.env } = {}) {
   const guard = assertMagpieOAuthClean(agent.config?.magpie_config_paths || null);
   if (!guard.ok) throw makeError('MAGPIE_OAUTH_FORBIDDEN', `Refusing Magpie execution: ${guard.violations[0]?.reason}`);
@@ -211,7 +218,7 @@ export async function runMagpieTurn(agent, { prompt, stepMs = 60000, env = proce
     signal: AbortSignal.timeout(Math.min(stepMs, 60000)),
   }).catch((e) => { throw makeError('MAGPIE_GATEWAY_UNAVAILABLE', `Magpie local gateway unavailable at ${baseUrl}: ${e.message}`); });
   if (res.status === 429) {
-    const ra = parseRetryAfterSeconds(res.headers.get('retry-after') || '');
+    const ra = parseHttpRetryAfterHeader(res.headers.get('retry-after') || '');
     throw makeError('RATE_LIMITED', 'Magpie gateway returned HTTP 429', { is429: true, ...(ra ? { retry_after_s: ra } : {}) });
   }
   if (!res.ok) throw makeError('MAGPIE_HTTP_ERROR', `Magpie HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -225,6 +232,9 @@ export async function runCodyncTurn({
 } = {}) {
   if (externalId) {
     throw makeError('CODYNC_REATTACH_UNSUPPORTED', `Codync reply ${externalId} already recorded; inspect Codync chat instead of resending`);
+  }
+  if (!execRunner && !isToolEnabled('codync', cfg)) {
+    throw makeError('TOOL_DISABLED', 'Codync tool slot is disabled in tools-overlay');
   }
   const bin = execRunner ? 'codync-host' : (getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env));
   if (!bin) throw makeError('CODYNC_NOT_INSTALLED', 'Codync host binary not installed (install leepokai/Codync for isolated persistent bots)');
@@ -247,7 +257,8 @@ export async function runCodyncTurn({
   if (res.code !== 0) throw makeError(res.code === 3 ? 'CODYNC_HOST_OFFLINE' : 'CODYNC_TURN_FAILED', extractCliErrorTail(res, 'codync-host'));
   const parsed = safeJsonParse(String(res.stdout || '').trim(), null);
   const text = String(parsed?.reply ?? parsed?.text ?? parsed?.message ?? res.stdout ?? '').trim();
-  return { ok: true, bot: targetBot, external_id: parsed?.replyId || parsed?.entryId || null, text: text.slice(0, 32000) };
+  // Synchronous --wait turn returns a completed reply_id (NOT an in-flight async external_id, so Round-2 CI resume works cleanly)
+  return { ok: true, bot: targetBot, reply_id: parsed?.replyId || parsed?.entryId || null, external_id: null, text: text.slice(0, 32000) };
 }
 
 async function isLoopbackListening(urlStr) {
@@ -340,6 +351,9 @@ export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig(), age
       : { status: 'needs_auth', available: false, detail: 'run `gh auth login` for Dots GitHub bus' };
   }
   if (driver === 'codync-acp') {
+    if (!isToolEnabled('codync', cfg)) {
+      return { status: 'offline', available: false, detail: 'Codync detached (disabled in tools overlay/env)' };
+    }
     const bin = getToolPath('codync', cfg) || findOnPath(['codync-host', 'codync'], process.env);
     const live = await isLoopbackListening(cfg?.integrations?.codyncHostUrl || 'http://127.0.0.1:19222');
     if (live) return { status: 'online', available: true, detail: 'Codync host live' };
@@ -348,6 +362,9 @@ export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig(), age
       : { status: 'offline', available: false, detail: 'Codync not installed' };
   }
   if (driver === 'magpie-api') {
+    if (!isToolEnabled('magpie-cli', cfg)) {
+      return { status: 'offline', available: false, detail: 'Magpie detached (disabled in tools overlay/env)' };
+    }
     const oauth = assertMagpieOAuthClean(agentConfig?.magpie_config_paths || null);
     if (!oauth.ok) return { status: 'offline', available: false, detail: 'BLOCKED: oauth detected in magpie config' };
     const bin = getToolPath('magpie-cli', cfg);

@@ -87,7 +87,7 @@ function readDbSummaryReadOnly(cfg) {
     db = new DatabaseSync(cfg.dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 100;');
     const agents = db.prepare('SELECT status FROM agents WHERE enabled = 1').all();
-    const active = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('running', 'dispatched')").get().n;
+    const active = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('running', 'dispatched', 'finalizing')").get().n;
     const pending = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get().n;
     const cooldowns = db.prepare('SELECT COUNT(*) AS n FROM cooldowns WHERE until_at > ?').get(nowIso()).n;
     return {
@@ -164,9 +164,9 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
   guard.unref();
   const emptyOut = client === 'antigravity' ? '{}' : '';
   try {
-    const ev = String(event || 'session-start').toLowerCase();
-    if (ev === 'post-tool') return { ok: true, output: emptyOut };
-    if (ev === 'prompt-route' || ev === 'user-prompt-submit' || ev === 'before-agent' || ev === 'pre-invocation') {
+    const ev = String(event || 'session-start').trim().toLowerCase().replace(/[\s_-]+/g, '');
+    if (ev === 'posttool' || ev === 'posttooluse') return { ok: true, output: emptyOut };
+    if (ev === 'promptroute' || ev === 'userpromptsubmit' || ev === 'beforeagent' || ev === 'preinvocation') {
       if (String(env.COLLAB_HUB_AUTO_ROUTE ?? '1') === '0') return { ok: true, output: emptyOut };
       const rawIn = String(stdinText || '').trim();
       const parsed = safeJsonParse(rawIn, null);
@@ -192,7 +192,7 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
       const eventName = client === 'gemini' ? 'BeforeAgent' : (client === 'antigravity' ? 'PreInvocation' : 'UserPromptSubmit');
       return { ok: true, output: formatContextPayload(client, eventName, hit.directive) };
     }
-    if (ev === 'stop' || ev === 'after-agent') {
+    if (ev === 'stop' || ev === 'afteragent') {
       return { ok: true, output: handleStopHook({ client, stdinText, cwd, env }) };
     }
     const summary = readDbSummaryReadOnly(cfg);

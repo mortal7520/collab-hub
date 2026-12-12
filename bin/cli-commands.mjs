@@ -14,7 +14,9 @@ import { runBlindReview } from '../adapters/review.mjs';
 import { mergeWorktree, previewMergeWithWeave, removeWorktree, setupGitWeaveRepo } from '../adapters/vcs.mjs';
 
 function parseFileSets(raw) {
-  return raw ? String(raw).split(';').map((g) => g.split(',').map((s) => s.trim()).filter(Boolean)).filter((g) => g.length > 0) : [];
+  if (raw === undefined || raw === false) return [];
+  if (typeof raw !== 'string') return raw;
+  return raw.split(';').map((g) => g.split(','));
 }
 
 function parseList(raw) {

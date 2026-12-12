@@ -2,10 +2,12 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { assertSafeId, makeError, resolveRuntimeConfig, safeJsonParse, toWslPath } from '../core/config.mjs';
+import { assertSafeId, makeError, raceWithTimeout, resolveRuntimeConfig, safeJsonParse, toWslPath } from '../core/config.mjs';
 import { runProcess } from '../core/proc.mjs';
 
 const execFileAsync = promisify(execFile);
+const MUSE_PROBE_CACHE = new Map();
+const MUSE_PROBE_INFLIGHT = new Map();
 const MUSE_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled', 'expired']);
 const MUSE_RUNNING = new Set(['pending', 'queued', 'running', 'in_progress', 'dispatched', 'accepted', 'waiting', 'delivered', 'claimed', 'processing', 'started']);
 const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied', 'answered']);
@@ -128,40 +130,89 @@ export function extractMuseToolsEnvelope(tincanTaskFile, cfg = resolveRuntimeCon
   return { ok: true, tool: 'muse-tools:extract-tincan', attestation_required: true, data: safeJsonParse(raw, { raw }) };
 }
 
-function probeMuseVia9p(wslDistro, musePublisherSocket) {
-  if (!/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
+function isMuseRelayArgv(argv, expectedExe = '') {
+  if (!Array.isArray(argv) || argv.length === 0) return false;
+  const exe0 = String(argv[0] || '');
+  const exeBase = exe0.split('/').pop()?.toLowerCase() || '';
+  const exeMatches = /tincan-workbench/.test(exeBase) || (expectedExe && exe0 === expectedExe);
+  if (!exeMatches) return false;
+  return argv.includes('relay') || argv.some((a) => a === 'workswarm-muse-relay');
+}
+
+async function probeMuseVia9pAsync(wslDistro, musePublisherSocket, { baseOverride = null, timeoutMs = 2500 } = {}) {
+  if (!baseOverride && !/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
   if (!musePublisherSocket || !musePublisherSocket.startsWith('/') || musePublisherSocket.includes('..')) return null;
-  const base = `//wsl.localhost/${wslDistro}`;
-  try {
-    const idx = musePublisherSocket.lastIndexOf('/');
-    const sockDir = idx > 0 ? musePublisherSocket.slice(0, idx) : '/';
-    const sockName = musePublisherSocket.slice(idx + 1);
-    if (!sockName || !fs.readdirSync(`${base}${sockDir}`).includes(sockName)) return null;
-    const rp = safeJsonParse(fs.readFileSync(`${base}${sockDir}/runtime-process.json`, 'utf8'), null);
+  const base = baseOverride || `//wsl.localhost/${wslDistro}`;
+  const idx = musePublisherSocket.lastIndexOf('/');
+  const sockDir = idx > 0 ? musePublisherSocket.slice(0, idx) : '/';
+  const sockName = musePublisherSocket.slice(idx + 1);
+  if (!sockName) return null;
+
+  const runCheck = async () => {
+    const entries = await fs.promises.readdir(`${base}${sockDir}`);
+    if (!entries.includes(sockName)) return null;
+    const rawRp = await fs.promises.readFile(`${base}${sockDir}/runtime-process.json`, 'utf8');
+    const rp = safeJsonParse(rawRp, null);
     const pid = Number(rp?.pid);
     if (!Number.isInteger(pid) || pid <= 0) return null;
-    const cmd = fs.readFileSync(`${base}/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-    if (/tincan-workbench|workswarm-muse-relay/i.test(cmd)) {
+    const rawCmd = await fs.promises.readFile(`${base}/proc/${pid}/cmdline`, 'utf8');
+    const argv = rawCmd.split('\0').filter(Boolean);
+    if (isMuseRelayArgv(argv, String(rp?.executable || ''))) {
       return { status: 'online', available: true, detail: `muse tailnet relay live (pid ${pid} via 9P)` };
     }
     return null;
-  } catch { return null; }
+  };
+
+  return raceWithTimeout(runCheck(), timeoutMs, null);
 }
 
-export async function probeMuseDriver(cfg = resolveRuntimeConfig()) {
+export async function probeMuseDriver(cfg = resolveRuntimeConfig(), {
+  baseOverride = null, forceWin32 = false, bypassCache = false, execRunner = null,
+  cacheTtlMs = 60000, failCacheTtlMs = 5000,
+} = {}) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations || {};
-  if (!museOperatorClient || !musePublisherSocket || (process.platform === 'win32' && (!wslDistro || !wslUser))) {
+  if (!museOperatorClient || !musePublisherSocket || ((process.platform === 'win32' || forceWin32) && (!wslDistro || !wslUser))) {
     return { status: 'offline', available: false, detail: 'muse tailnet unconfigured' };
   }
-  if (process.platform === 'win32') {
-    const fast9p = probeMuseVia9p(wslDistro, musePublisherSocket);
-    if (fast9p) return fast9p;
-    try {
-      await execFileAsync('wsl.exe', ['-d', wslDistro, '-u', wslUser, '--exec', '/usr/bin/test', '-S', musePublisherSocket], { timeout: 12000, windowsHide: true });
-      return { status: 'online', available: true, detail: 'muse tailnet Unix socket live' };
-    } catch {
-      return { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };
+  if (process.platform === 'win32' || forceWin32) {
+    const key = `${wslDistro}:${wslUser}:${musePublisherSocket}:${baseOverride || ''}`;
+    if (!bypassCache && !execRunner) {
+      const hit = MUSE_PROBE_CACHE.get(key);
+      if (hit && (Date.now() - hit.ts) < (hit.ok ? cacheTtlMs : failCacheTtlMs)) return hit.res;
+      if (MUSE_PROBE_INFLIGHT.has(key)) return MUSE_PROBE_INFLIGHT.get(key);
     }
+    let p;
+    p = (async () => {
+      try {
+        const fast9p = await probeMuseVia9pAsync(wslDistro, musePublisherSocket, { baseOverride });
+        if (fast9p) {
+          if (!bypassCache && !execRunner) MUSE_PROBE_CACHE.set(key, { ts: Date.now(), ok: true, res: fast9p });
+          return fast9p;
+        }
+        const runner = execRunner || ((file, args, opts) => execFileAsync(file, args, opts));
+        // Verify socket exists AND live process listens (not just a stale socket file)
+        const pyCheck = 'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(2); s.connect(sys.argv[1]); s.close(); print("LIVE")';
+        const { stdout } = await runner(
+          'wsl.exe',
+          ['-d', wslDistro, '-u', wslUser, '--exec', 'python3', '-c', pyCheck, musePublisherSocket],
+          { timeout: 12000, windowsHide: true, encoding: 'utf8' },
+        );
+        const live = String(stdout || '').includes('LIVE');
+        const res = live
+          ? { status: 'online', available: true, detail: 'muse tailnet Unix socket live' }
+          : { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };
+        if (!bypassCache && !execRunner) MUSE_PROBE_CACHE.set(key, { ts: Date.now(), ok: live, res });
+        return res;
+      } catch {
+        const res = { status: 'offline', available: false, detail: 'muse tailnet relay socket offline' };
+        if (!bypassCache && !execRunner) MUSE_PROBE_CACHE.set(key, { ts: Date.now(), ok: false, res });
+        return res;
+      } finally {
+        if (MUSE_PROBE_INFLIGHT.get(key) === p) MUSE_PROBE_INFLIGHT.delete(key);
+      }
+    })();
+    if (!bypassCache && !execRunner) MUSE_PROBE_INFLIGHT.set(key, p);
+    return p;
   }
   return fs.existsSync(musePublisherSocket)
     ? { status: 'online', available: true, detail: 'muse tailnet Unix socket live' }

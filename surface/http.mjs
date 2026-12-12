@@ -19,14 +19,16 @@ function readJsonBody(req) {
     if (!ct.startsWith('application/json')) {
       return reject(Object.assign(new Error('Content-Type must be application/json'), { status_code: 415, code: 'UNSUPPORTED_MEDIA_TYPE' }));
     }
-    let buf = '';
+    const chunks = [];
     let bytes = 0;
     req.on('data', (chunk) => {
-      bytes += chunk.length;
+      const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += bufChunk.length;
       if (bytes > MAX_BODY_BYTES) { reject(Object.assign(new Error('Body too large'), { status_code: 413 })); req.destroy(); return; }
-      buf += chunk.toString('utf8');
+      chunks.push(bufChunk);
     });
     req.on('end', () => {
+      const buf = Buffer.concat(chunks).toString('utf8');
       if (!buf.trim()) return resolve({});
       const parsed = safeJsonParse(buf, null);
       if (parsed === null || typeof parsed !== 'object') return reject(Object.assign(new Error('Invalid JSON body'), { status_code: 400 }));

@@ -254,7 +254,7 @@ test('P0-4 + P1-1: pinned member refuses silent cross-family failover, 429 date 
   assert.equal(res.error_code, 'RATE_LIMITED');
 
   // Dispatched remote task polled 5 times MUST NOT trip RESTART_BREAKER_TRIPPED!
-  const cloud = createTask(db, { prompt: 'long cloud job', member: 'codex-cloud' });
+  const cloud = createTask(db, { prompt: 'long cloud review', member: 'codex-cloud', intent: 'review' });
   let polls = 0;
   const mockCloud = async (_a, opts) => {
     if (!opts.externalId) {
@@ -468,8 +468,8 @@ test('Review fixes #2, #5, #9, #19: reconciler CAS guard, remote poll step sync/
     assert.ok(recPre.orphaned_tasks.includes(dshPreDispatch.id));
 
     // Important #9: pollOneDispatchedTask syncs steps on completion AND transitions terminal remote failures to failed
-    const okRemote = createTask(db, { prompt: 'remote ok', member: 'muse' });
-    const failRemote = createTask(db, { prompt: 'remote fail', member: 'muse' });
+    const okRemote = createTask(db, { prompt: 'remote ok', member: 'muse', intent: 'research' });
+    const failRemote = createTask(db, { prompt: 'remote fail', member: 'muse', intent: 'research' });
     await executeTask(db, okRemote.id, {
       testExecutor: async (_a, opts) => { opts.onExternalRef?.({ external_id: 'm_ok_1' }); return { ok: true, external_id: 'm_ok_1', pending_remote: true, text: 'queued' }; },
     });

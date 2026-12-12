@@ -76,6 +76,7 @@
       "version": "3.54.0",
       "version_args": ["--version"],
       "sha256_win32": "4871a26178a4cd7648cd7aaf66848679153081c17868322b33bc55746c3de2c3",
+      "sha256_linux": "1161c2a476651808fd388fa9f88f943999a7d06e7ea1de199d4a2645bc6416a3",
       "license": "MIT",
       "upstream": "https://github.com/fallow-rs/fallow",
       "purpose": "JS/TS dead code, circular dependency, clone, and complexity CI gate"

@@ -36,6 +36,20 @@ export function makeError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
 
+export async function raceWithTimeout(promise, timeoutMs, fallback = null) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), timeoutMs); timer.unref?.(); }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function readTextSafe(filePath, fallback = '') {
   try { return fs.readFileSync(filePath, 'utf8'); } catch { return fallback; }
 }

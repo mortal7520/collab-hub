@@ -17,9 +17,55 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Enforce <5,000 LOC thin-shell budget & hygiene
+      - name: Enforce layer boundaries, zero-dep hygiene & license policy
         run: node scripts/check-budget.mjs
       - name: Verify cross-host plugin manifests stay in sync
         run: node scripts/sync-hosts.mjs --check
+      - name: Enforce zero dead code & zero duplication (pinned fallow@3.54.0)
+        shell: bash
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const manifest = JSON.parse(fs.readFileSync('tools.json', 'utf8'));
+          const tool = manifest.tools.find((t) => t.name === 'fallow');
+          const isWin = process.platform === 'win32';
+          const asset = isWin ? 'fallow-win32-x64-msvc.exe' : 'fallow-linux-x64-gnu';
+          const expectedSha = isWin ? tool?.sha256_win32 : tool?.sha256_linux;
+          if (!tool?.version || !expectedSha) throw new Error('Missing pinned fallow version/sha256 in tools.json');
+
+          const outDir = path.join(process.env.RUNNER_TEMP || process.cwd(), 'fallow-ci');
+          fs.mkdirSync(outDir, { recursive: true });
+          const outBin = path.join(outDir, isWin ? 'fallow.exe' : 'fallow');
+          const url = `https://github.com/fallow-rs/fallow/releases/download/v${tool.version}/${asset}`;
+
+          let buf = null;
+          let lastErr = null;
+          for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+              const res = await fetch(url, { redirect: 'follow' });
+              if (res.ok) { buf = Buffer.from(await res.arrayBuffer()); break; }
+              lastErr = new Error(`Failed downloading ${url}: HTTP ${res.status}`);
+            } catch (err) {
+              lastErr = err;
+            }
+            if (attempt < 3) await new Promise((r) => setTimeout(r, 1000));
+          }
+          if (!buf) throw lastErr || new Error(`Failed downloading ${url}`);
+          const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+          if (actualSha !== expectedSha.toLowerCase()) {
+            throw new Error(`fallow SHA-256 mismatch: got ${actualSha}, expected ${expectedSha}`);
+          }
+          fs.writeFileSync(outBin, buf);
+          if (!isWin) fs.chmodSync(outBin, 0o755);
+          if (process.env.GITHUB_ENV) fs.appendFileSync(process.env.GITHUB_ENV, `COLLAB_HUB_TOOL_FALLOW_BIN=${outBin}\n`);
+          if (process.env.GITHUB_PATH) fs.appendFileSync(process.env.GITHUB_PATH, `${outDir}\n`);
+
+          execFileSync(outBin, ['dead-code', '--fail-on-issues', '--quiet'], { stdio: 'inherit' });
+          execFileSync(outBin, ['dupes', '--fail-on-issues', '--quiet'], { stdio: 'inherit' });
+          EOF
       - name: Run behavioral & adapter tests
         run: node --test test/*.test.mjs

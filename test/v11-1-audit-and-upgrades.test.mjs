@@ -270,6 +270,7 @@ test('D13: Working-tree blind review runs real sem diff when sem binary is insta
     const pkt = buildBlindReviewPacket({ repoDir: dir, workingTree: true, spec: 'Add div' });
     assert.equal(pkt.sem.ok, true);
     assert.equal(pkt.sem.range, 'WORKING_TREE');
+    assert.match(JSON.stringify(pkt.sem.diff), /\bdiv\b/, 'sem diff must include newly added div function');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -393,7 +394,44 @@ test('D7 + M17: Mail lease hanging on file_reservation_paths sets uncertain_time
 
 test('I9: probeEngines isolates individual probe throws and completes bounded-concurrency pass', async () => {
   const db = openDb(':memory:');
-  const res = await probeEngines(db, { appRoot: os.tmpdir(), dataDir: os.tmpdir(), statusDir: os.tmpdir(), integrations: {} }, { concurrency: 2 });
-  assert.equal(res.length, 11);
-  db.close();
+  try {
+    let active = 0;
+    let peak = 0;
+    const res = await probeEngines(db, { appRoot: os.tmpdir(), dataDir: os.tmpdir(), statusDir: os.tmpdir(), integrations: {} }, {
+      concurrency: 2,
+      probeFn: async (a) => {
+        active += 1;
+        if (active > peak) peak = active;
+        await new Promise((r) => setTimeout(r, 15));
+        active -= 1;
+        if (a.id === 'jules') throw new Error('boom_jules_probe');
+        return { status: 'online', available: true, detail: 'ok' };
+      },
+    });
+    assert.equal(res.length, 11);
+    assert.ok(peak <= 2, `peak concurrency ${peak} exceeded bound 2`);
+    const jules = res.find((r) => r.id === 'jules');
+    assert.equal(jules.status, 'offline');
+    assert.match(jules.detail, /boom_jules_probe/);
+    assert.equal(res.filter((r) => r.status === 'online').length, 10);
+
+    // T-05: Gemini CLIENT_UNSUPPORTED needs_auth persists across subsequent probeEngines passes
+    db.prepare("UPDATE agents SET status = 'needs_auth', last_error = 'client is no longer supported' WHERE id = 'gemini'").run();
+    const prevKey = process.env.GEMINI_API_KEY;
+    const prevG = process.env.GOOGLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    try {
+      const next = await probeEngines(db, { appRoot: os.tmpdir(), dataDir: os.tmpdir(), statusDir: os.tmpdir(), integrations: {} }, {
+        concurrency: 2,
+        probeFn: async () => ({ status: 'online', available: true, detail: 'mock' }),
+      });
+      assert.equal(next.find((r) => r.id === 'gemini').status, 'needs_auth');
+    } finally {
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+      if (prevG !== undefined) process.env.GOOGLE_API_KEY = prevG;
+    }
+  } finally {
+    db.close();
+  }
 });

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { assertSafeGitRev, makeError, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
+import { unwrapWinNpmShim } from '../drivers/cli.mjs';
 
 export function resolveGitSha(repoDir, ref) {
   try {
@@ -78,7 +79,10 @@ export function runFallowCheck(repoDir, { changedSince = null, cfg = resolveRunt
   const args = changedSince
     ? ['audit', '--changed-since', assertSafeGitRev(changedSince), '--format', 'json']
     : ['--format', 'json'];
-  const r = spawnSync(bin, args, { cwd: repoDir, encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  const unwrapped = unwrapWinNpmShim(bin, args);
+  const runExe = unwrapped.isShellShim ? (process.env.ComSpec || 'cmd.exe') : unwrapped.exe;
+  const runArgs = unwrapped.isShellShim ? ['/d', '/s', '/c', bin, ...args] : unwrapped.args;
+  const r = spawnSync(runExe, runArgs, { cwd: repoDir, encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
   const parsed = safeJsonParse(String(r.stdout || ''), null);
   if (parsed) return { ok: !r.error && r.status === 0, tool: changedSince ? 'fallow:audit' : 'fallow', findings: r.status !== 0, report: parsed };
   return { ok: false, tool: 'fallow', error: String(r.stderr || r.error?.message || '').trim().slice(0, 240) };
@@ -103,8 +107,28 @@ export async function checkWriteHubFactLock({ draftText = '', evidenceText = '',
     });
     if (!res.ok) return { ok: false, skipped: true, reason: `HTTP ${res.status}` };
     const data = safeJsonParse(await res.text(), null);
-    if (!data) return { ok: false, skipped: true, reason: 'invalid_json' };
-    return { ...data, ok: true, tool: 'writehub:fact-lock', passed: data.passed !== false && Number(data.blocking_count || 0) === 0 };
+    if (!data || typeof data !== 'object') return { ok: false, skipped: true, reason: 'invalid_json' };
+    if (data.ok === false) {
+      return { ...data, ok: false, tool: 'writehub:fact-lock', passed: false, reason: String(data.error || data.reason || 'fact_lock_error') };
+    }
+    const presentPassed = Object.hasOwn(data, 'passed');
+    const presentBlocking = Object.hasOwn(data, 'blocking_count');
+    const hasPassed = presentPassed && typeof data.passed === 'boolean';
+    const hasBlocking = presentBlocking
+      && typeof data.blocking_count === 'number'
+      && Number.isInteger(data.blocking_count)
+      && data.blocking_count >= 0;
+    if (presentPassed && !hasPassed) {
+      return { ...data, ok: false, unverified: true, tool: 'writehub:fact-lock', passed: false, reason: 'invalid_passed_field' };
+    }
+    if (presentBlocking && !hasBlocking) {
+      return { ...data, ok: false, unverified: true, tool: 'writehub:fact-lock', passed: false, reason: 'invalid_blocking_count_field' };
+    }
+    if (!hasPassed && !hasBlocking) {
+      return { ...data, ok: false, unverified: true, tool: 'writehub:fact-lock', passed: false, reason: 'missing_verdict_fields' };
+    }
+    const passed = (hasPassed ? data.passed : true) && (hasBlocking ? data.blocking_count === 0 : true);
+    return { ...data, ok: true, tool: 'writehub:fact-lock', passed };
   } catch (err) {
     return { ok: false, skipped: true, reason: `WriteHub unavailable (${err.message})` };
   }

@@ -89,13 +89,21 @@ function isInsideRoot(rootCanon, targetCanon) {
 }
 
 export function validateSandboxPath(targetPath, workspaceRoot, { mode = 'read', policy = loadSandboxPolicy() } = {}) {
-  const raw = String(targetPath || '').trim();
-  if (!raw || raw.includes('\0')) throw makeError('SANDBOX_PATH_INVALID', 'Empty or NUL-containing sandbox path');
+  if (typeof targetPath !== 'string') throw makeError('SANDBOX_PATH_INVALID', 'Non-string sandbox path');
+  const raw = targetPath;
+  if (!raw || !raw.trim() || raw.includes('\0')) throw makeError('SANDBOX_PATH_INVALID', 'Empty or NUL-containing sandbox path');
+  if (raw !== raw.trim()) {
+    throw makeError('SANDBOX_PATH_INVALID', `Leading or trailing whitespace in sandbox path rejected: "${raw}"`);
+  }
   if (/^(?:\\\\|\/\/)/.test(raw)) throw makeError('SANDBOX_PATH_FORBIDDEN', `UNC or device path rejected: "${raw}"`);
   if (process.platform === 'win32') {
     if (DRIVE_RELATIVE_RE.test(raw)) throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows drive-relative path rejected: "${raw}"`);
     const afterDrive = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.slice(2) : raw;
     if (afterDrive.includes(':')) throw makeError('SANDBOX_PATH_FORBIDDEN', `Windows Alternate Data Stream syntax rejected: "${raw}"`);
+  }
+  const rawSegs = raw.replaceAll('\\', '/').split('/');
+  if (rawSegs.some((seg) => seg !== '' && (seg.trim() === '' || seg !== seg.trim()))) {
+    throw makeError('SANDBOX_PATH_INVALID', `Whitespace-only or padded path segment rejected: "${raw}"`);
   }
 
   const rootCanon = resolveCanonicalPath(workspaceRoot);
@@ -208,7 +216,7 @@ function probeWslSandbox(cfg = resolveRuntimeConfig(), { skipWsl = false } = {})
     const bwrapPath = m ? m[1].trim() : null;
     const bwrap = Boolean(bwrapPath);
     const unshare = out.includes('UNSHARE=1');
-    return { distro, user: user || null, bwrap, bwrap_path: bwrapPath, unshare, os_enforced: bwrap || unshare };
+    return { distro, user: user || null, bwrap, bwrap_path: bwrapPath, unshare, os_enforced: bwrap };
   } catch {
     return { distro, user: user || null, bwrap: false, bwrap_path: null, unshare: false, os_enforced: false };
   }

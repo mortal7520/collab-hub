@@ -26,7 +26,22 @@ test('Gate #8: tools --verify validates real binaries, SHA-256, SPDX licenses, a
   const report = verifyTools({ cfg, writeStatus: false });
   assert.equal(report.license_violations, 0);
   assert.equal(report.magpie_oauth_guard.ok, true);
-  if (report.summary.verified === 0) { t.skip('No OSS binaries present in CI'); return; }
+  // P4-02: Always validate installed enabled tools (especially pinned fallow SHA-256) regardless of whether core binaries exist
+  const fallow = report.tools.find((x) => x.name === 'fallow');
+  if (fallow && fallow.enabled && fallow.status !== 'missing') {
+    assert.equal(fallow.status, 'verified', `Installed fallow must pass verification: ${JSON.stringify(fallow)}`);
+    if (process.platform === 'win32' || process.platform === 'linux') {
+      assert.equal(fallow.sha256_match, true, `Installed fallow SHA-256 must match tools.json: ${JSON.stringify(fallow)}`);
+    }
+  }
+  const failedPresent = report.tools.filter((x) => x.enabled && x.status === 'failed');
+  assert.deepEqual(failedPresent, [], `Present enabled tools must pass verification: ${JSON.stringify(failedPresent)}`);
+  const coreTools = report.tools.filter((x) => x.role === 'core' && x.enabled);
+  const presentCore = coreTools.filter((x) => x.status !== 'missing');
+  if (presentCore.length === 0) {
+    t.skip('No core OSS binaries installed in this environment');
+    return;
+  }
   assert.equal(report.ok, true, `Expected all present core tools verified: ${JSON.stringify(report.tools)}`);
 });
 
@@ -115,12 +130,22 @@ test('Real OSS binary: Ataraxy-Labs/sem diff + sem certify review certificate', 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('Real OSS binary: fallow-rs/fallow runs on CollabHub v10 repository itself', (t) => {
+test('Real OSS binary: fallow-rs/fallow enforces 0 dead code and 0 clone groups on CollabHub itself', (t) => {
   const cfg = resolveRuntimeConfig();
-  if (!getToolPath('fallow', cfg)) { t.skip('fallow binary not installed'); return; }
+  const fallowBin = getToolPath('fallow', cfg);
+  if (!fallowBin) {
+    if (process.env.CI) assert.fail('fallow binary must be installed on CI runners');
+    t.skip('fallow binary not installed');
+    return;
+  }
   const res = runFallowCheck(REPO_ROOT, { cfg });
   assert.equal(res.tool, 'fallow');
+  assert.equal(res.ok, true, `fallow check failed: ${res.error || ''}`);
   assert.ok(res.report && typeof res.report === 'object');
+  const deadIssues = Number(res.report?.check?.summary?.total_issues ?? res.report?.check?.total_issues ?? -1);
+  const cloneGroups = Number(res.report?.dupes?.stats?.clone_groups ?? -1);
+  assert.equal(deadIssues, 0, `expected 0 dead-code issues, got ${deadIssues}`);
+  assert.equal(cloneGroups, 0, `expected 0 clone groups, got ${cloneGroups}`);
 });
 
 test('Real OSS binary: caveman-engine compress + lossless retrieve roundtrip', (t) => {

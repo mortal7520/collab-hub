@@ -17,9 +17,10 @@ const WEAVE_SETUP_END = '# END collab-hub-weave-setup';
 
 function git(repoDir, args, { env = process.env, input = undefined, allowFail = false } = {}) {
   const r = spawnSync('git', args, { cwd: repoDir, env, input, encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
-  if (!r.error && r.status === 0) return { ok: true, code: 0, stdout: String(r.stdout || ''), stderr: String(r.stderr || '') };
-  const msg = String(r.stderr || r.error?.message || r.stdout || `exit ${r.status}`).trim();
-  if (allowFail) return { ok: false, code: r.status ?? 1, stdout: String(r.stdout || ''), stderr: msg };
+  const rawStderr = String(r.stderr || '').trim();
+  if (!r.error && r.status === 0) return { ok: true, code: 0, error: null, stdout: String(r.stdout || ''), stderr: String(r.stderr || ''), rawStderr };
+  const msg = String(rawStderr || r.error?.message || r.stdout || `exit ${r.status}`).trim();
+  if (allowFail) return { ok: false, code: r.status, error: r.error ? String(r.error.code || r.error.message) : null, stdout: String(r.stdout || ''), stderr: msg, rawStderr };
   throw makeError('GIT_FAILED', `git ${args.join(' ')} failed: ${msg.slice(0, 240)}`);
 }
 
@@ -144,13 +145,15 @@ function parsePorcelainZ(raw) {
  * Unstages everything before staging safe non-secret/non-protected files (prevents pre-staged secret commits),
  * disables GPG signing (`commit.gpgsign=false`), and catches errors cleanly without corrupting completed tasks.
  */
-export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 'worker', summary = '' } = {}) {
+export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 'worker', summary = '', gitRunner = null } = {}) {
+  const runGit = gitRunner || git;
   try {
-    if (!worktreePath || !fs.existsSync(worktreePath)) return { committed: false, reason: 'missing_worktree' };
-    const branch = git(worktreePath, ['symbolic-ref', '--short', 'HEAD'], { allowFail: true }).stdout.trim();
-    if (!branch.startsWith('collab/')) return { committed: false, reason: 'non_collab_branch', branch };
-    const st = git(worktreePath, ['status', '--porcelain', '-z', '--untracked-files=all'], { allowFail: true });
-    if (!st.ok || !st.stdout) return { committed: false, reason: 'clean', branch };
+    if (!worktreePath || !fs.existsSync(worktreePath)) return { committed: false, ok: false, reason: 'missing_worktree' };
+    const branch = runGit(worktreePath, ['symbolic-ref', '--short', 'HEAD'], { allowFail: true }).stdout.trim();
+    if (!branch.startsWith('collab/')) return { committed: false, ok: false, reason: 'non_collab_branch', branch };
+    const st = runGit(worktreePath, ['status', '--porcelain', '-z', '--untracked-files=all'], { allowFail: true });
+    if (!st.ok) return { committed: false, ok: false, reason: 'status_failed', branch, error: String(st.stderr || 'git status failed').trim().slice(0, 240) };
+    if (!st.stdout) return { committed: false, ok: true, reason: 'clean', branch };
 
     const safeFiles = [];
     const skippedSecrets = [];
@@ -162,34 +165,64 @@ export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 
       else safeFiles.push(file);
     }
 
-    // Always clear any pre-staged secrets/protected entries from index before staging safeFiles (handles unborn HEAD too)
-    const resetRes = git(worktreePath, ['reset', '--quiet'], { allowFail: true });
-    if (!resetRes.ok) git(worktreePath, ['rm', '--cached', '-r', '--quiet', '--', '.'], { allowFail: true });
+    // Explicitly distinguish confirmed normal HEAD vs confirmed unborn HEAD (NEVER run git rm --cached -r on a repo with HEAD or probe errors!)
+    const headCheck = runGit(worktreePath, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { allowFail: true });
+    const hasHead = headCheck.ok && /^[0-9a-f]{40,64}$/i.test(headCheck.stdout.trim());
+    if (hasHead) {
+      const resetRes = runGit(worktreePath, ['reset', '--quiet'], { allowFail: true });
+      if (!resetRes.ok) {
+        return { committed: false, ok: false, reason: 'reset_failed', branch, error: String(resetRes.stderr || 'git reset failed').trim().slice(0, 240) };
+      }
+    } else {
+      const refCheck = runGit(worktreePath, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { allowFail: true });
+      const looksUnborn = !headCheck.error && headCheck.code === 1 && !headCheck.rawStderr
+        && !refCheck.ok && !refCheck.error && refCheck.code === 1 && !refCheck.rawStderr;
+      if (!looksUnborn) {
+        return { committed: false, ok: false, reason: 'head_check_failed', branch, error: String(headCheck.stderr || refCheck.stderr || 'git HEAD check failed').trim().slice(0, 240) };
+      }
+      const rmRes = runGit(worktreePath, ['rm', '--cached', '-r', '--quiet', '--ignore-unmatch', '--', '.'], { allowFail: true });
+      if (!rmRes.ok) {
+        return { committed: false, ok: false, reason: 'reset_failed', branch, error: String(rmRes.stderr || 'git rm --cached failed').trim().slice(0, 240) };
+      }
+    }
     if (!safeFiles.length) {
       const reason = skippedSecrets.length ? 'only_secrets' : (skippedProtected.length ? 'only_protected' : 'clean');
-      return { committed: false, reason, branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+      return { committed: false, ok: true, reason, branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
     }
 
-    const addRes = git(worktreePath, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+    const addRes = runGit(worktreePath, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], {
       input: `${safeFiles.join('\0')}\0`, allowFail: true,
     });
-    if (!addRes.ok) return { committed: false, reason: 'commit_failed', branch, error: addRes.stderr.slice(0, 240) };
+    if (!addRes.ok) return { committed: false, ok: false, reason: 'stage_failed', branch, error: String(addRes.stderr || 'git add failed').trim().slice(0, 240) };
 
-    const staged = git(worktreePath, ['diff', '--cached', '--name-only'], { allowFail: true }).stdout.trim();
-    if (!staged) return { committed: false, reason: 'nothing_staged', branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+    const stagedRes = runGit(worktreePath, ['diff', '--cached', '--no-renames', '--name-only', '-z'], { allowFail: true });
+    if (!stagedRes.ok) return { committed: false, ok: false, reason: 'diff_cached_failed', branch, error: String(stagedRes.stderr || 'git diff --cached failed').trim().slice(0, 240) };
+    const stagedFiles = stagedRes.stdout.split('\0').filter(Boolean);
+    if (!stagedFiles.length) return { committed: false, ok: true, reason: 'nothing_staged', branch, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+
+    const expectedSet = new Set(safeFiles.map((f) => f.replaceAll('\\', '/')));
+    const unexpectedStaged = stagedFiles.filter((f) => !expectedSet.has(f.replaceAll('\\', '/')));
+    if (unexpectedStaged.length) {
+      return {
+        committed: false, ok: false, reason: 'unexpected_staged_changes', branch,
+        unexpected_files: unexpectedStaged,
+        error: `Refusing commit: unexpected staged files outside safe set (${unexpectedStaged.slice(0, 5).join(', ')})`,
+      };
+    }
 
     const title = String(summary || `snapshot ${member} worktree changes`).replace(/\s+/g, ' ').trim().slice(0, 72);
     const msg = `chore(collab): ${title}\n\nCollabHub-Task: ${taskId}\nCollabHub-Author: ${member}`;
-    const cRes = git(worktreePath, [
+    const cRes = runGit(worktreePath, [
       '-c', `user.name=CollabHub (${member})`,
       '-c', `user.email=${member}@collab-hub.local`,
       '-c', 'commit.gpgsign=false',
       'commit', '--no-verify', '-m', msg,
     ], { allowFail: true });
-    if (!cRes.ok) return { committed: false, reason: 'commit_failed', branch, error: cRes.stderr.slice(0, 240) };
-    return { committed: true, branch, sha: getHeadSha(worktreePath, 'HEAD'), files: safeFiles, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
+    if (!cRes.ok) return { committed: false, ok: false, reason: 'commit_failed', branch, error: String(cRes.stderr || cRes.stdout || 'git commit failed').trim().slice(0, 240) };
+    const shaRes = runGit(worktreePath, ['rev-parse', 'HEAD'], { allowFail: false });
+    return { committed: true, ok: true, reason: 'committed', branch, sha: shaRes.stdout.trim(), files: safeFiles, skipped_secrets: skippedSecrets, skipped_protected: skippedProtected };
   } catch (err) {
-    return { committed: false, reason: 'commit_failed', error: String(err.message || err).slice(0, 240) };
+    return { committed: false, ok: false, reason: 'commit_failed', error: String(err.message || err).slice(0, 240) };
   }
 }
 

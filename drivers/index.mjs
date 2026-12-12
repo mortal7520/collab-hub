@@ -148,6 +148,9 @@ export async function runEngineTurn(db, agent, opts = {}) {
 }
 
 export async function steerEngine(db, task, message, cfg = resolveRuntimeConfig(), { testExecutor = null } = {}) {
+  if (task?.file_set_corrupt || task?.constraints_corrupt || (task?.status === 'needs_human' && ['CORRUPT_FILE_SET', 'CORRUPT_CONSTRAINTS', 'FILE_SET_CHANGED'].includes(task?.error_code))) {
+    throw makeError('CORRUPT_FILE_SET', `Refusing to steer corrupt or quarantined task "${task?.id || 'unknown'}"`, { status_code: 409 });
+  }
   const agent = listAgents(db).find((a) => a.id === task.member);
   if (!agent) throw makeError('AGENT_NOT_FOUND', `Unknown engine "${task.member}"`);
   if (agent.driver === 'dsh-baton' && task.session_id) return steerDshSession(task, message, cfg);
@@ -176,13 +179,14 @@ async function probeOneAgent(a, cfg) {
   return { status: a.enabled ? 'online' : 'offline', available: Boolean(a.enabled), detail: 'configured' };
 }
 
-export async function probeEngines(db, cfg = resolveRuntimeConfig(), { concurrency = 2 } = {}) {
+export async function probeEngines(db, cfg = resolveRuntimeConfig(), { concurrency = 2, probeFn = null } = {}) {
   const agents = listAgents(db);
   const now = nowIso();
   const upd = db.prepare('UPDATE agents SET status = ?, fail_streak = ?, last_probe_at = ?, last_error = ? WHERE id = ?');
   const results = [];
   const probed = new Array(agents.length);
   let cursor = 0;
+  const runProbe = typeof probeFn === 'function' ? probeFn : probeOneAgent;
 
   // Bounded concurrency prevents 11-way subprocess probe storms on 16 GB RAM hosts; isolate per-agent probe errors
   const workers = Array.from({ length: Math.min(Math.max(1, Number(concurrency) || 2), agents.length) }, async () => {
@@ -190,7 +194,7 @@ export async function probeEngines(db, cfg = resolveRuntimeConfig(), { concurren
       const idx = cursor++;
       const a = agents[idx];
       try {
-        probed[idx] = { a, r: await probeOneAgent(a, cfg) };
+        probed[idx] = { a, r: await runProbe(a, cfg) };
       } catch (err) {
         probed[idx] = { a, r: { status: 'offline', available: false, detail: `probe error: ${String(err?.message || err).slice(0, 160)}` } };
       }

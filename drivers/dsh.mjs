@@ -2,11 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { makeError, PKG_VERSION, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
+import { makeError, PKG_VERSION, raceWithTimeout, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { killProcessTree } from '../core/proc.mjs';
 
 const execFileAsync = promisify(execFile);
 const DSH_PROBE_CACHE = new Map();
+const DSH_PROBE_INFLIGHT = new Map();
 
 const BATON_POOL = new Map();
 const DSH_TERMINAL_OK = new Set(['completed', 'done', 'succeeded', 'finished', 'idle', 'ended']);
@@ -167,57 +168,99 @@ export async function steerDshSession(task, message, cfg = resolveRuntimeConfig(
   return { ok: true, transport: 'dsh-baton:steer', result: r };
 }
 
-function probeDshVia9p(wslDistro, dshSocket) {
-  if (!/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
-  if (!dshSocket || !dshSocket.startsWith('/') || dshSocket.includes('..')) return null;
-  const base = `//wsl.localhost/${wslDistro}`;
-  try {
-    const idx = dshSocket.lastIndexOf('/');
-    const sockDir = idx > 0 ? dshSocket.slice(0, idx) : '/';
-    const sockName = dshSocket.slice(idx + 1);
-    if (!sockName || !fs.readdirSync(`${base}${sockDir}`).includes(sockName)) return null;
-    const pids = fs.readdirSync(`${base}/proc`).filter((n) => /^\d+$/.test(n));
-    for (const pid of pids) {
-      try {
-        const cmd = fs.readFileSync(`${base}/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-        if (/(?:dsh-runtimes|dsh-collaboration\/baton|dsh-web)/i.test(cmd)) {
-          return { status: 'online', available: true, detail: `dsh-baton + WSL live (pid ${pid} via 9P)` };
-        }
-      } catch { /* process exited or unreadable */ }
-    }
-    return null;
-  } catch { return null; }
+function isDshServiceArgv(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) return false;
+  const exeBase = String(argv[0] || '').split('/').pop()?.toLowerCase() || '';
+  const isRuntimeBin = /^(?:node|python3?(?:\.\d+)?|dsh-web|dsh)$/.test(exeBase);
+  if (!isRuntimeBin) return false;
+  const scriptArg = String(argv[1] || '');
+  if (exeBase === 'dsh-web') return true;
+  return /\/(?:dsh-runtimes|dsh-collaboration\/baton|dsh-local-gateway)\//.test(scriptArg)
+    && !/\.(?:log|txt|md|bak)$/i.test(scriptArg);
 }
 
-export async function probeDshDriver(cfg = resolveRuntimeConfig()) {
+async function probeDshVia9pAsync(wslDistro, dshSocket, { baseOverride = null, timeoutMs = 2500, maxProcs = 512 } = {}) {
+  if (!baseOverride && !/^[A-Za-z0-9._-]+$/.test(String(wslDistro || ''))) return null;
+  if (!dshSocket || !dshSocket.startsWith('/') || dshSocket.includes('..')) return null;
+  const base = baseOverride || `//wsl.localhost/${wslDistro}`;
+  const idx = dshSocket.lastIndexOf('/');
+  const sockDir = idx > 0 ? dshSocket.slice(0, idx) : '/';
+  const sockName = dshSocket.slice(idx + 1);
+  if (!sockName) return null;
+
+  const deadline = Date.now() + timeoutMs;
+  const runScan = async () => {
+    const entries = await fs.promises.readdir(`${base}${sockDir}`);
+    if (!entries.includes(sockName)) return null;
+    const allEntries = await fs.promises.readdir(`${base}/proc`);
+    const pids = allEntries.filter((n) => /^\d+$/.test(n)).slice(0, maxProcs);
+    let found = null;
+    let cursor = 0;
+    const concurrency = Math.min(16, pids.length);
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (!found && cursor < pids.length && Date.now() < deadline) {
+        const pid = pids[cursor++];
+        try {
+          const raw = await fs.promises.readFile(`${base}/proc/${pid}/cmdline`, 'utf8');
+          const argv = raw.split('\0').filter(Boolean);
+          if (isDshServiceArgv(argv)) {
+            found = { status: 'online', available: true, detail: `dsh-baton + WSL live (pid ${pid} via 9P)` };
+            return;
+          }
+        } catch { /* process exited or unreadable */ }
+      }
+    }));
+    return found;
+  };
+
+  return raceWithTimeout(runScan(), timeoutMs, null);
+}
+
+export async function probeDshDriver(cfg = resolveRuntimeConfig(), {
+  baseOverride = null, forceWin32 = false, bypassCache = false, execRunner = null,
+  cacheTtlMs = 60000, failCacheTtlMs = 5000,
+} = {}) {
   const launcher = cfg?.integrations?.batonLauncher;
   if (!launcher || !fs.existsSync(launcher)) return { status: 'offline', available: false, detail: 'dsh-baton launcher not configured' };
   const { wslDistro, wslUser, dshSocket } = cfg.integrations || {};
-  if (process.platform === 'win32' && wslDistro && wslUser) {
-    const cacheKey = `${wslDistro}:${wslUser}:${dshSocket || ''}`;
-    const hit = DSH_PROBE_CACHE.get(cacheKey);
-    if (hit && (Date.now() - hit.ts) < 60000) return hit.res;
-    const fast9p = probeDshVia9p(wslDistro, dshSocket);
-    if (fast9p) {
-      DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), res: fast9p });
-      return fast9p;
+  if ((process.platform === 'win32' || forceWin32) && wslDistro && wslUser) {
+    const cacheKey = `${wslDistro}:${wslUser}:${dshSocket || ''}:${baseOverride || ''}`;
+    if (!bypassCache && !execRunner) {
+      const hit = DSH_PROBE_CACHE.get(cacheKey);
+      if (hit && (Date.now() - hit.ts) < (hit.ok ? cacheTtlMs : failCacheTtlMs)) return hit.res;
+      if (DSH_PROBE_INFLIGHT.has(cacheKey)) return DSH_PROBE_INFLIGHT.get(cacheKey);
     }
-    try {
-      const checkScript = 'systemctl is-active dsh-web.service >/dev/null 2>&1 && { [ -z "$1" ] || test -S "$1"; } && echo LIVE';
-      const { stdout } = await execFileAsync(
-        'wsl.exe',
-        ['-d', wslDistro, '-u', wslUser, '--exec', '/bin/sh', '-c', checkScript, '_', String(dshSocket || '')],
-        { timeout: 12000, windowsHide: true, encoding: 'utf8' },
-      );
-      const live = String(stdout || '').includes('LIVE');
-      const res = live
-        ? { status: 'online', available: true, detail: 'dsh-baton + WSL dsh-web.service live' }
-        : { status: 'offline', available: false, detail: 'WSL dsh-web.service inactive or baton socket missing' };
-      DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), res });
-      return res;
-    } catch {
-      return { status: 'offline', available: false, detail: 'WSL dsh-web.service probe failed' };
-    }
+    let p;
+    p = (async () => {
+      try {
+        const fast9p = await probeDshVia9pAsync(wslDistro, dshSocket, { baseOverride });
+        if (fast9p) {
+          if (!bypassCache && !execRunner) DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), ok: true, res: fast9p });
+          return fast9p;
+        }
+        const checkScript = 'systemctl is-active dsh-web.service >/dev/null 2>&1 && { [ -z "$1" ] || test -S "$1"; } && echo LIVE';
+        const runner = execRunner || ((file, args, opts) => execFileAsync(file, args, opts));
+        const { stdout } = await runner(
+          'wsl.exe',
+          ['-d', wslDistro, '-u', wslUser, '--exec', '/bin/sh', '-c', checkScript, '_', String(dshSocket || '')],
+          { timeout: 12000, windowsHide: true, encoding: 'utf8' },
+        );
+        const live = String(stdout || '').includes('LIVE');
+        const res = live
+          ? { status: 'online', available: true, detail: 'dsh-baton + WSL dsh-web.service live' }
+          : { status: 'offline', available: false, detail: 'WSL dsh-web.service inactive or baton socket missing' };
+        if (!bypassCache && !execRunner) DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), ok: live, res });
+        return res;
+      } catch {
+        const res = { status: 'offline', available: false, detail: 'WSL dsh-web.service probe failed' };
+        if (!bypassCache && !execRunner) DSH_PROBE_CACHE.set(cacheKey, { ts: Date.now(), ok: false, res });
+        return res;
+      } finally {
+        if (DSH_PROBE_INFLIGHT.get(cacheKey) === p) DSH_PROBE_INFLIGHT.delete(cacheKey);
+      }
+    })();
+    if (!bypassCache && !execRunner) DSH_PROBE_INFLIGHT.set(cacheKey, p);
+    return p;
   }
   return { status: 'online', available: true, detail: 'dsh-baton launcher verified' };
 }

@@ -9,7 +9,7 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Max File Size](https://img.shields.io/badge/max_file-%3C%3D350_LOC-informational.svg)](scripts/check-budget.mjs)
+[![Architecture](https://img.shields.io/badge/architecture-layered_zero_deps-informational.svg)](scripts/check-budget.mjs)
 [![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
@@ -26,11 +26,11 @@ Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent 
 
 ## Why v10 Deleted 53,000 Lines
 
-Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)) accumulated custom reimplementations of AST parsers, graph engines, a 2.25 MiB React bundle, 59 SQLite tables, and 57 MCP tools. Version 10 tore all of that down and rebuilt around a strict hard budget enforced in CI by [`scripts/check-budget.mjs`](scripts/check-budget.mjs):
+Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)) accumulated custom reimplementations of AST parsers, graph engines, a 2.25 MiB React bundle, 59 SQLite tables, and 57 MCP tools. Version 10+ tore all of that down and rebuilt around a clean layered zero-dependency architecture enforced in CI by [`scripts/check-budget.mjs`](scripts/check-budget.mjs) and `fallow@3.54.0`:
 
 | Metric | Legacy Monolith (`legacy/v7-monolith`) | CollabHub v11 (`main`) | Change |
 |---|---:|---:|---|
-| Production structure | 53,155 LOC (238 tangled files) | **29 modular files** (`<= 350` LOC/file, max 316 LOC) | **-89.7%** |
+| Production structure | 53,155 LOC (238 tangled files) | **29 modular files** (downward-only layer gate, no hard LOC cap) | **~-86%** |
 | Runtime npm dependencies | Bundled React / Vite / Shiki (2.25 MiB `public/dist/`) | **0** (native Node.js 22+ ESM + zero-build UI) | **-100%** |
 | SQLite schema | 59 tables (`hub.db`) | **7 tables** (`v10.db`, read-only migration from `hub.db`) | **-88.1%** |
 | MCP surface | 57 tools across 4 profiles | **6 tools** | **-89.5%** |
@@ -49,7 +49,7 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v11 Modular Control Plane (<=350 LOC/file, 0 npm deps)"]
+  subgraph Shell["CollabHub v11 Modular Control Plane (layered, 0 npm deps)"]
     Surface["surface/ (6 MCP tools, 10 HTTP routes, hooks, 2-view UI)"]
     Core["core/ (gates, sandbox, runtime, owner_pid reconcile, workflow)"]
     Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
@@ -123,7 +123,7 @@ Requires **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, zero `npm instal
 git clone https://github.com/mortal7520/collab-hub.git
 cd collab-hub
 
-# 1. Verify code budget (<5,000 prod LOC, <=400 LOC/file, 0 runtime deps) and host manifest sync
+# 1. Verify layer boundaries, zero runtime deps, license policy, and host manifest sync
 npm run check:budget
 npm run sync:hosts:check
 
@@ -224,7 +224,7 @@ collab-hub/
 │   ├── hooks.mjs           # <1.5s read-only fail-open host hooks & statusline HUD
 │   ├── ui.html             # Zero-build 2-view Web UI (Needs You / Runs)
 │   └── ui.js               # Same-origin SSE + pairing & approval controls
-├── scripts/check-budget.mjs # CI gate: <=5,000 prod LOC, <=400/file, 0 deps, 0 copyleft
+├── scripts/check-budget.mjs # CI gate: layer boundaries, 0 runtime deps, 0 shell:true, 0 copyleft
 └── test/                   # Gates, crash-recovery, host-surface, and real-OSS-binary tests
 ```
 

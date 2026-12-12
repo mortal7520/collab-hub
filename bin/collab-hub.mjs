@@ -59,10 +59,10 @@ function readStdinBounded(idleMs = 180, maxMs = 450) {
 
 async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   if (cmd === 'hook') {
-    const ev = String(sub || 'session-start').toLowerCase();
-    const needsStdin = ['prompt-route', 'user-prompt-submit', 'before-agent', 'pre-invocation', 'stop', 'after-agent'].includes(ev);
+    const evKey = String(sub || 'session-start').trim().toLowerCase().replace(/[\s_-]+/g, '');
+    const needsStdin = ['promptroute', 'userpromptsubmit', 'beforeagent', 'preinvocation', 'stop', 'afteragent'].includes(evKey);
     const stdinText = needsStdin ? await readStdinBounded(180, 450) : '';
-    const res = await runHostHook(ev, { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
+    const res = await runHostHook(sub || 'session-start', { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
     if (res.output) process.stdout.write(`${res.output}\n`);
     process.exit(0);
   }

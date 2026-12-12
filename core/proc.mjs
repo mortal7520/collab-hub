@@ -1,5 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { makeError, nowIso } from './config.mjs';
 
@@ -251,12 +252,14 @@ export function runProcess(command, args = [], {
       }
     });
 
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
     child.stdin.on('error', (err) => { if (err.code !== 'EPIPE') abort('STDIN_ERROR', err.message); });
     child.stdout.on('data', (chunk) => {
       lastBeatAt = Date.now();
       bytes += chunk.length;
       if (bytes > maxBytes) { abort('OUTPUT_LIMIT_EXCEEDED', `Process output exceeded ${maxBytes} bytes`); return; }
-      const text = chunk.toString('utf8');
+      const text = typeof chunk === 'string' ? chunk : stdoutDec.write(chunk);
       stdout += text;
       if (onStdoutLine) {
         lineBuf += text;
@@ -270,13 +273,20 @@ export function runProcess(command, args = [], {
     });
     child.stderr.on('data', (chunk) => {
       lastBeatAt = Date.now();
-      const text = chunk.toString('utf8');
+      const text = typeof chunk === 'string' ? chunk : stderrDec.write(chunk);
       if (stderr.length < 65536) stderr += text.slice(0, 65536 - stderr.length);
       try { onStderrChunk?.(text); } catch { /* ignore */ }
     });
     child.on('error', (err) => finish(makeError(err.code === 'ENOENT' ? 'BIN_NOT_FOUND' : 'SPAWN_ERROR', err.message)));
     child.on('close', (code, signal) => {
       if (settled) return;
+      const tailOut = stdoutDec.end();
+      if (tailOut) {
+        stdout += tailOut;
+        if (onStdoutLine) lineBuf += tailOut;
+      }
+      const tailErr = stderrDec.end();
+      if (tailErr && stderr.length < 65536) stderr += tailErr.slice(0, 65536 - stderr.length);
       if (onStdoutLine && lineBuf.trim()) {
         try { onStdoutLine(lineBuf.replace(/\r$/, ''), child.stdin); } catch (err) { finish(err); return; }
       }

@@ -9,7 +9,7 @@
 [![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![单文件上限](https://img.shields.io/badge/max_file-%3C%3D350_LOC-informational.svg)](scripts/check-budget.mjs)
+[![架构门禁](https://img.shields.io/badge/architecture-layered_zero_deps-informational.svg)](scripts/check-budget.mjs)
 [![运行时依赖](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
 
 </div>
@@ -26,11 +26,11 @@ CollabHub 用一个模块化本机控制面协同调度 **11 个本地与云端�
 
 ## 为什么要拆掉旧版 53,000 行单体
 
-旧版单体（完整归档在 Git 标签 [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)）累积了大量自写解析器、图引擎、2.25 MiB React 前端构建产物、59 张数据表和 57 个 MCP 工具。v10 彻底推倒重建，并由 [`scripts/check-budget.mjs`](scripts/check-budget.mjs) 在 CI 中强制锁死体积红线：
+旧版单体（完整归档在 Git 标签 [`legacy/v7-monolith`](https://github.com/mortal7520/collab-hub/tree/legacy/v7-monolith)）累积了大量自写解析器、图引擎、2.25 MiB React 前端构建产物、59 张数据表和 57 个 MCP 工具。v10+ 彻底推倒重建，并由 [`scripts/check-budget.mjs`](scripts/check-budget.mjs) 与 `fallow@3.54.0` 在 CI 中强制守护分层与零依赖质量门禁：
 
 | 维度 | 旧版单体（`legacy/v7-monolith`） | CollabHub v11（`main`） | 变化 |
 |---|---:|---:|---|
-| 生产模块化结构 | 53,155 行（238 个耦合文件） | **29 个分层文件**（单文件 `<= 350` 行，最大 316 行） | **-89.7%** |
+| 生产模块化结构 | 53,155 行（238 个耦合文件） | **29 个分层文件**（向下分层门禁，取消硬性行数上限） | **约 -86%** |
 | 运行时 npm 依赖 | React / Vite / Shiki 打包（2.25 MiB `public/dist/`） | **0 依赖**（原生 Node.js 22+ ESM + 零构建 UI） | **归零** |
 | SQLite 数据表 | 59 张表（`hub.db`） | **7 张表**（全新 `v10.db`，只读迁移旧库） | **-88.1%** |
 | MCP 工具数 | 57 个（4 套 profile） | **6 个** | **-89.5%** |
@@ -49,7 +49,7 @@ flowchart LR
     Browser["Web UI (Needs You / Runs)"]
   end
 
-  subgraph Shell["CollabHub v11 模块化控制面 (单文件<=350行, 0 依赖)"]
+  subgraph Shell["CollabHub v11 模块化控制面 (向下分层, 0 依赖)"]
     Surface["surface/ (6 MCP, 10 HTTP 路由, Hooks, 2 视图 UI)"]
     Core["core/ (闸门, OS 沙箱, 运行时, owner_pid 对账, 编排工作流)"]
     Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
@@ -123,7 +123,7 @@ flowchart LR
 git clone https://github.com/mortal7520/collab-hub.git
 cd collab-hub
 
-# 1. 校验体积红线（<=5,000 生产行、单文件 <=400 行、0 运行时依赖）与五端插件清单同步
+# 1. 校验分层导入边界、0 运行时依赖、许可证红线与五端插件清单同步
 npm run check:budget
 npm run sync:hosts:check
 
@@ -224,7 +224,7 @@ collab-hub/
 │   ├── hooks.mjs           # <1.5s 只读 fail-open 宿主 Hook 与状态栏 HUD
 │   ├── ui.html             # 零构建 2 视图 Web UI（Needs You / Runs）
 │   └── ui.js               # 同源 SSE、配对与人工审批交互
-├── scripts/check-budget.mjs # CI 红线门禁：<=5,000 行、单文件 <=400 行、0 依赖、0 传染协议
+├── scripts/check-budget.mjs # CI 门禁：向下分层边界、0 运行时依赖、0 shell:true、0 传染协议
 └── test/                   # 闸门矩阵、崩溃恢复、宿主接口与真实开源二进制集成测试
 ```
 

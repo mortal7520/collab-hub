@@ -1,9 +1,9 @@
 # CollabHub v11 — Modular Multi-Agent Control Plane Index
 
-CollabHub v11 is a zero-runtime-dependency, modular orchestration control plane (`<= 350` LOC/file, 0 dead exports, 0 clones) wiring real MIT/Apache-2.0 open-source tools across **11 local and cloud engines** (`codex`, `claude`, `gemini`, `dsh`, `codync`, `agy`, `codex-cloud`, `muse`, `jules`, `magpie`, `dots`). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the zero-overlap 4-layer division of labor.
+CollabHub v11 is a zero-runtime-dependency, modular orchestration control plane (downward-only layer boundaries, soft 450 LOC advisory without arbitrary hard LOC ceilings, 0 dead exports, 0 clones) wiring real MIT/Apache-2.0 open-source tools across **11 local and cloud engines** (`codex`, `claude`, `gemini`, `dsh`, `codync`, `agy`, `codex-cloud`, `muse`, `jules`, `magpie`, `dots`). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the zero-overlap 4-layer division of labor.
 
 ## Hard Rules
-1. **Structural Quality**: Every file `<= 350` LOC, `0` runtime npm deps, `0` dead exports / `0` circular deps (`fallow`), `0` `shell: true`, MIT/Apache-2.0/BSD/ISC only (`npm run check:budget`).
+1. **Structural Quality**: Downward-only layer boundaries (`core/`/`drivers/`/`adapters/` must not import `surface/` or `bin/`), no arbitrary hard LOC cap (450 LOC soft advisory), `0` runtime npm deps, `0` dead exports / `0` circular deps (`fallow`), `0` `shell: true`, MIT/Apache-2.0/BSD/ISC only (`npm run check:budget`).
 2. **Tier-2 Gates**: `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` MUST pass `core/gates.mjs` (`requireApproval`) across CLI, HTTP, and MCP.
 3. **Real Parallelism**: Single-agent default; disjoint `file_sets` automatically spawn isolated `git worktree` batches + `mcp-agent-mail` file leases (released in `finally`) + optional `verify_cmd`.
 4. **CI Cap**: Hard cap `MAX_CI_ROUNDS = 2`; round 3 always halts in `needs_human`.

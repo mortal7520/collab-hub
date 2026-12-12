@@ -149,7 +149,9 @@ async function refresh() {
 }
 
 function parseFileSets(raw) {
-  return String(raw || '').split(';').map((g) => g.split(',').map((s) => s.trim()).filter(Boolean)).filter((g) => g.length > 0);
+  if (raw === undefined || raw === null || raw === '') return [];
+  if (typeof raw !== 'string') return raw;
+  return raw.split(';').map((g) => g.split(','));
 }
 
 async function submitRun(execute) {

@@ -286,7 +286,7 @@ test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-
 
   // #2: Cloud task enters dispatched (not completed), survives reboot reconciler, and resumes via externalId re-attach
   const db = openDb(':memory:');
-  const cloudTask = createTask(db, { prompt: 'cloud work', member: 'codex-cloud' });
+  const cloudTask = createTask(db, { prompt: 'cloud review', member: 'codex-cloud', intent: 'review' });
   let submitCount = 0;
   let pollCount = 0;
   const mockCloudExec = async (_agent, opts) => {

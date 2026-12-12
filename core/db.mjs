@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { boundedJson, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
+import { boundedJson, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -19,10 +19,12 @@ CREATE TABLE IF NOT EXISTS tasks (
   base_ref TEXT,
   file_set_json TEXT NOT NULL DEFAULT '[]',
   external_id TEXT,
+  remote_active INTEGER NOT NULL DEFAULT 0,
   session_id TEXT,
   boot_id TEXT,
   owner_pid INTEGER,
   owner_pid_start_time TEXT,
+  exec_gen INTEGER NOT NULL DEFAULT 0,
   ci_round INTEGER NOT NULL DEFAULT 0,
   max_ci_rounds INTEGER NOT NULL DEFAULT 2,
   pid INTEGER,
@@ -49,6 +51,7 @@ CREATE TABLE IF NOT EXISTS steps (
   pid_start_time TEXT,
   owner_pid INTEGER,
   owner_pid_start_time TEXT,
+  exec_gen INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
   started_at TEXT,
   finished_at TEXT,
@@ -119,12 +122,21 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 `;
 
+export const DEFAULT_CODYNC_ROLE_BOTS = Object.freeze({
+  implementer: 'Coder',
+  tester: 'Coder',
+  reviewer: 'Reviewer',
+  planner: 'Researcher',
+  researcher: 'Researcher',
+  synthesizer: 'Reviewer',
+});
+
 const DEFAULT_AGENTS = Object.freeze([
   { id: 'codex', name: 'Codex CLI', driver: 'codex-cli', family: 'openai', priority: 10, roles: ['implementer', 'planner', 'reviewer', 'tester'], capabilities: ['local_fs', 'coding', 'testing', 'review'] },
   { id: 'claude', name: 'Claude CLI', driver: 'claude-cli', family: 'anthropic', priority: 20, roles: ['implementer', 'planner', 'reviewer', 'synthesizer'], capabilities: ['local_fs', 'coding', 'review', 'ui', 'synthesis'] },
   { id: 'gemini', name: 'Gemini CLI', driver: 'gemini-cli', family: 'google', priority: 25, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['local_fs', 'coding', 'review', 'research'] },
   { id: 'dsh', name: 'WSL DSH', driver: 'dsh-baton', family: 'multi', priority: 30, roles: ['tester', 'implementer', 'reviewer', 'researcher'], capabilities: ['local_linux', 'testing', 'coding', 'background'] },
-  { id: 'codync', name: 'Codync Bot Host', driver: 'codync-acp', family: 'multi', priority: 35, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['isolated_bot', 'coding', 'remote_relay'], config: { bot: 'auto', role_bots: { implementer: 'Coder', reviewer: 'Reviewer', researcher: 'Researcher', planner: 'Researcher', tester: 'Coder', synthesizer: 'Reviewer' } } },
+  { id: 'codync', name: 'Codync Bot Host', driver: 'codync-acp', family: 'multi', priority: 35, roles: ['implementer', 'planner', 'reviewer', 'researcher'], capabilities: ['isolated_bot', 'coding', 'remote_relay'], config: { bot: 'auto', role_bots: DEFAULT_CODYNC_ROLE_BOTS } },
   { id: 'agy', name: 'AGY ACP', driver: 'agy-acp', family: 'google', priority: 40, roles: ['reviewer', 'planner', 'researcher', 'synthesizer'], capabilities: ['review', 'planning', 'research', 'synthesis'] },
   { id: 'codex-cloud', name: 'Codex Cloud', driver: 'codex-cloud', family: 'openai', priority: 45, roles: ['implementer', 'reviewer', 'tester'], capabilities: ['remote_cloud', 'coding', 'pr_diff'] },
   { id: 'muse', name: 'Muse Cloud', driver: 'muse-tailnet', family: 'muse', priority: 50, roles: ['researcher', 'reviewer', 'planner', 'synthesizer'], capabilities: ['research', 'review', 'remote_cloud'] },
@@ -143,9 +155,20 @@ export function openDb(dbPath) {
   if (!taskCols.has('boot_id')) db.exec('ALTER TABLE tasks ADD COLUMN boot_id TEXT');
   if (!taskCols.has('owner_pid')) db.exec('ALTER TABLE tasks ADD COLUMN owner_pid INTEGER');
   if (!taskCols.has('owner_pid_start_time')) db.exec('ALTER TABLE tasks ADD COLUMN owner_pid_start_time TEXT');
+  if (!taskCols.has('exec_gen')) db.exec('ALTER TABLE tasks ADD COLUMN exec_gen INTEGER NOT NULL DEFAULT 0');
+  if (!taskCols.has('remote_active')) db.exec('ALTER TABLE tasks ADD COLUMN remote_active INTEGER NOT NULL DEFAULT 0');
   const stepCols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => c.name));
   if (!stepCols.has('owner_pid')) db.exec('ALTER TABLE steps ADD COLUMN owner_pid INTEGER');
   if (!stepCols.has('owner_pid_start_time')) db.exec('ALTER TABLE steps ADD COLUMN owner_pid_start_time TEXT');
+  if (!stepCols.has('exec_gen')) db.exec('ALTER TABLE steps ADD COLUMN exec_gen INTEGER NOT NULL DEFAULT 0');
+  // H-06: Backfill remote_active=1 for legacy migrated DBs that already have dispatched remote tasks
+  db.exec("UPDATE tasks SET remote_active = 1 WHERE status = 'dispatched' AND external_id IS NOT NULL AND remote_active = 0");
+  // N-01: Deduplicate any legacy duplicate dispatched steps per (task_id, exec_gen), then enforce uniqueness via partial index
+  db.prepare(`UPDATE steps SET status = 'superseded', finished_at = COALESCE(finished_at, started_at, ?)
+    WHERE status = 'dispatched' AND rowid NOT IN (
+      SELECT MAX(rowid) FROM steps WHERE status = 'dispatched' GROUP BY task_id, exec_gen
+    )`).run(nowIso());
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_steps_one_dispatched_per_gen ON steps(task_id, exec_gen) WHERE status = 'dispatched'");
   seedDefaultAgents(db);
   return db;
 }
@@ -155,6 +178,25 @@ function seedDefaultAgents(db) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown')`);
   for (const a of DEFAULT_AGENTS) {
     ins.run(a.id, a.name, a.driver, a.family, a.priority, JSON.stringify(a.roles), JSON.stringify(a.capabilities), JSON.stringify(a.config || {}));
+  }
+  // Idempotent migration for pre-v11.1 DBs whose codync row only had legacy default {"bot":"Coder"} or {} without role_bots
+  const codyncRow = db.prepare("SELECT roles_json, config_json FROM agents WHERE id = 'codync'").get();
+  if (codyncRow) {
+    const roles = safeJsonParse(codyncRow.roles_json, []);
+    const cfg = safeJsonParse(codyncRow.config_json, {}) || {};
+    let changed = false;
+    const nextRoles = Array.isArray(roles) ? [...roles] : [];
+    if (!nextRoles.includes('reviewer')) { nextRoles.push('reviewer'); changed = true; }
+    const nextCfg = { ...cfg };
+    if (!nextCfg.role_bots && (!nextCfg.bot || nextCfg.bot === 'Coder')) {
+      nextCfg.bot = 'auto';
+      nextCfg.role_bots = { ...DEFAULT_CODYNC_ROLE_BOTS };
+      changed = true;
+    }
+    if (changed) {
+      db.prepare("UPDATE agents SET roles_json = ?, config_json = ? WHERE id = 'codync'")
+        .run(JSON.stringify(nextRoles), JSON.stringify(nextCfg));
+    }
   }
 }
 
@@ -181,6 +223,17 @@ export function kvSet(db, key, value) {
     .run(key, boundedJson(value, 32768), ts);
 }
 
+export function kvSetLossless(db, key, value, { maxBytes = 262144, errorCode = 'KV_PAYLOAD_TOO_LARGE' } = {}) {
+  const raw = JSON.stringify(value ?? null);
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  if (bytes > maxBytes) {
+    throw makeError(errorCode, `KV payload for "${key}" (${bytes} bytes) exceeds lossless maximum ${maxBytes} bytes`, { status_code: 400 });
+  }
+  const ts = nowIso();
+  db.prepare('INSERT INTO kv (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at')
+    .run(key, raw, ts);
+}
+
 export function getActiveCooldown(db, member, channel = 'default', now = nowIso()) {
   const row = db.prepare('SELECT * FROM cooldowns WHERE member = ? AND channel IN (?, ?) AND until_at > ? ORDER BY until_at DESC LIMIT 1')
     .get(member, channel, 'default', now);
@@ -191,10 +244,15 @@ export function setCooldown(db, member, seconds, reason = 'rate_limited', channe
   const sec = Math.max(10, Math.min(7 * 86400, Math.round(Number(seconds) || 120)));
   const until = new Date(Date.now() + sec * 1000).toISOString();
   const ts = nowIso();
+  const cleanReason = String(reason || '').slice(0, 240);
   db.prepare(`INSERT INTO cooldowns (member, channel, reason, until_at, updated_at) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(member, channel) DO UPDATE SET reason = excluded.reason, until_at = CASE WHEN excluded.until_at > cooldowns.until_at THEN excluded.until_at ELSE cooldowns.until_at END, updated_at = excluded.updated_at`)
-    .run(member, channel, String(reason || '').slice(0, 240), until, ts);
-  return { member, channel, reason, until_at: until };
+    ON CONFLICT(member, channel) DO UPDATE SET
+      reason = CASE WHEN excluded.until_at >= cooldowns.until_at THEN excluded.reason ELSE cooldowns.reason END,
+      until_at = CASE WHEN excluded.until_at > cooldowns.until_at THEN excluded.until_at ELSE cooldowns.until_at END,
+      updated_at = excluded.updated_at`)
+    .run(member, channel, cleanReason, until, ts);
+  const effective = db.prepare('SELECT member, channel, reason, until_at FROM cooldowns WHERE member = ? AND channel = ?').get(member, channel);
+  return effective || { member, channel, reason: cleanReason, until_at: until };
 }
 
 export function clearExpiredCooldowns(db, now = nowIso()) {

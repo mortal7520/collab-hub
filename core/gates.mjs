@@ -125,13 +125,13 @@ export function decideApproval(db, approvalId, { decision, verifiedActor, note =
   const nextStatus = norm.startsWith('approve') ? 'approved' : 'rejected';
   const now = nowIso();
 
-  const updated = runInTx(db, () => {
+  const res = runInTx(db, () => {
     const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId);
     if (!row) throw makeError('APPROVAL_NOT_FOUND', `Approval not found: ${approvalId}`, { status_code: 404 });
     if (row.status !== 'pending') throw makeError('APPROVAL_ALREADY_DECIDED', `Approval ${approvalId} is already ${row.status}`, { status_code: 409 });
     if (row.expires_at <= now) {
       db.prepare("UPDATE approvals SET status = 'expired' WHERE id = ?").run(approvalId);
-      throw makeError('APPROVAL_EXPIRED', `Approval ${approvalId} expired at ${row.expires_at}`, { status_code: 410 });
+      return { _expired: true, expires_at: row.expires_at };
     }
     db.prepare('UPDATE approvals SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ?')
       .run(nextStatus, verifiedActor, String(note || '').slice(0, 240), now, approvalId);
@@ -146,11 +146,13 @@ export function decideApproval(db, approvalId, { decision, verifiedActor, note =
     });
     return out;
   });
-
-  return { ...updated, payload: safeJsonParse(updated.payload_json, {}) };
+  if (res?._expired) {
+    throw makeError('APPROVAL_EXPIRED', `Approval ${approvalId} expired at ${res.expires_at}`, { status_code: 410 });
+  }
+  return { ...res, payload: safeJsonParse(res.payload_json, {}) };
 }
 
-function assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now }) {
+function assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now, inTx = false } = {}) {
   if (!row) throw makeError('APPROVAL_NOT_FOUND', `Approval "${approvalId}" not found`, { status_code: 403 });
   if (row.action !== String(action) || row.target_id !== String(targetId)) {
     throw makeError('APPROVAL_SCOPE_MISMATCH', `Approval "${approvalId}" does not match action="${action}" target="${targetId}"`, { status_code: 403 });
@@ -169,8 +171,10 @@ function assertApprovalRowValid(db, row, { action, targetId, expectedHash, appro
   }
   if (row.expires_at <= now) {
     db.prepare("UPDATE approvals SET status = 'expired' WHERE id = ?").run(row.id);
+    if (inTx) return { _expired: true, expires_at: row.expires_at };
     throw makeError('APPROVAL_EXPIRED', `Approval "${approvalId}" expired at ${row.expires_at}`, { status_code: 403 });
   }
+  return { _expired: false };
 }
 
 /**
@@ -212,9 +216,10 @@ export function requireApproval(db, action, {
     return { allowed: true, tier: 2, approval: row, validated_only: true };
   }
 
-  return runInTx(db, () => {
+  const txRes = runInTx(db, () => {
     const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(String(approvalId));
-    assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now });
+    const chk = assertApprovalRowValid(db, row, { action, targetId, expectedHash, approvalId, now, inTx: true });
+    if (chk?._expired) return chk;
     const res = db.prepare("UPDATE approvals SET status = 'consumed', consumed_at = ? WHERE id = ? AND status = 'approved' AND consumed_at IS NULL")
       .run(now, row.id);
     if (res.changes !== 1) throw makeError('APPROVAL_RACE_CONFLICT', `Approval "${approvalId}" could not be atomically consumed`, { status_code: 409 });
@@ -229,6 +234,10 @@ export function requireApproval(db, action, {
     });
     return { allowed: true, tier: 2, approval: consumed, audit };
   });
+  if (txRes?._expired) {
+    throw makeError('APPROVAL_EXPIRED', `Approval "${approvalId}" expired at ${txRes.expires_at}`, { status_code: 403 });
+  }
+  return txRes;
 }
 
 export function listApprovals(db, { status = null, limit = 50 } = {}) {
@@ -240,6 +249,6 @@ export function listApprovals(db, { status = null, limit = 50 } = {}) {
 }
 
 export function expireStaleApprovals(db, now = nowIso()) {
-  const r = db.prepare("UPDATE approvals SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?").run(now);
+  const r = db.prepare("UPDATE approvals SET status = 'expired' WHERE status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at <= ?").run(now);
   return Number(r.changes || 0);
 }
