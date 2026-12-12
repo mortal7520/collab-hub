@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { nowIso, PKG_VERSION, REPO_ROOT } from '../core/config.mjs';
-import { listAgents, verifyAuditChain } from '../core/db.mjs';
+import { kvGet, listAgents, verifyAuditChain } from '../core/db.mjs';
 import { decideApproval, listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
@@ -15,6 +17,60 @@ import { handleMcpJsonRpc } from './mcp.mjs';
 
 const UI_HTML_PATH = path.join(REPO_ROOT, 'surface', 'ui.html');
 const UI_JS_PATH = path.join(REPO_ROOT, 'surface', 'ui.js');
+const PLAN_FORM_KEYS = new Set([
+  'prompt', 'title', 'member', 'role', 'intent', 'project_dir',
+  'file_sets', 'required_capabilities', 'use_worktree',
+  'verify_cmd', 'sandbox_profile', 'max_ci_rounds',
+]);
+const START_BODY_KEYS = new Set(['plan_handle', 'form']);
+
+const httpErr = (status, code, msg) => Object.assign(new Error(msg), { status_code: status, code });
+const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+const plannedTasks = (created) => created.tasks || [created.task];
+const planContext = (req, isPaired) => ({
+  paired: Boolean(isPaired(req)),
+  origin: String(req.headers.origin || '').toLowerCase(),
+  host: String(req.headers.host || '').toLowerCase(),
+});
+
+function dispatchOrchestratedRun({ db, cfg, broadcast, testExecutor }, created, opts) {
+  executeOrchestratedRun(db, created, { ...opts, cfg, testExecutor })
+    .then((out) => plannedTasks(out).forEach((t) => broadcast('task', { id: t.id, status: t.status })))
+    .catch((err) => {
+      if (err?.status_code === 409) return;
+      for (const t of plannedTasks(created)) {
+        broadcast('task', { id: t.id, status: getTask(db, t.id)?.status || 'failed' });
+      }
+    });
+}
+
+function savePendingPlan(pendingPlans, req, isPaired, created, body) {
+  if (pendingPlans.size >= 32) pendingPlans.delete(pendingPlans.keys().next().value);
+  const { execute: _e, issue_plan_handle: _i, ...form } = body;
+  const handle = randomUUID();
+  pendingPlans.set(handle, { created, form, context: planContext(req, isPaired) });
+  return handle;
+}
+
+function isPlannedStateUnchanged(db, created) {
+  const planned = plannedTasks(created);
+  if (created.batch_id) {
+    const guard = { max_concurrency: created.plan.max_concurrency || 4, execution_enabled: false };
+    if (!isDeepStrictEqual(kvGet(db, `batch:${created.batch_id}`, null), guard)) return false;
+    const liveIds = db.prepare('SELECT id FROM tasks WHERE batch_id = ?').all(created.batch_id).map((r) => r.id).sort();
+    if (!isDeepStrictEqual(liveIds, planned.map((t) => t.id).sort())) return false;
+  }
+  return planned.every((t) => isDeepStrictEqual(getTask(db, t.id), t));
+}
+
+function assertStartBody(body, url) {
+  if (url.searchParams.has('plan_handle')) throw httpErr(400, 'PLAN_HANDLE_IN_URL_FORBIDDEN', 'plan_handle must be sent in the JSON body');
+  if (!isPlainObj(body)) throw httpErr(400, 'INVALID_REQUEST_BODY', 'Request body must be a JSON object');
+  if (Object.keys(body).some((k) => !START_BODY_KEYS.has(k))) throw httpErr(400, 'PLAN_OVERRIDE_FORBIDDEN', 'Override fields are not allowed when starting a planned run');
+  if (typeof body.plan_handle !== 'string' || !body.plan_handle.trim()) throw httpErr(400, 'PLAN_HANDLE_REQUIRED', 'plan_handle is required');
+  if (!isPlainObj(body.form)) throw httpErr(400, 'INVALID_FORM_SNAPSHOT', 'form must be a JSON object');
+  if (Object.keys(body.form).some((k) => !PLAN_FORM_KEYS.has(k))) throw httpErr(400, 'PLAN_OVERRIDE_FORBIDDEN', 'Unsupported form field when starting a planned run');
+}
 
 async function buildUsageLive(db, cfg) {
   const agents = listAgents(db);
@@ -116,8 +172,9 @@ async function handleRunControlPost(ctx, req, res, p) {
   const taskId = decodeURIComponent(rawId);
   const body = await readJsonBody(req);
   let out;
-  if (op === 'cancel') out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
-  else if (op === 'resume') {
+  if (op === 'cancel') {
+    out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
+  } else if (op === 'resume') {
     resumeOrchestratedTask(db, taskId, {
       intent: body.intent || null, approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
       allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
@@ -131,6 +188,30 @@ async function handleRunControlPost(ctx, req, res, p) {
   }
   broadcast('task', { id: taskId, op });
   sendJson(res, 200, { ok: true, ...out });
+}
+
+async function handleRunStartPost(ctx, req, res, p, url) {
+  const { db, readJsonBody, sendJson, broadcast, isPaired, pendingPlans } = ctx;
+  const taskId = decodeURIComponent(p.split('/')[3]);
+  const body = await readJsonBody(req);
+  assertStartBody(body, url);
+  const entry = pendingPlans.get(body.plan_handle);
+  if (!entry) throw httpErr(409, 'PLAN_NOT_AVAILABLE', 'Planned run handle is invalid, expired, or already consumed');
+  if (entry.created.task.id !== taskId) throw httpErr(403, 'PLAN_TASK_MISMATCH', 'Planned run handle does not match the requested task');
+  if (!isDeepStrictEqual(entry.context, planContext(req, isPaired))) {
+    throw httpErr(403, 'PLAN_CONTEXT_MISMATCH', 'Planned run handle is bound to a different origin or session context');
+  }
+  if (!isDeepStrictEqual(body, { plan_handle: body.plan_handle, form: entry.form })) {
+    throw httpErr(409, 'PLAN_FORM_MISMATCH', 'Form inputs changed since plan was created; create a new plan');
+  }
+  if (!isPlannedStateUnchanged(db, entry.created)) {
+    pendingPlans.delete(body.plan_handle);
+    throw httpErr(409, 'PLAN_STALE', 'Planned run state changed or was cancelled; create a new plan');
+  }
+  pendingPlans.delete(body.plan_handle);
+  dispatchOrchestratedRun(ctx, entry.created, { approvalId: null, dryRun: false, allowFailover: false });
+  for (const t of plannedTasks(entry.created)) broadcast('task', { id: t.id, op: 'start', status: t.status });
+  sendJson(res, 202, { ok: true, accepted: true, task_id: taskId });
 }
 
 async function handleGatePost(ctx, req, res) {
@@ -153,8 +234,8 @@ async function handleGatePost(ctx, req, res) {
   sendJson(res, 400, { ok: false, code: 'UNKNOWN_GATE_ACTION', error: `Unsupported action: ${action}` });
 }
 
-async function handlePostRoutes(ctx, req, res, p) {
-  const { db, cfg, readJsonBody, sendJson, broadcast, guards, pairSession, verifyHumanPresence, testExecutor } = ctx;
+async function handlePostRoutes(ctx, req, res, p, url) {
+  const { db, cfg, readJsonBody, sendJson, broadcast, guards, isPaired, pendingPlans, pairSession, verifyHumanPresence } = ctx;
   if (p === '/api/runs') {
     guards.assertPostGuard(req);
     const body = await readJsonBody(req);
@@ -167,18 +248,23 @@ async function handlePostRoutes(ctx, req, res, p) {
       verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null,
       maxCiRounds: body.max_ci_rounds || 2, cfg,
     });
+    let planHandle = null;
     if (body.execute) {
-      executeOrchestratedRun(db, created, {
+      dispatchOrchestratedRun(ctx, created, {
         approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
         allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
-        cfg, testExecutor,
-      })
-        .then((res) => (res.tasks || [res.task]).forEach((t) => broadcast('task', { id: t.id, status: t.status })))
-        .catch(() => broadcast('task', { id: created.task.id, status: 'failed' }));
+      });
+    } else if (body.issue_plan_handle === true && pendingPlans) {
+      planHandle = savePendingPlan(pendingPlans, req, isPaired, created, body);
     }
     const { _meta, ...pub } = created;
     broadcast('task', { id: created.task.id, status: created.task.status });
-    sendJson(res, 201, { ok: true, ...pub });
+    sendJson(res, 201, { ok: true, ...pub, ...(planHandle ? { plan_handle: planHandle } : {}) });
+    return true;
+  }
+  if (/^\/api\/runs\/[^/]+\/start$/.test(p)) {
+    guards.assertPostGuard(req);
+    await handleRunStartPost(ctx, req, res, p, url);
     return true;
   }
   if (/^\/api\/runs\/[^/]+\/(steer|cancel|resume)$/.test(p)) {
@@ -244,6 +330,6 @@ export async function routeHttpRequest(ctx, req, res) {
   const p = url.pathname;
   const m = req.method || 'GET';
   if (m === 'GET' && await handleGetRoutes(ctx, req, res, p, url)) return;
-  if (m === 'POST' && await handlePostRoutes(ctx, req, res, p)) return;
+  if (m === 'POST' && await handlePostRoutes(ctx, req, res, p, url)) return;
   ctx.sendJson(res, 404, { ok: false, error: 'NOT_FOUND', path: p });
 }

@@ -1,5 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let state = { agents: [], local_surfaces: {}, approvals: [], tasks: [], cooldowns: [], audit_chain: { ok: true, count: 0 } };
+let runBusy = false;
+let savedPlan = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -14,14 +16,21 @@ function toast(msg, isErr = false) {
   toast._t = setTimeout(() => { el.style.display = 'none'; }, 3600);
 }
 
-async function api(url, opts = {}) {
+function assertApiStatus(res, data, expectedStatus) {
+  if (expectedStatus == null) return;
+  if (res.status === expectedStatus && data?.ok === true) return;
+  throw new Error(data?.error || `Unexpected HTTP ${res.status}`);
+}
+
+async function api(url, opts = {}, expectedStatus = null) {
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...opts,
     headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1', ...(opts.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  assertApiStatus(res, data, expectedStatus);
   return data;
 }
 
@@ -148,32 +157,108 @@ async function refresh() {
   }
 }
 
+const RUN_MODES = {
+  true: {
+    extra: { execute: true },
+    err: 'Run delivery uncertain — check Runs.',
+    label: 'Started',
+    guard: (onlyForm) => ({ onlyForm, block: 'Last direct Run delivery uncertain — check Runs, edit form, or click Plan.' }),
+  },
+  false: {
+    extra: { execute: false, issue_plan_handle: true },
+    err: 'Plan response incomplete — click Plan again before running.',
+    label: 'Planned',
+    guard: () => ({ block: 'Last Plan failed or was lost — click Plan again before running.' }),
+  },
+};
+
 function parseFileSets(raw) {
-  if (raw === undefined || raw === null || raw === '') return [];
-  if (typeof raw !== 'string') return raw;
-  return raw.split(';').map((g) => g.split(','));
+  return raw ? raw.split(';').map((g) => g.split(',')) : [];
+}
+
+function setPlanPreview(plan) {
+  const el = $('planPreview');
+  el.style.display = plan ? 'block' : 'none';
+  el.textContent = plan ? JSON.stringify(plan, null, 2) : '';
+}
+
+function readRunForm() {
+  const form = {
+    prompt: $('runPrompt').value.trim(),
+    member: $('runMember').value,
+    intent: $('runIntent').value,
+    file_sets: parseFileSets($('runFiles').value),
+  };
+  const verify = $('runVerify')?.value.trim();
+  const sandbox = $('runSandbox')?.value;
+  if (verify) form.verify_cmd = verify;
+  if (sandbox) form.sandbox_profile = sandbox;
+  return form;
+}
+
+function useSavedPlan(execute, formJson) {
+  if (!execute || !savedPlan) return false;
+  if (savedPlan.onlyForm && formJson !== savedPlan.onlyForm) {
+    savedPlan = null;
+    return false;
+  }
+  return true;
+}
+
+const PLAN_MODES = new Set(['single_agent', 'parallel_disjoint']);
+const nonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
+const isPlanObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v) && PLAN_MODES.has(v.mode));
+
+function parseRunReply(res, execute) {
+  const taskId = res.task?.id;
+  if (!nonEmptyStr(taskId) || !isPlanObj(res.plan)) return null;
+  if (!execute && !nonEmptyStr(res.plan_handle)) return null;
+  return { taskId, plan: res.plan, handle: res.plan_handle };
+}
+
+async function runSavedPlan(form, formJson) {
+  if (savedPlan.block) return toast(savedPlan.block, true);
+  if (formJson !== savedPlan.formJson) return toast('Form changed after Plan — click Plan again before running.', true);
+  const { taskId, handle } = savedPlan;
+  savedPlan = { block: `Start for ${taskId} uncertain or already attempted — check Runs or click Plan again.` };
+  const res = await api(`/api/runs/${encodeURIComponent(taskId)}/start`, {
+    method: 'POST',
+    body: JSON.stringify({ plan_handle: handle, form }),
+  }, 202);
+  refresh();
+  if (res.accepted !== true || res.task_id !== taskId) {
+    return toast(`Start status uncertain for ${taskId} — check Runs.`, true);
+  }
+  savedPlan = { onlyForm: formJson, block: `Plan ${taskId} already started — edit form or click Plan again.` };
+  toast(`Accepted ${taskId}`);
+}
+
+async function postNewRun(execute, form, formJson) {
+  const mode = RUN_MODES[execute];
+  setPlanPreview(null);
+  savedPlan = mode.guard(formJson);
+  const res = await api('/api/runs', { method: 'POST', body: JSON.stringify({ ...form, ...mode.extra }) }, 201);
+  const parsed = parseRunReply(res, execute);
+  if (!parsed) return toast(mode.err, true);
+  savedPlan = execute ? null : { taskId: parsed.taskId, handle: parsed.handle, formJson };
+  setPlanPreview(parsed.plan);
+  toast(`${mode.label} ${parsed.taskId} (${parsed.plan.mode})`);
+  refresh();
 }
 
 async function submitRun(execute) {
-  const prompt = $('runPrompt').value.trim();
-  if (!prompt) return toast('Enter a task prompt first.', true);
+  if (runBusy) return;
+  const form = readRunForm();
+  if (!form.prompt) return toast('Enter a task prompt first.', true);
+  const formJson = JSON.stringify(form);
+  runBusy = true;
   try {
-    const res = await api('/api/runs', {
-      method: 'POST',
-      body: JSON.stringify({
-        prompt, member: $('runMember').value, intent: $('runIntent').value,
-        file_sets: parseFileSets($('runFiles').value),
-        verify_cmd: $('runVerify')?.value.trim() || null,
-        sandbox_profile: $('runSandbox')?.value || null,
-        execute,
-      }),
-    });
-    $('planPreview').style.display = 'block';
-    $('planPreview').textContent = JSON.stringify(res.plan, null, 2);
-    toast(`${execute ? 'Started' : 'Planned'} ${res.task.id} (${res.plan.mode})`);
-    refresh();
+    if (useSavedPlan(execute, formJson)) await runSavedPlan(form, formJson);
+    else await postNewRun(execute, form, formJson);
   } catch (err) {
     toast(err.message, true);
+  } finally {
+    runBusy = false;
   }
 }
 
@@ -182,8 +267,10 @@ document.addEventListener('click', async (e) => {
   if (!btn) return;
   if (btn.dataset.view) return setView(btn.dataset.view);
   if (btn.id === 'btnRefresh') return refresh();
-  if (btn.id === 'btnPlan') return submitRun(false);
-  if (btn.id === 'btnExec') return submitRun(true);
+  if (btn.id === 'btnPlan' || btn.id === 'btnExec') {
+    if (e.detail > 1) return;
+    return submitRun(btn.id === 'btnExec');
+  }
   if (btn.id === 'btnPairHello') {
     try {
       await api('/api/pair', { method: 'POST', body: JSON.stringify({ mode: 'winhello' }) });

@@ -75,6 +75,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
   testExecutor = null,
 } = {}) {
   const sseClients = new Set();
+  const pendingPlans = new Map();
   const humanSessionToken = randomBytes(32).toString('hex');
   let pairingCode = makePairingCode();
   let pairingCodeUsed = false;
@@ -146,7 +147,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
       if (addr && typeof addr === 'object') boundPort = addr.port;
       guards.assertHost(req);
       await routeHttpRequest({
-        db, cfg, boundPort, startedAt: STARTED_AT, sseClients, testExecutor,
+        db, cfg, boundPort, startedAt: STARTED_AT, sseClients, pendingPlans, testExecutor,
         sendJson, readJsonBody, broadcast, isPaired, guards, pairSession, verifyHumanPresence,
       }, req, res);
     } catch (err) {
@@ -158,6 +159,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
   const reconciler = startLoop ? startReconciler(db, cfg, { intervalMs: reconcileIntervalMs }) : null;
   server.on('close', () => {
     reconciler?.stop();
+    pendingPlans.clear();
     for (const res of sseClients) { try { res.end(); } catch { /* ignore */ } }
     sseClients.clear();
   });
