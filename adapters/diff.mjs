@@ -425,7 +425,10 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   if (statRes.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, statRes.status); return; }
   const joinCost = Number(state.entries.length > 0);
   const summaryLines = buildActiveSummaryLines(state);
-  const reserved = summaryLines.length ? summaryLines.join('\n').length + 1 : 0;
+  // Before any entry is kept, reserve only the compact fallback notice so an oversized earlier notice cannot consume the whole budget; tryCompactSummary formats the final notice.
+  const reserved = summaryLines.length
+    ? (state.entries.length ? summaryLines.join('\n').length : '[untracked incomplete]'.length) + 1
+    : 0;
   const remaining = state.maxTotal - state.used - joinCost - reserved;
   if (state.exhausted || remaining < MIN_UNTRACKED_ENTRY_CHARS) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   if (statRes.st.size > UNTRACKED_MAX_SCAN_FILE_BYTES) { recordUntrackedOutcome(state, cand.safeRel, 'unclassified'); return; }

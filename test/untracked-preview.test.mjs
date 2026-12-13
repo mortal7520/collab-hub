@@ -794,3 +794,24 @@ test('GIT_TRACE preserves clean state and visible untracked text', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
 });
+
+test('compact omission preserves the only fitting file in either sort order', () => {
+  for (const [shortName, longName] of [['a.txt', 'z'.repeat(80)], ['z.txt', 'a'.repeat(80)]]) {
+    const tmpDir = makeTempDir('collab-diff-compact-omit-');
+    const repoDir = path.join(tmpDir, 'repo');
+    try {
+      initGitRepo(repoDir);
+      fs.writeFileSync(path.join(repoDir, shortName), 'x', 'utf8');
+      fs.writeFileSync(path.join(repoDir, longName), 'x', 'utf8');
+      const packet = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: 128, spec: `compact omission ${shortName}` });
+      assert.equal(packet.diff_truncated, true);
+      const diff = extractDiffSection(packet);
+      assert.ok(diff.length <= 128, `expected diff <= 128, got ${diff.length}`);
+      assert.ok(diff.includes(`diff --git a/${shortName} b/${shortName}`));
+      assert.ok(diff.includes('\n+x\n'));
+      assert.match(diff, /\.\.\. \[untracked truncated: 1 file\(s\) omitted/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+    }
+  }
+});
