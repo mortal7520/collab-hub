@@ -211,29 +211,29 @@ function clampTextCut(text, cut) {
 }
 
 function listUntrackedFiles(repoDir) {
-  try {
-    const out = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
-      cwd: repoDir, timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-    const files = [];
-    let invalid = 0;
-    for (let start = 0; start < out.length;) {
-      const end = out.indexOf(0, start);
-      const next = end === -1 ? out.length : end;
-      if (next > start) {
-        try {
-          files.push(decoder.decode(out.subarray(start, next)));
-        } catch {
-          invalid += 1;
-        }
-      }
-      start = end === -1 ? out.length : end + 1;
-    }
-    return { ok: true, files, invalid };
-  } catch {
+  const r = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+    cwd: repoDir, timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.error || r.status !== 0 || r.stderr?.length > 0 || !Buffer.isBuffer(r.stdout)) {
     return { ok: false, files: [], invalid: 0 };
   }
+  const out = r.stdout;
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const files = [];
+  let invalid = 0;
+  for (let start = 0; start < out.length;) {
+    const end = out.indexOf(0, start);
+    const next = end === -1 ? out.length : end;
+    if (next > start) {
+      try {
+        files.push(decoder.decode(out.subarray(start, next)));
+      } catch {
+        invalid += 1;
+      }
+    }
+    start = end === -1 ? out.length : end + 1;
+  }
+  return { ok: true, files, invalid };
 }
 
 function inspectUntrackedCandidate(absRepo, rawRel) {
@@ -258,22 +258,20 @@ function statUntrackedRegularFile(absRepo, rawRel, fullPath) {
   }
 }
 
-function readUntrackedFd(fd, expectedSize, maxAllowed, scanState) {
+function readUntrackedFd(fd, expectedSize, scanState) {
   const chunkBuf = Buffer.allocUnsafe(UNTRACKED_SCAN_CHUNK_BYTES);
   const previewChunks = [];
   let previewLen = 0;
   let totalRead = 0;
-  while (true) {
-    const maxStep = maxAllowed - totalRead;
-    const toRead = Math.min(UNTRACKED_SCAN_CHUNK_BYTES, Math.max(1, maxStep));
+  while (totalRead < expectedSize) {
+    const toRead = Math.min(UNTRACKED_SCAN_CHUNK_BYTES, expectedSize - totalRead);
     const n = fs.readSync(fd, chunkBuf, 0, toRead, totalRead);
     if (n === 0) break;
     if (!(n > 0)) return { status: 'unclassified' };
-    scanState.bytesScanned += Math.min(n, Math.max(0, maxStep));
+    scanState.bytesScanned += n;
     const slice = chunkBuf.subarray(0, n);
     if (slice.includes(0)) return { status: 'skip' };
     totalRead += n;
-    if (totalRead > maxAllowed) return { status: 'unclassified' };
     const take = Math.min(n, UNTRACKED_PREVIEW_BYTES - previewLen);
     if (take > 0) {
       previewChunks.push(Buffer.from(slice.subarray(0, take)));
@@ -302,8 +300,8 @@ function scanRegularUntrackedFile(fullPath, stat, scanState) {
   try {
     fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     if (!matchesUntrackedStat(fs.fstatSync(fd), stat)) return { status: 'failed' };
-    const result = readUntrackedFd(fd, rawSize, maxAllowed, scanState);
-    if (result.status === 'ok' && (!matchesUntrackedStat(fs.fstatSync(fd), stat) || !matchesUntrackedStat(fs.lstatSync(fullPath), stat))) {
+    const result = readUntrackedFd(fd, rawSize, scanState);
+    if (!matchesUntrackedStat(fs.fstatSync(fd), stat) || !matchesUntrackedStat(fs.lstatSync(fullPath), stat)) {
       return { status: 'failed' };
     }
     return result;
@@ -494,15 +492,13 @@ function clipUnifiedDiff(rawDiff, limit, clipsUntracked, forceNotice = false) {
 }
 
 function readWorkingTreeStatus(repoDir) {
-  try {
-    const text = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], {
-      cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
-    }).trim();
-    return { text, truncated: false };
-  } catch (err) {
-    if (err?.code === 'ENOBUFS') return { text: '... [git status incomplete: output limit]', truncated: true };
-    throw err;
+  const r = spawnSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], {
+    cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (r.error || r.status !== 0 || r.stderr?.length > 0) {
+    return { text: '... [git status incomplete]', truncated: true };
   }
+  return { text: String(r.stdout || '').trim(), truncated: false };
 }
 
 export function buildBlindReviewPacket({
