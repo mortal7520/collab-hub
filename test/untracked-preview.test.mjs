@@ -298,6 +298,12 @@ test('adapters/diff.mjs enforces final maxDiffChars cap including markers for sm
     assert.match(behindDiff, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
     assert.ok(!behindDiff.includes('UNTRACKED_BEHIND_LARGE_TRACKED_SENTINEL'));
 
+    const cappedOverride = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: 32000, spec: 'override > 24000 stays capped' });
+    assert.equal(cappedOverride.diff_truncated, true);
+    const cappedOverrideDiff = extractDiffSection(cappedOverride);
+    assert.ok(cappedOverrideDiff.length <= 24000, `expected override diff <= 24000, got ${cappedOverrideDiff.length}`);
+    assert.match(cappedOverrideDiff, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
+
     for (const limit of [1, 12, 22, 40, 80]) {
       const p = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: limit, spec: `small limit ${limit} with untracked` });
       assert.equal(p.diff_truncated, true);
@@ -348,6 +354,29 @@ test('adapters/diff.mjs avoids early reserve false omission and classifies symli
     assert.ok(!diffBin.includes('z.bin'));
 
     fs.rmSync(zBin);
+    const zTxt = path.join(repoDir, 'z.txt');
+    const zzBin = path.join(repoDir, 'zz.bin');
+    fs.writeFileSync(path.join(repoDir, 'c.txt'), 'c'.repeat(3720), 'utf8');
+    fs.writeFileSync(zTxt, 'z', 'utf8');
+    fs.writeFileSync(zzBin, Buffer.from([0x41, 0x00]));
+    const pktTightFit = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4000+4000+3720+1 and trailing NUL binary all fit' });
+    assert.equal(pktTightFit.diff_truncated, false);
+    const diffTightFit = extractDiffSection(pktTightFit);
+    assert.ok(diffTightFit.length <= 12000, `expected tight-fit diff <= 12000, got ${diffTightFit.length}`);
+    assert.ok(diffTightFit.includes('diff --git a/z.txt b/z.txt'));
+    assert.ok(diffTightFit.includes('+z'));
+    assert.ok(!diffTightFit.includes('zz.bin'));
+
+    fs.rmSync(zzBin);
+    fs.writeFileSync(zTxt, 'z'.repeat(50), 'utf8');
+    const pktHonestOmit = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'non-fitting text chunk omitted honestly' });
+    assert.equal(pktHonestOmit.diff_truncated, true);
+    const diffHonestOmit = extractDiffSection(pktHonestOmit);
+    assert.ok(diffHonestOmit.length <= 12000, `expected honest-omit diff <= 12000, got ${diffHonestOmit.length}`);
+    assert.ok(!diffHonestOmit.includes('diff --git a/z.txt'));
+    assert.match(diffHonestOmit, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
+    fs.rmSync(zTxt);
+    fs.writeFileSync(path.join(repoDir, 'c.txt'), 'c'.repeat(3600), 'utf8');
     const outsideSecret = path.join(outsideDir, 'outside.txt');
     fs.writeFileSync(outsideSecret, 'OUTSIDE_SYMLINK_SECRET\n', 'utf8');
     let symlinkCreated = false;

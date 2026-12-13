@@ -225,75 +225,59 @@ function inspectUntrackedCandidate(absRepo, rawRel) {
 
 function statUntrackedRegularFile(absRepo, rawRel, fullPath) {
   try {
-    if (hasSymlinkInRelativePath(absRepo, rawRel)) return { skip: true, failed: false, st: null };
+    if (hasSymlinkInRelativePath(absRepo, rawRel)) return { status: 'skip', st: null };
     const st = fs.lstatSync(fullPath);
-    if (st.isSymbolicLink() || !st.isFile()) return { skip: true, failed: false, st: null };
-    return { skip: false, failed: false, st };
+    if (st.isSymbolicLink() || !st.isFile()) return { status: 'skip', st: null };
+    return { status: 'ok', st };
   } catch {
-    return { skip: false, failed: true, st: null };
+    return { status: 'failed', st: null };
   }
+}
+
+function readUntrackedFd(fd, expectedSize, maxAllowed, scanState) {
+  const chunkBuf = Buffer.allocUnsafe(UNTRACKED_SCAN_CHUNK_BYTES);
+  const previewChunks = [];
+  let previewLen = 0;
+  let totalRead = 0;
+  while (true) {
+    const maxStep = maxAllowed - totalRead;
+    const toRead = Math.min(UNTRACKED_SCAN_CHUNK_BYTES, Math.max(1, maxStep));
+    const n = fs.readSync(fd, chunkBuf, 0, toRead, totalRead);
+    if (n === 0) break;
+    if (!(n > 0)) return { status: 'unclassified' };
+    scanState.bytesScanned += Math.min(n, Math.max(0, maxStep));
+    const slice = chunkBuf.subarray(0, n);
+    if (slice.includes(0)) return { status: 'skip' };
+    totalRead += n;
+    if (totalRead > maxAllowed) return { status: 'unclassified' };
+    const take = Math.min(n, UNTRACKED_PREVIEW_BYTES - previewLen);
+    if (take > 0) {
+      previewChunks.push(Buffer.from(slice.subarray(0, take)));
+      previewLen += take;
+    }
+  }
+  if (totalRead < expectedSize) return { status: 'unclassified' };
+  return { status: 'ok', buf: Buffer.concat(previewChunks, previewLen), size: totalRead };
 }
 
 function scanRegularUntrackedFile(fullPath, rawSize, scanState) {
-  const expectedSize = Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : Infinity;
-  const remainingTotal = UNTRACKED_MAX_SCAN_TOTAL_BYTES - scanState.bytesScanned;
-  if (expectedSize > UNTRACKED_MAX_SCAN_FILE_BYTES || remainingTotal <= 0 || expectedSize > remainingTotal) {
-    return { status: 'unclassified' };
-  }
-  const maxAllowed = Math.min(UNTRACKED_MAX_SCAN_FILE_BYTES, remainingTotal);
-  let fd;
+  const maxAllowed = Math.min(UNTRACKED_MAX_SCAN_FILE_BYTES, UNTRACKED_MAX_SCAN_TOTAL_BYTES - scanState.bytesScanned);
+  const validSize = Number.isFinite(rawSize) && rawSize >= 0 && rawSize <= maxAllowed;
+  if (maxAllowed <= 0 || !validSize) return { status: 'unclassified' };
+  let fd = -1;
   try {
     fd = fs.openSync(fullPath, 'r');
-  } catch {
-    return { status: 'failed' };
-  }
-  try {
-    const chunkBuf = Buffer.allocUnsafe(UNTRACKED_SCAN_CHUNK_BYTES);
-    const previewChunks = [];
-    let previewLen = 0;
-    let totalRead = 0;
-    while (true) {
-      const maxStep = maxAllowed - totalRead;
-      const toRead = maxStep > 0 ? Math.min(UNTRACKED_SCAN_CHUNK_BYTES, maxStep) : 1;
-      const n = fs.readSync(fd, chunkBuf, 0, toRead, totalRead);
-      if (!Number.isFinite(n) || n < 0) return { status: 'unclassified' };
-      if (n === 0) break;
-      scanState.bytesScanned += Math.min(n, Math.max(0, maxStep));
-      const slice = chunkBuf.subarray(0, n);
-      if (slice.includes(0)) return { status: 'skip' };
-      if (totalRead + n > maxAllowed) return { status: 'unclassified' };
-      totalRead += n;
-      if (previewLen < UNTRACKED_PREVIEW_BYTES) {
-        const take = Math.min(n, UNTRACKED_PREVIEW_BYTES - previewLen);
-        previewChunks.push(Buffer.from(slice.subarray(0, take)));
-        previewLen += take;
-      }
-    }
-    if (totalRead < expectedSize) return { status: 'unclassified' };
-    return { status: 'ok', buf: previewLen > 0 ? Buffer.concat(previewChunks, previewLen) : Buffer.alloc(0), size: totalRead };
+    return readUntrackedFd(fd, rawSize, maxAllowed, scanState);
   } catch {
     return { status: 'failed' };
   } finally {
-    fs.closeSync(fd);
+    if (fd >= 0) fs.closeSync(fd);
   }
 }
 
-function buildUntrackedFraming(safeRel) {
-  return {
-    header: `diff --git a/${safeRel} b/${safeRel}\nnew file\n--- /dev/null\n+++ b/${safeRel}\n`,
-    fileMarker: `\n... [untracked truncated: ${safeRel}]`,
-  };
-}
-
-function computeUntrackedRemaining(state, safeRel) {
-  const { header, fileMarker } = buildUntrackedFraming(safeRel);
-  const joinCost = state.entries.length ? 1 : 0;
-  const remaining = state.maxTotal - state.used - joinCost;
-  return { joinCost, remaining, fits: remaining >= header.length + fileMarker.length + 1 };
-}
-
 function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining) {
-  const { header, fileMarker } = buildUntrackedFraming(safeRel);
+  const header = `diff --git a/${safeRel} b/${safeRel}\nnew file\n--- /dev/null\n+++ b/${safeRel}\n`;
+  const fileMarker = `\n... [untracked truncated: ${safeRel}]`;
   const rawText = buf.toString('utf8');
   const perFileTruncated = fileSize > buf.length || rawText.length > UNTRACKED_PER_FILE_CAP;
   const sourceText = perFileTruncated ? rawText.slice(0, UNTRACKED_PER_FILE_CAP) : rawText;
@@ -302,7 +286,8 @@ function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining) {
     const chunk = `${header}${formattedBody}`;
     return { entry: { safeRel, header, body: formattedBody, fileMarker, truncated: false, chunk }, truncated: false, exhausted: false };
   }
-  const maxBody = Math.max(0, remaining - header.length - fileMarker.length);
+  const maxBody = remaining - header.length - fileMarker.length;
+  if (maxBody < 1) return { entry: null, truncated: true, exhausted: true };
   const budgetClipped = formattedBody.length > maxBody;
   const body = budgetClipped ? formattedBody.slice(0, maxBody) : formattedBody;
   const chunk = `${header}${body}${fileMarker}`;
@@ -339,53 +324,63 @@ function buildUntrackedSummaryLines(state, totalBudget) {
   return lines;
 }
 
+function buildActiveSummaryLines(state) {
+  const activeCount = Number(state.failed.length > 0) + Number(state.unclassified.length > 0) + Number(state.omitted.length > 0);
+  const cap = activeCount > 2 ? 300 : UNTRACKED_SUMMARY_CAP;
+  return buildUntrackedSummaryLines(state, Math.min(state.maxTotal, cap));
+}
+
+function shrinkTailEntry(state, needed) {
+  const tail = state.entries[state.entries.length - 1];
+  const oldLen = tail.chunk.length;
+  const markerAdd = tail.truncated ? 0 : tail.fileMarker.length;
+  const newBodyLen = tail.body.length - needed - markerAdd;
+  state.truncated = true;
+  if (newBodyLen >= 1) {
+    tail.body = tail.body.slice(0, newBodyLen);
+    tail.truncated = true;
+    tail.chunk = `${tail.header}${tail.body}${tail.fileMarker}`;
+    state.used -= (oldLen - tail.chunk.length);
+    return true;
+  }
+  state.entries.pop();
+  state.used -= (Number(state.entries.length > 0) + oldLen);
+  state.omitted.unshift(tail.safeRel);
+  return false;
+}
+
 function reclaimTailForSummaries(state) {
   while (true) {
-    const activeCount = Number(state.failed.length > 0) + Number(state.unclassified.length > 0) + Number(state.omitted.length > 0);
-    const summaryCap = Math.min(state.maxTotal, activeCount > 2 ? 300 : UNTRACKED_SUMMARY_CAP);
-    const summaryLines = buildUntrackedSummaryLines(state, summaryCap);
+    const summaryLines = buildActiveSummaryLines(state);
     if (!summaryLines.length) return [];
-    const joinCost = state.entries.length > 0 ? 1 : 0;
-    const needed = state.used + joinCost + summaryLines.join('\n').length - state.maxTotal;
+    const needed = state.used + Number(state.entries.length > 0) + summaryLines.join('\n').length - state.maxTotal;
     if (needed <= 0) return summaryLines;
     if (state.entries.length === 0) return buildUntrackedSummaryLines(state, state.maxTotal);
-    const tail = state.entries[state.entries.length - 1];
-    const oldLen = tail.chunk.length;
-    const markerAdd = tail.truncated ? 0 : tail.fileMarker.length;
-    const newBodyLen = tail.body.length - needed - markerAdd;
-    if (newBodyLen >= 1) {
-      tail.body = tail.body.slice(0, newBodyLen);
-      tail.truncated = true;
-      tail.chunk = `${tail.header}${tail.body}${tail.fileMarker}`;
-      state.used -= (oldLen - tail.chunk.length);
-      state.truncated = true;
-      return summaryLines;
-    }
-    state.entries.pop();
-    state.used -= ((state.entries.length > 0 ? 1 : 0) + oldLen);
-    state.omitted.unshift(tail.safeRel);
-    state.truncated = true;
+    if (shrinkTailEntry(state, needed)) return summaryLines;
   }
+}
+
+function recordUntrackedOutcome(state, safeRel, status) {
+  if (status === 'skip') return;
+  state[status].push(safeRel);
+  state.truncated = true;
 }
 
 function collectSingleUntrackedFile(state, absRepo, rawRel) {
   const cand = inspectUntrackedCandidate(absRepo, rawRel);
   if (cand.skip) return;
   const statRes = statUntrackedRegularFile(absRepo, cand.rawRel, cand.fullPath);
-  if (statRes.skip) return;
-  if (statRes.failed) { state.failed.push(cand.safeRel); state.truncated = true; return; }
-  if (state.exhausted) { state.omitted.push(cand.safeRel); state.truncated = true; return; }
-  const budget = computeUntrackedRemaining(state, cand.safeRel);
-  if (!budget.fits) { state.exhausted = true; state.truncated = true; state.omitted.push(cand.safeRel); return; }
+  if (statRes.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, statRes.status); return; }
+  if (state.exhausted) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
-  if (loaded.status === 'skip') return;
-  if (loaded.status === 'failed') { state.failed.push(cand.safeRel); state.truncated = true; return; }
-  if (loaded.status === 'unclassified') { state.unclassified.push(cand.safeRel); state.truncated = true; return; }
-  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, budget.remaining);
+  if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
+  const joinCost = Number(state.entries.length > 0);
+  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, state.maxTotal - state.used - joinCost);
+  state.truncated = state.truncated || formatted.truncated;
+  state.exhausted = state.exhausted || formatted.exhausted;
+  if (!formatted.entry) { state.omitted.push(cand.safeRel); return; }
   state.entries.push(formatted.entry);
-  state.used += budget.joinCost + formatted.entry.chunk.length;
-  if (formatted.truncated) state.truncated = true;
-  if (formatted.exhausted) state.exhausted = true;
+  state.used += joinCost + formatted.entry.chunk.length;
 }
 
 function readUntrackedDiffs(repoDir, maxTotal = 12000) {
@@ -399,31 +394,44 @@ function readUntrackedDiffs(repoDir, maxTotal = 12000) {
   return { diff: parts.join('\n'), truncated: state.truncated };
 }
 
-function clipUnifiedDiff(rawDiff, maxDiffChars, clipsUntracked) {
-  const limit = maxDiffChars == null ? 24000 : (Number.isFinite(Number(maxDiffChars)) ? Math.max(0, Math.floor(Number(maxDiffChars))) : 24000);
-  if (rawDiff.length <= limit) return { text: rawDiff, truncated: false };
-  if (limit === 0) return { text: '', truncated: true };
-  const makeFull = (omitted, nl) => `${nl ? '\n' : ''}... [truncated ${omitted} chars${clipsUntracked ? '; untracked incomplete' : ''}]`;
-  let keepLen = limit - makeFull(rawDiff.length, true).length;
-  if (keepLen > 0) {
-    let marker = makeFull(rawDiff.length - keepLen, true);
-    if (keepLen + marker.length < limit) {
-      const nextKeep = Math.min(rawDiff.length, limit - marker.length);
-      const nextMarker = makeFull(rawDiff.length - nextKeep, true);
-      if (nextKeep + nextMarker.length <= limit) { keepLen = nextKeep; marker = nextMarker; }
-    }
-    return { text: `${rawDiff.slice(0, keepLen)}${marker}`, truncated: true };
-  }
-  const fullOnly = makeFull(rawDiff.length, false);
-  if (fullOnly.length <= limit) return { text: fullOnly, truncated: true };
+const MAX_DIFF_CHARS = 24000;
+
+function normalizeMaxDiffChars(maxDiffChars) {
+  if (maxDiffChars == null) return MAX_DIFF_CHARS;
+  const n = Number(maxDiffChars);
+  return Number.isFinite(n) ? Math.min(MAX_DIFF_CHARS, Math.max(0, Math.floor(n))) : MAX_DIFF_CHARS;
+}
+
+function fitFallbackClip(rawDiff, limit, clipsUntracked) {
   const fallbacks = clipsUntracked
     ? ['... [truncated; untracked incomplete]', '... [untracked incomplete]', '[untracked incomplete]']
     : ['... [truncated]', '[truncated]'];
   for (const label of fallbacks) {
-    if (label.length + 2 <= limit) return { text: `${rawDiff.slice(0, limit - label.length - 1)}\n${label}`, truncated: true };
-    if (label.length <= limit) return { text: label, truncated: true };
+    if (label.length + 2 <= limit) return `${rawDiff.slice(0, limit - label.length - 1)}\n${label}`;
+    if (label.length <= limit) return label;
   }
-  return { text: fallbacks[fallbacks.length - 1].slice(0, limit), truncated: true };
+  return fallbacks[fallbacks.length - 1].slice(0, limit);
+}
+
+function clipUnifiedDiff(rawDiff, limit, clipsUntracked) {
+  if (rawDiff.length <= limit) return { text: rawDiff, truncated: false };
+  if (limit === 0) return { text: '', truncated: true };
+  const suffix = clipsUntracked ? '; untracked incomplete]' : ']';
+  const makeMarker = (omitted) => `... [truncated ${omitted} chars${suffix}`;
+  let keepLen = limit - makeMarker(rawDiff.length).length - 1;
+  if (keepLen > 0) {
+    let marker = makeMarker(rawDiff.length - keepLen);
+    const nextKeep = Math.min(rawDiff.length, limit - marker.length - 1);
+    const nextMarker = makeMarker(rawDiff.length - nextKeep);
+    if (nextKeep > keepLen && nextKeep + nextMarker.length + 1 <= limit) {
+      keepLen = nextKeep;
+      marker = nextMarker;
+    }
+    return { text: `${rawDiff.slice(0, keepLen)}\n${marker}`, truncated: true };
+  }
+  const fullOnly = makeMarker(rawDiff.length);
+  if (fullOnly.length <= limit) return { text: fullOnly, truncated: true };
+  return { text: fitFallbackClip(rawDiff, limit, clipsUntracked), truncated: true };
 }
 
 export function buildBlindReviewPacket({
@@ -467,7 +475,7 @@ export function buildBlindReviewPacket({
     fallow = runFallowCheck(repoDir, { changedSince: effectiveBase, cfg });
   }
 
-  const diffLimit = maxDiffChars == null ? 24000 : (Number.isFinite(Number(maxDiffChars)) ? Math.max(0, Math.floor(Number(maxDiffChars))) : 24000);
+  const diffLimit = normalizeMaxDiffChars(maxDiffChars);
   const clipsUntracked = rawDiff.length > diffLimit && (Boolean(untrackedDiff) || untrackedTruncated);
   const clipped = clipUnifiedDiff(rawDiff, diffLimit, clipsUntracked);
   const diffTruncated = clipped.truncated || untrackedTruncated;
