@@ -581,6 +581,31 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.match(diffUnclassified, /\.\.\. \[untracked incomplete: 1 file\(s\) omitted \(unclassified\): d\.txt\]/);
     assert.match(diffUnclassified, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
 
+    fs.rmSync(zExact);
+    const longD = path.join(repo1, 'd'.repeat(180));
+    const eFile = path.join(repo1, 'e.txt');
+    const fFile = path.join(repo1, 'f.txt');
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3567), 'utf8');
+    fs.renameSync(path.join(repo1, 'd.txt'), longD);
+    fs.writeFileSync(eFile, 'e', 'utf8');
+    fs.writeFileSync(fFile, 'f', 'utf8');
+    const guardRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'terminal exhaustion guard skips e.txt and f.txt' }));
+    assert.equal(guardRun.result.diff_truncated, true);
+    const diffGuard = extractDiffSection(guardRun.result);
+    assert.ok(diffGuard.length <= 12000, `expected diff <= 12000, got ${diffGuard.length}`);
+    assert.ok(!guardRun.opened.includes(path.resolve(eFile)), 'must not open e.txt after reserved unclassified notice exhausts budget');
+    assert.ok(!guardRun.opened.includes(path.resolve(fFile)), 'must not open f.txt once terminal exhaustion guard is latched');
+
+    const repoTight = path.join(tmpDir, 'tight-summary-fallback');
+    initGitRepo(repoTight);
+    fs.writeFileSync(path.join(repoTight, 'a.txt'), Buffer.alloc(1048577, 0x61));
+    for (let i = 1; i <= 12; i += 1) {
+      fs.writeFileSync(path.join(repoTight, `z-${String(i).padStart(2, '0')}.txt`), 'z', 'utf8');
+    }
+    const tightPkt = buildBlindReviewPacket({ repoDir: repoTight, workingTree: true, maxDiffChars: 54, spec: 'tight summary fallback' });
+    assert.equal(tightPkt.diff_truncated, true);
+    assert.equal(extractDiffSection(tightPkt), '... [untracked incomplete]');
+
     // 2) Tracked diff fills effective overall limit: enumerate candidates for explicit incomplete notice without opening bodies
     const repo2 = path.join(tmpDir, 'tracked-fills-limit');
     initGitRepo(repo2);

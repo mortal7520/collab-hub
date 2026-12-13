@@ -312,7 +312,7 @@ function formatSummaryLine(prefix, verb, items, maxLen) {
   if (full.length <= maxLen) return full;
   if (maxLen >= compact.length + 5) return `${full.slice(0, clampTextCut(full, maxLen - 4))}...]`;
   if (maxLen >= compact.length) return compact;
-  return compact.slice(0, maxLen);
+  return '';
 }
 
 function buildUntrackedSummaryLines(state, totalBudget) {
@@ -329,7 +329,9 @@ function buildUntrackedSummaryLines(state, totalBudget) {
     const left = specs.length - i;
     const avail = Math.max(0, Math.floor((remaining - joinCost - (left - 1)) / left));
     const line = formatSummaryLine(prefix, verb, items, avail);
-    if (line) { lines.push(line); remaining -= joinCost + line.length; }
+    if (!line) return ['... [untracked incomplete]'];
+    lines.push(line);
+    remaining -= joinCost + line.length;
   }
   return lines;
 }
@@ -385,7 +387,7 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   const summaryLines = buildActiveSummaryLines(state);
   const reserved = summaryLines.length ? summaryLines.join('\n').length + 1 : 0;
   const remaining = state.maxTotal - state.used - joinCost - reserved;
-  if (state.exhausted || remaining <= 0) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
+  if (state.exhausted || remaining <= 0) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
   const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining);
@@ -434,6 +436,7 @@ function fitFallbackClip(rawDiff, limit, clipsUntracked) {
 function clipUnifiedDiff(rawDiff, limit, clipsUntracked, forceNotice = false) {
   if (limit === 0) return { text: '', truncated: rawDiff.length > 0 || forceNotice };
   if (!forceNotice && rawDiff.length <= limit) return { text: rawDiff, truncated: false };
+  if (forceNotice && !rawDiff) return { text: fitFallbackClip(rawDiff, limit, true), truncated: true };
   const suffix = clipsUntracked ? '; untracked incomplete]' : ']';
   const makeMarker = (omitted) => `... [truncated ${omitted} chars${suffix}`;
   let keepLen = clampTextCut(rawDiff, limit - makeMarker(rawDiff.length).length - 1);
