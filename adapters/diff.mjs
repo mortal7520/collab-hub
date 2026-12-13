@@ -215,10 +215,24 @@ function listUntrackedFiles(repoDir) {
     const out = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
       cwd: repoDir, timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(out);
-    return { ok: true, files: decoded.split('\0').filter(Boolean) };
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const files = [];
+    let invalid = 0;
+    for (let start = 0; start < out.length;) {
+      const end = out.indexOf(0, start);
+      const next = end === -1 ? out.length : end;
+      if (next > start) {
+        try {
+          files.push(decoder.decode(out.subarray(start, next)));
+        } catch {
+          invalid += 1;
+        }
+      }
+      start = end === -1 ? out.length : end + 1;
+    }
+    return { ok: true, files, invalid };
   } catch {
-    return { ok: false, files: [] };
+    return { ok: false, files: [], invalid: 0 };
   }
 }
 
@@ -270,14 +284,27 @@ function readUntrackedFd(fd, expectedSize, maxAllowed, scanState) {
   return { status: 'ok', buf: Buffer.concat(previewChunks, previewLen), size: totalRead };
 }
 
-function scanRegularUntrackedFile(fullPath, rawSize, scanState) {
+function matchesUntrackedStat(fd, stat) {
+  const current = fs.fstatSync(fd);
+  return current.isFile()
+    && current.dev === stat.dev
+    && current.ino === stat.ino
+    && current.size === stat.size
+    && current.mtimeMs === stat.mtimeMs;
+}
+
+function scanRegularUntrackedFile(fullPath, stat, scanState) {
+  const rawSize = stat.size;
   const maxAllowed = Math.min(UNTRACKED_MAX_SCAN_FILE_BYTES, UNTRACKED_MAX_SCAN_TOTAL_BYTES - scanState.bytesScanned);
   const validSize = Number.isFinite(rawSize) && rawSize >= 0 && rawSize <= maxAllowed;
   if (maxAllowed <= 0 || !validSize) return { status: 'unclassified' };
   let fd = -1;
   try {
-    fd = fs.openSync(fullPath, 'r');
-    return readUntrackedFd(fd, rawSize, maxAllowed, scanState);
+    fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    if (!matchesUntrackedStat(fd, stat)) return { status: 'failed' };
+    const result = readUntrackedFd(fd, rawSize, maxAllowed, scanState);
+    if (result.status === 'ok' && !matchesUntrackedStat(fd, stat)) return { status: 'failed' };
+    return result;
   } catch {
     return { status: 'failed' };
   } finally {
@@ -392,7 +419,7 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   // At most 3 UTF-8 bytes per UTF-16 code unit (CRLF becomes LF plus the next '+' prefix); a marked partial can fit with only '+' and fileMarker.
   const minUsefulSize = MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1) + Math.min(Math.ceil(statRes.st.size / 3), fileMarker.length);
   if (remaining < minUsefulSize) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
-  const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
+  const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
   const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining, fileMarker);
   state.truncated = state.truncated || formatted.truncated;
@@ -409,6 +436,10 @@ function readUntrackedDiffs(repoDir, maxTotal = 12000) {
   if (!listed.ok) return { diff: maxTotal < 50 ? compact : '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
   const absRepo = path.resolve(repoDir);
   const state = { entries: [], omitted: [], failed: [], unclassified: [], used: 0, maxTotal, truncated: false, exhausted: maxTotal <= 0, bytesScanned: 0 };
+  if (listed.invalid > 0) {
+    state.truncated = true;
+    state.failed = Array(listed.invalid).fill('<invalid UTF-8 path>');
+  }
   for (const rawRel of listed.files) collectSingleUntrackedFile(state, absRepo, rawRel);
   if (state.truncated && maxTotal < 50) return { diff: compact, truncated: true };
   const summaryLines = reclaimTailForSummaries(state);

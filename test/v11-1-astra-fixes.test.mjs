@@ -69,6 +69,8 @@ async function startMockMailServer({ grantAll = true, emptyGrant = false, failAc
   const calls = [];
   const state = { grantAll, emptyGrant, failAcquire, failRelease };
   const server = http.createServer((req, res) => {
+    // Synchronous validation of 1600 paths can exceed loopback keep-alive; close connections to prevent ECONNRESET from hiding lease assertions.
+    res.setHeader("Connection", "close");
     let body = '';
     req.on('data', (c) => { body += c.toString('utf8'); });
     req.on('end', () => {
