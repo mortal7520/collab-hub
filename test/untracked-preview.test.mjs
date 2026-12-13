@@ -561,6 +561,15 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(!diffExact.includes('EXACT_12000_TAIL_SENTINEL'));
     assert.match(diffExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
 
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3808), 'utf8');
+    const nearExactRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: '11999 used skips z.txt open' }));
+    assert.equal(nearExactRun.result.diff_truncated, true);
+    const diffNearExact = extractDiffSection(nearExactRun.result);
+    assert.ok(diffNearExact.length <= 12000, `expected diff <= 12000, got ${diffNearExact.length}`);
+    assert.ok(!nearExactRun.opened.includes(path.resolve(zExact)), 'must not open z.txt when 11999 chars are already used');
+    assert.ok(!diffNearExact.includes('EXACT_12000_TAIL_SENTINEL'));
+    assert.match(diffNearExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
+
     // 2) Tracked diff fills effective overall limit: enumerate candidates for explicit incomplete notice without opening bodies
     const repo2 = path.join(tmpDir, 'tracked-fills-limit');
     initGitRepo(repo2);
@@ -593,6 +602,16 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(!eqRun.opened.includes(path.resolve(unopenedPatch)), 'must not open untracked body when tracked diff equals limit');
     assert.match(diffEq, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
 
+    const emptyA = path.join(repo2, 'a.txt');
+    fs.writeFileSync(emptyA, '', 'utf8');
+    const plus64Run = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: exactTrackedLen + 64, spec: 'tracked + 64 opens empty a.txt only' }));
+    assert.equal(plus64Run.result.diff_truncated, true);
+    const diffPlus64 = extractDiffSection(plus64Run.result);
+    assert.ok(diffPlus64.length <= exactTrackedLen + 64, `expected diff <= ${exactTrackedLen + 64}, got ${diffPlus64.length}`);
+    assert.ok(plus64Run.opened.includes(path.resolve(emptyA)), 'must open empty a.txt when remaining budget fits one entry');
+    assert.ok(!plus64Run.opened.includes(path.resolve(unopenedPatch)), 'must not open unopened.patch after empty a.txt fills remaining budget');
+    assert.ok(!diffPlus64.includes('UNOPENED_BODY_SENTINEL'));
+
     // 3) Single oversized header does not set exhausted while shorter z.txt still fits with omission marker
     const repo3 = path.join(tmpDir, 'long-header-not-exhausted');
     initGitRepo(repo3);
@@ -613,6 +632,28 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(diffLongHdr.includes('\n+z\n'));
     assert.ok(!diffLongHdr.includes('LONG_HEADER_BODY_SENTINEL'));
     assert.ok(diffLongHdr.includes(`... [untracked truncated: 1 file(s) omitted: ${longName}]`));
+
+    // 4) On POSIX, literal backslash filename and slash path render distinct headers via JSON.stringify without truncation
+    if (process.platform !== 'win32') {
+      const repo4 = path.join(tmpDir, 'posix-backslash');
+      initGitRepo(repo4);
+      const bsName = 'a\\b.txt';
+      const slashName = 'a/b.txt';
+      const escapedBs = JSON.stringify(bsName);
+      fs.mkdirSync(path.join(repo4, 'a'), { recursive: true });
+      fs.writeFileSync(path.join(repo4, bsName), 'backslash body\n', 'utf8');
+      fs.writeFileSync(path.join(repo4, 'a', 'b.txt'), 'slash body\n', 'utf8');
+      const bsRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo4, workingTree: true, spec: 'posix literal backslash and slash paths' }));
+      assert.equal(bsRun.result.diff_truncated, false);
+      const diffBs = extractDiffSection(bsRun.result);
+      const bsHeader = `diff --git a/${escapedBs} b/${escapedBs}\nnew file\n--- /dev/null\n+++ b/${escapedBs}\n`;
+      const slashHeader = `diff --git a/${slashName} b/${slashName}\nnew file\n--- /dev/null\n+++ b/${slashName}\n`;
+      assert.notEqual(bsHeader, slashHeader);
+      assert.ok(diffBs.includes(bsHeader));
+      assert.ok(diffBs.includes(slashHeader));
+      assert.ok(diffBs.includes('+backslash body'));
+      assert.ok(diffBs.includes('+slash body'));
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
