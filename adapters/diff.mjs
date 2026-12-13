@@ -284,13 +284,13 @@ function readUntrackedFd(fd, expectedSize, maxAllowed, scanState) {
   return { status: 'ok', buf: Buffer.concat(previewChunks, previewLen), size: totalRead };
 }
 
-function matchesUntrackedStat(fd, stat) {
-  const current = fs.fstatSync(fd);
+function matchesUntrackedStat(current, stat) {
   return current.isFile()
     && current.dev === stat.dev
     && current.ino === stat.ino
     && current.size === stat.size
-    && current.mtimeMs === stat.mtimeMs;
+    && current.mtimeMs === stat.mtimeMs
+    && current.ctimeMs === stat.ctimeMs;
 }
 
 function scanRegularUntrackedFile(fullPath, stat, scanState) {
@@ -301,9 +301,11 @@ function scanRegularUntrackedFile(fullPath, stat, scanState) {
   let fd = -1;
   try {
     fd = fs.openSync(fullPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-    if (!matchesUntrackedStat(fd, stat)) return { status: 'failed' };
+    if (!matchesUntrackedStat(fs.fstatSync(fd), stat)) return { status: 'failed' };
     const result = readUntrackedFd(fd, rawSize, maxAllowed, scanState);
-    if (result.status === 'ok' && !matchesUntrackedStat(fd, stat)) return { status: 'failed' };
+    if (result.status === 'ok' && (!matchesUntrackedStat(fs.fstatSync(fd), stat) || !matchesUntrackedStat(fs.lstatSync(fullPath), stat))) {
+      return { status: 'failed' };
+    }
     return result;
   } catch {
     return { status: 'failed' };
@@ -323,9 +325,9 @@ function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining, fileMarker)
     return { entry: { safeRel, header, body: formattedBody, fileMarker, truncated: false, chunk }, truncated: false, exhausted: false };
   }
   const maxBody = remaining - header.length - fileMarker.length;
-  if (maxBody < 1) return { entry: null, truncated: true, exhausted: remaining < MIN_UNTRACKED_ENTRY_CHARS };
   const budgetClipped = formattedBody.length > maxBody;
   const body = budgetClipped ? formattedBody.slice(0, clampTextCut(formattedBody, maxBody)) : formattedBody;
+  if (body.length < 2) return { entry: null, truncated: true, exhausted: remaining < MIN_UNTRACKED_ENTRY_CHARS };
   const chunk = `${header}${body}${fileMarker}`;
   return { entry: { safeRel, header, body, fileMarker, truncated: true, chunk }, truncated: true, exhausted: budgetClipped };
 }
@@ -372,10 +374,10 @@ function shrinkTailEntry(state, needed) {
   const tail = state.entries[state.entries.length - 1];
   const oldLen = tail.chunk.length;
   const markerAdd = tail.truncated ? 0 : tail.fileMarker.length;
-  const newBodyLen = tail.body.length - needed - markerAdd;
+  const cutLen = clampTextCut(tail.body, tail.body.length - needed - markerAdd);
   state.truncated = true;
-  if (newBodyLen >= 1) {
-    tail.body = tail.body.slice(0, clampTextCut(tail.body, newBodyLen));
+  if (cutLen >= 2) {
+    tail.body = tail.body.slice(0, cutLen);
     tail.truncated = true;
     tail.chunk = `${tail.header}${tail.body}${tail.fileMarker}`;
     state.used -= (oldLen - tail.chunk.length);
@@ -416,8 +418,8 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   if (state.exhausted || remaining < MIN_UNTRACKED_ENTRY_CHARS) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   if (statRes.st.size > UNTRACKED_MAX_SCAN_FILE_BYTES) { recordUntrackedOutcome(state, cand.safeRel, 'unclassified'); return; }
   const fileMarker = `\n... [untracked truncated: ${cand.safeRel}]`;
-  // At most 3 UTF-8 bytes per UTF-16 code unit (CRLF becomes LF plus the next '+' prefix); a marked partial can fit with only '+' and fileMarker.
-  const minUsefulSize = MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1) + Math.min(Math.ceil(statRes.st.size / 3), fileMarker.length);
+  // At most 3 UTF-8 bytes per UTF-16 code unit (CRLF becomes LF plus the next '+' prefix); a marked partial needs '+' plus at least 1 char and fileMarker.
+  const minUsefulSize = MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1) + Math.min(Math.ceil(statRes.st.size / 3), fileMarker.length + 1);
   if (remaining < minUsefulSize) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
@@ -491,6 +493,18 @@ function clipUnifiedDiff(rawDiff, limit, clipsUntracked, forceNotice = false) {
   return { text: fitFallbackClip(rawDiff, limit, clipsUntracked), truncated: true };
 }
 
+function readWorkingTreeStatus(repoDir) {
+  try {
+    const text = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], {
+      cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    }).trim();
+    return { text, truncated: false };
+  } catch (err) {
+    if (err?.code === 'ENOBUFS') return { text: '... [git status incomplete: output limit]', truncated: true };
+    throw err;
+  }
+}
+
 export function buildBlindReviewPacket({
   repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', workingTree = false,
   compressDiff = false, maxDiffChars = 24000, cfg = resolveRuntimeConfig(),
@@ -501,6 +515,7 @@ export function buildBlindReviewPacket({
   let rawDiff = '';
   let untrackedDiff = '';
   let untrackedTruncated = false;
+  let statusTruncated = false;
   let sem = { ok: false, skipped: true, reason: 'working_tree' };
   let cert = { ok: false, skipped: true, reason: 'working_tree' };
   let fallow = { ok: false, skipped: true, reason: 'working_tree' };
@@ -508,8 +523,9 @@ export function buildBlindReviewPacket({
   if (workingTree) {
     const hasHead = Boolean(resolveGitSha(repoDir, 'HEAD'));
     const wtStat = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 15000, windowsHide: true }).trim() : '(unborn HEAD)';
-    const untrackedStatus = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
-    stat = [wtStat, untrackedStatus ? `Status:\n${untrackedStatus}` : ''].filter(Boolean).join('\n');
+    const wtStatus = readWorkingTreeStatus(repoDir);
+    statusTruncated = wtStatus.truncated;
+    stat = [wtStat, wtStatus.text ? `Status:\n${wtStatus.text}` : ''].filter(Boolean).join('\n');
     const trackedDiff = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }) : '';
     const untracked = readUntrackedDiffs(repoDir, Math.min(12000, Math.max(0, diffLimit - trackedDiff.length - Number(Boolean(trackedDiff)))));
     untrackedDiff = untracked.diff;
@@ -536,7 +552,7 @@ export function buildBlindReviewPacket({
   const forceUntrackedNotice = untrackedTruncated && !untrackedDiff;
   const clipsUntracked = (rawDiff.length > diffLimit && (Boolean(untrackedDiff) || untrackedTruncated)) || forceUntrackedNotice;
   const clipped = clipUnifiedDiff(rawDiff, diffLimit, clipsUntracked, forceUntrackedNotice);
-  const diffTruncated = clipped.truncated || untrackedTruncated;
+  const diffTruncated = clipped.truncated || untrackedTruncated || statusTruncated;
   const diffView = compressDiff ? compressReadOnlyDiff(clipped.text, cfg) : { compressed: false, text: clipped.text };
   const prompt = [
     '# Independent Blind Review (Zero Author Transcript)',
