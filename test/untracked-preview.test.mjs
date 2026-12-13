@@ -354,20 +354,20 @@ test('adapters/diff.mjs avoids early reserve false omission and classifies symli
     assert.ok(!diffBin.includes('z.bin'));
 
     fs.rmSync(zBin);
+    const yBin = path.join(repoDir, 'y.bin');
     const zTxt = path.join(repoDir, 'z.txt');
-    const zzBin = path.join(repoDir, 'zz.bin');
     fs.writeFileSync(path.join(repoDir, 'c.txt'), 'c'.repeat(3720), 'utf8');
+    fs.writeFileSync(yBin, Buffer.from([0x41, 0x00]));
     fs.writeFileSync(zTxt, 'z', 'utf8');
-    fs.writeFileSync(zzBin, Buffer.from([0x41, 0x00]));
-    const pktTightFit = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4000+4000+3720+1 and trailing NUL binary all fit' });
+    const pktTightFit = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4000+4000+3720+1 and preceding NUL binary y.bin all fit' });
     assert.equal(pktTightFit.diff_truncated, false);
     const diffTightFit = extractDiffSection(pktTightFit);
     assert.ok(diffTightFit.length <= 12000, `expected tight-fit diff <= 12000, got ${diffTightFit.length}`);
     assert.ok(diffTightFit.includes('diff --git a/z.txt b/z.txt'));
     assert.ok(diffTightFit.includes('+z'));
-    assert.ok(!diffTightFit.includes('zz.bin'));
+    assert.ok(!diffTightFit.includes('y.bin'));
 
-    fs.rmSync(zzBin);
+    fs.rmSync(yBin);
     fs.writeFileSync(zTxt, 'z'.repeat(50), 'utf8');
     const pktHonestOmit = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'non-fitting text chunk omitted honestly' });
     assert.equal(pktHonestOmit.diff_truncated, true);
@@ -570,6 +570,34 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(!diffNearExact.includes('EXACT_12000_TAIL_SENTINEL'));
     assert.match(diffNearExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
 
+    const zzBin = path.join(repo1, 'zz.bin');
+    const zzzBin = path.join(repo1, 'zzz.bin');
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3720), 'utf8');
+    fs.writeFileSync(zExact, 'z', 'utf8');
+    fs.writeFileSync(zzBin, Buffer.from([0x41, 0x00]));
+    fs.writeFileSync(zzzBin, Buffer.from([0x42, 0x00]));
+    const trailingBinWithZRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'trailing NUL binaries after 3720+1 stay unopened' }));
+    assert.equal(trailingBinWithZRun.result.diff_truncated, true);
+    const diffTrailingBinWithZ = extractDiffSection(trailingBinWithZRun.result);
+    assert.ok(diffTrailingBinWithZ.length <= 12000, `expected diff <= 12000, got ${diffTrailingBinWithZ.length}`);
+    assert.ok(!trailingBinWithZRun.opened.includes(path.resolve(zzBin)), 'must not open zz.bin when remaining budget is below minimum entry size');
+    assert.ok(!trailingBinWithZRun.opened.includes(path.resolve(zzzBin)), 'must not open zzz.bin after exhaustion');
+    assert.match(diffTrailingBinWithZ, /\.\.\. \[untracked truncated: 3 file\(s\) omitted: z\.txt, zz\.bin, zzz\.bin\]/);
+
+    fs.rmSync(zExact);
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3807), 'utf8');
+    const trailingBinNoZRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'trailing NUL binaries after 3807 stay unopened' }));
+    assert.equal(trailingBinNoZRun.result.diff_truncated, true);
+    const diffTrailingBinNoZ = extractDiffSection(trailingBinNoZRun.result);
+    assert.ok(diffTrailingBinNoZ.length <= 12000, `expected diff <= 12000, got ${diffTrailingBinNoZ.length}`);
+    assert.ok(!trailingBinNoZRun.opened.includes(path.resolve(zzBin)), 'must not open zz.bin when 11998 chars are already used');
+    assert.ok(!trailingBinNoZRun.opened.includes(path.resolve(zzzBin)), 'must not open zzz.bin after exhaustion');
+    assert.match(diffTrailingBinNoZ, /\.\.\. \[untracked truncated: 2 file\(s\) omitted: zz\.bin, zzz\.bin\]/);
+
+    fs.rmSync(zzBin);
+    fs.rmSync(zzzBin);
+    fs.writeFileSync(zExact, 'EXACT_12000_TAIL_SENTINEL', 'utf8');
+
     fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3749), 'utf8');
     fs.writeFileSync(path.join(repo1, 'd.txt'), Buffer.alloc(1048577, 0x64));
     const unclassifiedRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'reserved unclassified notice skips z.txt open' }));
@@ -630,13 +658,25 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     }
 
     fs.writeFileSync(path.join(repo2, 'README.md'), `${'t'.repeat(200)}\n`, 'utf8');
-    const exactTrackedLen = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repo2, encoding: 'utf8', windowsHide: true }).length;
+    const exactTrackedDiff = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repo2, encoding: 'utf8', windowsHide: true });
+    const exactTrackedLen = exactTrackedDiff.length;
     const eqRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: exactTrackedLen, spec: 'tracked == limit' }));
     assert.equal(eqRun.result.diff_truncated, true);
     const diffEq = extractDiffSection(eqRun.result);
     assert.ok(diffEq.length <= exactTrackedLen, `expected diff <= ${exactTrackedLen}, got ${diffEq.length}`);
     assert.ok(!eqRun.opened.includes(path.resolve(unopenedPatch)), 'must not open untracked body when tracked diff equals limit');
     assert.match(diffEq, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
+
+    for (const extra of [30, 50]) {
+      const tightTrackedRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: exactTrackedLen + extra, spec: `tracked + ${extra} preserves tracked diff without opening untracked` }));
+      assert.equal(tightTrackedRun.result.diff_truncated, true);
+      const diffTightTracked = extractDiffSection(tightTrackedRun.result);
+      assert.ok(diffTightTracked.length <= exactTrackedLen + extra, `expected diff <= ${exactTrackedLen + extra}, got ${diffTightTracked.length}`);
+      assert.ok(diffTightTracked.startsWith(`${exactTrackedDiff}\n`), `tracked diff must be preserved verbatim at tracked + ${extra}`);
+      assert.match(diffTightTracked, /\[untracked incomplete\]$/);
+      assert.ok(!tightTrackedRun.opened.includes(path.resolve(unopenedPatch)), `must not open untracked body at tracked + ${extra}`);
+      assert.ok(!diffTightTracked.includes('UNOPENED_BODY_SENTINEL'));
+    }
 
     const emptyA = path.join(repo2, 'a.txt');
     fs.writeFileSync(emptyA, '', 'utf8');

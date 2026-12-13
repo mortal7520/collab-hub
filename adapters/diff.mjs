@@ -387,7 +387,9 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   const summaryLines = buildActiveSummaryLines(state);
   const reserved = summaryLines.length ? summaryLines.join('\n').length + 1 : 0;
   const remaining = state.maxTotal - state.used - joinCost - reserved;
-  if (state.exhausted || remaining <= 0) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
+  if (state.exhausted || remaining < MIN_UNTRACKED_ENTRY_CHARS) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
+  if (statRes.st.size > UNTRACKED_MAX_SCAN_FILE_BYTES) { recordUntrackedOutcome(state, cand.safeRel, 'unclassified'); return; }
+  if (remaining < MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1)) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
   const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining);
@@ -400,12 +402,13 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
 }
 
 function readUntrackedDiffs(repoDir, maxTotal = 12000) {
+  const compact = maxTotal >= 22 ? '[untracked incomplete]' : '';
   const listed = listUntrackedFiles(repoDir);
-  if (!listed.ok) return { diff: maxTotal < 50 ? '' : '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
+  if (!listed.ok) return { diff: maxTotal < 50 ? compact : '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
   const absRepo = path.resolve(repoDir);
   const state = { entries: [], omitted: [], failed: [], unclassified: [], used: 0, maxTotal, truncated: false, exhausted: maxTotal <= 0, bytesScanned: 0 };
   for (const rawRel of listed.files) collectSingleUntrackedFile(state, absRepo, rawRel);
-  if (state.truncated && maxTotal < 50) return { diff: '', truncated: true };
+  if (state.truncated && maxTotal < 50) return { diff: compact, truncated: true };
   const summaryLines = reclaimTailForSummaries(state);
   const parts = [...state.entries.map((e) => e.chunk), ...summaryLines];
   return { diff: parts.join('\n'), truncated: state.truncated };
