@@ -281,3 +281,221 @@ test('adapters/diff.mjs includes small files, leading double-dot filenames, and 
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
 });
+
+test('adapters/diff.mjs enforces final maxDiffChars cap including markers for small limits and untracked patches behind >24000 tracked diffs', () => {
+  const tmpDir = makeTempDir('collab-diff-final-cap-');
+  const repoDir = path.join(tmpDir, 'repo');
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, 'README.md'), `${'t'.repeat(25000)}\n`, 'utf8');
+    const untrackedPatch = path.join(repoDir, 'late-untracked.patch');
+    fs.writeFileSync(untrackedPatch, '@@ -0,0 +1,1 @@\n+UNTRACKED_BEHIND_LARGE_TRACKED_SENTINEL\n', 'utf8');
+
+    const behindPkt = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'tracked > 24000 clips untracked' });
+    assert.equal(behindPkt.diff_truncated, true);
+    const behindDiff = extractDiffSection(behindPkt);
+    assert.ok(behindDiff.length <= 24000, `expected final diff <= 24000, got ${behindDiff.length}`);
+    assert.match(behindDiff, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
+    assert.ok(!behindDiff.includes('UNTRACKED_BEHIND_LARGE_TRACKED_SENTINEL'));
+
+    for (const limit of [1, 12, 22, 40, 80]) {
+      const p = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: limit, spec: `small limit ${limit} with untracked` });
+      assert.equal(p.diff_truncated, true);
+      const d = extractDiffSection(p);
+      assert.ok(d.length > 0 && d.length <= limit, `expected diff length in 1..${limit}, got ${d.length}`);
+      if (limit >= 22) assert.match(d, /untracked incomplete/i);
+    }
+
+    fs.rmSync(untrackedPatch);
+    const trackedOnly = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'tracked > 24000 only' });
+    assert.equal(trackedOnly.diff_truncated, true);
+    const trackedOnlyDiff = extractDiffSection(trackedOnly);
+    assert.ok(trackedOnlyDiff.length <= 24000, `expected tracked-only diff <= 24000, got ${trackedOnlyDiff.length}`);
+    assert.match(trackedOnlyDiff, /\.\.\. \[truncated \d+ chars\]$/);
+    assert.ok(!/untracked incomplete/i.test(trackedOnlyDiff));
+
+    for (const limit of [1, 11, 20, 40]) {
+      const p = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: limit, spec: `small limit ${limit} tracked only` });
+      assert.equal(p.diff_truncated, true);
+      const d = extractDiffSection(p);
+      assert.ok(d.length > 0 && d.length <= limit, `expected tracked-only diff length in 1..${limit}, got ${d.length}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('adapters/diff.mjs avoids early reserve false omission and classifies symlinks/secrets before counting uninspected paths', () => {
+  const tmpDir = makeTempDir('collab-diff-no-early-reserve-');
+  const repoDir = path.join(tmpDir, 'repo');
+  const outsideDir = path.join(tmpDir, 'outside');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'a'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'b.txt'), 'b'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'c.txt'), 'c'.repeat(3600), 'utf8');
+    const zBin = path.join(repoDir, 'z.bin');
+    fs.writeFileSync(zBin, Buffer.from([0x41, 0x42, 0x00, 0x43]));
+
+    const pktBin = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'a+b+c+z.bin fits without flag' });
+    assert.equal(pktBin.diff_truncated, false);
+    const diffBin = extractDiffSection(pktBin);
+    assert.ok(diffBin.length <= 12000, `expected diff <= 12000, got ${diffBin.length}`);
+    assert.ok(diffBin.includes(`+${'a'.repeat(4000)}`));
+    assert.ok(diffBin.includes(`+${'b'.repeat(4000)}`));
+    assert.ok(diffBin.includes(`+${'c'.repeat(3600)}`));
+    assert.ok(!diffBin.includes('z.bin'));
+
+    fs.rmSync(zBin);
+    const outsideSecret = path.join(outsideDir, 'outside.txt');
+    fs.writeFileSync(outsideSecret, 'OUTSIDE_SYMLINK_SECRET\n', 'utf8');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideSecret, path.join(repoDir, 'z-link.txt'));
+      symlinkCreated = true;
+    } catch {
+      try {
+        fs.symlinkSync(outsideDir, path.join(repoDir, 'z-link-dir'), 'junction');
+        symlinkCreated = true;
+      } catch { /* symlink unsupported in host env */ }
+    }
+    if (symlinkCreated) {
+      const pktLink = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'a+b+c+symlink fits without flag' });
+      assert.equal(pktLink.diff_truncated, false);
+      const diffLink = extractDiffSection(pktLink);
+      assert.ok(diffLink.length <= 12000, `expected diff <= 12000, got ${diffLink.length}`);
+      assert.ok(diffLink.includes(`+${'c'.repeat(3600)}`));
+      assert.ok(!diffLink.includes('z-link'));
+    }
+
+    fs.writeFileSync(path.join(repoDir, 'c.txt'), 'c'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'z-secret.key'), 'PRIVATE_KEY_SENTINEL\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'z-uninspected.bin'), Buffer.from([0x00, 0x01, 0x02]));
+    const openedPaths = [];
+    const origOpenSync = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      openedPaths.push(String(filePath));
+      return origOpenSync(filePath, ...rest);
+    };
+    let pktPost;
+    try {
+      pktPost = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'post-exhaustion classification' });
+    } finally {
+      fs.openSync = origOpenSync;
+    }
+    assert.equal(pktPost.diff_truncated, true);
+    const diffPost = extractDiffSection(pktPost);
+    assert.ok(diffPost.length <= 12000, `expected diff <= 12000, got ${diffPost.length}`);
+    assert.ok(diffPost.includes('... [untracked truncated: c.txt]'));
+    assert.match(diffPost, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z-uninspected\.bin\]/);
+    assert.ok(!openedPaths.some((p) => p.endsWith('z-uninspected.bin')), 'must not read regular file after exhaustion');
+    assert.ok(!diffPost.includes('z-secret.key'));
+    assert.ok(!pktPost.prompt.includes('PRIVATE_KEY_SENTINEL'));
+    if (symlinkCreated) assert.ok(!diffPost.includes('z-link'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('adapters/diff.mjs excludes binaries with NUL after 17024 bytes and omits >1 MiB, short-read, and >8 MiB cumulative files with incomplete markers', () => {
+  const tmpDir = makeTempDir('collab-diff-binary-scan-');
+  const repoDir = path.join(tmpDir, 'repo');
+  try {
+    initGitRepo(repoDir);
+
+    const lateNul = path.join(repoDir, 'late-nul.bin');
+    fs.writeFileSync(
+      lateNul,
+      Buffer.concat([Buffer.from(`LATE_NUL_PREFIX_SENTINEL\n${'x'.repeat(20000)}`), Buffer.from([0x00]), Buffer.from('tail')]),
+    );
+    const pktNul = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'late nul binary' });
+    assert.equal(pktNul.diff_truncated, false);
+    const diffNul = extractDiffSection(pktNul);
+    assert.ok(!diffNul.includes('late-nul.bin'));
+    assert.ok(!diffNul.includes('LATE_NUL_PREFIX_SENTINEL'));
+    fs.rmSync(lateNul);
+
+    const oversized = path.join(repoDir, 'oversized.txt');
+    const small = path.join(repoDir, 'small.txt');
+    fs.writeFileSync(oversized, `OVERSIZED_PREFIX_SENTINEL\n${'q'.repeat(1024 * 1024)}`, 'utf8');
+    fs.writeFileSync(small, 'small ok\n', 'utf8');
+    const openedOversized = [];
+    const origOpen1 = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      openedOversized.push(String(filePath));
+      return origOpen1(filePath, ...rest);
+    };
+    let pktBig;
+    try {
+      pktBig = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'oversized > 1 MiB' });
+    } finally {
+      fs.openSync = origOpen1;
+    }
+    assert.equal(pktBig.diff_truncated, true);
+    const diffBig = extractDiffSection(pktBig);
+    assert.ok(diffBig.length <= 12000, `expected diff <= 12000, got ${diffBig.length}`);
+    assert.ok(!diffBig.includes('OVERSIZED_PREFIX_SENTINEL'));
+    assert.match(diffBig, /\.\.\. \[untracked incomplete: 1 file\(s\) omitted \(unclassified\): oversized\.txt\]/);
+    assert.ok(diffBig.includes('+small ok'));
+    assert.ok(!openedOversized.some((p) => p.endsWith('oversized.txt')), 'must not open file exceeding 1 MiB scan limit');
+    fs.rmSync(oversized);
+
+    const shortFile = path.join(repoDir, 'short-read.txt');
+    fs.writeFileSync(shortFile, `SHORT_READ_PREFIX_SENTINEL\n${'s'.repeat(4000)}`, 'utf8');
+    const absShort = path.resolve(shortFile);
+    let shortFd = -1;
+    const origOpen2 = fs.openSync;
+    const origRead2 = fs.readSync;
+    fs.openSync = (filePath, ...rest) => {
+      const fd = origOpen2(filePath, ...rest);
+      if (path.resolve(String(filePath)) === absShort) shortFd = fd;
+      else if (fd === shortFd) shortFd = -1;
+      return fd;
+    };
+    fs.readSync = (fd, buffer, offset, length, position) => {
+      if (fd === shortFd) return position === 0 ? origRead2(fd, buffer, offset, Math.min(length, 64), 0) : 0;
+      return origRead2(fd, buffer, offset, length, position);
+    };
+    let pktShort;
+    try {
+      pktShort = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'short read' });
+    } finally {
+      fs.openSync = origOpen2;
+      fs.readSync = origRead2;
+    }
+    assert.equal(pktShort.diff_truncated, true);
+    const diffShort = extractDiffSection(pktShort);
+    assert.ok(!diffShort.includes('SHORT_READ_PREFIX_SENTINEL'));
+    assert.match(diffShort, /\.\.\. \[untracked incomplete: 1 file\(s\) omitted \(unclassified\): short-read\.txt\]/);
+    assert.ok(diffShort.includes('+small ok'));
+    fs.rmSync(shortFile);
+    fs.rmSync(small);
+
+    const oneMibBin = Buffer.alloc(1024 * 1024, 0x61);
+    oneMibBin[oneMibBin.length - 1] = 0x00;
+    for (let i = 1; i <= 8; i += 1) {
+      fs.writeFileSync(path.join(repoDir, `0${i}-scan.bin`), oneMibBin);
+    }
+    fs.writeFileSync(path.join(repoDir, '09-after-8mib.txt'), 'AFTER_8MIB_SENTINEL\n', 'utf8');
+    const openedAfter = [];
+    const origOpen3 = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      openedAfter.push(String(filePath));
+      return origOpen3(filePath, ...rest);
+    };
+    let pktCum;
+    try {
+      pktCum = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '8 MiB cumulative scan limit' });
+    } finally {
+      fs.openSync = origOpen3;
+    }
+    assert.equal(pktCum.diff_truncated, true);
+    const diffCum = extractDiffSection(pktCum);
+    assert.ok(!diffCum.includes('AFTER_8MIB_SENTINEL'));
+    assert.match(diffCum, /\.\.\. \[untracked incomplete: 1 file\(s\) omitted \(unclassified\): 09-after-8mib\.txt\]/);
+    assert.ok(!openedAfter.some((p) => p.endsWith('09-after-8mib.txt')), 'must not open files once 8 MiB cumulative scan budget is exhausted');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
