@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { buildBlindReviewPacket } from '../adapters/diff.mjs';
+
+function makeTempDir(prefix) {
+  const sysTmp = os.tmpdir();
+  if (process.platform === 'win32' && /(?:^|[\\/])sbx-[^\\/]+(?:[\\/]|$)/i.test(sysTmp)) {
+    try {
+      const cwd = process.cwd();
+      fs.accessSync(cwd, fs.constants.W_OK);
+      return fs.mkdtempSync(path.join(cwd, `.${prefix}`));
+    } catch { /* fall back to os.tmpdir() */ }
+  }
+  return fs.mkdtempSync(path.join(sysTmp, prefix));
+}
+
+function initGitRepo(repoDir) {
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  const git = (args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', windowsHide: true });
+  git(['init']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'init\n', 'utf8');
+  git(['add', 'README.md']);
+  git(['commit', '-m', 'init']);
+}
+
+function extractDiffSection(packet) {
+  return packet.prompt.split('## Unified Diff\n')[1] || '';
+}
+
+test('adapters/diff.mjs reflects clipped large untracked file on packet.diff_truncated, excludes secrets/binaries, and never follows symlinks', () => {
+  const tmpDir = makeTempDir('collab-diff-untracked-');
+  const repoDir = path.join(tmpDir, 'repo');
+  const outsideDir = path.join(tmpDir, 'outside');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  try {
+    initGitRepo(repoDir);
+
+    fs.writeFileSync(path.join(repoDir, 'src', 'small.mjs'), 'export const x = 1;\n', 'utf8');
+    const smallPacket = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'small new file' });
+    assert.equal(smallPacket.diff_truncated, false);
+    assert.match(smallPacket.prompt, /src\/small\.mjs/);
+
+    const largeLines = Array.from({ length: 180 }, (_, i) => `export const line_${i} = '${'a'.repeat(40)}';`).join('\n');
+    fs.writeFileSync(path.join(repoDir, 'src', 'large-new.mjs'), largeLines, 'utf8');
+    fs.writeFileSync(path.join(repoDir, '.env'), 'SECRET_KEY=TOP_SECRET_ENV_VALUE_12345\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'blob.bin'), Buffer.from([0x89, 0x50, 0x00, 0x47, 0x00, 0x0a]));
+
+    const outsideSecret = path.join(outsideDir, 'outside.txt');
+    fs.writeFileSync(outsideSecret, 'OUTSIDE_SYMLINK_SECRET_99999\n', 'utf8');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideSecret, path.join(repoDir, 'linked.txt'));
+      symlinkCreated = true;
+    } catch {
+      try {
+        fs.symlinkSync(outsideDir, path.join(repoDir, 'linked-dir'), 'junction');
+        symlinkCreated = true;
+      } catch { /* symlink unsupported in host env */ }
+    }
+
+    const largePacket = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'large new file' });
+    assert.equal(largePacket.diff_truncated, true);
+    const diffSection = extractDiffSection(largePacket);
+    assert.ok(diffSection.length <= 12000);
+    assert.match(diffSection, /\.\.\. \[untracked truncated: src\/large-new\.mjs\]/);
+    assert.ok(!diffSection.includes('.env'));
+    assert.ok(!largePacket.prompt.includes('TOP_SECRET_ENV_VALUE_12345'));
+    assert.ok(!diffSection.includes('blob.bin'));
+    if (symlinkCreated) {
+      assert.ok(!largePacket.prompt.includes('OUTSIDE_SYMLINK_SECRET_99999'));
+      assert.ok(!diffSection.includes('linked.txt'));
+      assert.ok(!diffSection.includes('linked-dir'));
+    }
+
+    // Unreadable untracked file sets diff_truncated + incomplete marker; exhausted budget stops reading subsequent files
+    const filler = Array.from({ length: 120 }, (_, i) => `export const v_${i} = '${'b'.repeat(40)}';`).join('\n');
+    for (let k = 1; k <= 6; k += 1) {
+      fs.writeFileSync(path.join(repoDir, 'src', `extra-${k}.mjs`), filler, 'utf8');
+    }
+    const unreadableFile = path.join(repoDir, 'src', 'a-unreadable.mjs');
+    fs.writeFileSync(unreadableFile, 'export const blocked = true;\n', 'utf8');
+    const openedPaths = [];
+    const origOpenSync = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      const p = String(filePath);
+      openedPaths.push(p);
+      if (path.resolve(p) === path.resolve(unreadableFile)) {
+        const e = new Error('EACCES: permission denied');
+        e.code = 'EACCES';
+        throw e;
+      }
+      return origOpenSync(filePath, ...rest);
+    };
+    try {
+      const budgetPacket = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'budget & unreadable check' });
+      assert.equal(budgetPacket.diff_truncated, true);
+      const budgetDiff = extractDiffSection(budgetPacket);
+      assert.ok(budgetDiff.length <= 12000);
+      assert.match(budgetDiff, /\.\.\. \[untracked incomplete: 1 file\(s\) unreadable: src\/a-unreadable\.mjs\]/);
+      assert.match(budgetDiff, /\.\.\. \[untracked truncated: \d+ file\(s\) omitted:/);
+      assert.ok(!budgetDiff.includes('.env'));
+      assert.ok(!openedPaths.some((p) => p.endsWith('extra-6.mjs')), 'must stop reading untracked files once budget is exhausted');
+    } finally {
+      fs.openSync = origOpenSync;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('adapters/diff.mjs preserves exact 4000 source chars before + prefixes and bounds file reads', () => {
+  const tmpDir = makeTempDir('collab-diff-boundaries-');
+  const repoDir = path.join(tmpDir, 'repo');
+  try {
+    initGitRepo(repoDir);
+    const targetFile = path.join(repoDir, 'boundary.txt');
+    const header = 'diff --git a/boundary.txt b/boundary.txt\nnew file\n--- /dev/null\n+++ b/boundary.txt\n';
+    const marker = '\n... [untracked truncated: boundary.txt]';
+
+    fs.writeFileSync(targetFile, 'a'.repeat(3999), 'utf8');
+    const pkt3999 = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '3999 boundary' });
+    assert.equal(pkt3999.diff_truncated, false);
+    assert.equal(extractDiffSection(pkt3999), `${header}+${'a'.repeat(3999)}`);
+
+    fs.writeFileSync(targetFile, 'b'.repeat(4000), 'utf8');
+    const pkt4000 = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4000 boundary' });
+    assert.equal(pkt4000.diff_truncated, false);
+    assert.equal(extractDiffSection(pkt4000), `${header}+${'b'.repeat(4000)}`);
+
+    fs.writeFileSync(targetFile, `${'c'.repeat(4000)}X`, 'utf8');
+    const pkt4001 = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4001 boundary' });
+    assert.equal(pkt4001.diff_truncated, true);
+    assert.equal(extractDiffSection(pkt4001), `${header}+${'c'.repeat(4000)}${marker}`);
+
+    fs.writeFileSync(targetFile, `${'d'.repeat(4000)}${'Y'.repeat(2000)}`, 'utf8');
+    const pkt6000 = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '6000 boundary' });
+    assert.equal(pkt6000.diff_truncated, true);
+    assert.equal(extractDiffSection(pkt6000), `${header}+${'d'.repeat(4000)}${marker}`);
+
+    const multiLine4000 = `${Array.from({ length: 100 }, () => 'm'.repeat(39)).join('\n')}\n`;
+    assert.equal(multiLine4000.length, 4000);
+    fs.writeFileSync(targetFile, multiLine4000, 'utf8');
+    const pktMulti = buildBlindReviewPacket({ repoDir, workingTree: true, spec: '4000 multiline' });
+    assert.equal(pktMulti.diff_truncated, false);
+    assert.equal(
+      extractDiffSection(pktMulti),
+      `${header}${multiLine4000.split('\n').map((l) => `+${l}`).join('\n')}`,
+    );
+
+    fs.writeFileSync(targetFile, `${'e'.repeat(4000)}${'Z'.repeat(20000)}`, 'utf8');
+    const absTarget = path.resolve(targetFile);
+    let trackedFd = -1;
+    let maxReadBytes = 0;
+    const origOpenSync = fs.openSync;
+    const origReadSync = fs.readSync;
+    fs.openSync = (filePath, ...rest) => {
+      const fd = origOpenSync(filePath, ...rest);
+      if (path.resolve(String(filePath)) === absTarget) trackedFd = fd;
+      return fd;
+    };
+    fs.readSync = (fd, buffer, offset, length, position) => {
+      if (fd === trackedFd) maxReadBytes = Math.max(maxReadBytes, Number(length || 0));
+      return origReadSync(fd, buffer, offset, length, position);
+    };
+    try {
+      const pktBounded = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'bounded read' });
+      assert.equal(pktBounded.diff_truncated, true);
+      assert.equal(extractDiffSection(pktBounded), `${header}+${'e'.repeat(4000)}${marker}`);
+      assert.ok(maxReadBytes > 0 && maxReadBytes < 24000, `expected bounded read, got ${maxReadBytes}`);
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.readSync = origReadSync;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('adapters/diff.mjs enforces 12000 formatted budget across multiple files, omits late 8996-byte patch with visible marker, and caps summaries', () => {
+  const tmpDir = makeTempDir('collab-diff-multifile-');
+  const repoDir = path.join(tmpDir, 'repo');
+  try {
+    initGitRepo(repoDir);
+
+    fs.writeFileSync(path.join(repoDir, '01-first.txt'), '1'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repoDir, '02-second.txt'), '2'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repoDir, '03-third.txt'), '3'.repeat(4000), 'utf8');
+    const latePrefix = '@@ -1,1 +1,1 @@\nLATE_8996_PATCH_SENTINEL\n';
+    const latePatch = `${latePrefix}${'p'.repeat(8996 - latePrefix.length)}`;
+    assert.equal(Buffer.byteLength(latePatch, 'utf8'), 8996);
+    fs.writeFileSync(path.join(repoDir, '04-late.patch'), latePatch, 'utf8');
+
+    const openedPaths = [];
+    const origOpenSync = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      openedPaths.push(String(filePath));
+      return origOpenSync(filePath, ...rest);
+    };
+    let pkt;
+    try {
+      pkt = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'multi-file late 8996 patch omission' });
+    } finally {
+      fs.openSync = origOpenSync;
+    }
+
+    assert.equal(pkt.diff_truncated, true);
+    const diff = extractDiffSection(pkt);
+    assert.ok(diff.length <= 12000, `expected formatted untracked diff <= 12000, got ${diff.length}`);
+    assert.ok(diff.includes(`+${'1'.repeat(4000)}`));
+    assert.ok(diff.includes(`+${'2'.repeat(4000)}`));
+    assert.ok(diff.includes('... [untracked truncated: 03-third.txt]'));
+    assert.ok(!diff.includes('LATE_8996_PATCH_SENTINEL'));
+    assert.ok(!diff.includes('diff --git a/04-late.patch'));
+    assert.ok(!openedPaths.some((p) => p.endsWith('04-late.patch')), 'omitted late patch must not be opened');
+    assert.match(diff, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: 04-late\.patch\]/);
+
+    const unreadablePaths = new Set();
+    for (let k = 1; k <= 4; k += 1) {
+      const bad = path.join(repoDir, `00-unreadable-${k}-${'u'.repeat(55)}.txt`);
+      fs.writeFileSync(bad, 'blocked\n', 'utf8');
+      unreadablePaths.add(path.resolve(bad));
+      const late = path.join(repoDir, `05-omitted-${k}-${'o'.repeat(55)}.txt`);
+      fs.writeFileSync(late, 'omitted\n', 'utf8');
+    }
+    const origOpen2 = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      if (unreadablePaths.has(path.resolve(String(filePath)))) {
+        const err = new Error('EACCES: permission denied');
+        err.code = 'EACCES';
+        throw err;
+      }
+      return origOpen2(filePath, ...rest);
+    };
+    try {
+      const pkt2 = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'long failed and omitted summaries' });
+      assert.equal(pkt2.diff_truncated, true);
+      const diff2 = extractDiffSection(pkt2);
+      assert.ok(diff2.length <= 12000, `expected combined summaries diff <= 12000, got ${diff2.length}`);
+      assert.match(diff2, /\.\.\. \[untracked incomplete: 4 file\(s\) unreadable/);
+      assert.match(diff2, /\.\.\. \[untracked truncated: 5 file\(s\) omitted/);
+    } finally {
+      fs.openSync = origOpen2;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('adapters/diff.mjs includes small files, leading double-dot filenames, and unusual filenames via git ls-files -z', () => {
+  const tmpDir = makeTempDir('collab-diff-small-names-');
+  const repoDir = path.join(tmpDir, 'repo');
+  try {
+    initGitRepo(repoDir);
+
+    fs.writeFileSync(path.join(repoDir, '..notes.txt'), 'leading double dot note\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'src', '..nested.txt'), 'nested double dot note\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'src', "hello world [v1] 'note'.txt"), 'spaces and punctuation\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'src', 'café-notes.txt'), 'unicode filename content\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'empty.txt'), '', 'utf8');
+
+    const pkt = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'small and unusual filenames' });
+    assert.equal(pkt.diff_truncated, false);
+    const diff = extractDiffSection(pkt);
+    assert.ok(diff.length <= 12000);
+    assert.ok(diff.includes('diff --git a/..notes.txt b/..notes.txt'));
+    assert.ok(diff.includes('+leading double dot note'));
+    assert.ok(diff.includes('diff --git a/src/..nested.txt b/src/..nested.txt'));
+    assert.ok(diff.includes('+nested double dot note'));
+    assert.ok(diff.includes("diff --git a/src/hello world [v1] 'note'.txt b/src/hello world [v1] 'note'.txt"));
+    assert.ok(diff.includes('+spaces and punctuation'));
+    assert.ok(diff.includes('diff --git a/src/café-notes.txt b/src/café-notes.txt'));
+    assert.ok(diff.includes('+unicode filename content'));
+    assert.ok(diff.includes('diff --git a/empty.txt b/empty.txt'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});

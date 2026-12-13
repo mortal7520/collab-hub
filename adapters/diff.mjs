@@ -170,24 +170,179 @@ export function retrieveCavemanHandle(handle, cfg = resolveRuntimeConfig()) {
   return { ok: !r.error && r.status === 0, handle, text: String(r.stdout || ''), error: r.status === 0 ? null : String(r.stderr || '').trim().slice(0, 200) };
 }
 
-function readUntrackedDiffs(repoDir, maxTotal = 12000) {
-  let list = [];
-  try {
-    list = execFileSync('git', ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard'], { cwd: repoDir, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).split(/\r?\n/).filter(Boolean);
-  } catch { return ''; }
-  const parts = [];
-  let used = 0;
-  for (const rel of list) {
-    if (used >= maxTotal || SECRET_FILE_RE.test(rel.replaceAll('\\', '/'))) continue;
-    try {
-      const buf = fs.readFileSync(path.join(repoDir, rel));
-      if (buf.includes(0)) continue;
-      const body = buf.toString('utf8').slice(0, Math.min(4000, maxTotal - used));
-      parts.push(`diff --git a/${rel} b/${rel}\nnew file\n--- /dev/null\n+++ b/${rel}\n${body.split(/\r?\n/).map((l) => `+${l}`).join('\n')}`);
-      used += body.length;
-    } catch { /* ignore unreadable */ }
+function sanitizeRelativeDiffPath(rel) {
+  return String(rel || '')
+    .replaceAll('\\', '/')
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, '?')
+    .replace(/^\/+/, '');
+}
+
+function isInsideDir(rootDir, targetPath) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel);
+}
+
+function hasSymlinkInRelativePath(rootDir, relPath) {
+  const normalized = process.platform === 'win32' ? relPath.replaceAll('\\', '/') : relPath;
+  const segs = normalized.split('/').filter(Boolean);
+  let cur = rootDir;
+  for (const seg of segs) {
+    cur = path.join(cur, seg);
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) return true;
   }
-  return parts.join('\n');
+  return false;
+}
+
+function readBoundedFileBytes(filePath, maxBytes) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const UNTRACKED_PER_FILE_CAP = 4000;
+const UNTRACKED_READ_CAP_BYTES = Math.max(8192, UNTRACKED_PER_FILE_CAP * 4 + 1024);
+const UNTRACKED_OMITTED_RESERVE = 240;
+
+function listUntrackedFiles(repoDir) {
+  try {
+    const out = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+      cwd: repoDir, encoding: 'utf8', timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return { ok: true, files: out.split('\0').filter(Boolean) };
+  } catch {
+    return { ok: false, files: [] };
+  }
+}
+
+function inspectUntrackedCandidate(absRepo, rawRel) {
+  const relPosix = rawRel.replaceAll('\\', '/');
+  const safeRel = sanitizeRelativeDiffPath(rawRel);
+  if (!safeRel || SECRET_FILE_RE.test(rawRel) || SECRET_FILE_RE.test(relPosix) || SECRET_FILE_RE.test(safeRel)) {
+    return { skip: true, safeRel: '' };
+  }
+  const fullPath = path.resolve(absRepo, rawRel);
+  if (!isInsideDir(absRepo, fullPath)) return { skip: true, safeRel: '' };
+  return { skip: false, safeRel, rawRel, fullPath };
+}
+
+function statUntrackedRegularFile(absRepo, rawRel, fullPath) {
+  try {
+    if (hasSymlinkInRelativePath(absRepo, rawRel)) return { skip: true, failed: false, st: null };
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return { skip: true, failed: false, st: null };
+    return { skip: false, failed: false, st };
+  } catch {
+    return { skip: false, failed: true, st: null };
+  }
+}
+
+function readRegularUntrackedBuffer(fullPath, fileSize) {
+  try {
+    const buf = fileSize > 0 ? readBoundedFileBytes(fullPath, Math.min(fileSize, UNTRACKED_READ_CAP_BYTES)) : Buffer.alloc(0);
+    return { ok: true, binary: buf.includes(0), buf };
+  } catch {
+    return { ok: false, binary: false, buf: null };
+  }
+}
+
+function loadUntrackedFile(absRepo, cand) {
+  const statRes = statUntrackedRegularFile(absRepo, cand.rawRel, cand.fullPath);
+  if (statRes.skip) return { status: 'skip' };
+  if (statRes.failed) return { status: 'failed' };
+  const readRes = readRegularUntrackedBuffer(cand.fullPath, statRes.st.size);
+  if (!readRes.ok) return { status: 'failed' };
+  if (readRes.binary) return { status: 'skip' };
+  return { status: 'ok', buf: readRes.buf, size: statRes.st.size };
+}
+
+function buildUntrackedFraming(safeRel) {
+  return {
+    header: `diff --git a/${safeRel} b/${safeRel}\nnew file\n--- /dev/null\n+++ b/${safeRel}\n`,
+    fileMarker: `\n... [untracked truncated: ${safeRel}]`,
+  };
+}
+
+function computeUntrackedRemaining(state, safeRel, hasMore) {
+  const { header, fileMarker } = buildUntrackedFraming(safeRel);
+  const joinCost = state.parts.length ? 1 : 0;
+  const reserve = (hasMore || state.failed.length > 0) ? UNTRACKED_OMITTED_RESERVE : 0;
+  const remaining = state.maxTotal - state.used - joinCost - reserve;
+  return { joinCost, remaining, fits: remaining >= header.length + fileMarker.length + 1 };
+}
+
+function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining) {
+  const { header, fileMarker } = buildUntrackedFraming(safeRel);
+  const rawText = buf.toString('utf8');
+  const perFileTruncated = fileSize > buf.length || rawText.length > UNTRACKED_PER_FILE_CAP;
+  const sourceText = perFileTruncated ? rawText.slice(0, UNTRACKED_PER_FILE_CAP) : rawText;
+  const formattedBody = sourceText.split(/\r?\n/).map((l) => `+${l}`).join('\n');
+  if (!perFileTruncated && header.length + formattedBody.length <= remaining) {
+    return { chunk: `${header}${formattedBody}`, truncated: false, exhausted: false };
+  }
+  const maxBody = Math.max(0, remaining - header.length - fileMarker.length);
+  const budgetClipped = formattedBody.length > maxBody;
+  const body = budgetClipped ? formattedBody.slice(0, maxBody) : formattedBody;
+  return { chunk: `${header}${body}${fileMarker}`, truncated: true, exhausted: budgetClipped };
+}
+
+function appendUntrackedSummary(parts, maxTotal, used, prefix, verb, items, reserveAfter = 0) {
+  if (!items.length) return used;
+  const joinCost = parts.length ? 1 : 0;
+  const avail = Math.max(0, maxTotal - used - joinCost - reserveAfter);
+  if (avail === 0) return used;
+  const preview = items.slice(0, 4).join(', ') + (items.length > 4 ? `, +${items.length - 4} more` : '');
+  const full = `... [${prefix}: ${items.length} file(s) ${verb}: ${preview}]`;
+  const compact = `... [${prefix}: ${items.length} file(s) ${verb}]`;
+  let line = full;
+  if (line.length > avail) {
+    if (avail >= compact.length + 5) line = `${full.slice(0, avail - 4)}...]`;
+    else if (avail >= compact.length) line = compact;
+    else line = compact.slice(0, avail);
+  }
+  parts.push(line);
+  return used + joinCost + line.length;
+}
+
+function collectSingleUntrackedFile(state, absRepo, rawRel, hasMore) {
+  const cand = inspectUntrackedCandidate(absRepo, rawRel);
+  if (cand.skip) return;
+  if (state.exhausted) { state.omitted.push(cand.safeRel); state.truncated = true; return; }
+  const budget = computeUntrackedRemaining(state, cand.safeRel, hasMore);
+  if (!budget.fits) { state.exhausted = true; state.truncated = true; state.omitted.push(cand.safeRel); return; }
+  const loaded = loadUntrackedFile(absRepo, cand);
+  if (loaded.status === 'skip') return;
+  if (loaded.status === 'failed') { state.failed.push(cand.safeRel); state.truncated = true; return; }
+  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, budget.remaining);
+  state.parts.push(formatted.chunk);
+  state.used += budget.joinCost + formatted.chunk.length;
+  if (formatted.truncated) state.truncated = true;
+  if (formatted.exhausted) state.exhausted = true;
+}
+
+function readUntrackedDiffs(repoDir, maxTotal = 12000) {
+  const listed = listUntrackedFiles(repoDir);
+  if (!listed.ok) return { diff: '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
+  const absRepo = path.resolve(repoDir);
+  const state = { parts: [], omitted: [], failed: [], used: 0, maxTotal, truncated: false, exhausted: false };
+  for (let i = 0; i < listed.files.length; i += 1) {
+    collectSingleUntrackedFile(state, absRepo, listed.files[i], i < listed.files.length - 1);
+  }
+  if (state.failed.length > 0) {
+    state.truncated = true;
+    const omitReserve = state.omitted.length > 0 ? Math.min(120, Math.floor(Math.max(0, maxTotal - state.used) / 2)) : 0;
+    state.used = appendUntrackedSummary(state.parts, maxTotal, state.used, 'untracked incomplete', 'unreadable', state.failed, omitReserve);
+  }
+  if (state.omitted.length > 0) {
+    state.truncated = true;
+    state.used = appendUntrackedSummary(state.parts, maxTotal, state.used, 'untracked truncated', 'omitted', state.omitted, 0);
+  }
+  return { diff: state.parts.join('\n'), truncated: state.truncated };
 }
 
 export function buildBlindReviewPacket({
@@ -197,6 +352,7 @@ export function buildBlindReviewPacket({
   let range = 'WORKING_TREE..HEAD';
   let stat = '';
   let rawDiff = '';
+  let untrackedTruncated = false;
   let sem = { ok: false, skipped: true, reason: 'working_tree' };
   let cert = { ok: false, skipped: true, reason: 'working_tree' };
   let fallow = { ok: false, skipped: true, reason: 'working_tree' };
@@ -207,7 +363,9 @@ export function buildBlindReviewPacket({
     const untrackedStatus = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
     stat = [wtStat, untrackedStatus ? `Status:\n${untrackedStatus}` : ''].filter(Boolean).join('\n');
     const trackedDiff = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }) : '';
-    rawDiff = [trackedDiff, readUntrackedDiffs(repoDir)].filter(Boolean).join('\n');
+    const untracked = readUntrackedDiffs(repoDir);
+    untrackedTruncated = untracked.truncated;
+    rawDiff = [trackedDiff, untracked.diff].filter(Boolean).join('\n');
     sem = hasHead ? runSemDiff(repoDir, { workingTree: true, cfg }) : sem;
     fallow = hasHead ? runFallowCheck(repoDir, { changedSince: 'HEAD', cfg }) : fallow;
   } else {
@@ -226,8 +384,9 @@ export function buildBlindReviewPacket({
     fallow = runFallowCheck(repoDir, { changedSince: effectiveBase, cfg });
   }
 
-  const diffTruncated = rawDiff.length > maxDiffChars;
-  const clippedDiff = diffTruncated ? `${rawDiff.slice(0, maxDiffChars)}\n... [truncated ${rawDiff.length - maxDiffChars} chars]` : rawDiff;
+  const rawDiffTruncated = rawDiff.length > maxDiffChars;
+  const diffTruncated = rawDiffTruncated || untrackedTruncated;
+  const clippedDiff = rawDiffTruncated ? `${rawDiff.slice(0, maxDiffChars)}\n... [truncated ${rawDiff.length - maxDiffChars} chars]` : rawDiff;
   const diffView = compressDiff ? compressReadOnlyDiff(clippedDiff, cfg) : { compressed: false, text: clippedDiff };
   const prompt = [
     '# Independent Blind Review (Zero Author Transcript)',
