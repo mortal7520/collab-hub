@@ -285,9 +285,8 @@ function scanRegularUntrackedFile(fullPath, rawSize, scanState) {
   }
 }
 
-function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining) {
+function formatUntrackedFileChunk(safeRel, buf, fileSize, remaining, fileMarker) {
   const header = `diff --git a/${safeRel} b/${safeRel}\nnew file\n--- /dev/null\n+++ b/${safeRel}\n`;
-  const fileMarker = `\n... [untracked truncated: ${safeRel}]`;
   const rawText = buf.toString('utf8');
   const perFileTruncated = fileSize > buf.length || rawText.length > UNTRACKED_PER_FILE_CAP;
   const sourceText = perFileTruncated ? rawText.slice(0, clampTextCut(rawText, UNTRACKED_PER_FILE_CAP)) : rawText;
@@ -389,10 +388,13 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   const remaining = state.maxTotal - state.used - joinCost - reserved;
   if (state.exhausted || remaining < MIN_UNTRACKED_ENTRY_CHARS) { state.exhausted = true; recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   if (statRes.st.size > UNTRACKED_MAX_SCAN_FILE_BYTES) { recordUntrackedOutcome(state, cand.safeRel, 'unclassified'); return; }
-  if (remaining < MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1)) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
+  const fileMarker = `\n... [untracked truncated: ${cand.safeRel}]`;
+  // At most 3 UTF-8 bytes per UTF-16 code unit (CRLF becomes LF plus the next '+' prefix); a marked partial can fit with only '+' and fileMarker.
+  const minUsefulSize = MIN_UNTRACKED_ENTRY_CHARS + 3 * (cand.safeRel.length - 1) + Math.min(Math.ceil(statRes.st.size / 3), fileMarker.length);
+  if (remaining < minUsefulSize) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
-  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining);
+  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining, fileMarker);
   state.truncated = state.truncated || formatted.truncated;
   state.exhausted = state.exhausted || formatted.exhausted;
   if (!formatted.entry) { state.omitted.push(cand.safeRel); return; }

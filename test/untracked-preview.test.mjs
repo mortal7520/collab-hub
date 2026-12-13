@@ -570,6 +570,23 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(!diffNearExact.includes('EXACT_12000_TAIL_SENTINEL'));
     assert.match(diffNearExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
 
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3745), 'utf8');
+    fs.writeFileSync(zExact, Buffer.alloc(1048576, 97));
+    const exact63LargeRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: '63 left skips 1 MiB z.txt open' }));
+    assert.equal(exact63LargeRun.result.diff_truncated, true);
+    const diffExact63Large = extractDiffSection(exact63LargeRun.result);
+    assert.ok(diffExact63Large.length <= 12000, `expected diff <= 12000, got ${diffExact63Large.length}`);
+    assert.ok(!exact63LargeRun.opened.includes(path.resolve(zExact)), 'must not open 1 MiB z.txt when only 63 chars remain');
+    assert.match(diffExact63Large, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
+
+    fs.writeFileSync(zExact, '', 'utf8');
+    const exact63EmptyRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: '63 left fits empty z.txt at exact 12000' }));
+    assert.equal(exact63EmptyRun.result.diff_truncated, false);
+    const diffExact63Empty = extractDiffSection(exact63EmptyRun.result);
+    assert.equal(diffExact63Empty.length, 12000);
+    assert.ok(exact63EmptyRun.opened.includes(path.resolve(zExact)), 'must open empty z.txt when 63 chars fit exact 12000');
+    assert.ok(diffExact63Empty.includes('diff --git a/z.txt b/z.txt'));
+
     const zzBin = path.join(repo1, 'zz.bin');
     const zzzBin = path.join(repo1, 'zzz.bin');
     fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3720), 'utf8');
