@@ -222,20 +222,20 @@ function listUntrackedFiles(repoDir) {
     return { ok: false, files: [], invalid: 0 };
   }
   const out = r.stdout;
+  if (out.length > 0 && out[out.length - 1] !== 0) return { ok: false, files: [], invalid: 0 };
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const files = [];
   let invalid = 0;
   for (let start = 0; start < out.length;) {
     const end = out.indexOf(0, start);
-    const next = end === -1 ? out.length : end;
-    if (next > start) {
+    if (end > start) {
       try {
-        files.push(decoder.decode(out.subarray(start, next)));
+        files.push(decoder.decode(out.subarray(start, end)));
       } catch {
         invalid += 1;
       }
     }
-    start = end === -1 ? out.length : end + 1;
+    start = end + 1;
   }
   return { ok: true, files, invalid };
 }
@@ -398,6 +398,12 @@ function reclaimTailForSummaries(state) {
     const needed = state.used + Number(state.entries.length > 0) + summaryLines.join('\n').length - state.maxTotal;
     if (needed <= 0) return summaryLines;
     if (state.entries.length === 0) return buildUntrackedSummaryLines(state, state.maxTotal);
+    const free = state.maxTotal - state.used - 1;
+    if (free >= 22) {
+      const shorter = buildUntrackedSummaryLines(state, free);
+      if (shorter[0] !== '... [untracked incomplete]') return shorter;
+      if (state.entries.length === 1) return ['[untracked incomplete]'];
+    }
     if (shrinkTailEntry(state, needed)) return summaryLines;
   }
 }
