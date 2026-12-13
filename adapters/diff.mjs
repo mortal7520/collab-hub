@@ -408,7 +408,8 @@ function reclaimTailForSummaries(state) {
     if (state.entries.length === 0) return buildUntrackedSummaryLines(state, state.maxTotal);
     const compactLines = tryCompactSummary(state);
     if (compactLines) return compactLines;
-    if (shrinkTailEntry(state, needed)) return summaryLines;
+    const chosen = state.entries.length === 1 ? ['[untracked incomplete]'] : summaryLines;
+    if (shrinkTailEntry(state, state.used + 1 + chosen.join('\n').length - state.maxTotal)) return chosen;
   }
 }
 

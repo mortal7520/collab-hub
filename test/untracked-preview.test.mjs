@@ -810,6 +810,14 @@ test('compact omission preserves the only fitting file in either sort order', ()
       assert.ok(diff.includes(`diff --git a/${shortName} b/${shortName}`));
       assert.ok(diff.includes('\n+x\n'));
       assert.match(diff, /\.\.\. \[untracked truncated: 1 file\(s\) omitted/);
+
+      fs.writeFileSync(path.join(repoDir, shortName), 'x'.repeat(4000), 'utf8');
+      const clippedPacket = buildBlindReviewPacket({ repoDir, workingTree: true, maxDiffChars: 200, spec: `compact omission clipped ${shortName}` });
+      assert.equal(clippedPacket.diff_truncated, true);
+      const clippedDiff = extractDiffSection(clippedPacket);
+      assert.ok(clippedDiff.length <= 200, `expected diff <= 200, got ${clippedDiff.length}`);
+      assert.ok(clippedDiff.includes('x'.repeat(59)));
+      assert.ok(clippedDiff.includes('[untracked incomplete]'));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
     }
