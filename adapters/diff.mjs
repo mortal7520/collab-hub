@@ -382,10 +382,13 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   const statRes = statUntrackedRegularFile(absRepo, cand.rawRel, cand.fullPath);
   if (statRes.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, statRes.status); return; }
   const joinCost = Number(state.entries.length > 0);
-  if (state.exhausted || state.used + joinCost + MIN_UNTRACKED_ENTRY_CHARS > state.readLimit) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
+  const summaryLines = buildActiveSummaryLines(state);
+  const reserved = summaryLines.length ? summaryLines.join('\n').length + 1 : 0;
+  const remaining = state.maxTotal - state.used - joinCost - reserved;
+  if (state.exhausted || remaining <= 0) { recordUntrackedOutcome(state, cand.safeRel, 'omitted'); return; }
   const loaded = scanRegularUntrackedFile(cand.fullPath, statRes.st.size, state);
   if (loaded.status !== 'ok') { recordUntrackedOutcome(state, cand.safeRel, loaded.status); return; }
-  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, state.maxTotal - state.used - joinCost);
+  const formatted = formatUntrackedFileChunk(cand.safeRel, loaded.buf, loaded.size, remaining);
   state.truncated = state.truncated || formatted.truncated;
   state.exhausted = state.exhausted || formatted.exhausted;
   if (!formatted.entry) { state.omitted.push(cand.safeRel); return; }
@@ -394,12 +397,13 @@ function collectSingleUntrackedFile(state, absRepo, rawRel) {
   if (state.used >= state.maxTotal) state.exhausted = true;
 }
 
-function readUntrackedDiffs(repoDir, maxTotal = 12000, readLimit = maxTotal) {
+function readUntrackedDiffs(repoDir, maxTotal = 12000) {
   const listed = listUntrackedFiles(repoDir);
-  if (!listed.ok) return { diff: '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
+  if (!listed.ok) return { diff: maxTotal < 50 ? '' : '... [untracked incomplete: enumeration failed]'.slice(0, maxTotal), truncated: true };
   const absRepo = path.resolve(repoDir);
-  const state = { entries: [], omitted: [], failed: [], unclassified: [], used: 0, maxTotal, readLimit, truncated: false, exhausted: maxTotal <= 0, bytesScanned: 0 };
+  const state = { entries: [], omitted: [], failed: [], unclassified: [], used: 0, maxTotal, truncated: false, exhausted: maxTotal <= 0, bytesScanned: 0 };
   for (const rawRel of listed.files) collectSingleUntrackedFile(state, absRepo, rawRel);
+  if (state.truncated && maxTotal < 50) return { diff: '', truncated: true };
   const summaryLines = reclaimTailForSummaries(state);
   const parts = [...state.entries.map((e) => e.chunk), ...summaryLines];
   return { diff: parts.join('\n'), truncated: state.truncated };
@@ -468,7 +472,7 @@ export function buildBlindReviewPacket({
     const untrackedStatus = execFileSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], { cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true }).trim();
     stat = [wtStat, untrackedStatus ? `Status:\n${untrackedStatus}` : ''].filter(Boolean).join('\n');
     const trackedDiff = hasHead ? execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repoDir, encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }) : '';
-    const untracked = readUntrackedDiffs(repoDir, trackedDiff.length >= diffLimit ? 0 : 12000, Math.min(12000, Math.max(0, diffLimit - trackedDiff.length - Number(Boolean(trackedDiff)))));
+    const untracked = readUntrackedDiffs(repoDir, Math.min(12000, Math.max(0, diffLimit - trackedDiff.length - Number(Boolean(trackedDiff)))));
     untrackedDiff = untracked.diff;
     untrackedTruncated = untracked.truncated;
     rawDiff = [trackedDiff, untrackedDiff].filter(Boolean).join('\n');

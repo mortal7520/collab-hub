@@ -570,6 +570,17 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(!diffNearExact.includes('EXACT_12000_TAIL_SENTINEL'));
     assert.match(diffNearExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
 
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3749), 'utf8');
+    fs.writeFileSync(path.join(repo1, 'd.txt'), Buffer.alloc(1048577, 0x64));
+    const unclassifiedRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'reserved unclassified notice skips z.txt open' }));
+    assert.equal(unclassifiedRun.result.diff_truncated, true);
+    const diffUnclassified = extractDiffSection(unclassifiedRun.result);
+    assert.ok(diffUnclassified.length <= 12000, `expected diff <= 12000, got ${diffUnclassified.length}`);
+    assert.ok(!unclassifiedRun.opened.includes(path.resolve(zExact)), 'must not open z.txt when reserved unclassified notice leaves no remaining budget');
+    assert.ok(!diffUnclassified.includes('EXACT_12000_TAIL_SENTINEL'));
+    assert.match(diffUnclassified, /\.\.\. \[untracked incomplete: 1 file\(s\) omitted \(unclassified\): d\.txt\]/);
+    assert.match(diffUnclassified, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
+
     // 2) Tracked diff fills effective overall limit: enumerate candidates for explicit incomplete notice without opening bodies
     const repo2 = path.join(tmpDir, 'tracked-fills-limit');
     initGitRepo(repo2);
@@ -611,6 +622,23 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     assert.ok(plus64Run.opened.includes(path.resolve(emptyA)), 'must open empty a.txt when remaining budget fits one entry');
     assert.ok(!plus64Run.opened.includes(path.resolve(unopenedPatch)), 'must not open unopened.patch after empty a.txt fills remaining budget');
     assert.ok(!diffPlus64.includes('UNOPENED_BODY_SENTINEL'));
+
+    fs.rmSync(emptyA);
+    fs.rmSync(unopenedPatch);
+    const repo2LongName = `d-${'x'.repeat(58)}.txt`;
+    assert.equal(repo2LongName.length, 64);
+    const repo2Z = path.join(repo2, 'z.txt');
+    fs.writeFileSync(path.join(repo2, repo2LongName), 'LONG_REPO2_BODY_SENTINEL', 'utf8');
+    fs.writeFileSync(repo2Z, 'x', 'utf8');
+    const plus210Run = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: exactTrackedLen + 210, spec: 'tracked + 210 skips oversized header and includes z.txt' }));
+    assert.equal(plus210Run.result.diff_truncated, true);
+    const diffPlus210 = extractDiffSection(plus210Run.result);
+    assert.ok(diffPlus210.length <= exactTrackedLen + 210, `expected diff <= ${exactTrackedLen + 210}, got ${diffPlus210.length}`);
+    assert.ok(plus210Run.opened.includes(path.resolve(repo2Z)), 'shorter z.txt must be opened and included under tracked + 210 budget');
+    assert.ok(diffPlus210.includes('diff --git a/z.txt b/z.txt'));
+    assert.ok(diffPlus210.includes('\n+x\n'));
+    assert.ok(!diffPlus210.includes('LONG_REPO2_BODY_SENTINEL'));
+    assert.ok(diffPlus210.includes(`... [untracked truncated: 1 file(s) omitted: ${repo2LongName}]`));
 
     // 3) Single oversized header does not set exhausted while shorter z.txt still fits with omission marker
     const repo3 = path.join(tmpDir, 'long-header-not-exhausted');
