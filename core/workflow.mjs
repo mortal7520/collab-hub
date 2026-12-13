@@ -20,6 +20,42 @@ import { commitWorktreeChanges, createWorktree, isGitRepo, previewMergeWithWeave
 const UNSAFE_SHELL_META_RE = /[|&;<>`$\r\n]/;
 const AMBIGUOUS_FAMILIES = new Set(['multi', 'api-pool', 'muse', 'unknown']);
 
+const AGY_EXPLICIT_INTENTS = new Set(['implement', 'review']);
+
+function isAgyMember(db, member) {
+  if (!member || member === 'auto') return false;
+  if (member === 'agy') return true;
+  const agent = listAgents(db).find((a) => a.id === member);
+  return Boolean(agent && agent.driver === 'agy-acp');
+}
+
+function resolveRunIntent(db, member, rawIntent) {
+  if (isAgyMember(db, member)) {
+    if (typeof rawIntent !== 'string' || !AGY_EXPLICIT_INTENTS.has(rawIntent)) {
+      throw makeError(
+        'AGY_INTENT_REQUIRED',
+        'Member "agy" requires explicit intent ("implement" for native writes or "review" for read-only ACP)',
+        { status_code: 400 },
+      );
+    }
+    return rawIntent;
+  }
+  if (rawIntent === undefined) return 'implement';
+  if (typeof rawIntent !== 'string' || !rawIntent.trim()) {
+    throw makeError(
+      'INVALID_INTENT',
+      'Intent must be a non-empty string when provided',
+      { status_code: 400 },
+    );
+  }
+  return rawIntent;
+}
+
+function isSandboxDowngrade(persisted, requested) {
+  if (!persisted || requested == null || requested === persisted) return false;
+  return !(persisted === 'implement' && requested === 'strict');
+}
+
 const DEFAULT_LEASE_TTL_SECONDS = 1800;
 // P24-M02: Reserve 4 KiB headroom above MAX_FILE_SET_JSON_BYTES (262144) so lease path bindings NEVER overflow for any valid file_set_json
 const MAX_LEASE_PATHS_BINDING_BYTES = 266240;
@@ -720,16 +756,17 @@ function validateDeclaredFileSets(fileSets, projectDir, intent, { requireNonEmpt
  * plans single vs parallel disjoint workers, validates & normalizes fileSets against sandbox policy, and persists tasks.
  */
 export async function createOrchestratedRun(db, {
-  prompt = '', title = '', member = 'auto', role = 'implementer', intent = 'implement',
+  prompt = '', title = '', member = 'auto', role = 'implementer', intent,
   projectDir = null, fileSets = [], requiredCapabilities = [], maxCiRounds = 2,
   useWorktree = null, verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(),
 } = {}) {
+  const resolvedIntent = resolveRunIntent(db, member, intent);
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
-  const normFileSets = validateDeclaredFileSets(fileSets === undefined ? [] : fileSets, dir, intent);
+  const normFileSets = validateDeclaredFileSets(fileSets === undefined ? [] : fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
   const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
-  const plan = planExecution(db, { prompt, member, role, intent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
-  const wantWorktree = useWorktree !== null ? Boolean(useWorktree) : (intent === 'implement' && isGitRepo(dir));
+  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+  const wantWorktree = useWorktree !== null ? Boolean(useWorktree) : (resolvedIntent === 'implement' && isGitRepo(dir));
   const isPinned = Boolean(member && member !== 'auto');
 
   if (plan.mode === 'parallel_disjoint') {
@@ -745,18 +782,18 @@ export async function createOrchestratedRun(db, {
         : String(prompt || '');
       return createTask(db, {
         title: title ? `${title} [${w.index + 1}/${plan.workers.length}]` : '',
-        prompt: scopedPrompt, member: w.member, role, intent, projectDir: dir,
+        prompt: scopedPrompt, member: w.member, role, intent: resolvedIntent, projectDir: dir,
         fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
       });
     });
-    return { plan, batch_id: batchId, tasks, task: tasks[0], _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent } };
+    return { plan, batch_id: batchId, tasks, task: tasks[0], _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent: resolvedIntent } };
   }
 
   const task = createTask(db, {
-    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent,
+    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent,
     projectDir: dir, fileSets: normFileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
   });
-  return { plan, task, _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent, flatFiles: plan.workers[0].files || [] } };
+  return { plan, task, _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent: resolvedIntent, flatFiles: plan.workers[0].files || [] } };
 }
 
 function markClaimedLeaseBlocked(db, taskId, lease, fence) {
@@ -1027,6 +1064,33 @@ export async function runOrchestratedTask(db, opts = {}) {
   return executeOrchestratedRun(db, created, opts);
 }
 
+function assertAgyResumePolicy(db, task, { intent, sandboxProfile }) {
+  if (!isAgyMember(db, task.member)) return;
+  const c = task.constraints || {};
+  const persistedIntent = c.intent;
+  if (typeof persistedIntent !== 'string' || !AGY_EXPLICIT_INTENTS.has(persistedIntent)) {
+    throw makeError(
+      'AGY_INTENT_REQUIRED',
+      `AGY task "${task.id}" lacks valid persisted intent and cannot resume safely`,
+      { status_code: 409 },
+    );
+  }
+  if (intent && intent !== persistedIntent) {
+    throw makeError(
+      'INTENT_CHANGE_FORBIDDEN',
+      `AGY task "${task.id}" cannot change persisted intent from "${persistedIntent}" to "${intent}" on resume`,
+      { status_code: 409 },
+    );
+  }
+  if (isSandboxDowngrade(c.sandbox_profile, sandboxProfile)) {
+    throw makeError(
+      'SANDBOX_DOWNGRADE_FORBIDDEN',
+      `AGY task "${task.id}" cannot downgrade persisted sandbox profile "${c.sandbox_profile}" to "${String(sandboxProfile || 'none')}" on resume`,
+      { status_code: 409 },
+    );
+  }
+}
+
 /**
  * Unified resume helper: restores persisted `verify_cmd`, `sandbox_profile`, Law #2 mail leases,
  * and missing git worktree (e.g. after `MAIL_LEASE_CONFLICT`) across MCP, HTTP, and CLI.
@@ -1049,6 +1113,7 @@ export async function resumeOrchestratedTask(db, taskId, {
     throw makeError('TASK_STATE_CONFLICT', `Queued batch task "${taskId}" is no longer in initial created state (${task.status})`, { status_code: 409 });
   }
   await assertTaskResumableLive(db, task, isAlive ? { isAlive } : {});
+  assertAgyResumePolicy(db, task, { intent, sandboxProfile });
 
   const persistedIntent = task.constraints?.intent || 'implement';
   const boundIntent = resolveBoundRemoteIntent(task, task.external_id, persistedIntent);

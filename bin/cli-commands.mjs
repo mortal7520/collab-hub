@@ -39,7 +39,7 @@ const DB_COMMANDS = Object.freeze({
     if (!prompt) throw new Error('Usage: collab-hub run --prompt "..." [--member auto] [--intent review|implement] [--verify "..."] [--execute]');
     return runOrchestratedTask(db, {
       prompt, title: f.title || '', member: f.member || 'auto',
-      role: f.role || 'implementer', intent: f.intent || 'implement',
+      role: f.role || 'implementer', intent: f.intent,
       projectDir: f.cwd || cfg.workspaceRoot, fileSets: parseFileSets(f['file-sets']),
       requiredCapabilities: parseList(f.caps),
       useWorktree: f['no-worktree'] ? false : (f.worktree ? true : null),

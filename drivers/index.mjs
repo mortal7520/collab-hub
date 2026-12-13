@@ -1,6 +1,12 @@
 import { makeError, nowIso, parseRetryAfterSeconds, resolveRuntimeConfig } from '../core/config.mjs';
 import { getActiveCooldown, listAgents, setCooldown } from '../core/db.mjs';
 import { runProcess } from '../core/proc.mjs';
+import {
+  AGY_NATIVE_DEFAULT_HEARTBEAT_MS,
+  AGY_NATIVE_DEFAULT_STEP_MS,
+  AGY_NATIVE_DEFAULT_TOTAL_MS,
+  runAgyNativeImplementTurn,
+} from './agy-native.mjs';
 import { extractCliErrorTail, invalidateCliProbeCache, probeOfficialCli, RATE_LIMIT_RE, runGeminiCliTurn, runOfficialCliTurn } from './cli.mjs';
 import { probeCloudDriver, runCodexCloudTurn, runCodyncTurn, runDotsGithubTurn, runJulesCliTurn, runMagpieTurn } from './cloud.mjs';
 import { probeDshDriver, runDshBatonTurn, steerDshSession } from './dsh.mjs';
@@ -35,6 +41,15 @@ export function inferTaskDomain(prompt = '', role = 'implementer', requiredCapab
   return best;
 }
 
+const AGY_PINNED_IMPLEMENT_CAPS = Object.freeze(['coding', 'local_fs']);
+
+function withDerivedAgentAccess(agent, { isAuto, intent }) {
+  if (isAuto || agent.driver !== 'agy-acp' || intent !== 'implement') return agent;
+  const roles = agent.roles.includes('implementer') ? agent.roles : [...agent.roles, 'implementer'];
+  const capabilities = [...new Set([...agent.capabilities, ...AGY_PINNED_IMPLEMENT_CAPS])];
+  return { ...agent, roles, capabilities };
+}
+
 export function selectEngine(db, {
   member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null,
 } = {}) {
@@ -44,15 +59,16 @@ export function selectEngine(db, {
 
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
-    if (a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
-    if (requiredCapabilities.length && !requiredCapabilities.every((c) => a.capabilities.includes(c))) {
+    if (isAuto && a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
+    const effective = withDerivedAgentAccess(a, { isAuto, intent });
+    if (requiredCapabilities.length && !requiredCapabilities.every((c) => effective.capabilities.includes(c))) {
       return { ok: false, reason: 'missing_capability' };
     }
     const cd = getActiveCooldown(db, a.id, 'default', now);
     if (cd) return { ok: false, reason: `cooldown_until:${cd.until_at}` };
     if (isAuto && a.status === 'needs_auth') return { ok: false, reason: 'needs_auth' };
     if (a.status === 'offline' && a.fail_streak >= 3) return { ok: false, reason: 'offline' };
-    return { ok: true };
+    return { ok: true, agent: effective };
   };
 
   if (member && member !== 'auto') {
@@ -60,7 +76,7 @@ export function selectEngine(db, {
     if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
     const check = isEligible(picked, false);
     if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
-    return { agent: picked, fallback_used: false, skipped: [], domain: null };
+    return { agent: check.agent, fallback_used: false, skipped: [], domain: null };
   }
 
   const effDomain = domain || inferTaskDomain(prompt, role, requiredCapabilities);
@@ -107,7 +123,7 @@ async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, on
 const DRIVER_DISPATCH = Object.freeze({
   'codex-cli': (_db, _a, o) => runOfficialCliTurn('codex', o),
   'claude-cli': (_db, _a, o) => runOfficialCliTurn('claude', o),
-  'agy-acp': (_db, _a, o) => runOfficialCliTurn('agy', o),
+  'agy-acp': (_db, _a, o) => (o?.intent === 'implement' ? runAgyNativeImplementTurn(o) : runOfficialCliTurn('agy', o)),
   'gemini-cli': (_db, _a, o) => runGeminiCliTurn(o),
   'dsh-baton': (_db, _a, o) => runDshBatonTurn(o),
   'muse-tailnet': (_db, _a, o) => runMuseTailnetTurn(o),
@@ -119,30 +135,65 @@ const DRIVER_DISPATCH = Object.freeze({
   'generic-cli': (_db, a, o) => runGenericCli(a, o),
 });
 
-export async function runEngineTurn(db, agent, opts = {}) {
-  const fullOpts = {
+const DEFAULT_TURN_MS = Object.freeze({ stepMs: 180000, totalMs: 300000 });
+const AGY_NATIVE_TURN_MS = Object.freeze({
+  stepMs: AGY_NATIVE_DEFAULT_STEP_MS,
+  totalMs: AGY_NATIVE_DEFAULT_TOTAL_MS,
+  heartbeatMs: AGY_NATIVE_DEFAULT_HEARTBEAT_MS,
+});
+function resolveTurnDeadlines(isAgyNative, raw) {
+  const base = isAgyNative ? AGY_NATIVE_TURN_MS : DEFAULT_TURN_MS;
+  const out = { stepMs: raw.stepMs ?? base.stepMs, totalMs: raw.totalMs ?? base.totalMs };
+  if (isAgyNative) out.heartbeatMs = raw.heartbeatMs ?? base.heartbeatMs;
+  else if (raw.heartbeatMs !== undefined) out.heartbeatMs = raw.heartbeatMs;
+  return out;
+}
+
+function buildTurnOptions(agent, opts) {
+  const raw = opts || {};
+  const intent = raw.intent || 'review';
+  const isAgyNative = Boolean(agent && agent.driver === 'agy-acp' && intent === 'implement');
+  return {
     intent: 'review', sessionId: null, externalId: null, trackKey: null,
     cfg: resolveRuntimeConfig(), approvalId: null, dryRun: false, pollOnly: false,
-    onSpawn: null, onExternalRef: null, stepMs: 180000, totalMs: 300000, testExecutor: null,
-    ...opts,
+    onSpawn: null, onExternalRef: null, testExecutor: null,
+    ...raw,
+    intent,
+    ...resolveTurnDeadlines(isAgyNative, raw),
   };
+}
+
+function recordClientUnsupported(db, agent, message) {
+  invalidateCliProbeCache(agent.id);
+  db.prepare("UPDATE agents SET status = 'needs_auth', fail_streak = 0, last_error = ?, last_probe_at = ? WHERE id = ?")
+    .run((message || 'client unsupported').slice(0, 200), nowIso(), agent.id);
+}
+
+function recordRateLimitCooldown(db, agent, err, message) {
+  const parsed = Number(err.retry_after_s) || parseRetryAfterSeconds(message) || 300;
+  err.is429 = true;
+  err.cooldown = setCooldown(db, agent.id, parsed, message || 'HTTP 429 rate limited');
+}
+
+function recordTurnFailure(db, agent, err) {
+  if (!err) return;
+  const message = err.message ? String(err.message) : '';
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (code === 'CLIENT_UNSUPPORTED') recordClientUnsupported(db, agent, message);
+  if (err.is429 || code === 'RATE_LIMITED' || (!code.startsWith('AGY_') && RATE_LIMIT_RE.test(message))) {
+    recordRateLimitCooldown(db, agent, err, message);
+  }
+}
+
+export async function runEngineTurn(db, agent, opts = {}) {
+  const fullOpts = buildTurnOptions(agent, opts);
   try {
     if (typeof fullOpts.testExecutor === 'function') return await fullOpts.testExecutor(agent, fullOpts);
     const handler = DRIVER_DISPATCH[agent.driver];
     if (!handler) throw makeError('UNKNOWN_DRIVER', `Unsupported driver: ${agent.driver}`);
     return await handler(db, agent, fullOpts);
   } catch (err) {
-    if (err?.code === 'CLIENT_UNSUPPORTED') {
-      invalidateCliProbeCache(agent.id);
-      db.prepare("UPDATE agents SET status = 'needs_auth', fail_streak = 0, last_error = ?, last_probe_at = ? WHERE id = ?")
-        .run(String(err.message || 'client unsupported').slice(0, 200), nowIso(), agent.id);
-    }
-    if (err?.is429 || err?.code === 'RATE_LIMITED' || RATE_LIMIT_RE.test(String(err?.message || ''))) {
-      const parsed = Number(err.retry_after_s) || parseRetryAfterSeconds(err?.message || '') || 300;
-      const cd = setCooldown(db, agent.id, parsed, err.message || 'HTTP 429 rate limited');
-      err.is429 = true;
-      err.cooldown = cd;
-    }
+    recordTurnFailure(db, agent, err);
     throw err;
   }
 }

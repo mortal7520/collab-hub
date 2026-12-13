@@ -6,6 +6,27 @@ const BOOL_FLAGS = new Set([
   'execute', 'working', 'remove', 'check', 'verify', 'cancel', 'dry-run', 'compress',
   'fact-lock', 'delete-branch', 'no-worktree', 'worktree', 'allow-failover', 'poll-remote', 'execute-review',
 ]);
+const NONZERO_WORKER_STATUSES = new Set(['failed', 'needs_human', 'ci_failed', 'cancelled']);
+
+function isAgyWorkerTask(task, db, agyMemberIdsRef) {
+  const member = task?.member;
+  if (!member) return false;
+  if (member === 'agy') return true;
+  if (!db) return false;
+  if (!agyMemberIdsRef.set) {
+    const rows = db.prepare("SELECT id FROM agents WHERE driver = 'agy-acp'").all();
+    agyMemberIdsRef.set = new Set(rows.map((r) => r.id));
+  }
+  return agyMemberIdsRef.set.has(member);
+}
+
+function hasUnsuccessfulAgyWorkerResult(cmd, flags, result, db = null) {
+  if (!result || typeof result !== 'object') return false;
+  if (cmd !== 'resume' && !(cmd === 'run' && flags?.execute)) return false;
+  const workers = Array.isArray(result.tasks) ? result.tasks : [result.task];
+  const agyMemberIdsRef = { set: null };
+  return workers.some((t) => NONZERO_WORKER_STATUSES.has(t?.status) && isAgyWorkerTask(t, db, agyMemberIdsRef));
+}
 
 function parseArgs(argv) {
   const pos = [];
@@ -147,8 +168,12 @@ async function main() {
 
   try {
     const result = await runDbCommand(db, cmd, sub, flags, cfg);
-    if (result !== null) out(result);
-    else process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
+    if (result !== null) {
+      out(result);
+      if (hasUnsuccessfulAgyWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
+    } else {
+      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
+    }
   } finally {
     closeBatonPool();
     db.close();

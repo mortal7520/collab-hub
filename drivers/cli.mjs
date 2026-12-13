@@ -93,34 +93,55 @@ function cleanScratchDir(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1 }); } catch { /* ignore */ }
 }
 
-function buildOfficialArgs(protocol, { intent = 'review', sessionId = null } = {}) {
-  const implementing = intent === 'implement';
-  if (protocol === 'codex') {
-    return [
-      '-a', 'never', '-s', implementing ? 'workspace-write' : 'read-only',
-      ...(process.platform === 'win32' ? ['-c', 'windows.sandbox="elevated"'] : []),
-      ...(implementing ? ['-c', 'sandbox_workspace_write.network_access=false'] : []),
-      'exec', '--json', '--ignore-user-config',
-      ...(implementing ? [] : ['--skip-git-repo-check']),
-      ...(sessionId ? ['resume', sessionId] : []),
-      '-',
-    ];
+function isCodexAstraReviewEnabled(intent, env, cfg) {
+  if (intent !== 'review') return false;
+  const raw = env ? env.COLLAB_HUB_ASTRA_REVIEW : undefined;
+  const opt = raw == null ? '' : String(raw).trim().toLowerCase();
+  if (opt) return opt === '1';
+  return Boolean(cfg && cfg.astraReview === true);
+}
+
+function buildCodexArgs({ implementing, intent, sessionId, cfg, env }) {
+  const args = ['-a', 'never', '-s', implementing ? 'workspace-write' : 'read-only'];
+  if (process.platform === 'win32') args.push('-c', 'windows.sandbox="elevated"');
+  if (implementing) args.push('-c', 'sandbox_workspace_write.network_access=false');
+  if (isCodexAstraReviewEnabled(intent, env, cfg)) {
+    args.push('--model', 'gpt-6.3-astra', '-c', 'model_reasoning_effort="xhigh"');
   }
-  if (protocol === 'claude') {
-    return [
-      '--print', '--verbose', '--output-format', 'stream-json',
-      '--permission-mode', implementing ? 'dontAsk' : 'plan',
-      '--safe-mode', '--restricted', '--permission-prompts', 'none', '--strict-mcp-config',
-      '--tools', implementing ? 'Read,Glob,Grep,Edit,Write' : 'Read,Glob,Grep',
-      ...(implementing ? ['--allowedTools', 'Read', 'Glob', 'Grep', 'Edit(./**)', 'Write(./**)'] : []),
-      ...(sessionId ? ['--resume', sessionId] : []),
-    ];
-  }
-  if (protocol === 'agy') {
-    if (implementing) throw makeError('INTENT_UNSUPPORTED', 'AGY ACP supports read-only review/plan intent only');
-    return ['--sandbox', '--mode', 'plan', 'acp', '--include-default-customizations=false'];
-  }
-  throw makeError('UNSUPPORTED_PROTOCOL', `Unsupported CLI protocol: ${protocol}`);
+  args.push('exec', '--json', '--ignore-user-config');
+  if (!implementing) args.push('--skip-git-repo-check');
+  if (sessionId) args.push('resume', sessionId);
+  args.push('-');
+  return args;
+}
+
+function buildClaudeArgs({ implementing, sessionId }) {
+  const args = [
+    '--print', '--verbose', '--output-format', 'stream-json',
+    '--permission-mode', implementing ? 'dontAsk' : 'plan',
+    '--safe-mode', '--restricted', '--permission-prompts', 'none', '--strict-mcp-config',
+    '--tools', implementing ? 'Read,Glob,Grep,Edit,Write' : 'Read,Glob,Grep',
+  ];
+  if (implementing) args.push('--allowedTools', 'Read', 'Glob', 'Grep', 'Edit(./**)', 'Write(./**)');
+  if (sessionId) args.push('--resume', sessionId);
+  return args;
+}
+
+function buildAgyArgs({ implementing }) {
+  if (implementing) throw makeError('INTENT_UNSUPPORTED', 'AGY ACP supports read-only review/plan intent only');
+  return ['--sandbox', '--mode', 'plan', 'acp', '--include-default-customizations=false'];
+}
+
+const OFFICIAL_ARG_BUILDERS = Object.freeze({
+  codex: buildCodexArgs,
+  claude: buildClaudeArgs,
+  agy: buildAgyArgs,
+});
+
+export function buildOfficialArgs(protocol, { intent = 'review', sessionId = null, cfg = null, env = process.env } = {}) {
+  const builder = OFFICIAL_ARG_BUILDERS[protocol];
+  if (!builder) throw makeError('UNSUPPORTED_PROTOCOL', `Unsupported CLI protocol: ${protocol}`);
+  return builder({ implementing: intent === 'implement', intent, sessionId, cfg, env });
 }
 
 function handleCodexEvent(v, state) {
@@ -150,84 +171,189 @@ function handleClaudeEvent(v, state) {
   state.completed = true;
 }
 
-function handleAgyEvent(v, state, stdin, { cwd, prompt }) {
-  if (v.method) {
-    if (v.method === 'session/update' && v.params?.update?.sessionUpdate === 'agent_message_chunk' && v.params.update.content?.type === 'text') {
-      state.text += v.params.update.content.text;
-    }
-    if (v.id != null) {
-      const reply = v.method === 'session/request_permission'
-        ? { jsonrpc: '2.0', id: v.id, result: { outcome: { outcome: 'cancelled' } } }
-        : { jsonrpc: '2.0', id: v.id, error: { code: -32601, message: 'Unavailable' } };
-      try { stdin.write(`${JSON.stringify(reply)}\n`); } catch { /* ignore */ }
-    }
-    return;
-  }
-  if (v.id !== state.acpExpected) return;
-  if (v.error || !v.result) {
-    state.err = makeCliError(String(v.error?.message || 'ACP request rejected').slice(0, 320), 'ACP_FAILED');
-    try { stdin.end(); } catch { /* ignore */ }
-    return;
-  }
-  state.acpExpected += 1;
+function extractAgyChunkText(v) {
+  if (v.method !== 'session/update') return '';
+  const update = v.params ? v.params.update : null;
+  if (!update || update.sessionUpdate !== 'agent_message_chunk') return '';
+  const content = update.content;
+  if (!content || content.type !== 'text') return '';
+  return typeof content.text === 'string' ? content.text : '';
+}
+
+function recordAgyPermissionDenied(v, state) {
+  if (state.err) return;
+  const params = v.params || {};
+  const action = [params.action, params.tool, params.name].find((x) => typeof x === 'string' && x.trim()) || '';
+  const suffix = action ? `: ${action.trim().slice(0, 60)}` : '';
+  state.err = makeError('AGY_PERMISSION_DENIED', `AGY ACP permission request denied in read-only plan mode${suffix}`);
+}
+
+function handleAgyMethod(v, state, stdin) {
+  const chunk = extractAgyChunkText(v);
+  if (chunk) state.text += chunk;
+  const isPerm = v.method === 'session/request_permission';
+  if (isPerm) recordAgyPermissionDenied(v, state);
+  if (v.id == null) return;
+  const reply = isPerm
+    ? { jsonrpc: '2.0', id: v.id, result: { outcome: { outcome: 'cancelled' } } }
+    : { jsonrpc: '2.0', id: v.id, error: { code: -32601, message: 'Unavailable' } };
+  try { stdin.write(`${JSON.stringify(reply)}\n`); } catch { /* ignore */ }
+}
+
+function rejectAgyResponse(v, state, stdin) {
+  const errObj = v.error;
+  const msg = errObj && errObj.message ? errObj.message : 'ACP request rejected';
+  if (!state.err) state.err = makeCliError(String(msg).slice(0, 320), 'ACP_FAILED');
+  try { stdin.end(); } catch { /* ignore */ }
+}
+
+function advanceAgyHandshake(v, state, stdin, { cwd, prompt }) {
   if (v.id === 1) {
-    const req = state.sessionId
-      ? { jsonrpc: '2.0', id: 2, method: 'session/load', params: { cwd, mcpServers: [], sessionId: state.sessionId } }
-      : { jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } };
-    stdin.write(`${JSON.stringify(req)}\n`);
-  } else if (v.id === 2) {
-    state.sessionId = v.result.sessionId || state.sessionId;
-    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: state.sessionId, prompt: [{ type: 'text', text: String(prompt || '') }] } })}\n`);
-  } else if (v.id === 3) {
+    const method = state.sessionId ? 'session/load' : 'session/new';
+    const params = state.sessionId ? { cwd, mcpServers: [], sessionId: state.sessionId } : { cwd, mcpServers: [] };
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method, params })}\n`);
+    return;
+  }
+  if (v.id === 2) {
+    if (v.result.sessionId) state.sessionId = v.result.sessionId;
+    const text = prompt == null ? '' : String(prompt);
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: state.sessionId, prompt: [{ type: 'text', text }] } })}\n`);
+    return;
+  }
+  if (v.id === 3) {
     state.completed = v.result.stopReason === 'end_turn';
     stdin.end();
   }
 }
 
-export async function runOfficialCliTurn(protocol, {
-  cwd, prompt, intent = 'review', sessionId = null, cfg = null, trackKey = null,
-  sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
+function handleAgyEvent(v, state, stdin, ctx) {
+  if (v.method) { handleAgyMethod(v, state, stdin); return; }
+  if (v.id !== state.acpExpected) return;
+  if (v.error || !v.result) { rejectAgyResponse(v, state, stdin); return; }
+  state.acpExpected += 1;
+  advanceAgyHandshake(v, state, stdin, ctx);
+}
+
+export async function runSandboxedOfficialProcess(protocol, args, {
+  cwd,
+  cfg = null,
+  trackKey = null,
+  sandboxProfile = null,
+  forbidShellShim = false,
+  shellShimMessage = null,
+  hasNativeSandbox = true,
+  isCloudCli = true,
+  stdinText = null,
+  keepStdinOpen = false,
+  stepMs = 180000,
+  totalMs = 300000,
+  heartbeatMs = 90000,
+  scheduleToStartMs = 15000,
+  onSpawn = null,
+  onStdoutLine = null,
+  onStderrChunk = null,
 } = {}) {
   const exe = resolveOfficialCliBin(protocol, cfg);
   if (!exe) throw makeError('CLI_NOT_FOUND', `Official ${protocol} CLI executable not found`);
-
-  const scratch = makeScratchDir(cfg?.appRoot);
-  const env = buildIsolatedEnv(protocol, scratch);
-  const args = buildOfficialArgs(protocol, { intent, sessionId });
   const unwrapped = unwrapWinNpmShim(exe, args);
-  const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
-  let finalCmd = null;
-
-  try {
-    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, { sandboxProfile, cwd, scratchDir: scratch, env, cfg, isCloudCli: true, hasNativeSandbox: true, sourcePaths: [exe] });
-    const res = await runProcess(finalCmd.exe, finalCmd.args, {
-      cwd, env, trackKey, stepMs, totalMs, heartbeatMs,
-      stdinText: protocol === 'agy' ? null : String(prompt || ''),
-      keepStdinOpen: protocol === 'agy',
-      onSpawn: ({ pid, pid_start_time, child, refined }) => {
-        onSpawn?.({ pid, pid_start_time });
-        // Critical #4: NEVER send duplicate ACP initialize on async refined start_time callback!
-        if (!refined && protocol === 'agy') {
-          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'CollabHub', version: '11' } } })}\n`);
-        }
-      },
-      onStdoutLine: (line, stdin) => {
-        if (!line.trim()) return;
-        const v = safeJsonParse(line, null);
-        if (!v) return;
-        if (protocol === 'codex') handleCodexEvent(v, state);
-        else if (protocol === 'claude') handleClaudeEvent(v, state);
-        else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
-      },
-    });
-    if (state.err) throw state.err;
-    if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, protocol), 'CLI_EXIT_FAILED');
-    if (!state.completed && !state.text.trim()) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
-    return { ok: true, session_id: state.sessionId, sandbox_enforcement: finalCmd?.enforcement || 'none', text: state.text.trim() };
-  } finally {
-    finalCmd?.cleanup?.();
-    cleanScratchDir(scratch);
+  if (forbidShellShim && unwrapped.isShellShim) {
+    throw makeError(
+      'CLI_SHELL_SHIM_FORBIDDEN',
+      shellShimMessage || `Official ${protocol} CLI requires direct executable binary without shell shim`,
+    );
   }
+
+  let scratch = null;
+  let finalCmd = null;
+  try {
+    scratch = makeScratchDir(cfg?.appRoot);
+    const env = buildIsolatedEnv(protocol, scratch);
+    finalCmd = applyOsSandboxWrapper(unwrapped.exe, unwrapped.args, {
+      sandboxProfile,
+      cwd,
+      scratchDir: scratch,
+      env,
+      cfg,
+      isCloudCli,
+      hasNativeSandbox,
+      sourcePaths: [exe],
+    });
+    const res = await runProcess(finalCmd.exe, finalCmd.args, {
+      cwd,
+      env,
+      trackKey,
+      stepMs,
+      totalMs,
+      heartbeatMs,
+      scheduleToStartMs,
+      stdinText,
+      keepStdinOpen,
+      onSpawn,
+      onStdoutLine,
+      onStderrChunk,
+    });
+    return { res, enforcement: finalCmd?.enforcement || 'none' };
+  } finally {
+    try { finalCmd?.cleanup?.(); } catch { /* ignore */ }
+    if (scratch) cleanScratchDir(scratch);
+  }
+}
+
+function requiresStrictReceipt(protocol, intent) {
+  return protocol === 'agy' || (protocol === 'codex' && intent !== 'implement');
+}
+
+function assertOfficialTurnCompleted(protocol, intent, state, res) {
+  if (state.err) throw state.err;
+  if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, protocol), 'CLI_EXIT_FAILED');
+  const text = state.text.trim();
+  if (requiresStrictReceipt(protocol, intent)) {
+    if (!state.completed) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
+    if (!text) throw makeError('EMPTY_RESPONSE', `${protocol} exited with empty response`);
+    return text;
+  }
+  if (!state.completed && !text) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
+  return text;
+}
+
+export async function runOfficialCliTurn(protocol, {
+  cwd, prompt, intent = 'review', sessionId = null, cfg = null, trackKey = null,
+  sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
+  scheduleToStartMs = 15000,
+} = {}) {
+  const args = buildOfficialArgs(protocol, { intent, sessionId, cfg });
+  const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
+  const { res, enforcement } = await runSandboxedOfficialProcess(protocol, args, {
+    cwd,
+    cfg,
+    trackKey,
+    sandboxProfile,
+    hasNativeSandbox: true,
+    isCloudCli: true,
+    stdinText: protocol === 'agy' ? null : String(prompt || ''),
+    keepStdinOpen: protocol === 'agy',
+    stepMs,
+    totalMs,
+    heartbeatMs,
+    scheduleToStartMs,
+    onSpawn: ({ pid, pid_start_time, child, refined }) => {
+      onSpawn?.({ pid, pid_start_time });
+      // Critical #4: NEVER send duplicate ACP initialize on async refined start_time callback!
+      if (!refined && protocol === 'agy') {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'CollabHub', version: '11' } } })}\n`);
+      }
+    },
+    onStdoutLine: (line, stdin) => {
+      if (!line.trim()) return;
+      const v = safeJsonParse(line, null);
+      if (!v) return;
+      if (protocol === 'codex') handleCodexEvent(v, state);
+      else if (protocol === 'claude') handleClaudeEvent(v, state);
+      else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
+    },
+  });
+  const text = assertOfficialTurnCompleted(protocol, intent, state, res);
+  return { ok: true, session_id: state.sessionId, sandbox_enforcement: enforcement, text };
 }
 
 export async function runGeminiCliTurn({

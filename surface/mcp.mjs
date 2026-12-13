@@ -24,7 +24,7 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'collab_run',
-    description: 'Plan or execute a durable task with automatic git worktree isolation, disjoint file_sets parallelism + mcp-agent-mail leases, <=2 CI verify_cmd rounds, or resume by task_id.',
+    description: 'Plan or execute a durable task with automatic git worktree isolation, disjoint file_sets parallelism + mcp-agent-mail leases, <=2 CI verify_cmd rounds, or resume by task_id. Member "agy" requires explicit intent ("implement" for native writes; "review" for read-only ACP).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -149,7 +149,7 @@ async function handleRun(db, args, cfg) {
   if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
   return runOrchestratedTask(db, {
     prompt: args.prompt, title: args.title || '', member: args.member || 'auto',
-    role: args.role || 'implementer', intent: args.intent || 'implement',
+    role: args.role || 'implementer', intent: args.intent,
     projectDir: args.project_dir || cfg.workspaceRoot,
     fileSets: args.file_sets === undefined ? [] : args.file_sets,
     requiredCapabilities: Array.isArray(args.required_capabilities) ? args.required_capabilities : [],
