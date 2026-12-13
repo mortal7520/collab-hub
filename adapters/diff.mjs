@@ -210,11 +210,15 @@ function clampTextCut(text, cut) {
   return end;
 }
 
+function hasGitInventoryWarning(stderr) {
+  return /^(?:warning|error|fatal):/im.test(String(stderr || ''));
+}
+
 function listUntrackedFiles(repoDir) {
   const r = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
-    cwd: repoDir, timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: repoDir, env: { ...process.env, LC_ALL: 'C' }, timeout: 5000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  if (r.error || r.status !== 0 || r.stderr?.length > 0 || !Buffer.isBuffer(r.stdout)) {
+  if (r.error || r.status !== 0 || hasGitInventoryWarning(r.stderr) || !Buffer.isBuffer(r.stdout)) {
     return { ok: false, files: [], invalid: 0 };
   }
   const out = r.stdout;
@@ -493,9 +497,9 @@ function clipUnifiedDiff(rawDiff, limit, clipsUntracked, forceNotice = false) {
 
 function readWorkingTreeStatus(repoDir) {
   const r = spawnSync('git', ['-c', 'core.quotePath=false', 'status', '--short', '--untracked-files=normal'], {
-    cwd: repoDir, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: repoDir, env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  if (r.error || r.status !== 0 || r.stderr?.length > 0) {
+  if (r.error || r.status !== 0 || hasGitInventoryWarning(r.stderr)) {
     return { text: '... [git status incomplete]', truncated: true };
   }
   return { text: String(r.stdout || '').trim(), truncated: false };

@@ -768,3 +768,29 @@ test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
 });
+
+test('GIT_TRACE preserves clean state and visible untracked text', () => {
+  const tmpDir = makeTempDir('collab-diff-git-trace-');
+  const repoDir = path.join(tmpDir, 'repo');
+  const prevGitTrace = process.env.GIT_TRACE;
+  try {
+    initGitRepo(repoDir);
+    process.env.GIT_TRACE = '1';
+
+    const cleanPacket = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'clean repo under GIT_TRACE' });
+    assert.equal(cleanPacket.diff_truncated, false);
+
+    const filename = 'visible.txt';
+    const content = 'visible untracked trace content';
+    fs.writeFileSync(path.join(repoDir, filename), `${content}\n`, 'utf8');
+
+    const untrackedPacket = buildBlindReviewPacket({ repoDir, workingTree: true, spec: 'untracked file under GIT_TRACE' });
+    assert.equal(untrackedPacket.diff_truncated, false);
+    assert.ok(untrackedPacket.stat.includes(filename));
+    assert.ok(extractDiffSection(untrackedPacket).includes(`+${content}`));
+  } finally {
+    if (prevGitTrace === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = prevGitTrace;
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
