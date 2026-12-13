@@ -391,6 +391,14 @@ function shrinkTailEntry(state, needed) {
   return false;
 }
 
+function tryCompactSummary(state) {
+  const free = state.maxTotal - state.used - 1;
+  if (!state.entries.length || free < 22) return null;
+  const shorter = buildUntrackedSummaryLines(state, free);
+  if (shorter[0] !== '... [untracked incomplete]') return shorter;
+  return state.entries.length === 1 ? ['[untracked incomplete]'] : null;
+}
+
 function reclaimTailForSummaries(state) {
   while (true) {
     const summaryLines = buildActiveSummaryLines(state);
@@ -398,12 +406,8 @@ function reclaimTailForSummaries(state) {
     const needed = state.used + Number(state.entries.length > 0) + summaryLines.join('\n').length - state.maxTotal;
     if (needed <= 0) return summaryLines;
     if (state.entries.length === 0) return buildUntrackedSummaryLines(state, state.maxTotal);
-    const free = state.maxTotal - state.used - 1;
-    if (free >= 22) {
-      const shorter = buildUntrackedSummaryLines(state, free);
-      if (shorter[0] !== '... [untracked incomplete]') return shorter;
-      if (state.entries.length === 1) return ['[untracked incomplete]'];
-    }
+    const compactLines = tryCompactSummary(state);
+    if (compactLines) return compactLines;
     if (shrinkTailEntry(state, needed)) return summaryLines;
   }
 }
