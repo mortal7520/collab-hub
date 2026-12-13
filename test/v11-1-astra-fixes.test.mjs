@@ -2460,6 +2460,8 @@ test('H-06 + H-11: Mail lease rejects empty grant, persists while remote task is
           let inflightRelPaths = [];
           let inflightAcqCalls = 0;
           const inflightSrv = http.createServer((req, res) => {
+            // 2047-path validation can outlive HTTP keepalive, and unexpected ECONNRESET hides the intended mock 503.
+            res.setHeader("Connection", "close");
             let b = '';
             req.on('data', (c) => { b += c; });
             req.on('end', () => {

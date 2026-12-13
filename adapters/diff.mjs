@@ -433,19 +433,16 @@ function clipUnifiedDiff(rawDiff, limit, clipsUntracked, forceNotice = false) {
   if (!forceNotice && rawDiff.length <= limit) return { text: rawDiff, truncated: false };
   const suffix = clipsUntracked ? '; untracked incomplete]' : ']';
   const makeMarker = (omitted) => `... [truncated ${omitted} chars${suffix}`;
-  let keepLen = limit - makeMarker(rawDiff.length).length - 1;
+  let keepLen = clampTextCut(rawDiff, limit - makeMarker(rawDiff.length).length - 1);
   if (keepLen > 0) {
-    keepLen = clampTextCut(rawDiff, keepLen);
-    if (keepLen > 0) {
-      let marker = makeMarker(rawDiff.length - keepLen);
-      const nextKeep = clampTextCut(rawDiff, Math.min(rawDiff.length, limit - marker.length - 1));
-      const nextMarker = makeMarker(rawDiff.length - nextKeep);
-      if (nextKeep > keepLen && nextKeep + nextMarker.length + 1 <= limit) {
-        keepLen = nextKeep;
-        marker = nextMarker;
-      }
-      return { text: `${rawDiff.slice(0, keepLen)}\n${marker}`, truncated: true };
+    let marker = makeMarker(rawDiff.length - keepLen);
+    const nextKeep = clampTextCut(rawDiff, Math.min(rawDiff.length, limit - marker.length - 1));
+    const nextMarker = makeMarker(rawDiff.length - nextKeep);
+    if (nextKeep > keepLen && nextKeep + nextMarker.length + 1 <= limit) {
+      keepLen = nextKeep;
+      marker = nextMarker;
     }
+    return { text: `${rawDiff.slice(0, keepLen)}\n${marker}`, truncated: true };
   }
   const fullOnly = makeMarker(rawDiff.length);
   if (fullOnly.length <= limit) return { text: fullOnly, truncated: true };
