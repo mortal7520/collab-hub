@@ -528,3 +528,92 @@ test('adapters/diff.mjs excludes binaries with NUL after 17024 bytes and omits >
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
 });
+
+test('adapters/diff.mjs stops opening after exact 12000 exhaustion, skips bodies when tracked fills limit, and keeps scanning after an oversized header', () => {
+  const tmpDir = makeTempDir('collab-diff-exhaustion-edge-');
+  const captureOpens = (fn) => {
+    const opened = [];
+    const origOpenSync = fs.openSync;
+    fs.openSync = (filePath, ...rest) => {
+      opened.push(path.resolve(String(filePath)));
+      return origOpenSync(filePath, ...rest);
+    };
+    try {
+      return { result: fn(), opened };
+    } finally {
+      fs.openSync = origOpenSync;
+    }
+  };
+  try {
+    // 1) Exact 12000 formatted exhaustion (4000 + 4000 + 3809 => 4063 + 1 + 4063 + 1 + 3872 = 12000)
+    const repo1 = path.join(tmpDir, 'exact-12000');
+    initGitRepo(repo1);
+    const zExact = path.join(repo1, 'z.txt');
+    fs.writeFileSync(path.join(repo1, 'a.txt'), 'a'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repo1, 'b.txt'), 'b'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repo1, 'c.txt'), 'c'.repeat(3809), 'utf8');
+    fs.writeFileSync(zExact, 'EXACT_12000_TAIL_SENTINEL', 'utf8');
+    const exactRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo1, workingTree: true, spec: 'exact 12000 exhaustion' }));
+    assert.equal(exactRun.result.diff_truncated, true);
+    const diffExact = extractDiffSection(exactRun.result);
+    assert.ok(diffExact.length <= 12000, `expected diff <= 12000, got ${diffExact.length}`);
+    assert.ok(!exactRun.opened.includes(path.resolve(zExact)), 'must not open z.txt after exact 12000 exhaustion');
+    assert.ok(!diffExact.includes('EXACT_12000_TAIL_SENTINEL'));
+    assert.match(diffExact, /\.\.\. \[untracked truncated: 1 file\(s\) omitted: z\.txt\]/);
+
+    // 2) Tracked diff fills effective overall limit: enumerate candidates for explicit incomplete notice without opening bodies
+    const repo2 = path.join(tmpDir, 'tracked-fills-limit');
+    initGitRepo(repo2);
+    const unopenedPatch = path.join(repo2, 'unopened.patch');
+    fs.writeFileSync(path.join(repo2, 'README.md'), `${'t'.repeat(25000)}\n`, 'utf8');
+    fs.writeFileSync(unopenedPatch, 'UNOPENED_BODY_SENTINEL\n', 'utf8');
+    const filledRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, spec: 'tracked > 24000 skips untracked open' }));
+    assert.equal(filledRun.result.diff_truncated, true);
+    const diffFilled = extractDiffSection(filledRun.result);
+    assert.ok(diffFilled.length <= 24000, `expected diff <= 24000, got ${diffFilled.length}`);
+    assert.ok(!filledRun.opened.includes(path.resolve(unopenedPatch)), 'must not open untracked body when tracked diff fills limit');
+    assert.ok(!diffFilled.includes('UNOPENED_BODY_SENTINEL'));
+    assert.match(diffFilled, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
+
+    for (const limit of [1, 12, 22, 40, 80]) {
+      const smallRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: limit, spec: `small limit ${limit}` }));
+      assert.equal(smallRun.result.diff_truncated, true);
+      const d = extractDiffSection(smallRun.result);
+      assert.ok(d.length > 0 && d.length <= limit, `expected diff length in 1..${limit}, got ${d.length}`);
+      if (limit >= 22) assert.match(d, /untracked incomplete/i);
+      assert.ok(!smallRun.opened.includes(path.resolve(unopenedPatch)), `must not open untracked body at limit ${limit}`);
+    }
+
+    fs.writeFileSync(path.join(repo2, 'README.md'), `${'t'.repeat(200)}\n`, 'utf8');
+    const exactTrackedLen = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd: repo2, encoding: 'utf8', windowsHide: true }).length;
+    const eqRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo2, workingTree: true, maxDiffChars: exactTrackedLen, spec: 'tracked == limit' }));
+    assert.equal(eqRun.result.diff_truncated, true);
+    const diffEq = extractDiffSection(eqRun.result);
+    assert.ok(diffEq.length <= exactTrackedLen, `expected diff <= ${exactTrackedLen}, got ${diffEq.length}`);
+    assert.ok(!eqRun.opened.includes(path.resolve(unopenedPatch)), 'must not open untracked body when tracked diff equals limit');
+    assert.match(diffEq, /\.\.\. \[truncated \d+ chars; untracked incomplete\]$/);
+
+    // 3) Single oversized header does not set exhausted while shorter z.txt still fits with omission marker
+    const repo3 = path.join(tmpDir, 'long-header-not-exhausted');
+    initGitRepo(repo3);
+    const longName = `d-${'x'.repeat(58)}.txt`;
+    assert.equal(longName.length, 64);
+    const zShort = path.join(repo3, 'z.txt');
+    fs.writeFileSync(path.join(repo3, 'a.txt'), 'a'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repo3, 'b.txt'), 'b'.repeat(4000), 'utf8');
+    fs.writeFileSync(path.join(repo3, 'c.txt'), 'c'.repeat(3600), 'utf8');
+    fs.writeFileSync(path.join(repo3, longName), 'LONG_HEADER_BODY_SENTINEL', 'utf8');
+    fs.writeFileSync(zShort, 'z', 'utf8');
+    const longHdrRun = captureOpens(() => buildBlindReviewPacket({ repoDir: repo3, workingTree: true, spec: 'long header still allows shorter z.txt' }));
+    assert.equal(longHdrRun.result.diff_truncated, true);
+    const diffLongHdr = extractDiffSection(longHdrRun.result);
+    assert.ok(diffLongHdr.length <= 12000, `expected diff <= 12000, got ${diffLongHdr.length}`);
+    assert.ok(longHdrRun.opened.includes(path.resolve(zShort)), 'shorter z.txt must still be opened and included');
+    assert.ok(diffLongHdr.includes('diff --git a/z.txt b/z.txt'));
+    assert.ok(diffLongHdr.includes('\n+z\n'));
+    assert.ok(!diffLongHdr.includes('LONG_HEADER_BODY_SENTINEL'));
+    assert.ok(diffLongHdr.includes(`... [untracked truncated: 1 file(s) omitted: ${longName}]`));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
