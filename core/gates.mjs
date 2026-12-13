@@ -24,8 +24,9 @@ const WINHELLO_EXPLICIT_UNAVAILABLE = new Set(['DeviceNotPresent', 'NotConfigure
 const WIN_HELLO_PS = [
   '$ErrorActionPreference = "Stop"',
   'Add-Type -AssemblyName System.Runtime.WindowsRuntime',
-  '$m = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1" })[0]',
-  'if (-not $m) { throw "AsTask reflection failed" }',
+  '$ms = @([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq \'IAsyncOperation`1\' })',
+  'if ($ms.Count -ne 1) { throw ("AsTask reflection failed: expected 1 overload, found " + $ms.Count) }',
+  '$m = $ms[0]',
   '[Windows.Security.Credentials.UI.UserConsentVerifier,Windows.Security.Credentials.UI,ContentType=WindowsRuntime] | Out-Null',
   '$avOp = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()',
   '$avT = $m.MakeGenericMethod([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]).Invoke($null, @($avOp)); $avT.Wait()',
@@ -58,8 +59,8 @@ export async function verifyWindowsHelloConsent(message = 'CollabHub Tier-2 Appr
     }
     if (line === 'RESULT:Verified') return { available: true, verified: true, actor: 'human:winhello' };
     return { available: true, verified: false, reason: line.replace(/^RESULT:/, '') || 'unverified' };
-  } catch (err) {
-    return { available: true, verified: false, reason: err.message };
+  } catch {
+    return { available: true, verified: false, reason: 'winhello_check_failed' };
   }
 }
 

@@ -250,3 +250,55 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+function decodeJsStringArray(src) {
+  const items = [];
+  let i = 0;
+  while (i < src.length) {
+    while (i < src.length && /[\s,]/.test(src[i])) i += 1;
+    if (i >= src.length) break;
+    const q = src[i];
+    assert.ok(q === '\'' || q === '"', `Expected JS string literal in WIN_HELLO_PS at index ${i}`);
+    i += 1;
+    let val = '';
+    while (i < src.length && src[i] !== q) {
+      if (src[i] === '\\') {
+        i += 1;
+        assert.ok(i < src.length, 'Unterminated escape in WIN_HELLO_PS');
+        const esc = src[i];
+        if (esc === 'n') val += '\n';
+        else if (esc === 'r') val += '\r';
+        else if (esc === 't') val += '\t';
+        else val += esc;
+      } else {
+        val += src[i];
+      }
+      i += 1;
+    }
+    assert.equal(src[i], q, 'Unterminated JS string literal in WIN_HELLO_PS');
+    i += 1;
+    items.push(val);
+  }
+  return items;
+}
+
+test('Windows Hello PowerShell AsTask lookup resolves exact 1-param IAsyncOperation`1 overload', { skip: process.platform !== 'win32' }, () => {
+  const gatesSrc = fs.readFileSync(path.join(REPO_ROOT, 'core', 'gates.mjs'), 'utf8');
+  const arrayMatch = gatesSrc.match(/const WIN_HELLO_PS = \[([\s\S]*?)\]\.join\('; '\);/);
+  assert.ok(arrayMatch, 'WIN_HELLO_PS array must exist in core/gates.mjs');
+
+  const psLines = decodeJsStringArray(arrayMatch[1]);
+  const winrtIdx = psLines.findIndex((line) => line.includes('UserConsentVerifier'));
+  assert.ok(winrtIdx > 0, 'WIN_HELLO_PS must contain AsTask lookup lines before UserConsentVerifier');
+
+  const lookupScript = psLines.slice(0, winrtIdx).join('; ');
+  assert.doesNotMatch(lookupScript, /UserConsentVerifier|RequestVerificationAsync|CheckAvailabilityAsync/);
+
+  const probeScript = `${lookupScript}; Write-Output ($m.Name + ":" + $m.IsGenericMethodDefinition + ":" + $m.GetParameters().Count + ":" + $m.GetParameters()[0].ParameterType.Name)`;
+  const stdout = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', probeScript], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(stdout.trim(), 'AsTask:True:1:IAsyncOperation`1');
+});
