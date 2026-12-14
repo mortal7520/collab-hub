@@ -139,8 +139,51 @@ test('P0-2: DSH uses real { cwd, message } protocol and Muse uses real POST /pub
   );
 });
 
+test('Delegate distinguishes a completed review from a verdict, a pending turn, or failure', async () => {
+  const { dir } = makeGitRepo('ch-reviews-');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-review-wt-'));
+  const db = openDb(':memory:');
+  try {
+    const cfg = { appRoot: root, dataDir: root, worktreeDir: path.join(root, 'wt'), mailUrl: 'http://127.0.0.1:1' };
+    const run = (review, reviewerMember = 'claude') => runDelegatePipeline(db, {
+      repoDir: dir, member: 'codex', prompt: 'change index', reviewerMember, executeReview: true, cfg,
+      testExecutor: async (_agent, opts) => {
+        if (opts.intent === 'review') return review;
+        fs.writeFileSync(path.join(opts.cwd, 'index.mjs'), 'export const changed = 1;\n');
+        return { ok: true, text: 'done' };
+      },
+    });
+    const executed = await run({ ok: true, text: 'REJECT: unresolved findings' });
+    assert.equal(executed.ok, true);
+    assert.equal(executed.review_status, 'executed');
+    assert.equal(executed.merge_status, 'unverified');
+    assert.equal(executed.merge_ready, false);
+    const pending = await run({ ok: true, pending_remote: true, external_id: 'pending-1', text: 'submitted' });
+    assert.equal(pending.ok, false);
+    assert.equal(pending.review_status, 'pending');
+    assert.equal(pending.review.executed, false);
+    assert.equal(pending.merge_ready, false);
+    const failed = await run(null, 'codex');
+    assert.equal(failed.ok, false);
+    assert.equal(failed.implementation_completed, true);
+    assert.equal(failed.review_status, 'failed');
+    assert.equal(failed.review.error_code, 'SAME_FAMILY_REVIEW_FORBIDDEN');
+    assert.equal(failed.merge_ready, false);
+    const empty = await run({ ok: true, text: '' });
+    assert.equal(empty.review_status, 'failed');
+    assert.equal(empty.review.error_code, 'REVIEW_INCOMPLETE');
+    const dry = await run({ ok: true, dry_run: true, text: 'only a handoff packet' });
+    assert.equal(dry.review_status, 'failed');
+    assert.equal(dry.merge_ready, false);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('P0-3: real production worktree creation, disjoint parallel batch, CI rounds, delegate, race, and git-setup', async () => {
-  const { dir } = makeGitRepo('ch-v11-wf-');
+  const { dir, git } = makeGitRepo('ch-v11-wf-');
   const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v11-wt-'));
   const db = openDb(':memory:');
   const cfg = {
@@ -196,6 +239,12 @@ test('P0-3: real production worktree creation, disjoint parallel batch, CI round
       },
     });
     assert.equal(del.ok, true);
+    assert.equal(del.implementation_completed, true);
+    assert.equal(del.review_status, 'prepared');
+    assert.equal(del.merge_ready, false);
+    assert.equal(del.merge_status, 'blocked');
+    assert.equal(del.review.base_sha, git(['rev-parse', 'HEAD']).trim());
+    assert.equal(del.review.head_sha, git(['rev-parse', del.task.branch_name]).trim());
     assert.equal(del.review.ok, true);
     assert.equal(del.review.author, 'codex');
     assert.equal(del.review.author_source, 'task_db');
@@ -217,15 +266,25 @@ test('P0-3: real production worktree creation, disjoint parallel batch, CI round
     assert.equal(race.winner.member, 'claude');
     assert.equal(race.cleaned_loser_worktrees.length, 1);
 
-    // 5. git-setup installs and cleanly removes weave driver without touching tracked files!
-    const setupRes = setupGitWeaveRepo(dir, { remove: false, cfg });
-    if (setupRes.ok) {
-      const attrs = fs.readFileSync(setupRes.attributes_path, 'utf8');
-      assert.match(attrs, /merge=weave/);
+    // 5. Exercise real Git setup/remove, not a merge. No system-wide Weave install is required.
+    const fixture = path.join(wtDir, 'bin', process.platform === 'win32' ? 'weave-driver.exe' : 'weave-driver');
+    fs.mkdirSync(path.dirname(fixture), { recursive: true });
+    fs.writeFileSync(fixture, 'setup-only fixture: must not be executed');
+    const override = process.env.COLLAB_HUB_TOOL_WEAVE_DRIVER_BIN;
+    try {
+      delete process.env.COLLAB_HUB_TOOL_WEAVE_DRIVER_BIN;
+      const setupRes = setupGitWeaveRepo(dir, { remove: false, cfg });
+      assert.equal(setupRes.ok, true);
+      assert.equal(setupRes.driver, fixture);
+      assert.equal(git(['config', '--local', '--get', 'merge.weave.driver']).trim(), '"' + fixture.replaceAll('\\', '/') + '" %O %A %B %L %P');
+      assert.match(fs.readFileSync(setupRes.attributes_path, 'utf8'), /merge=weave/);
       const remRes = setupGitWeaveRepo(dir, { remove: true, cfg });
       assert.equal(remRes.action, 'removed');
       const after = fs.existsSync(setupRes.attributes_path) ? fs.readFileSync(setupRes.attributes_path, 'utf8') : '';
       assert.doesNotMatch(after, /merge=weave/);
+      assert.doesNotMatch(git(['config', '--local', '--list']), /^merge\.weave\./m);
+    } finally {
+      if (override !== undefined) process.env.COLLAB_HUB_TOOL_WEAVE_DRIVER_BIN = override;
     }
   } finally {
     db.close();

@@ -251,6 +251,13 @@ function resolveToolBinary(tool, cfg = resolveRuntimeConfig(), env = process.env
             const ver = execFileSync(found, ['--version'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
             if (/gnu\s+parallel/i.test(String(ver || ''))) continue;
           } catch { continue; }
+        } else if (tool.name === 'weave') {
+          // Debian's unrelated TeX Live WEAVE shares the executable name.
+          // Only reject that known collision; keep genuine probe errors visible to verifyTools.
+          try {
+            const ver = execFileSync(found, ['--version'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+            if (/^WEAVE\s+\S+\s+\(TeX Live\b/im.test(ver)) continue;
+          } catch { /* do not mask broken installations */ }
         }
         return found;
       }

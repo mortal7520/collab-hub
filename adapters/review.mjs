@@ -142,6 +142,16 @@ export async function runBlindReview(db, {
   }
 
   const turn = await runEngineTurn(db, reviewer, { cwd: repoDir, prompt: packet.prompt, intent: 'review', cfg, testExecutor });
+  const route = turn.model_route ? { model_route: turn.model_route } : {};
+  if (turn.pending_remote) {
+    return {
+      ok: false, executed: false, pending_remote: true, external_id: turn.external_id || null,
+      author: author.id, reviewer: reviewer.id, ...route,
+    };
+  }
+  if (turn.dry_run || turn.ok === false || typeof turn.text !== 'string' || !turn.text.trim()) {
+    throw makeError('REVIEW_INCOMPLETE', 'No completed review response');
+  }
   const factLock = verifyFactLock ? await checkWriteHubFactLock({ draftText: turn.text, evidenceText: `${packet.stat}\n${packet.prompt}` }) : null;
   return {
     ok: true, executed: true, author: author.id, author_source,
@@ -150,6 +160,6 @@ export async function runBlindReview(db, {
     sem_ok: packet.sem.ok, diff_truncated: packet.diff_truncated,
     contains_author_transcript: false,
     ...(factLock ? { fact_lock: factLock } : {}),
-    review_text: turn.text,
+    review_text: turn.text, ...route,
   };
 }
