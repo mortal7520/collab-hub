@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openDb, listAgents, setCooldown, kvSetLossless } from '../core/db.mjs';
-import { createTask, executeTask, getTask, runDurableStep } from '../core/runtime.mjs';
+import { createTask, executeTask, getTask, planExecution, resolveLocalConcurrencyCap, runDurableStep } from '../core/runtime.mjs';
 import { createOrchestratedRun, resumeOrchestratedTask } from '../core/workflow.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
@@ -22,7 +22,7 @@ import {
   runAgyNativeImplementTurn,
   validateAgyConversationId,
 } from '../drivers/agy-native.mjs';
-import { buildOfficialArgs, runOfficialCliTurn } from '../drivers/cli.mjs';
+import { buildOfficialArgs, CODEX_PINNED_MODEL, resolveCodexRequest, runOfficialCliTurn } from '../drivers/cli.mjs';
 import { runEngineTurn, selectEngine, steerEngine } from '../drivers/index.mjs';
 
 const CLI_BIN_PATH = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
@@ -570,17 +570,29 @@ test('Codex durable identity distinguishes routes, reuses unchanged receipts, an
     const opts = { projectDir: h.workDir, member: 'codex', intent: 'review', role: 'reviewer', prompt: 'A'.repeat(18000) };
     const task = createTask(db, opts);
     const exec = (id, astraReview) => executeTask(db, id, { cfg: { ...h.cfg, astraReview } });
-    const orphan = () => db.prepare("UPDATE tasks SET status='orphaned', owner_pid=NULL, finished_at=NULL WHERE id=?").run(task.id);
+    const orphanFresh = (id) => db.prepare("UPDATE tasks SET status='orphaned', owner_pid=NULL, finished_at=NULL, session_id=NULL WHERE id=?").run(id);
+    const orphanKeepSession = (id) => db.prepare("UPDATE tasks SET status='orphaned', owner_pid=NULL, finished_at=NULL WHERE id=?").run(id);
+
     const first = await exec(task.id, false);
     assert.equal(first.status, 'completed');
-    assert.equal(first.steps[0].output.model_route.requested.model, null);
-    orphan();
+    assert.deepEqual(first.steps[0].output.model_route, {
+      requested: { model: CODEX_PINNED_MODEL, effort: null },
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
+    const firstCap = h.readCapture();
+    assert.ok(firstCap.argv.includes('--model') && firstCap.argv.includes(CODEX_PINNED_MODEL));
+    assert.ok(!firstCap.argv.some((a) => a.includes('model_reasoning_effort')));
+    assert.ok(!firstCap.argv.includes('resume'));
+
+    orphanFresh(task.id);
     h.setScenario(null);
     const same = await exec(task.id, false);
     assert.equal(same.status, 'completed');
     assert.equal(same.steps[0].attempts, 1);
-    assert.equal(h.readCapture(), null, 'unchanged route should reuse the completed receipt');
-    orphan();
+    assert.equal(h.readCapture(), null, 'unchanged fresh route should reuse the completed receipt');
+
+    orphanFresh(task.id);
     h.setScenario({ stdoutLines: [
       JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-1' }),
       JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '长'.repeat(16000) } }),
@@ -594,10 +606,43 @@ test('Codex durable identity distinguishes routes, reuses unchanged receipts, an
     assert.equal(switched.steps[0].output.session_id, 'codex-thread-1');
     assert.ok(switched.steps[0].output.text.startsWith('长'));
     assert.notEqual(switched.steps[0].input_hash, first.steps[0].input_hash);
-    assert.equal(switched.steps[0].output.model_route.requested.model, 'gpt-6.3-astra');
-    assert.equal(switched.steps[0].output.model_route.observed.model, null);
-    assert.ok(h.readCapture().argv.includes('gpt-6.3-astra'));
-    assert.ok(h.readCapture().argv.includes('codex-thread-1'), 'keep same-member resume semantics');
+    assert.deepEqual(switched.steps[0].output.model_route, {
+      requested: { model: CODEX_PINNED_MODEL, effort: 'xhigh' },
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
+    const switchedCap = h.readCapture();
+    assert.ok(switchedCap.argv.includes(CODEX_PINNED_MODEL));
+    assert.ok(switchedCap.argv.includes('model_reasoning_effort="xhigh"'));
+    assert.ok(!switchedCap.argv.includes('resume'));
+
+    // Resume turn never forces model or effort; snapshot and step hash match actual resume argv.
+    const resumeTask = createTask(db, opts);
+    db.prepare('UPDATE tasks SET session_id = ? WHERE id = ?').run('codex-thread-1', resumeTask.id);
+    h.setScenario(null);
+    const resumed = await exec(resumeTask.id, true);
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.steps[0].attempts, 1);
+    assert.notEqual(resumed.steps[0].input_hash, first.steps[0].input_hash);
+    assert.notEqual(resumed.steps[0].input_hash, switched.steps[0].input_hash);
+    assert.deepEqual(resumed.steps[0].output.model_route, {
+      requested: { model: null, effort: null },
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
+    const resumeCap = h.readCapture();
+    assert.ok(resumeCap.argv.includes('resume'));
+    assert.ok(resumeCap.argv.includes('codex-thread-1'), 'keep same-member resume semantics');
+    assert.ok(!resumeCap.argv.includes('--model'));
+    assert.ok(!resumeCap.argv.includes(CODEX_PINNED_MODEL));
+    assert.ok(!resumeCap.argv.some((a) => a.includes('model_reasoning_effort')));
+
+    orphanKeepSession(resumeTask.id);
+    h.setScenario(null);
+    const resumedSame = await exec(resumeTask.id, true);
+    assert.equal(resumedSame.status, 'completed');
+    assert.equal(resumedSame.steps[0].attempts, 1);
+    assert.equal(h.readCapture(), null, 'unchanged resume route should reuse the completed receipt');
 
     // Seed a pre-upgrade task using its old hash, with no model receipt at all.
     const old = createTask(db, { ...opts, prompt: 'legacy' });
@@ -625,25 +670,40 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
   const prevEnv = process.env.COLLAB_HUB_ASTRA_REVIEW;
   try {
     const defaultReviewArgs = buildOfficialArgs('codex', { intent: 'review', env: {} });
-    assert.ok(!defaultReviewArgs.includes('--model'));
-    assert.ok(!defaultReviewArgs.includes('gpt-6.3-astra'));
+    const defaultModelIdx = defaultReviewArgs.indexOf('--model');
+    assert.ok(defaultModelIdx >= 0 && defaultReviewArgs[defaultModelIdx + 1] === CODEX_PINNED_MODEL);
     assert.ok(!defaultReviewArgs.some((a) => a.includes('model_reasoning_effort')));
     assert.ok(defaultReviewArgs.includes('read-only'));
 
-    const disabledReviewArgs = buildOfficialArgs('codex', { intent: 'review', env: { COLLAB_HUB_ASTRA_REVIEW: '0' } });
-    assert.ok(!disabledReviewArgs.includes('--model'));
+    const disabledReviewArgs = buildOfficialArgs('codex', { intent: 'review', env: { COLLAB_HUB_ASTRA_REVIEW: '0' }, cfg: { astraReview: true } });
+    const disabledModelIdx = disabledReviewArgs.indexOf('--model');
+    assert.ok(disabledModelIdx >= 0 && disabledReviewArgs[disabledModelIdx + 1] === CODEX_PINNED_MODEL);
+    assert.ok(!disabledReviewArgs.some((a) => a.includes('model_reasoning_effort')));
 
     const astraReviewArgs = buildOfficialArgs('codex', { intent: 'review', env: { COLLAB_HUB_ASTRA_REVIEW: '1' } });
     assert.ok(astraReviewArgs.includes('read-only'));
     assert.ok(astraReviewArgs.includes('exec'));
     const modelIdx = astraReviewArgs.indexOf('--model');
-    assert.ok(modelIdx >= 0 && astraReviewArgs[modelIdx + 1] === 'gpt-6.3-astra');
+    assert.ok(modelIdx >= 0 && astraReviewArgs[modelIdx + 1] === CODEX_PINNED_MODEL);
     assert.ok(astraReviewArgs.includes('model_reasoning_effort="xhigh"'));
 
     const implementArgs = buildOfficialArgs('codex', { intent: 'implement', env: { COLLAB_HUB_ASTRA_REVIEW: '1' } });
     assert.ok(implementArgs.includes('workspace-write'));
-    assert.ok(!implementArgs.includes('--model'));
+    const implModelIdx = implementArgs.indexOf('--model');
+    assert.ok(implModelIdx >= 0 && implementArgs[implModelIdx + 1] === CODEX_PINNED_MODEL);
     assert.ok(!implementArgs.some((a) => a.includes('model_reasoning_effort')));
+
+    const resumeReviewArgs = buildOfficialArgs('codex', { intent: 'review', sessionId: 'codex-thread-1', env: { COLLAB_HUB_ASTRA_REVIEW: '1' }, cfg: { astraReview: true } });
+    assert.ok(!resumeReviewArgs.includes('--model'));
+    assert.ok(!resumeReviewArgs.includes(CODEX_PINNED_MODEL));
+    assert.ok(!resumeReviewArgs.some((a) => a.includes('model_reasoning_effort')));
+    assert.ok(resumeReviewArgs.includes('resume') && resumeReviewArgs.includes('codex-thread-1'));
+
+    const resumeImplArgs = buildOfficialArgs('codex', { intent: 'implement', sessionId: 'codex-thread-1', env: {} });
+    assert.ok(!resumeImplArgs.includes('--model'));
+    assert.ok(!resumeImplArgs.includes(CODEX_PINNED_MODEL));
+    assert.ok(!resumeImplArgs.some((a) => a.includes('model_reasoning_effort')));
+    assert.ok(resumeImplArgs.includes('resume') && resumeImplArgs.includes('codex-thread-1'));
 
     const h = createFakeCodexHarness(tmpDir);
     const codexAgent = listAgents(db).find((a) => a.id === 'codex');
@@ -658,12 +718,13 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
     assert.equal(rev.ok, true);
     assert.equal(rev.text, 'Codex review: PASS');
     assert.deepEqual(rev.model_route, {
-      requested: { model: 'gpt-6.3-astra', effort: 'xhigh' },
+      requested: { model: CODEX_PINNED_MODEL, effort: 'xhigh' },
       observed: { model: null, effort: null },
+      verification: 'unknown',
     });
     const capReview = h.readCapture();
     assert.ok(capReview.argv.includes('read-only'));
-    assert.ok(capReview.argv.includes('gpt-6.3-astra'));
+    assert.ok(capReview.argv.includes(CODEX_PINNED_MODEL));
     assert.ok(capReview.argv.includes('model_reasoning_effort="xhigh"'));
     assert.equal(capReview.hasAstraEnv, false);
 
@@ -674,10 +735,14 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
       cfg: h.cfg,
     });
     assert.equal(imp.ok, true);
-    assert.deepEqual(imp.model_route.requested, { model: null, effort: null });
+    assert.deepEqual(imp.model_route, {
+      requested: { model: CODEX_PINNED_MODEL, effort: null },
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
     const capImpl = h.readCapture();
     assert.ok(capImpl.argv.includes('workspace-write'));
-    assert.ok(!capImpl.argv.includes('gpt-6.3-astra'));
+    assert.ok(capImpl.argv.includes('--model') && capImpl.argv.includes(CODEX_PINNED_MODEL));
     assert.ok(!capImpl.argv.some((a) => a.includes('model_reasoning_effort')));
 
     delete process.env.COLLAB_HUB_ASTRA_REVIEW;
@@ -688,18 +753,52 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
       cfg: h.cfg,
     });
     assert.equal(revDefault.ok, true);
+    assert.deepEqual(revDefault.model_route, {
+      requested: { model: CODEX_PINNED_MODEL, effort: null },
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
     const capDefault = h.readCapture();
-    assert.ok(!capDefault.argv.includes('gpt-6.3-astra'));
+    assert.ok(capDefault.argv.includes('--model') && capDefault.argv.includes(CODEX_PINNED_MODEL));
     assert.ok(!capDefault.argv.some((a) => a.includes('model_reasoning_effort')));
 
+    // Structured model verification distinguishes matched, unknown (no text/thread inference), and mismatch.
     h.setScenario({ stdoutLines: [
       JSON.stringify({ type: 'thread.started', thread_id: 'x', model: 'not-turn-metadata' }),
       JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'model: pretend' } }),
+      JSON.stringify({ type: 'turn.completed', model: CODEX_PINNED_MODEL, reasoning_effort: 'xhigh' }),
+    ] });
+    const matched = await runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: { ...h.cfg, astraReview: true } });
+    assert.deepEqual(matched.model_route, {
+      requested: rev.model_route.requested,
+      observed: { model: CODEX_PINNED_MODEL, effort: 'xhigh' },
+      verification: 'matched',
+    });
+
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'x2', model: CODEX_PINNED_MODEL }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: `model: ${CODEX_PINNED_MODEL}` } }),
+      JSON.stringify({ type: 'turn.completed' }),
+    ] });
+    const unknown = await runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: { ...h.cfg, astraReview: true } });
+    assert.deepEqual(unknown.model_route, {
+      requested: rev.model_route.requested,
+      observed: { model: null, effort: null },
+      verification: 'unknown',
+    });
+
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'x3', model: CODEX_PINNED_MODEL }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: `model: ${CODEX_PINNED_MODEL}` } }),
       JSON.stringify({ type: 'turn.completed', model: 'different-model', reasoning_effort: 'medium' }),
     ] });
-    const seen = await runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: { ...h.cfg, astraReview: true } });
-    assert.deepEqual(seen.model_route.requested, rev.model_route.requested);
-    assert.deepEqual(seen.model_route.observed, { model: 'different-model', effort: 'medium' });
+    await assert.rejects(
+      () => runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: { ...h.cfg, astraReview: true } }),
+      (err) => err.code === 'MODEL_MISMATCH'
+        && err.model_route?.verification === 'mismatch'
+        && err.model_route?.observed?.model === 'different-model'
+        && err.model_route?.observed?.effort === 'medium',
+    );
 
     // Empty and incomplete Codex reviews must not be accepted as success
     h.setScenario({
@@ -1971,5 +2070,299 @@ test('CLI run --execute and resume exit nonzero only for unsuccessful AGY tasks 
     assert.equal(codexResumeJson.task.status, 'failed');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test('Codex MODEL_MISMATCH fails closed with no retries, failover, or 429 cooldown, and resume never mismatches', async () => {
+  const tmpDir = makeTempDir('collab-codex-mismatch-');
+  const db = openDb(':memory:');
+  try {
+    const h = createFakeCodexHarness(tmpDir);
+    assert.equal(CODEX_PINNED_MODEL, 'gpt-6.3-astra');
+    assert.deepEqual(resolveCodexRequest('implement', h.cfg, {}, { model: 'gpt-4o', effort: 'low' }), { model: CODEX_PINNED_MODEL, effort: null });
+    assert.deepEqual(resolveCodexRequest('review', { ...h.cfg, astraReview: true }, {}, { sessionId: 'codex-resume-1' }), { model: null, effort: null });
+
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'codex-mm-1' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: `model: ${CODEX_PINNED_MODEL}` } }),
+      JSON.stringify({ type: 'turn.completed', model: 'different-model' }),
+    ] });
+    const autoTask = createTask(db, {
+      prompt: 'Refactor backend database lock',
+      member: 'auto',
+      role: 'implementer',
+      intent: 'implement',
+      projectDir: h.workDir,
+    });
+    assert.equal(autoTask.member, 'codex');
+    const failed = await executeTask(db, autoTask.id, { intent: 'implement', allowFailover: true, cfg: h.cfg });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error_code, 'MODEL_MISMATCH');
+    assert.equal(failed.member, 'codex');
+    assert.equal(failed.steps.length, 1);
+    assert.equal(failed.steps[0].attempts, 1);
+    assert.equal(failed.steps[0].status, 'failed');
+    assert.equal(failed.steps[0].output.error_code, 'MODEL_MISMATCH');
+    assert.deepEqual(failed.steps[0].output.model_route, {
+      requested: { model: CODEX_PINNED_MODEL, effort: null },
+      observed: { model: 'different-model', effort: null },
+      verification: 'mismatch',
+    });
+    assert.equal(db.prepare("SELECT * FROM cooldowns WHERE member = 'codex'").get(), undefined);
+
+    // Mismatched model names containing "429" must still fail closed as MODEL_MISMATCH without cooldown or failover.
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'codex-mm-429' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }),
+      JSON.stringify({ type: 'turn.completed', model: 'gpt-429-fallback' }),
+    ] });
+    const task429 = createTask(db, {
+      prompt: 'Refactor backend concurrency',
+      member: 'auto',
+      role: 'implementer',
+      intent: 'implement',
+      projectDir: h.workDir,
+    });
+    const failed429 = await executeTask(db, task429.id, { intent: 'implement', allowFailover: true, cfg: h.cfg });
+    assert.equal(failed429.status, 'failed');
+    assert.equal(failed429.error_code, 'MODEL_MISMATCH');
+    assert.equal(failed429.member, 'codex');
+    assert.equal(failed429.steps[0].attempts, 1);
+    assert.equal(db.prepare("SELECT * FROM cooldowns WHERE member = 'codex'").get(), undefined);
+
+    // Resume never forces model/effort and never triggers MODEL_MISMATCH.
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'codex-resume-1' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Resumed ok' } }),
+      JSON.stringify({ type: 'turn.completed', model: 'gpt-5.4' }),
+    ] });
+    const resumed = await runOfficialCliTurn('codex', {
+      cwd: h.workDir,
+      prompt: 'Continue review',
+      intent: 'review',
+      sessionId: 'codex-resume-1',
+      cfg: { ...h.cfg, astraReview: true },
+    });
+    assert.equal(resumed.ok, true);
+    assert.deepEqual(resumed.model_route, {
+      requested: { model: null, effort: null },
+      observed: { model: 'gpt-5.4', effort: null },
+      verification: 'unknown',
+    });
+    const resumeCap = h.readCapture();
+    assert.ok(resumeCap.argv.includes('resume') && resumeCap.argv.includes('codex-resume-1'));
+    assert.ok(!resumeCap.argv.includes('--model'));
+    assert.ok(!resumeCap.argv.some((a) => a.includes('model_reasoning_effort')));
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('Auto blind review prefers available eligible codex for non-openai authors only while preserving explicit reviewers and availability', async () => {
+  const tmpDir = makeTempDir('collab-blind-codex-pref-');
+  const db = openDb(':memory:');
+  const hostKeys = [
+    'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_THREAD_ID',
+    'CODEX_CI', 'GEMINI_CLI', 'GEMINI_CLI_SYSTEM_SETTINGS_PATH', 'ANTIGRAVITY_AGENT', 'AGY_SESSION_ID',
+  ];
+  const savedHostEnv = Object.fromEntries(hostKeys.map((k) => [k, process.env[k]]));
+  try {
+    for (const k of hostKeys) delete process.env[k];
+    const h = createFakeCodexHarness(tmpDir);
+    spawnSync('git', ['init'], { cwd: h.workDir, windowsHide: true });
+
+    // Lower claude priority below codex to verify explicit codex preference for non-openai auto reviews.
+    db.prepare("UPDATE agents SET priority = 5 WHERE id = 'claude'").run();
+    db.prepare("UPDATE agents SET priority = 50 WHERE id = 'codex'").run();
+
+    for (const nonOpenAiAuthor of ['claude', 'agy', 'gemini']) {
+      const autoPick = await runBlindReview(db, {
+        repoDir: h.workDir, workingTree: true, authorMember: nonOpenAiAuthor, reviewerMember: 'auto', execute: false, cfg: h.cfg,
+      });
+      assert.equal(autoPick.reviewer, 'codex', `non-openai author ${nonOpenAiAuthor} should prefer codex`);
+      assert.equal(autoPick.reviewer_family, 'openai');
+    }
+
+    // Explicit reviewer and openai cross-family separation remain preserved.
+    const explicit = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'claude', execute: false, cfg: h.cfg,
+    });
+    assert.equal(explicit.reviewer, 'claude');
+
+    for (const openAiAuthor of ['codex', 'codex-cloud']) {
+      const openAiReview = await runBlindReview(db, {
+        repoDir: h.workDir, workingTree: true, authorMember: openAiAuthor, reviewerMember: 'auto', execute: false, cfg: h.cfg,
+      });
+      assert.notEqual(openAiReview.reviewer, 'codex');
+      assert.notEqual(openAiReview.reviewer_family, 'openai');
+    }
+
+    await assert.rejects(
+      () => runBlindReview(db, { repoDir: h.workDir, workingTree: true, authorMember: 'codex', reviewerMember: 'codex', execute: false, cfg: h.cfg }),
+      (err) => err.code === 'SAME_FAMILY_REVIEW_FORBIDDEN',
+    );
+
+    // Availability checks fall back when codex is in cooldown, needs_auth, offline, disabled, or lacks reviewer role.
+    setCooldown(db, 'codex', 120, 'HTTP 429');
+    const onCooldown = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: false, cfg: h.cfg,
+    });
+    assert.equal(onCooldown.reviewer, 'claude');
+    db.prepare("DELETE FROM cooldowns WHERE member = 'codex'").run();
+
+    db.prepare("UPDATE agents SET status = 'needs_auth' WHERE id = 'codex'").run();
+    const onNeedsAuth = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: false, cfg: h.cfg,
+    });
+    assert.equal(onNeedsAuth.reviewer, 'claude');
+
+    db.prepare("UPDATE agents SET status = 'offline', fail_streak = 3 WHERE id = 'codex'").run();
+    const onOffline = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: false, cfg: h.cfg,
+    });
+    assert.equal(onOffline.reviewer, 'claude');
+
+    db.prepare("UPDATE agents SET status = 'online', fail_streak = 0, enabled = 0 WHERE id = 'codex'").run();
+    const onDisabled = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: false, cfg: h.cfg,
+    });
+    assert.equal(onDisabled.reviewer, 'claude');
+
+    db.prepare("UPDATE agents SET enabled = 1, roles_json = ? WHERE id = 'codex'").run(JSON.stringify(['implementer']));
+    const noReviewerRole = await runBlindReview(db, {
+      repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: false, cfg: h.cfg,
+    });
+    assert.equal(noReviewerRole.reviewer, 'claude');
+
+    // Executed auto blind review fails closed on MODEL_MISMATCH without retrying or failing over.
+    db.prepare("UPDATE agents SET roles_json = ? WHERE id = 'codex'").run(JSON.stringify(['implementer', 'reviewer']));
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'rev-mm-1' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Looks ok' } }),
+      JSON.stringify({ type: 'turn.completed', model: 'wrong-reviewer-model' }),
+    ] });
+    await assert.rejects(
+      () => runBlindReview(db, { repoDir: h.workDir, workingTree: true, authorMember: 'agy', reviewerMember: 'auto', execute: true, cfg: h.cfg }),
+      (err) => err.code === 'MODEL_MISMATCH' && err.model_route?.verification === 'mismatch',
+    );
+  } finally {
+    for (const k of hostKeys) {
+      if (savedHostEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedHostEnv[k];
+    }
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
+test('Local parallel_disjoint batches apply deterministic os.freemem() caps while preserving remote-only, lower caps, persisted batches, leases, and CI', async (t) => {
+  const tmpDir = makeTempDir('collab-mem-cap-');
+  const db = openDb(':memory:');
+  const GIB = 1024 * 1024 * 1024;
+  const disjointSets = [['src/a.mjs'], ['src/b.mjs'], ['src/c.mjs'], ['src/d.mjs']];
+  try {
+    // Exact boundary checks via injected samples.
+    const capZero = resolveLocalConcurrencyCap({ maxConcurrency: 4, freeMemBytes: 0, hasLocalWorkers: true });
+    assert.deepEqual(capZero, {
+      scope: 'local', applied: true, requested_max_concurrency: 4, effective_max_concurrency: 1, limit: 1, free_mem_bytes: 0,
+    });
+
+    const lowPlan = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 4, freeMemBytes: 2 * GIB - 1,
+    });
+    assert.equal(lowPlan.mode, 'parallel_disjoint');
+    assert.equal(lowPlan.max_concurrency, 1);
+    assert.deepEqual(lowPlan.memory_cap, {
+      scope: 'local', applied: true, requested_max_concurrency: 4, effective_max_concurrency: 1, limit: 1, free_mem_bytes: 2 * GIB - 1,
+    });
+
+    const midAt2G = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 4, freeMemBytes: () => 2 * GIB,
+    });
+    assert.equal(midAt2G.max_concurrency, 2);
+    assert.equal(midAt2G.memory_cap.limit, 2);
+    assert.equal(midAt2G.memory_cap.applied, true);
+
+    const midUnder4G = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 4, freeMemBytes: 4 * GIB - 1,
+    });
+    assert.equal(midUnder4G.max_concurrency, 2);
+    assert.equal(midUnder4G.memory_cap.limit, 2);
+    assert.equal(midUnder4G.memory_cap.applied, true);
+
+    const highAt4G = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 6, freeMemBytes: 4 * GIB,
+    });
+    assert.equal(highAt4G.max_concurrency, 6);
+    assert.equal(highAt4G.memory_cap.limit, null);
+    assert.equal(highAt4G.memory_cap.applied, false);
+
+    // Lower requested cap is preserved and never raised.
+    const lowerReq = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 1, freeMemBytes: 3 * GIB,
+    });
+    assert.equal(lowerReq.max_concurrency, 1);
+    assert.equal(lowerReq.memory_cap.applied, false);
+    assert.equal(lowerReq.memory_cap.limit, 2);
+    assert.equal(lowerReq.memory_cap.requested_max_concurrency, 1);
+
+    // Remote-only batches preserve full capacity even under 2 GiB free RAM.
+    const remotePlan = planExecution(db, {
+      prompt: 'Parallel cloud edit', fileSets: disjointSets, requiredCapabilities: ['remote_cloud'],
+      leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 4, freeMemBytes: 512 * 1024 * 1024,
+    });
+    assert.equal(remotePlan.mode, 'parallel_disjoint');
+    assert.equal(remotePlan.max_concurrency, 4);
+    assert.deepEqual(remotePlan.memory_cap, {
+      scope: 'remote_only', applied: false, requested_max_concurrency: 4, effective_max_concurrency: 4, limit: null, free_mem_bytes: 512 * 1024 * 1024,
+    });
+
+    // Lease unavailability still collapses to single_agent.
+    const noLeases = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: false, projectDir: tmpDir, freeMemBytes: 8 * GIB,
+    });
+    assert.equal(noLeases.mode, 'single_agent');
+    assert.equal(noLeases.reason, 'mail_leases_unavailable');
+
+    // Default os.freemem() path uses mocked sample; existing persisted batches and CI loop remain preserved.
+    t.mock.method(os, 'freemem', () => 1 * GIB);
+    const mockedPlan = planExecution(db, {
+      prompt: 'Parallel local edit', fileSets: disjointSets, leasesAvailable: true, projectDir: tmpDir, maxConcurrency: 4,
+    });
+    assert.equal(mockedPlan.max_concurrency, 1);
+    assert.equal(mockedPlan.memory_cap.free_mem_bytes, 1 * GIB);
+
+    // Persisted batch max_concurrency=4 is NOT retroactively lowered when host free memory drops under 2 GiB.
+    const persistedBatchId = 'b_persisted_keep';
+    kvSetLossless(db, `batch:${persistedBatchId}`, { max_concurrency: 4, execution_enabled: true });
+    const tActive = createTask(db, { prompt: 'worker 1', member: 'codex', projectDir: tmpDir, fileSets: [['src/a.mjs']], batchId: persistedBatchId });
+    const tSecond = createTask(db, { prompt: 'worker 2', member: 'claude', projectDir: tmpDir, fileSets: [['src/b.mjs']], batchId: persistedBatchId });
+    db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(tActive.id);
+    let ciCalls = 0;
+    const ranSecond = await executeTask(db, tSecond.id, {
+      testExecutor: async () => ({ ok: true, text: 'worker 2 ok' }),
+      ciRunner: async (_task, round) => { ciCalls += 1; return { ok: true, round, summary: 'pass' }; },
+    });
+    assert.equal(ranSecond.queued_for_slot, undefined);
+    assert.equal(ranSecond.status, 'completed');
+    assert.equal(ranSecond.ci_round, 1);
+    assert.equal(ciCalls, 1);
+
+    // New capped batch with max_concurrency=1 enforces the cap and queues the second worker.
+    const cappedBatchId = 'b_capped_local_1';
+    kvSetLossless(db, `batch:${cappedBatchId}`, { max_concurrency: mockedPlan.max_concurrency, execution_enabled: true });
+    const tCapActive = createTask(db, { prompt: 'cap worker 1', member: 'codex', projectDir: tmpDir, fileSets: [['src/c.mjs']], batchId: cappedBatchId });
+    const tCapQueued = createTask(db, { prompt: 'cap worker 2', member: 'claude', projectDir: tmpDir, fileSets: [['src/d.mjs']], batchId: cappedBatchId });
+    db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(tCapActive.id);
+    const queued = await executeTask(db, tCapQueued.id, {
+      testExecutor: async () => ({ ok: true, text: 'should not run while slot occupied' }),
+    });
+    assert.equal(queued.queued_for_slot, true);
+    assert.equal(queued.active_in_batch, 1);
+    assert.equal(queued.max_concurrency, 1);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
 });
