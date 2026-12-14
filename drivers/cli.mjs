@@ -101,12 +101,22 @@ function isCodexAstraReviewEnabled(intent, env, cfg) {
   return Boolean(cfg && cfg.astraReview === true);
 }
 
-function buildCodexArgs({ implementing, intent, sessionId, cfg, env }) {
+const ASTRA_REVIEW = Object.freeze({ model: 'gpt-6.3-astra', effort: 'xhigh' });
+const CODEX_DEFAULT = Object.freeze({ model: null, effort: null });
+
+export function resolveCodexRequest(intent, cfg, env = process.env, snapshot = null) {
+  // Only reuse an internal, immutable route, never a caller-supplied model string.
+  if (snapshot === CODEX_DEFAULT || (snapshot === ASTRA_REVIEW && intent === 'review')) return snapshot;
+  return isCodexAstraReviewEnabled(intent, env, cfg) ? ASTRA_REVIEW : CODEX_DEFAULT;
+}
+
+function buildCodexArgs({ implementing, intent, sessionId, cfg, env, codexRequest }) {
   const args = ['-a', 'never', '-s', implementing ? 'workspace-write' : 'read-only'];
   if (process.platform === 'win32') args.push('-c', 'windows.sandbox="elevated"');
   if (implementing) args.push('-c', 'sandbox_workspace_write.network_access=false');
-  if (isCodexAstraReviewEnabled(intent, env, cfg)) {
-    args.push('--model', 'gpt-6.3-astra', '-c', 'model_reasoning_effort="xhigh"');
+  const requested = resolveCodexRequest(intent, cfg, env, codexRequest);
+  if (requested.model) {
+    args.push('--model', requested.model, '-c', 'model_reasoning_effort=' + JSON.stringify(requested.effort));
   }
   args.push('exec', '--json', '--ignore-user-config');
   if (!implementing) args.push('--skip-git-repo-check');
@@ -138,16 +148,21 @@ const OFFICIAL_ARG_BUILDERS = Object.freeze({
   agy: buildAgyArgs,
 });
 
-export function buildOfficialArgs(protocol, { intent = 'review', sessionId = null, cfg = null, env = process.env } = {}) {
+export function buildOfficialArgs(protocol, { intent = 'review', sessionId = null, cfg = null, env = process.env, codexRequest = null } = {}) {
   const builder = OFFICIAL_ARG_BUILDERS[protocol];
   if (!builder) throw makeError('UNSUPPORTED_PROTOCOL', `Unsupported CLI protocol: ${protocol}`);
-  return builder({ implementing: intent === 'implement', intent, sessionId, cfg, env });
+  return builder({ implementing: intent === 'implement', intent, sessionId, cfg, env, codexRequest });
 }
 
 function handleCodexEvent(v, state) {
   if (v.type === 'thread.started' && v.thread_id) state.sessionId = v.thread_id;
   if (v.type === 'item.completed' && v.item?.type === 'agent_message' && v.item.text?.trim()) state.text = v.item.text;
-  if (v.type === 'turn.completed') state.completed = true;
+  if (v.type === 'turn.completed') {
+    state.completed = true;
+    // Only provider metadata, never argv, a thread default, or assistant text.
+    const field = (s) => typeof s === 'string' && /^[a-zA-Z0-9._:/-]{1,128}$/.test(s) ? s : null;
+    state.observed = { model: field(v.model), effort: field(v.reasoning_effort ?? v.model_reasoning_effort) };
+  }
   if (v.type === 'turn.failed' || v.type === 'error') {
     const detail = String(v.error?.message || v.message || 'Codex turn failed').slice(0, 320);
     state.err = makeCliError(detail, 'PROVIDER_TURN_FAILED');
@@ -319,9 +334,10 @@ function assertOfficialTurnCompleted(protocol, intent, state, res) {
 export async function runOfficialCliTurn(protocol, {
   cwd, prompt, intent = 'review', sessionId = null, cfg = null, trackKey = null,
   sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
-  scheduleToStartMs = 15000,
+  scheduleToStartMs = 15000, codexRequest = null,
 } = {}) {
-  const args = buildOfficialArgs(protocol, { intent, sessionId, cfg });
+  const requested = protocol === 'codex' ? resolveCodexRequest(intent, cfg, process.env, codexRequest) : null;
+  const args = buildOfficialArgs(protocol, { intent, sessionId, cfg, codexRequest: requested });
   const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
   const { res, enforcement } = await runSandboxedOfficialProcess(protocol, args, {
     cwd,
@@ -353,7 +369,10 @@ export async function runOfficialCliTurn(protocol, {
     },
   });
   const text = assertOfficialTurnCompleted(protocol, intent, state, res);
-  return { ok: true, session_id: state.sessionId, sandbox_enforcement: enforcement, text };
+  return {
+    ok: true, session_id: state.sessionId, sandbox_enforcement: enforcement, text,
+    ...(requested ? { model_route: { requested, observed: state.observed ?? { model: null, effort: null } } } : {}),
+  };
 }
 
 export async function runGeminiCliTurn({

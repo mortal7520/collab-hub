@@ -5,8 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { openDb, listAgents, setCooldown } from '../core/db.mjs';
-import { createTask, executeTask, getTask } from '../core/runtime.mjs';
+import { openDb, listAgents, setCooldown, kvSetLossless } from '../core/db.mjs';
+import { createTask, executeTask, getTask, runDurableStep } from '../core/runtime.mjs';
 import { createOrchestratedRun, resumeOrchestratedTask } from '../core/workflow.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
@@ -560,6 +560,65 @@ test('AGY native fails closed on injection, invalid/missing/empty/duplicate/erro
   }
 });
 
+test('Codex durable identity distinguishes routes, reuses unchanged receipts, and preserves legacy recovery', async () => {
+  const tmpDir = makeTempDir('ch-route-v2-');
+  const db = openDb(':memory:');
+  const prev = process.env.COLLAB_HUB_ASTRA_REVIEW;
+  try {
+    delete process.env.COLLAB_HUB_ASTRA_REVIEW;
+    const h = createFakeCodexHarness(tmpDir);
+    const opts = { projectDir: h.workDir, member: 'codex', intent: 'review', role: 'reviewer', prompt: 'A'.repeat(18000) };
+    const task = createTask(db, opts);
+    const exec = (id, astraReview) => executeTask(db, id, { cfg: { ...h.cfg, astraReview } });
+    const orphan = () => db.prepare("UPDATE tasks SET status='orphaned', owner_pid=NULL, finished_at=NULL WHERE id=?").run(task.id);
+    const first = await exec(task.id, false);
+    assert.equal(first.status, 'completed');
+    assert.equal(first.steps[0].output.model_route.requested.model, null);
+    orphan();
+    h.setScenario(null);
+    const same = await exec(task.id, false);
+    assert.equal(same.status, 'completed');
+    assert.equal(same.steps[0].attempts, 1);
+    assert.equal(h.readCapture(), null, 'unchanged route should reuse the completed receipt');
+    orphan();
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-1' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '长'.repeat(16000) } }),
+      JSON.stringify({ type: 'turn.completed' }),
+    ] });
+    const switched = await exec(task.id, true);
+    assert.equal(switched.status, 'completed');
+    assert.equal(switched.steps[0].attempts, 2);
+    assert.equal(switched.steps[0].output._truncated, true);
+    assert.ok(Buffer.byteLength(switched.steps[0].output_json) <= 32768);
+    assert.equal(switched.steps[0].output.session_id, 'codex-thread-1');
+    assert.ok(switched.steps[0].output.text.startsWith('长'));
+    assert.notEqual(switched.steps[0].input_hash, first.steps[0].input_hash);
+    assert.equal(switched.steps[0].output.model_route.requested.model, 'gpt-6.3-astra');
+    assert.equal(switched.steps[0].output.model_route.observed.model, null);
+    assert.ok(h.readCapture().argv.includes('gpt-6.3-astra'));
+    assert.ok(h.readCapture().argv.includes('codex-thread-1'), 'keep same-member resume semantics');
+
+    // Seed a pre-upgrade task using its old hash, with no model receipt at all.
+    const old = createTask(db, { ...opts, prompt: 'legacy' });
+    delete old.constraints.engine_input_version;
+    kvSetLossless(db, 'constraints:' + old.id, old.constraints);
+    const input = { prompt: old.prompt, intent: 'review', round: 0, member: 'codex' };
+    await runDurableStep(db, old.id, 'exec:review:r0', 'engine_turn', input, async () => ({ ok: true, text: 'already ran' }));
+    h.setScenario(null);
+    const restored = await exec(old.id, true);
+    assert.equal(restored.status, 'completed');
+    assert.equal(restored.steps[0].attempts, 1);
+    assert.equal(restored.steps[0].output.model_route, undefined);
+    assert.equal(h.readCapture(), null, 'upgrade must not re-dispatch legacy completed turns');
+  } finally {
+    if (prev === undefined) delete process.env.COLLAB_HUB_ASTRA_REVIEW;
+    else process.env.COLLAB_HUB_ASTRA_REVIEW = prev;
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  }
+});
+
 test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_HUB_ASTRA_REVIEW=1', async () => {
   const tmpDir = makeTempDir('collab-codex-astra-');
   const db = openDb(':memory:');
@@ -598,6 +657,10 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
     });
     assert.equal(rev.ok, true);
     assert.equal(rev.text, 'Codex review: PASS');
+    assert.deepEqual(rev.model_route, {
+      requested: { model: 'gpt-6.3-astra', effort: 'xhigh' },
+      observed: { model: null, effort: null },
+    });
     const capReview = h.readCapture();
     assert.ok(capReview.argv.includes('read-only'));
     assert.ok(capReview.argv.includes('gpt-6.3-astra'));
@@ -611,6 +674,7 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
       cfg: h.cfg,
     });
     assert.equal(imp.ok, true);
+    assert.deepEqual(imp.model_route.requested, { model: null, effort: null });
     const capImpl = h.readCapture();
     assert.ok(capImpl.argv.includes('workspace-write'));
     assert.ok(!capImpl.argv.includes('gpt-6.3-astra'));
@@ -627,6 +691,15 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
     const capDefault = h.readCapture();
     assert.ok(!capDefault.argv.includes('gpt-6.3-astra'));
     assert.ok(!capDefault.argv.some((a) => a.includes('model_reasoning_effort')));
+
+    h.setScenario({ stdoutLines: [
+      JSON.stringify({ type: 'thread.started', thread_id: 'x', model: 'not-turn-metadata' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'model: pretend' } }),
+      JSON.stringify({ type: 'turn.completed', model: 'different-model', reasoning_effort: 'medium' }),
+    ] });
+    const seen = await runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: { ...h.cfg, astraReview: true } });
+    assert.deepEqual(seen.model_route.requested, rev.model_route.requested);
+    assert.deepEqual(seen.model_route.observed, { model: 'different-model', effort: 'medium' });
 
     // Empty and incomplete Codex reviews must not be accepted as success
     h.setScenario({

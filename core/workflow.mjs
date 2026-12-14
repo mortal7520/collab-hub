@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
+import { assertSafeGitRev, boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
@@ -14,6 +14,7 @@ import { applyOsSandboxWrapper, buildIsolatedEnv, canWindowsSrtAccessPath } from
 import { unwrapWinNpmShim } from '../drivers/cli.mjs';
 import { selectEngine } from '../drivers/index.mjs';
 import { acquireMailFileLease, checkMailHubAvailable, normLeasePath, releaseMailFileLease } from '../adapters/mail.mjs';
+import { resolveGitSha } from '../adapters/diff.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 import { commitWorktreeChanges, createWorktree, isGitRepo, previewMergeWithWeave, removeWorktree } from '../adapters/vcs.mjs';
 
@@ -1291,13 +1292,21 @@ export async function runDelegatePipeline(db, {
     if (t.status === 'completed' && t.branch_name) {
       let rev;
       try {
-        rev = await runBlindReview(db, {
-          repoDir: dir, baseRef: t.base_ref || 'HEAD', headRef: t.branch_name,
+        // Resolve both ends once, then let the existing author check verify the exact head.
+        const base = resolveGitSha(dir, assertSafeGitRev(t.base_ref || 'HEAD'));
+        const head = resolveGitSha(dir, assertSafeGitRev(t.branch_name));
+        if (!base || !head) throw makeError('REVIEW_REF_MISSING', 'Cannot pin delegate review revisions');
+        const result = await runBlindReview(db, {
+          repoDir: dir, baseRef: base, headRef: head,
           taskId: t.id, spec: spec || prompt, reviewerMember, execute: executeReview, testExecutor, cfg,
         });
+        rev = { ...result, task_id: t.id, base_sha: base, head_sha: head };
       } catch (err) {
         rev = { ok: false, task_id: t.id, error_code: err.code || 'REVIEW_ERROR', error: err.message };
       }
+      if (rev.pending_remote) rev.status = 'pending';
+      else if (!rev.ok) rev.status = 'failed';
+      else rev.status = rev.executed ? 'executed' : 'prepared';
       reviews.push(rev);
       previews.push(previewMergeWithWeave(dir, t.branch_name, cfg));
     } else if (t.status === 'needs_human' && t.ci_round >= 2) {
@@ -1306,9 +1315,15 @@ export async function runDelegatePipeline(db, {
   }
 
   const allCompleted = allTasks.length > 0 && allTasks.every((t) => t.status === 'completed');
+  const statuses = new Set(reviews.map((r) => r.status));
+  if (reviews.length < allTasks.length) statuses.add('not_started');
+  const reviewStatus = statuses.size === 1 ? [...statuses][0] : 'partial';
+  // Review text is not a verdict, and a preview is not Tier-2 merge approval.
   const task = allTasks[0];
   return {
-    ok: allCompleted, task,
+    ok: allCompleted && reviewStatus === (executeReview ? 'executed' : 'prepared'), task,
+    implementation_completed: allCompleted, review_status: reviewStatus,
+    merge_ready: false, merge_status: allCompleted && reviewStatus === 'executed' ? 'unverified' : 'blocked',
     ...(allTasks.length > 1 ? { tasks: allTasks, reviews, weave_previews: previews } : {}),
     ...(run.worktree_commit ? { worktree_commit: run.worktree_commit } : {}),
     review: reviews[0] || null, weave_preview: previews[0] || null,
