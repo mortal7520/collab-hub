@@ -92,7 +92,7 @@ function areFileSetsDisjoint(fileSets = []) {
 
 function isRemoteOnlyAgent(agent) {
   // Shared filesystem access does not turn asynchronous DSH jobs into local CLI processes.
-  return ASYNC_REMOTE_DRIVERS.has(agent.driver) || agent.driver === 'magpie-api';
+  return ASYNC_REMOTE_DRIVERS.has(agent?.driver) || agent?.driver === 'magpie-api';
 }
 
 function sampleFreeMemBytes(freeMemBytes) {

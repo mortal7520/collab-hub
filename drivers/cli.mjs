@@ -107,7 +107,9 @@ function isCodexAstraReviewEnabled(intent, env, cfg) {
   return Boolean(cfg && cfg.astraReview === true);
 }
 
-export function resolveCodexRequest(intent, cfg, env = process.env, { sessionId = null, snapshot = null } = {}) {
+export function resolveCodexRequest(intent, cfg, env = process.env, options = null) {
+  const sessionId = options?.sessionId;
+  const snapshot = options?.snapshot ?? options;
   // Never force model or effort on resume; snapshot and step hash must match actual argv.
   if (sessionId) return CODEX_RESUME;
   // Only reuse an internal, immutable fresh route, never a caller-supplied model string.
@@ -416,6 +418,8 @@ export async function runOfficialCliTurn(protocol, {
       else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
     },
   });
+  // This validates provider errors, process exit and completion before accepting any text.
+  const text = assertOfficialTurnCompleted(protocol, intent, state, res);
   let modelRoute = null;
   if (requested) {
     const routeCheck = verifyCodexModelRoute(requested, state.observed, state.rawObservedModel);
@@ -428,7 +432,6 @@ export async function runOfficialCliTurn(protocol, {
       throw makeError('MODEL_MISMATCH', routeCheck.mismatchDetail, { is429: false, model_route: modelRoute });
     }
   }
-  const text = assertOfficialTurnCompleted(protocol, intent, state, res);
   return {
     ok: true, session_id: state.sessionId, sandbox_enforcement: enforcement, text,
     ...(modelRoute ? { model_route: modelRoute } : {}),

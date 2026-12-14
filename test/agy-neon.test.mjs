@@ -586,11 +586,14 @@ test('Codex durable identity distinguishes routes, reuses unchanged receipts, an
     assert.ok(!firstCap.argv.includes('resume'));
 
     // Crash after persisting the session must not turn fresh output into a new resume request.
-    orphanKeepSession(task.id);
+    const interrupted = createTask(db, opts);
+    const issued = await exec(interrupted.id, false);
+    assert.equal(issued.status, 'completed');
+    orphanKeepSession(interrupted.id);
     h.setScenario(null);
-    const recovered = await exec(task.id, true);
+    const recovered = await exec(interrupted.id, true);
     assert.equal(recovered.status, 'completed');
-    assert.equal(recovered.steps[0].input_hash, first.steps[0].input_hash);
+    assert.equal(recovered.steps[0].input_hash, issued.steps[0].input_hash);
     assert.equal(recovered.steps[0].attempts, 1);
     assert.equal(h.readCapture(), null);
 
@@ -808,6 +811,21 @@ test('Codex Astra XHigh blind review opt-in applies only to review when COLLAB_H
         && err.model_route?.observed?.model === 'different-model'
         && err.model_route?.observed?.effort === 'medium',
     );
+
+    const done = [
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }),
+      JSON.stringify({ type: 'turn.completed', model: CODEX_PINNED_MODEL }),
+    ];
+    for (const [stdoutLines, exitCode, errorCode] of [
+      [done, 1, 'CLI_EXIT_FAILED'],
+      [[...done, done[1]], 0, 'DUPLICATE_TURN'],
+    ]) {
+      h.setScenario({ stdoutLines, exitCode });
+      await assert.rejects(
+        () => runOfficialCliTurn('codex', { cwd: h.workDir, prompt: 'review', cfg: h.cfg }),
+        err => err.code === errorCode,
+      );
+    }
 
     // Empty and incomplete Codex reviews must not be accepted as success
     h.setScenario({
