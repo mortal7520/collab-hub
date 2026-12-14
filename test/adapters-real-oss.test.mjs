@@ -45,6 +45,27 @@ test('Gate #8: tools --verify validates real binaries, SHA-256, SPDX licenses, a
   assert.equal(report.ok, true, `Expected all present core tools verified: ${JSON.stringify(report.tools)}`);
 });
 
+test('Weave PATH lookup rejects TeX Live WEAVE but keeps Ataraxy-compatible candidates', { skip: process.platform === 'win32' }, () => {
+  const appRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-weave-path-'));
+  const previous = process.env.PATH;
+  const override = process.env.COLLAB_HUB_TOOL_WEAVE_BIN;
+  const bin = path.join(appRoot, 'weave');
+  try {
+    delete process.env.COLLAB_HUB_TOOL_WEAVE_BIN;
+    process.env.PATH = appRoot;
+    fs.writeFileSync(bin, "#!/bin/sh\necho 'WEAVE 4.5 (TeX Live 2025/dev/Debian)'\n", { mode: 0o755 });
+    const cfg = { appRoot, dataDir: appRoot };
+    assert.equal(getToolPath('weave', cfg), null);
+    fs.writeFileSync(bin, "#!/bin/sh\necho 'weave 0.7.1'\n");
+    assert.equal(getToolPath('weave', cfg), bin);
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    if (override !== undefined) process.env.COLLAB_HUB_TOOL_WEAVE_BIN = override;
+    fs.rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
 test('Real OSS binary: Ataraxy-Labs/weave preview + semantic merge + zero repo pollution + genuine git 3-way fallback', (t) => {
   const cfg = resolveRuntimeConfig();
   if (!getToolPath('weave-driver', cfg)) { t.skip('weave-driver binary not installed'); return; }

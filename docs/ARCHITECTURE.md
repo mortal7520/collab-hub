@@ -30,3 +30,31 @@ scripts/    Structural quality gate (check-budget.mjs) and single-source host ma
 4. **Cross-Family Blind Review:** Author is derived server-side (`task_id` / branch / git metadata) and pinned members never silently fail over across model families.
 5. **Owner-PID-Safe Durable Execution:** Tasks/steps stamp `owner_pid + owner_pid_start_time` so `:5290` reconciler never kills live sibling MCP/CLI children; remote `dispatched` tasks re-attach by `external_id` without tripping crash circuit breakers.
 6. **Zero Consumer OAuth Proxying:** Official local CLIs and API-key-only Magpie gateway only.
+
+## 4. Route receipts and delegate status
+
+Official Codex CLI responses expose `model_route` on `steps[].output` and on executed
+Codex blind reviews. `requested` records explicit CLI model and effort arguments;
+null means no override. `observed` records only structured `turn.completed` metadata
+(`model`, `reasoning_effort` or `model_reasoning_effort`). Null means unknown, not
+a match. Assistant text, thread defaults, and flags are never execution evidence.
+The [Astra review opt-in](agy-neon.md) remains review-only. Large Codex receipts
+keep route metadata and session ID with `_truncated` and a text excerpt.
+
+For new tasks, `constraints.engine_input_version = 2` hashes the driver, explicit
+Codex request (when applicable), full prompt digest, intent, round and member.
+Changing the resolved route invalidates that step's cache. Existing tasks retain
+their original hash scheme: upgrades do not replay work against a different
+engine or backfill missing observations. Bound remote jobs still reattach.
+
+**Delegate JSON compatibility:** callers that previously used `ok` to check only
+worker completion must now read `implementation_completed`. `ok` requires all
+workers complete *and* every requested review stage to finish (`prepared` by
+default, `executed` with `--execute-review`). `review_status` may also be
+`not_started`, `pending`, `failed`, or `partial` for mixed batches. Successful
+review entries identify the task and the pinned base and head SHAs. `executed`
+means text was returned, including a possible rejection; it is not approval.
+`merge_ready` remains false: `merge_status` is `blocked` without a completed
+review and `unverified` afterwards. Neither text nor a Weave preview grants
+permission. Check findings and CI against the revisions before requesting the
+existing separate Tier-2 merge approval.

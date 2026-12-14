@@ -3,6 +3,7 @@ import path from 'node:path';
 import { assertSafeId, boundedJson, makeError, nowIso, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
 import { kvGet, kvSet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { runEngineTurn, selectEngine, steerEngine } from '../drivers/index.mjs';
+import { resolveCodexRequest } from '../drivers/cli.mjs';
 import { normLeasePath } from '../adapters/mail.mjs';
 import { getActiveChild, getSelfIdentityAsync, isProcessIdentityAliveAsync, killProcessTree, killProcessTreeAsync } from './proc.mjs';
 import { validateSandboxPath } from './sandbox.mjs';
@@ -230,7 +231,7 @@ export function createTask(db, {
 
   const constraintsObj = {
     intent, role, required_capabilities: requiredCapabilities,
-    original_member: chosen.agent.id, pinned: isPinned,
+    original_member: chosen.agent.id, pinned: isPinned, engine_input_version: 2,
     file_set_sha256: sha256Hex(fileSetJson),
     ...(wantWorktree ? { want_worktree: true } : {}),
     ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
@@ -353,7 +354,25 @@ function assertFenceHolds(db, taskId, fence) {
   }
 }
 
-export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn, { fence = null, allowReplay = true } = {}) {
+function stepOutputJson(kind, driver, out) {
+  const maxBytes = 32768;
+  if (kind !== 'engine_turn' || driver !== 'codex-cli' || out?.pending_remote || !out?.model_route) {
+    return boundedJson(out, maxBytes);
+  }
+  // Generic boundedJson would replace all structured fields with an opaque preview.
+  // Keep a resumable Codex receipt even for long multi-byte or JSON-escaped output.
+  const json = JSON.stringify(out);
+  const bytes = Buffer.byteLength(json);
+  if (bytes <= maxBytes) return json;
+  const receipt = {
+    ok: out.ok, model_route: out.model_route, session_id: out.session_id,
+    sandbox_enforcement: out.sandbox_enforcement, _truncated: true, original_bytes: bytes,
+    text: String(out.text || '').slice(0, 4096),
+  };
+  return boundedJson(receipt, maxBytes);
+}
+
+export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn, { fence = null, allowReplay = true, driver = null } = {}) {
   const inputHash = sha256Hex(boundedJson(inputObj || {}, 16384));
   if (fence) assertFenceHolds(db, taskId, fence);
   const existing = db.prepare('SELECT * FROM steps WHERE task_id = ? AND step_key = ?').get(taskId, stepKey);
@@ -449,7 +468,7 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn, { 
         }
       }
       db.prepare("UPDATE steps SET status = ?, output_json = ?, pid = NULL, pid_start_time = NULL, finished_at = CASE WHEN ? = 'completed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running' AND attempts = ?")
-        .run(nextStepStatus, boundedJson(out, 32768), nextStepStatus, doneAt, stepId, myAttempt);
+        .run(nextStepStatus, stepOutputJson(kind, driver, out), nextStepStatus, doneAt, stepId, myAttempt);
     });
     return { replayed: false, output: out, step_id: stepId, step_key: stepKey, attempts: myAttempt, input_hash: inputHash };
   } catch (err) {
@@ -830,11 +849,18 @@ export async function executeTask(db, taskId, {
       }
       const turnSessionId = switchedEngine ? null : task.session_id;
       const turnExternalId = switchedEngine ? null : (ASYNC_REMOTE_DRIVERS.has(agent.driver) ? (task.external_id || null) : null);
-      const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', { prompt: task.prompt, intent: effIntent, round: task.ci_round, member: agent.id }, async ({ setPid, setExternalRef }) => (
+      // Resolve once, before the durable step awaits or a failover changes the driver.
+      // Keep v1 hashes for existing tasks: upgrading must not redispatch a completed turn.
+      const codexRequest = agent.driver === 'codex-cli' ? resolveCodexRequest(effIntent, cfg) : null;
+      const identity = task.constraints?.engine_input_version === 2
+        ? { v: 2, driver: agent.driver, requested: codexRequest, prompt_sha256: sha256Hex(task.prompt) }
+        : { prompt: task.prompt };
+      const stepInput = { ...identity, intent: effIntent, round: task.ci_round, member: agent.id };
+      const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', stepInput, async ({ setPid, setExternalRef }) => (
         runEngineTurn(db, agent, {
           cwd: task.worktree_path || task.project_dir, prompt: task.prompt, role: task.role, intent: effIntent,
           sessionId: turnSessionId, externalId: turnExternalId, trackKey: taskId, assignedFiles,
-          approvalId, dryRun, sandboxProfile: effSandbox, cfg, testExecutor,
+          approvalId, dryRun, sandboxProfile: effSandbox, cfg, testExecutor, codexRequest,
           onSpawn: ({ pid, pid_start_time }) => setPid(pid, pid_start_time),
           onExternalRef: (ref) => {
             const extId = ASYNC_REMOTE_DRIVERS.has(agent.driver) ? (ref?.external_id || null) : null;
@@ -842,7 +868,7 @@ export async function executeTask(db, taskId, {
             setExternalRef({ external_id: extId, session_id: ref?.session_id || null });
           },
         })
-      ), { fence, allowReplay: !hasBoundRemoteRef });
+      ), { fence, allowReplay: !hasBoundRemoteRef, driver: agent.driver });
       turnResult = step.output;
       turnStep = { step_key: step.step_key, step_id: step.step_id, attempts: step.attempts, input_hash: step.input_hash };
       break;
