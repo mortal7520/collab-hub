@@ -3489,9 +3489,18 @@ test('H-06 + H-11: Mail lease rejects empty grant, persists while remote task is
     await new Promise((r) => poolSrv.listen(0, '127.0.0.1', r));
     try {
       const poolCfg = makeTempCfg(tmp, { workspaceRoot: repo, mailUrl: `http://127.0.0.1:${poolSrv.address().port}` });
-      const fiveBatch = await createOrchestratedRun(db, {
-        prompt: 'Pool vs manual resume', member: 'claude', projectDir: repo, fileSets: fiveSets, useWorktree: false, cfg: poolCfg,
-      });
+      // This barrier tests four simultaneous claims regardless of actual host pressure.
+      const realFreeMem = os.freemem;
+      let fiveBatch;
+      try {
+        os.freemem = () => 4 * 1024 ** 3;
+        fiveBatch = await createOrchestratedRun(db, {
+          prompt: 'Pool vs manual resume', member: 'claude', projectDir: repo, fileSets: fiveSets, useWorktree: false, cfg: poolCfg,
+        });
+      } finally {
+        os.freemem = realFreeMem;
+      }
+      assert.equal(fiveBatch.plan.max_concurrency, 4);
       const poolPromise = executeOrchestratedRun(db, fiveBatch, {
         cfg: poolCfg,
         testExecutor: async (_a, opts) => {
