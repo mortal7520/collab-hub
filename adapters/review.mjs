@@ -108,6 +108,18 @@ function resolveReviewAuthor(db, repoDir, { workingTree, taskId, headRef, author
   return { author, author_source: hostAuthor ? 'working_tree_host' : 'working_tree_declared' };
 }
 
+function selectAutoBlindReviewer(db, agents, authorFamily, excluded) {
+  const normAuthorFamily = String(authorFamily || '').trim().toLowerCase();
+  const codex = normAuthorFamily !== 'openai' ? agents.find((a) => a.id === 'codex') : null;
+  if (codex && !excluded.includes('codex') && Array.isArray(codex.roles) && codex.roles.includes('reviewer')) {
+    try {
+      const otherIds = agents.filter((a) => a.id !== 'codex').map((a) => a.id);
+      return selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: otherIds }).agent;
+    } catch { /* fall through to standard auto reviewer selection */ }
+  }
+  return selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: excluded }).agent;
+}
+
 export async function runBlindReview(db, {
   repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', taskId = null, workingTree = false,
   authorMember = null, reviewerMember = 'auto', compressDiff = false,
@@ -127,8 +139,14 @@ export async function runBlindReview(db, {
     assertCrossFamily(authorFamily, picked.family);
     reviewer = selectEngine(db, { member: reviewerMember, role: 'reviewer', intent: 'review' }).agent;
   } else {
-    const excluded = agents.filter((a) => a.family === authorFamily || AMBIGUOUS_FAMILIES.has(a.family) || a.capabilities.includes('remote_cloud')).map((a) => a.id);
-    reviewer = selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: excluded }).agent;
+    const normAuthorFamily = String(authorFamily || '').trim().toLowerCase();
+    const excluded = agents
+      .filter((a) => {
+        const fam = String(a.family || '').trim().toLowerCase();
+        return fam === normAuthorFamily || AMBIGUOUS_FAMILIES.has(fam) || a.capabilities.includes('remote_cloud');
+      })
+      .map((a) => a.id);
+    reviewer = selectAutoBlindReviewer(db, agents, authorFamily, excluded);
     assertCrossFamily(authorFamily, reviewer.family);
   }
 

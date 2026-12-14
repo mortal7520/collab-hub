@@ -31,21 +31,38 @@ scripts/    Structural quality gate (check-budget.mjs) and single-source host ma
 5. **Owner-PID-Safe Durable Execution:** Tasks/steps stamp `owner_pid + owner_pid_start_time` so `:5290` reconciler never kills live sibling MCP/CLI children; remote `dispatched` tasks re-attach by `external_id` without tripping crash circuit breakers.
 6. **Zero Consumer OAuth Proxying:** Official local CLIs and API-key-only Magpie gateway only.
 
-## 4. Route receipts and delegate status
+## 4. Route receipts, blind review preference, memory caps, and delegate status
 
-Official Codex CLI responses expose `model_route` on `steps[].output` and on executed
-Codex blind reviews. `requested` records explicit CLI model and effort arguments;
-null means no override. `observed` records only structured `turn.completed` metadata
-(`model`, `reasoning_effort` or `model_reasoning_effort`). Null means unknown, not
-a match. Assistant text, thread defaults, and flags are never execution evidence.
-The [Astra review opt-in](agy-neon.md) remains review-only. Large Codex receipts
-keep route metadata and session ID with `_truncated` and a text excerpt.
+Official Codex CLI turns pin `gpt-6.3-astra` via `CODEX_PINNED_MODEL` on all fresh
+turns and add `model_reasoning_effort="xhigh"` only for fresh `review` turns when
+the [Astra review opt-in](agy-neon.md) is enabled. Resume turns (`sessionId` set)
+never force `--model` or reasoning effort (`requested: { model: null, effort: null }`).
+Codex responses expose `model_route` (`requested`, `observed`, `verification`) on
+`steps[].output` and executed Codex blind reviews. `observed` records only
+structured `turn.completed` metadata (`model`, `reasoning_effort` or
+`model_reasoning_effort`); missing metadata yields `verification: "unknown"` with
+no text or thread-default inference. An explicit model mismatch yields
+`verification: "mismatch"` and fails closed with `MODEL_MISMATCH` without retries
+or cross-engine failover. Large Codex receipts retain route metadata and session ID
+with `_truncated` and a text excerpt.
 
-For new tasks, `constraints.engine_input_version = 2` hashes the driver, explicit
-Codex request (when applicable), full prompt digest, intent, round and member.
-Changing the resolved route invalidates that step's cache. Existing tasks retain
-their original hash scheme: upgrades do not replay work against a different
-engine or backfill missing observations. Bound remote jobs still reattach.
+For new tasks, `constraints.engine_input_version = 2` hashes the driver, resolved
+Codex request (matching actual fresh vs resume argv, plus resume session ID when
+present), full prompt digest, intent, round, and member. Changing the resolved
+route invalidates that step's cache. Existing v1 tasks retain their original hash
+scheme so upgrades never replay completed turns against a different engine or
+backfill missing observations. Bound remote jobs still reattach.
+
+**Auto blind review preference:** When `reviewerMember` is `"auto"`, blind review
+prefers an available, eligible `codex` reviewer for non-`openai` authors only,
+preserving explicit reviewers, cross-family separation, and standard availability
+checks (cooldowns, `needs_auth`, offline streak, disabled, or non-reviewer role).
+
+**Local parallel memory cap:** New `parallel_disjoint` plans with local workers
+cap `max_concurrency` using `os.freemem()` (`< 2 GiB` -> `1`, `< 4 GiB` -> `2`,
+otherwise the existing max) and expose the decision in `plan.memory_cap`. Remote-only
+batches preserve full capacity, lower requested caps are never raised, and existing
+persisted batches, mail leases, and the 2-round CI loop remain unchanged.
 
 **Delegate JSON compatibility:** callers that previously used `ok` to check only
 worker completion must now read `implementation_completed`. `ok` requires all

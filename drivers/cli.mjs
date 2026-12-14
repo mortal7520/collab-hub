@@ -93,6 +93,12 @@ function cleanScratchDir(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 1 }); } catch { /* ignore */ }
 }
 
+export const CODEX_PINNED_MODEL = 'gpt-6.3-astra';
+const CODEX_PINNED = Object.freeze({ model: CODEX_PINNED_MODEL, effort: null });
+const CODEX_ASTRA_REVIEW = Object.freeze({ model: CODEX_PINNED_MODEL, effort: 'xhigh' });
+const CODEX_RESUME = Object.freeze({ model: null, effort: null });
+const SAFE_MODEL_META_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;
+
 function isCodexAstraReviewEnabled(intent, env, cfg) {
   if (intent !== 'review') return false;
   const raw = env ? env.COLLAB_HUB_ASTRA_REVIEW : undefined;
@@ -101,23 +107,31 @@ function isCodexAstraReviewEnabled(intent, env, cfg) {
   return Boolean(cfg && cfg.astraReview === true);
 }
 
-const ASTRA_REVIEW = Object.freeze({ model: 'gpt-6.3-astra', effort: 'xhigh' });
-const CODEX_DEFAULT = Object.freeze({ model: null, effort: null });
-
-export function resolveCodexRequest(intent, cfg, env = process.env, snapshot = null) {
-  // Only reuse an internal, immutable route, never a caller-supplied model string.
-  if (snapshot === CODEX_DEFAULT || (snapshot === ASTRA_REVIEW && intent === 'review')) return snapshot;
-  return isCodexAstraReviewEnabled(intent, env, cfg) ? ASTRA_REVIEW : CODEX_DEFAULT;
+export function resolveCodexRequest(intent, cfg, env = process.env, snapshotOrOpts = null) {
+  let snapshot = snapshotOrOpts;
+  let sessionId = null;
+  if (
+    snapshotOrOpts && typeof snapshotOrOpts === 'object'
+    && snapshotOrOpts !== CODEX_PINNED && snapshotOrOpts !== CODEX_ASTRA_REVIEW && snapshotOrOpts !== CODEX_RESUME
+    && ('sessionId' in snapshotOrOpts || 'snapshot' in snapshotOrOpts)
+  ) {
+    sessionId = snapshotOrOpts.sessionId || null;
+    snapshot = snapshotOrOpts.snapshot ?? null;
+  }
+  // Never force model or effort on resume; snapshot and step hash must match actual argv.
+  if (sessionId) return CODEX_RESUME;
+  // Only reuse an internal, immutable fresh route, never a caller-supplied model string.
+  if (snapshot === CODEX_PINNED || (snapshot === CODEX_ASTRA_REVIEW && intent === 'review')) return snapshot;
+  return isCodexAstraReviewEnabled(intent, env, cfg) ? CODEX_ASTRA_REVIEW : CODEX_PINNED;
 }
 
 function buildCodexArgs({ implementing, intent, sessionId, cfg, env, codexRequest }) {
   const args = ['-a', 'never', '-s', implementing ? 'workspace-write' : 'read-only'];
   if (process.platform === 'win32') args.push('-c', 'windows.sandbox="elevated"');
   if (implementing) args.push('-c', 'sandbox_workspace_write.network_access=false');
-  const requested = resolveCodexRequest(intent, cfg, env, codexRequest);
-  if (requested.model) {
-    args.push('--model', requested.model, '-c', 'model_reasoning_effort=' + JSON.stringify(requested.effort));
-  }
+  const requested = resolveCodexRequest(intent, cfg, env, { sessionId, snapshot: codexRequest });
+  if (requested.model) args.push('--model', requested.model);
+  if (requested.effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(requested.effort)}`);
   args.push('exec', '--json', '--ignore-user-config');
   if (!implementing) args.push('--skip-git-repo-check');
   if (sessionId) args.push('resume', sessionId);
@@ -154,14 +168,47 @@ export function buildOfficialArgs(protocol, { intent = 'review', sessionId = nul
   return builder({ implementing: intent === 'implement', intent, sessionId, cfg, env, codexRequest });
 }
 
+function sanitizeObservedField(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  return SAFE_MODEL_META_RE.test(s) ? s : null;
+}
+
+function verifyCodexModelRoute(requested, observed, rawObservedModel = null) {
+  const safeObserved = observed ?? { model: null, effort: null };
+  if (!requested?.model) {
+    return { requested, observed: safeObserved, verification: 'unknown', mismatchDetail: null };
+  }
+  const reported = safeObserved.model ?? rawObservedModel;
+  if (!reported) {
+    return { requested, observed: safeObserved, verification: 'unknown', mismatchDetail: null };
+  }
+  if (reported.toLowerCase() === requested.model.toLowerCase()) {
+    return { requested, observed: safeObserved, verification: 'matched', mismatchDetail: null };
+  }
+  const display = RATE_LIMIT_RE.test(reported)
+    ? '<redacted-model>'
+    : reported.replace(/[\r\n]+/g, ' ').slice(0, 80);
+  return {
+    requested,
+    observed: safeObserved,
+    verification: 'mismatch',
+    mismatchDetail: `Codex reported model "${display}" does not match requested "${requested.model}"`,
+  };
+}
+
 function handleCodexEvent(v, state) {
   if (v.type === 'thread.started' && v.thread_id) state.sessionId = v.thread_id;
   if (v.type === 'item.completed' && v.item?.type === 'agent_message' && v.item.text?.trim()) state.text = v.item.text;
   if (v.type === 'turn.completed') {
     state.completed = true;
-    // Only provider metadata, never argv, a thread default, or assistant text.
-    const field = (s) => typeof s === 'string' && /^[a-zA-Z0-9._:/-]{1,128}$/.test(s) ? s : null;
-    state.observed = { model: field(v.model), effort: field(v.reasoning_effort ?? v.model_reasoning_effort) };
+    // Only structured turn.completed metadata, never argv, thread defaults, or assistant text.
+    const rawModel = typeof v.model === 'string' && v.model.trim() ? v.model.trim() : null;
+    state.rawObservedModel = rawModel;
+    state.observed = {
+      model: sanitizeObservedField(v.model),
+      effort: sanitizeObservedField(v.reasoning_effort ?? v.model_reasoning_effort),
+    };
   }
   if (v.type === 'turn.failed' || v.type === 'error') {
     const detail = String(v.error?.message || v.message || 'Codex turn failed').slice(0, 320);
@@ -336,9 +383,19 @@ export async function runOfficialCliTurn(protocol, {
   sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
   scheduleToStartMs = 15000, codexRequest = null,
 } = {}) {
-  const requested = protocol === 'codex' ? resolveCodexRequest(intent, cfg, process.env, codexRequest) : null;
+  const requested = protocol === 'codex'
+    ? resolveCodexRequest(intent, cfg, process.env, { sessionId, snapshot: codexRequest })
+    : null;
   const args = buildOfficialArgs(protocol, { intent, sessionId, cfg, codexRequest: requested });
-  const state = { sessionId: sessionId || null, text: '', completed: false, acpExpected: 1, err: null };
+  const state = {
+    sessionId: sessionId || null,
+    text: '',
+    completed: false,
+    acpExpected: 1,
+    err: null,
+    observed: null,
+    rawObservedModel: null,
+  };
   const { res, enforcement } = await runSandboxedOfficialProcess(protocol, args, {
     cwd,
     cfg,
@@ -368,10 +425,24 @@ export async function runOfficialCliTurn(protocol, {
       else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
     },
   });
+  if (state.err) throw state.err;
+  if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, protocol), 'CLI_EXIT_FAILED');
+  let modelRoute = null;
+  if (requested) {
+    const routeCheck = verifyCodexModelRoute(requested, state.observed, state.rawObservedModel);
+    modelRoute = {
+      requested: routeCheck.requested,
+      observed: routeCheck.observed,
+      verification: routeCheck.verification,
+    };
+    if (routeCheck.verification === 'mismatch') {
+      throw makeError('MODEL_MISMATCH', routeCheck.mismatchDetail, { is429: false, model_route: modelRoute });
+    }
+  }
   const text = assertOfficialTurnCompleted(protocol, intent, state, res);
   return {
     ok: true, session_id: state.sessionId, sandbox_enforcement: enforcement, text,
-    ...(requested ? { model_route: { requested, observed: state.observed ?? { model: null, effort: null } } } : {}),
+    ...(modelRoute ? { model_route: modelRoute } : {}),
   };
 }
 

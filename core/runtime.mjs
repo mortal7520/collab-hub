@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { assertSafeId, boundedJson, makeError, nowIso, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
 import { kvGet, kvSet, kvSetLossless, listAgents, runInTx } from './db.mjs';
@@ -14,6 +15,10 @@ const MAX_CONSTRAINTS_JSON_BYTES = 262144;
 export const SERVER_BOOT_ID = `boot_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
 const ASYNC_REMOTE_DRIVERS = new Set(['dsh-baton', 'muse-tailnet', 'codex-cloud', 'jules-cli', 'dots-github']);
 export const NON_SHARED_REMOTE_DRIVERS = new Set(['codex-cloud', 'jules-cli', 'dots-github', 'muse-tailnet']);
+const REMOTE_ONLY_DRIVERS = new Set([...NON_SHARED_REMOTE_DRIVERS, 'magpie-api']);
+const GIB = 1024 * 1024 * 1024;
+const LOCAL_MEM_CAP_1_BYTES = 2 * GIB;
+const LOCAL_MEM_CAP_2_BYTES = 4 * GIB;
 const BREAKER_WINDOW_MS = 5 * 60 * 1000;
 const BREAKER_MAX_RESTARTS = 3;
 const TERMINAL_STATES = new Set(['completed', 'cancelled']);
@@ -86,10 +91,48 @@ function areFileSetsDisjoint(fileSets = []) {
   return true;
 }
 
+function isRemoteOnlyAgent(agent) {
+  if (!agent) return false;
+  const caps = Array.isArray(agent.capabilities) ? agent.capabilities : [];
+  if (caps.some((c) => c === 'local_fs' || c === 'local_linux' || c === 'isolated_bot')) return false;
+  return caps.includes('remote_cloud') || REMOTE_ONLY_DRIVERS.has(agent.driver);
+}
+
+function sampleFreeMemBytes(freeMemBytes) {
+  const raw = typeof freeMemBytes === 'function' ? freeMemBytes() : (freeMemBytes ?? os.freemem());
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : os.freemem();
+}
+
+export function resolveLocalConcurrencyCap({ maxConcurrency = 4, freeMemBytes = null, hasLocalWorkers = true } = {}) {
+  const requested = Math.max(1, Math.min(8, Number(maxConcurrency) || 4));
+  const freeBytes = sampleFreeMemBytes(freeMemBytes);
+  if (!hasLocalWorkers) {
+    return {
+      scope: 'remote_only',
+      applied: false,
+      requested_max_concurrency: requested,
+      effective_max_concurrency: requested,
+      limit: null,
+      free_mem_bytes: freeBytes,
+    };
+  }
+  const limit = freeBytes < LOCAL_MEM_CAP_1_BYTES ? 1 : (freeBytes < LOCAL_MEM_CAP_2_BYTES ? 2 : null);
+  const effective = limit !== null ? Math.min(requested, limit) : requested;
+  return {
+    scope: 'local',
+    applied: effective < requested,
+    requested_max_concurrency: requested,
+    effective_max_concurrency: effective,
+    limit,
+    free_mem_bytes: freeBytes,
+  };
+}
+
 export function planExecution(db, {
   prompt = '', member = 'auto', role = 'implementer', intent = 'implement',
   fileSets = [], requiredCapabilities = [], leasesAvailable = true,
-  projectDir = null, maxConcurrency = 4,
+  projectDir = null, maxConcurrency = 4, freeMemBytes = null,
 } = {}) {
   const fsCheck = inspectDeclaredFileSets(fileSets === undefined ? [] : fileSets, {
     projectDir, mode: intent === 'implement' ? 'write' : 'read', requireNonEmpty: false,
@@ -116,6 +159,7 @@ export function planExecution(db, {
   const isPinned = Boolean(member && member !== 'auto');
   const pinnedPick = isPinned ? selectEngine(db, { member, role, intent, requiredCapabilities, prompt }) : null;
   const workers = [];
+  const workerAgents = [];
   let used = [];
   for (let i = 0; i < normSets.length; i += 1) {
     let pick;
@@ -129,13 +173,16 @@ export function planExecution(db, {
       }
       used.push(pick.agent.id);
     }
+    workerAgents.push(pick.agent);
     workers.push({ index: i, member: pick.agent.id, family: pick.agent.family, pinned: isPinned, files: normSets[i] });
   }
-  const concurrency = Math.max(1, Math.min(8, Number(maxConcurrency) || 4));
+  const hasLocalWorkers = workerAgents.some((a) => !isRemoteOnlyAgent(a));
+  const memoryCap = resolveLocalConcurrencyCap({ maxConcurrency, freeMemBytes, hasLocalWorkers });
   return {
     mode: 'parallel_disjoint',
     reason: 'disjoint_file_sets_with_leases',
-    max_concurrency: concurrency,
+    max_concurrency: memoryCap.effective_max_concurrency,
+    memory_cap: memoryCap,
     required_capabilities: requiredCapabilities,
     workers,
   };
@@ -477,7 +524,11 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn, { 
         // Keep step state clean even when FILE_SET_CHANGED aborts a step we still own
         try { assertFenceHolds(db, taskId, ownerFence); } catch { return; }
         db.prepare("UPDATE steps SET status = 'failed', output_json = ?, pid = NULL, pid_start_time = NULL, finished_at = ? WHERE id = ? AND status = 'running' AND attempts = ?")
-          .run(boundedJson({ error_code: err.code || 'STEP_FAILED', error_message: err.message }, 4096), nowIso(), stepId, myAttempt);
+          .run(boundedJson({
+            error_code: err.code || 'STEP_FAILED',
+            error_message: err.message,
+            ...(err?.model_route ? { model_route: err.model_route } : {}),
+          }, 4096), nowIso(), stepId, myAttempt);
       });
     }
     throw err;
@@ -485,21 +536,24 @@ export async function runDurableStep(db, taskId, stepKey, kind, inputObj, fn, { 
 }
 
 function recordTaskFailure(db, taskId, err, { canFailover = true, remoteFrozen = false, externalId = null, agentId = null, fence = null } = {}) {
-  const nextSt = (err.is429 || PAUSE_ERROR_CODES.has(err.code)) ? 'needs_human' : 'failed';
+  const isModelMismatch = err?.code === 'MODEL_MISMATCH';
+  const is429 = !isModelMismatch && Boolean(err?.is429);
+  const nextSt = (is429 || PAUSE_ERROR_CODES.has(err?.code)) ? 'needs_human' : 'failed';
   let msg = String(err.message || '').slice(0, 500);
   if (remoteFrozen) {
     msg = `Remote job "${externalId || 'dispatched'}" already dispatched on "${agentId || 'unknown'}"; refusing failover (re-attach via resume): ${String(err.message || '').slice(0, 320)}`;
-  } else if (err.is429 && !canFailover) {
+  } else if (is429 && !canFailover) {
     msg = `Pinned engine "${agentId || 'unknown'}" rate-limited (cooldown until ${err.cooldown?.until_at || 'n/a'}; pass allow_failover=true or member="auto" to switch): ${String(err.message || '').slice(0, 320)}`;
   }
   const ts = nowIso();
   const clearRemoteActive = TERMINAL_REMOTE_ERR_CODES.has(err.code) ? 1 : 0;
+  const errCode = is429 ? 'RATE_LIMITED' : (err.code || 'EXEC_FAILED');
   if (fence) {
     db.prepare("UPDATE tasks SET status = ?, remote_active = CASE WHEN ? = 1 THEN 0 ELSE remote_active END, pid = NULL, pid_start_time = NULL, error_code = ?, error_message = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running' AND exec_gen = ? AND boot_id IS ? AND owner_pid IS ? AND owner_pid_start_time IS ?")
-      .run(nextSt, clearRemoteActive, err.is429 ? 'RATE_LIMITED' : (err.code || 'EXEC_FAILED'), msg, ts, nextSt, ts, taskId, fence.execGen, fence.bootId, fence.ownerPid, fence.ownerStartTime);
+      .run(nextSt, clearRemoteActive, errCode, msg, ts, nextSt, ts, taskId, fence.execGen, fence.bootId, fence.ownerPid, fence.ownerStartTime);
   } else {
     db.prepare("UPDATE tasks SET status = ?, remote_active = CASE WHEN ? = 1 THEN 0 ELSE remote_active END, pid = NULL, pid_start_time = NULL, error_code = ?, error_message = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END WHERE id = ? AND status = 'running'")
-      .run(nextSt, clearRemoteActive, err.is429 ? 'RATE_LIMITED' : (err.code || 'EXEC_FAILED'), msg, ts, nextSt, ts, taskId);
+      .run(nextSt, clearRemoteActive, errCode, msg, ts, nextSt, ts, taskId);
   }
   return getTask(db, taskId);
 }
@@ -849,11 +903,19 @@ export async function executeTask(db, taskId, {
       }
       const turnSessionId = switchedEngine ? null : task.session_id;
       const turnExternalId = switchedEngine ? null : (ASYNC_REMOTE_DRIVERS.has(agent.driver) ? (task.external_id || null) : null);
-      // Resolve once, before the durable step awaits or a failover changes the driver.
+      // Resolve once with actual sessionId so snapshot, step hash, and argv stay aligned.
       // Keep v1 hashes for existing tasks: upgrading must not redispatch a completed turn.
-      const codexRequest = agent.driver === 'codex-cli' ? resolveCodexRequest(effIntent, cfg) : null;
+      const codexRequest = agent.driver === 'codex-cli'
+        ? resolveCodexRequest(effIntent, cfg, process.env, { sessionId: turnSessionId })
+        : null;
       const identity = task.constraints?.engine_input_version === 2
-        ? { v: 2, driver: agent.driver, requested: codexRequest, prompt_sha256: sha256Hex(task.prompt) }
+        ? {
+          v: 2,
+          driver: agent.driver,
+          requested: codexRequest,
+          ...(agent.driver === 'codex-cli' && turnSessionId ? { resume_session_id: turnSessionId } : {}),
+          prompt_sha256: sha256Hex(task.prompt),
+        }
         : { prompt: task.prompt };
       const stepInput = { ...identity, intent: effIntent, round: task.ci_round, member: agent.id };
       const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', stepInput, async ({ setPid, setExternalRef }) => (
@@ -874,6 +936,15 @@ export async function executeTask(db, taskId, {
       break;
     } catch (err) {
       if (err?.code === 'TASK_OWNERSHIP_LOST') return getTask(db, taskId);
+      if (err?.code === 'MODEL_MISMATCH') {
+        return recordTaskFailure(db, taskId, err, {
+          canFailover: false,
+          remoteFrozen: false,
+          externalId: null,
+          agentId: agent?.id || activeMember,
+          fence,
+        });
+      }
       const dbExtId = db.prepare('SELECT external_id FROM tasks WHERE id = ?').get(taskId)?.external_id || null;
       const effectiveRemoteRef = boundRemoteRef || (ASYNC_REMOTE_DRIVERS.has(activeDriver) ? dbExtId : null);
       const remoteFrozen = Boolean(effectiveRemoteRef);
