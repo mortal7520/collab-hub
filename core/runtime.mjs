@@ -15,7 +15,6 @@ const MAX_CONSTRAINTS_JSON_BYTES = 262144;
 export const SERVER_BOOT_ID = `boot_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
 const ASYNC_REMOTE_DRIVERS = new Set(['dsh-baton', 'muse-tailnet', 'codex-cloud', 'jules-cli', 'dots-github']);
 export const NON_SHARED_REMOTE_DRIVERS = new Set(['codex-cloud', 'jules-cli', 'dots-github', 'muse-tailnet']);
-const REMOTE_ONLY_DRIVERS = new Set([...NON_SHARED_REMOTE_DRIVERS, 'magpie-api']);
 const GIB = 1024 * 1024 * 1024;
 const LOCAL_MEM_CAP_1_BYTES = 2 * GIB;
 const LOCAL_MEM_CAP_2_BYTES = 4 * GIB;
@@ -92,10 +91,8 @@ function areFileSetsDisjoint(fileSets = []) {
 }
 
 function isRemoteOnlyAgent(agent) {
-  if (!agent) return false;
-  const caps = Array.isArray(agent.capabilities) ? agent.capabilities : [];
-  if (caps.some((c) => c === 'local_fs' || c === 'local_linux' || c === 'isolated_bot')) return false;
-  return caps.includes('remote_cloud') || REMOTE_ONLY_DRIVERS.has(agent.driver);
+  // Shared filesystem access does not turn asynchronous DSH jobs into local CLI processes.
+  return ASYNC_REMOTE_DRIVERS.has(agent.driver) || agent.driver === 'magpie-api';
 }
 
 function sampleFreeMemBytes(freeMemBytes) {
@@ -399,6 +396,24 @@ function assertFenceHolds(db, taskId, fence) {
   if (fence.fileSetJson !== undefined && row.file_set_json !== fence.fileSetJson) {
     throw makeError('FILE_SET_CHANGED', `Task "${taskId}" file_set_json changed concurrently during fenced execution`, { status_code: 409 });
   }
+}
+
+function engineStepInput(task, stepKey, agent, intent, requested, sessionId) {
+  const tail = { intent, round: task.ci_round, member: agent.id };
+  if (task.constraints?.engine_input_version !== 2) return { prompt: task.prompt, ...tail };
+  const route = { v: 2, driver: agent.driver, requested };
+  const common = { prompt_sha256: sha256Hex(task.prompt), ...tail };
+  if (agent.driver !== 'codex-cli' || !sessionId) return { ...route, ...common };
+
+  // A fresh step can finish and persist its OUTPUT session before the task finishes.
+  // Reconstruct its original input only for an exact completed-step digest match.
+  const prior = task.steps.find(s => s.step_key === stepKey && s.status === 'completed');
+  const original = prior?.output?.model_route?.requested;
+  if (original?.model && prior.output.session_id === sessionId) {
+    const fresh = { ...route, requested: original, ...common };
+    if (sha256Hex(boundedJson(fresh, 16384)) === prior.input_hash) return fresh;
+  }
+  return { ...route, resume_session_id: sessionId, ...common };
 }
 
 function stepOutputJson(kind, driver, out) {
@@ -908,17 +923,9 @@ export async function executeTask(db, taskId, {
       const codexRequest = agent.driver === 'codex-cli'
         ? resolveCodexRequest(effIntent, cfg, process.env, { sessionId: turnSessionId })
         : null;
-      const identity = task.constraints?.engine_input_version === 2
-        ? {
-          v: 2,
-          driver: agent.driver,
-          requested: codexRequest,
-          ...(agent.driver === 'codex-cli' && turnSessionId ? { resume_session_id: turnSessionId } : {}),
-          prompt_sha256: sha256Hex(task.prompt),
-        }
-        : { prompt: task.prompt };
-      const stepInput = { ...identity, intent: effIntent, round: task.ci_round, member: agent.id };
-      const step = await runDurableStep(db, taskId, `exec:${effIntent}:r${task.ci_round}`, 'engine_turn', stepInput, async ({ setPid, setExternalRef }) => (
+      const stepKey = `exec:${effIntent}:r${task.ci_round}`;
+      const stepInput = engineStepInput(task, stepKey, agent, effIntent, codexRequest, turnSessionId);
+      const step = await runDurableStep(db, taskId, stepKey, 'engine_turn', stepInput, async ({ setPid, setExternalRef }) => (
         runEngineTurn(db, agent, {
           cwd: task.worktree_path || task.project_dir, prompt: task.prompt, role: task.role, intent: effIntent,
           sessionId: turnSessionId, externalId: turnExternalId, trackKey: taskId, assignedFiles,

@@ -585,6 +585,15 @@ test('Codex durable identity distinguishes routes, reuses unchanged receipts, an
     assert.ok(!firstCap.argv.some((a) => a.includes('model_reasoning_effort')));
     assert.ok(!firstCap.argv.includes('resume'));
 
+    // Crash after persisting the session must not turn fresh output into a new resume request.
+    orphanKeepSession(task.id);
+    h.setScenario(null);
+    const recovered = await exec(task.id, true);
+    assert.equal(recovered.status, 'completed');
+    assert.equal(recovered.steps[0].input_hash, first.steps[0].input_hash);
+    assert.equal(recovered.steps[0].attempts, 1);
+    assert.equal(h.readCapture(), null);
+
     orphanFresh(task.id);
     h.setScenario(null);
     const same = await exec(task.id, false);
@@ -2306,6 +2315,12 @@ test('Local parallel_disjoint batches apply deterministic os.freemem() caps whil
     assert.equal(lowerReq.memory_cap.applied, false);
     assert.equal(lowerReq.memory_cap.limit, 2);
     assert.equal(lowerReq.memory_cap.requested_max_concurrency, 1);
+
+    const dshPlan = planExecution(db, {
+      member: 'dsh', fileSets: disjointSets, projectDir: tmpDir, freeMemBytes: GIB,
+    });
+    assert.equal(dshPlan.max_concurrency, 4);
+    assert.equal(dshPlan.memory_cap.scope, 'remote_only');
 
     // Remote-only batches preserve full capacity even under 2 GiB free RAM.
     const remotePlan = planExecution(db, {

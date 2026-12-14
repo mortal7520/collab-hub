@@ -49,7 +49,7 @@ with `_truncated` and a text excerpt.
 For new tasks, `constraints.engine_input_version = 2` hashes the driver, resolved
 Codex request (matching actual fresh vs resume argv, plus resume session ID when
 present), full prompt digest, intent, round, and member. Changing the resolved
-route invalidates that step's cache. Existing v1 tasks retain their original hash
+route invalidates that step's cache. A persisted output session from the same completed step does not convert it into a new resume request. Existing v1 tasks retain their original hash
 scheme so upgrades never replay completed turns against a different engine or
 backfill missing observations. Bound remote jobs still reattach.
 
@@ -61,7 +61,7 @@ checks (cooldowns, `needs_auth`, offline streak, disabled, or non-reviewer role)
 **Local parallel memory cap:** New `parallel_disjoint` plans with local workers
 cap `max_concurrency` using `os.freemem()` (`< 2 GiB` -> `1`, `< 4 GiB` -> `2`,
 otherwise the existing max) and expose the decision in `plan.memory_cap`. Remote-only
-batches preserve full capacity, lower requested caps are never raised, and existing
+batches (including asynchronous DSH) preserve full capacity, lower requested caps are never raised, and existing
 persisted batches, mail leases, and the 2-round CI loop remain unchanged.
 
 **Delegate JSON compatibility:** callers that previously used `ok` to check only

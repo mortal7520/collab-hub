@@ -107,17 +107,7 @@ function isCodexAstraReviewEnabled(intent, env, cfg) {
   return Boolean(cfg && cfg.astraReview === true);
 }
 
-export function resolveCodexRequest(intent, cfg, env = process.env, snapshotOrOpts = null) {
-  let snapshot = snapshotOrOpts;
-  let sessionId = null;
-  if (
-    snapshotOrOpts && typeof snapshotOrOpts === 'object'
-    && snapshotOrOpts !== CODEX_PINNED && snapshotOrOpts !== CODEX_ASTRA_REVIEW && snapshotOrOpts !== CODEX_RESUME
-    && ('sessionId' in snapshotOrOpts || 'snapshot' in snapshotOrOpts)
-  ) {
-    sessionId = snapshotOrOpts.sessionId || null;
-    snapshot = snapshotOrOpts.snapshot ?? null;
-  }
+export function resolveCodexRequest(intent, cfg, env = process.env, { sessionId = null, snapshot = null } = {}) {
   // Never force model or effort on resume; snapshot and step hash must match actual argv.
   if (sessionId) return CODEX_RESUME;
   // Only reuse an internal, immutable fresh route, never a caller-supplied model string.
@@ -186,7 +176,7 @@ function verifyCodexModelRoute(requested, observed, rawObservedModel = null) {
   if (reported.toLowerCase() === requested.model.toLowerCase()) {
     return { requested, observed: safeObserved, verification: 'matched', mismatchDetail: null };
   }
-  const display = RATE_LIMIT_RE.test(reported)
+  const display = !safeObserved.model || RATE_LIMIT_RE.test(reported)
     ? '<redacted-model>'
     : reported.replace(/[\r\n]+/g, ' ').slice(0, 80);
   return {
@@ -201,6 +191,7 @@ function handleCodexEvent(v, state) {
   if (v.type === 'thread.started' && v.thread_id) state.sessionId = v.thread_id;
   if (v.type === 'item.completed' && v.item?.type === 'agent_message' && v.item.text?.trim()) state.text = v.item.text;
   if (v.type === 'turn.completed') {
+    if (state.completed) { state.err = makeError('DUPLICATE_TURN', 'Conflicting Codex completion receipts'); return; }
     state.completed = true;
     // Only structured turn.completed metadata, never argv, thread defaults, or assistant text.
     const rawModel = typeof v.model === 'string' && v.model.trim() ? v.model.trim() : null;
@@ -425,8 +416,6 @@ export async function runOfficialCliTurn(protocol, {
       else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
     },
   });
-  if (state.err) throw state.err;
-  if (res.code !== 0) throw makeCliError(extractCliErrorTail(res, protocol), 'CLI_EXIT_FAILED');
   let modelRoute = null;
   if (requested) {
     const routeCheck = verifyCodexModelRoute(requested, state.observed, state.rawObservedModel);
