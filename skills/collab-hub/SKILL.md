@@ -27,3 +27,10 @@ CollabHub is a modular, local-first orchestration control plane wiring real MIT/
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
 - Outbound external writes (including GitHub bus handoffs for OpenAI Dots) and destructive worktree/branch merges require explicit Tier-2 human approval.
 - Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_STOP_GATE=remind|block|off` configures end-of-turn review reminders; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
+
+## AGY native editing and local commands
+
+- Pin `member="agy"` with `intent="implement"` for native file edits (`coding,local_fs`) within the sandbox. ACP remains plan-only. A prompt cannot grant command access.
+- If a local tool must run, explicitly require `local_command` via CLI `--caps coding,local_fs,local_command` or MCP `required_capabilities: ["coding","local_fs","local_command"]`. Pinned AGY rejects this before dispatch with `ENGINE_UNAVAILABLE`, even if cached metadata claims support. Do not switch members or retry a permission denial automatically.
+- For gflow, assign only manifest and asset preparation to AGY. Verify the executable, inputs and permissions on the intended host before a separately authorized production step. Stop on `AGY_PERMISSION_DENIED`. Never use CI to run production commands.
+- The shell-free `verify_cmd` string guard rejects pipes, chaining, redirects and even quoted `>=`. Prefer `python check.py` with the comparison in a trusted script. For an inline comparison use `python -c "assert __import__('operator').ge(4, 3)"` without a semicolon.
