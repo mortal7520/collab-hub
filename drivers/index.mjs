@@ -42,11 +42,27 @@ export function inferTaskDomain(prompt = '', role = 'implementer', requiredCapab
 }
 
 const AGY_PINNED_IMPLEMENT_CAPS = Object.freeze(['coding', 'local_fs']);
+const AGY_LOCAL_COMMAND_CAP = 'local_command';
+const AGY_LOCAL_COMMAND_REASON = 'missing_capability:local_command';
+
+function isLocalCommandCap(cap) {
+  return String(cap || '').trim().toLowerCase() === AGY_LOCAL_COMMAND_CAP;
+}
+
+function buildAgyLocalCommandErrorMessage(member) {
+  return `Engine "${member}" unavailable (${AGY_LOCAL_COMMAND_REASON}): AGY pinned native implement supports local file edits (coding, local_fs) but does not guarantee local_command execution. Route command execution to a command-capable engine (e.g. codex, claude, gemini, dsh, or member="auto"), or remove local_command if AGY only prepares files/manifests for separately authorized host invocation.`;
+}
 
 function withDerivedAgentAccess(agent, { isAuto, intent }) {
-  if (isAuto || agent.driver !== 'agy-acp' || intent !== 'implement') return agent;
+  if (agent.driver !== 'agy-acp') return agent;
+  const baseCaps = (agent.capabilities || []).filter((c) => !isLocalCommandCap(c));
+  if (isAuto || intent !== 'implement') {
+    return baseCaps.length === (agent.capabilities || []).length
+      ? agent
+      : { ...agent, capabilities: baseCaps };
+  }
   const roles = agent.roles.includes('implementer') ? agent.roles : [...agent.roles, 'implementer'];
-  const capabilities = [...new Set([...agent.capabilities, ...AGY_PINNED_IMPLEMENT_CAPS])];
+  const capabilities = [...new Set([...baseCaps, ...AGY_PINNED_IMPLEMENT_CAPS])];
   return { ...agent, roles, capabilities };
 }
 
@@ -56,12 +72,17 @@ export function selectEngine(db, {
   const now = nowIso();
   const banned = new Set(exclude || []);
   const agents = listAgents(db, { onlyEnabled: true });
+  const reqCaps = Array.isArray(requiredCapabilities) ? requiredCapabilities : [];
+  const requiresLocalCommand = reqCaps.some(isLocalCommandCap);
 
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
     if (isAuto && a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
     const effective = withDerivedAgentAccess(a, { isAuto, intent });
-    if (requiredCapabilities.length && !requiredCapabilities.every((c) => effective.capabilities.includes(c))) {
+    if (a.driver === 'agy-acp' && requiresLocalCommand) {
+      return { ok: false, reason: AGY_LOCAL_COMMAND_REASON, message: buildAgyLocalCommandErrorMessage(a.id) };
+    }
+    if (reqCaps.length && !reqCaps.every((c) => effective.capabilities.includes(c))) {
       return { ok: false, reason: 'missing_capability' };
     }
     const cd = getActiveCooldown(db, a.id, 'default', now);
@@ -75,7 +96,7 @@ export function selectEngine(db, {
     const picked = agents.find((a) => a.id === member);
     if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
     const check = isEligible(picked, false);
-    if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
+    if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', check.message || `Engine "${member}" unavailable (${check.reason})`);
     return { agent: check.agent, fallback_used: false, skipped: [], domain: null };
   }
 
@@ -101,7 +122,7 @@ export function selectEngine(db, {
 
   for (const a of sorted) {
     const check = isEligible(a, true);
-    if (check.ok) return { agent: a, fallback_used: skipped.length > 0, skipped, domain: effDomain };
+    if (check.ok) return { agent: check.agent, fallback_used: skipped.length > 0, skipped, domain: effDomain };
     skipped.push({ id: a.id, reason: check.reason });
   }
   throw makeError('NO_AVAILABLE_ENGINE', `No eligible engine available (skipped: ${skipped.map((s) => `${s.id}:${s.reason}`).join(', ')})`);

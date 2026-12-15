@@ -416,6 +416,52 @@ async function runWithConcurrency(items, limit, workerFn, onDeferred = null) {
   return results;
 }
 
+const UNSAFE_VERIFY_CMD_BASE_MSG = 'verify_cmd must be a simple shell-free command without pipes, redirects, or command chaining';
+const UNSAFE_VERIFY_CMD_PY_CMP_MSG = `${UNSAFE_VERIFY_CMD_BASE_MSG}; quoted Python comparisons such as >= are rejected because < and > are disallowed in verify_cmd strings — use operator.ge without ";" (e.g. python -c "assert __import__('operator').ge(a, b)") or a script such as python check.py`;
+
+function isQuotedPythonComparisonVerifyCmd(raw) {
+  let inQuote = null;
+  let unquoted = '';
+  const tokens = [];
+  let cur = '';
+  let curQuoted = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inQuote) {
+      if (ch === '\\' && inQuote === '"' && i + 1 < raw.length) {
+        cur += raw[i + 1];
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      curQuoted = true;
+    } else if (/\s/.test(ch)) {
+      unquoted += ch;
+      if (cur || curQuoted) {
+        tokens.push({ text: cur, quoted: curQuoted });
+        cur = '';
+        curQuoted = false;
+      }
+    } else {
+      unquoted += ch;
+      cur += ch;
+    }
+  }
+  if (inQuote || UNSAFE_SHELL_META_RE.test(unquoted)) return false;
+  if (cur || curQuoted) tokens.push({ text: cur, quoted: curQuoted });
+  if (tokens.length < 3) return false;
+  const exeBase = tokens[0].text.replace(/^.*[\\/]/, '').toLowerCase();
+  const isPython = /^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$/.test(exeBase);
+  const cIdx = tokens.findIndex((t, idx) => idx > 0 && !t.quoted && t.text === '-c');
+  if (!isPython || cIdx === -1 || cIdx + 1 >= tokens.length) return false;
+  const codeTok = tokens[cIdx + 1];
+  return codeTok.quoted && !/[\r\n]/.test(codeTok.text) && /[<>]=?/.test(codeTok.text);
+}
+
 function parseSafeVerifyCmd(verifyCmd) {
   if (!verifyCmd) return null;
   if (Array.isArray(verifyCmd)) {
@@ -425,7 +471,10 @@ function parseSafeVerifyCmd(verifyCmd) {
   const raw = String(verifyCmd).trim();
   if (!raw) return null;
   if (UNSAFE_SHELL_META_RE.test(raw)) {
-    throw makeError('UNSAFE_VERIFY_CMD', 'verify_cmd must be a simple shell-free command without pipes, redirects, or command chaining');
+    throw makeError(
+      'UNSAFE_VERIFY_CMD',
+      isQuotedPythonComparisonVerifyCmd(raw) ? UNSAFE_VERIFY_CMD_PY_CMP_MSG : UNSAFE_VERIFY_CMD_BASE_MSG,
+    );
   }
   const tokens = raw.match(/(?:"[^"]*"|'[^']*'|\S+)/g)?.map((t) => t.replace(/^["']|["']$/g, '')) || [];
   return tokens.length ? { exe: tokens[0], args: tokens.slice(1) } : null;
@@ -752,6 +801,24 @@ function validateDeclaredFileSets(fileSets, projectDir, intent, { requireNonEmpt
   return check.groups;
 }
 
+function buildAgyImplementCapabilityNote() {
+  return {
+    driver: 'agy-acp',
+    intent: 'implement',
+    file_edits: 'supported',
+    local_command: 'not_guaranteed',
+    capabilities: {
+      file_edits: { supported: true, guaranteed: true, capability: 'local_fs' },
+      local_command: { supported: false, guaranteed: false, capability: 'local_command' },
+    },
+    summary: 'AGY pinned native implement supports local file edits (coding, local_fs) only and does not guarantee local_command execution. For gflow or other external CLI workflows, use AGY to edit/prepare manifests and assets, then run production commands in a separately authorized host invocation after checking tool availability. Pass required_capabilities=["local_command"] (CLI --caps local_command) to fail pre-dispatch or route command execution to another engine. AGY_PERMISSION_DENIED is not auto-retried.',
+    workflows: {
+      gflow: 'Use AGY to prepare manifests, prompts, and assets; execute production gflow commands in a separately authorized host step after verifying tool availability.',
+    },
+    permission_denied_policy: 'no_auto_retry',
+  };
+}
+
 /**
  * Step 1 of unified orchestration (shared by MCP, HTTP POST /api/runs, and CLI):
  * plans single vs parallel disjoint workers, validates & normalizes fileSets against sandbox policy, and persists tasks.
@@ -766,7 +833,12 @@ export async function createOrchestratedRun(db, {
   const normFileSets = validateDeclaredFileSets(fileSets === undefined ? [] : fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
   const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
-  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+  const rawPlan = planExecution(db, { prompt, member, role, intent: resolvedIntent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+  const hasAgyImplementWorker = resolvedIntent === 'implement'
+    && (isAgyMember(db, member) || rawPlan.workers.some((w) => isAgyMember(db, w.member)));
+  const plan = hasAgyImplementWorker
+    ? { ...rawPlan, capability_note: buildAgyImplementCapabilityNote() }
+    : rawPlan;
   const wantWorktree = useWorktree !== null ? Boolean(useWorktree) : (resolvedIntent === 'implement' && isGitRepo(dir));
   const isPinned = Boolean(member && member !== 'auto');
 
