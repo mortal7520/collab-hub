@@ -65,7 +65,7 @@ export function selectEngine(db, {
   const now = nowIso();
   const banned = new Set(exclude || []);
   const agents = listAgents(db, { onlyEnabled: true });
-  if (!Array.isArray(requiredCapabilities)) throw makeError('INVALID_ARGUMENT', 'required_capabilities must be an array');
+  if (!Array.isArray(requiredCapabilities)) throw makeError('INVALID_ARGUMENT', 'required_capabilities must be an array', { status_code: 400 });
   const requiresLocalCommand = requiredCapabilities.some(isLocalCommandCap);
 
   const isEligible = (a, isAuto) => {

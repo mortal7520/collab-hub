@@ -243,7 +243,7 @@ async function handlePostRoutes(ctx, req, res, p, url) {
       prompt: body.prompt || '', title: body.title || '', member: body.member || 'auto',
       role: body.role || 'implementer', intent: body.intent,
       projectDir: body.project_dir || cfg.workspaceRoot, fileSets: body.file_sets === undefined ? [] : body.file_sets,
-      requiredCapabilities: Array.isArray(body.required_capabilities) ? body.required_capabilities : [],
+      requiredCapabilities: body.required_capabilities,
       useWorktree: body.use_worktree !== undefined ? Boolean(body.use_worktree) : null,
       verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null,
       maxCiRounds: body.max_ci_rounds || 2, cfg,

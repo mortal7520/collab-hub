@@ -7,6 +7,9 @@ import { openDb } from '../core/db.mjs';
 import { createOrchestratedRun } from '../core/workflow.mjs';
 import { selectEngine } from '../drivers/index.mjs';
 
+import { handleMcpJsonRpc } from '../surface/mcp.mjs';
+import { routeHttpRequest } from '../surface/http-routes.mjs';
+
 function makeTempProjectDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'collab-hub-agy-preflight-'));
 }
@@ -285,6 +288,28 @@ test('verify_cmd keeps shell-free regex intact, improves UNSAFE_VERIFY_CMD for q
         },
       );
     }
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP and HTTP must not drop malformed command requirements before AGY selection', async () => {
+  const db = openDb(':memory:');
+  const dir = makeTempProjectDir();
+  const cfg = makeTestCfg(dir);
+  try {
+    const args = { prompt: 'Prepare files', member: 'agy', intent: 'implement', required_capabilities: 'local_command', project_dir: dir, use_worktree: false };
+    const result = await handleMcpJsonRpc(db, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'collab_run', arguments: args },
+    }, cfg);
+    const code = JSON.parse(result.result.content[0].text).code;
+    await assert.rejects(() => routeHttpRequest({
+      db, cfg, boundPort: 5290, readJsonBody: async () => args, sendJson() {}, broadcast() {},
+      isPaired: () => false, guards: { assertPostGuard() {} }, pendingPlans: new Map(),
+    }, { method: 'POST', url: '/api/runs', headers: {} }, {}), { code: 'INVALID_ARGUMENT', status_code: 400 });
+    assert.equal(code, 'INVALID_ARGUMENT');
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n, 0);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -152,7 +152,7 @@ async function handleRun(db, args, cfg) {
     role: args.role || 'implementer', intent: args.intent,
     projectDir: args.project_dir || cfg.workspaceRoot,
     fileSets: args.file_sets === undefined ? [] : args.file_sets,
-    requiredCapabilities: Array.isArray(args.required_capabilities) ? args.required_capabilities : [],
+    requiredCapabilities: args.required_capabilities,
     useWorktree: args.use_worktree !== undefined ? Boolean(args.use_worktree) : null,
     verifyCmd: args.verify_cmd || null,
     sandboxProfile: args.sandbox_profile || null,
