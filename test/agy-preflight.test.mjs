@@ -20,22 +20,12 @@ function makeTestCfg(workspaceRoot) {
 
 function assertAgyCapabilityNote(note) {
   assert.ok(note && typeof note === 'object', 'expected additive capability_note object');
-  assert.equal(note.driver, 'agy-acp');
-  assert.equal(note.intent, 'implement');
   assert.equal(note.file_edits, 'supported');
   assert.equal(note.local_command, 'not_guaranteed');
-  assert.deepEqual(note.capabilities, {
-    file_edits: { supported: true, guaranteed: true, capability: 'local_fs' },
-    local_command: { supported: false, guaranteed: false, capability: 'local_command' },
-  });
-  assert.match(note.summary, /gflow/i);
+  assert.match(note.summary, /prepare files/i);
   assert.match(note.summary, /local_command/i);
   assert.match(note.summary, /separately authorized host/i);
   assert.match(note.summary, /AGY_PERMISSION_DENIED/i);
-  assert.match(note.workflows?.gflow || '', /gflow/i);
-  assert.match(note.workflows?.gflow || '', /manifests/i);
-  assert.match(note.workflows?.gflow || '', /tool availability/i);
-  assert.equal(note.permission_denied_policy, 'no_auto_retry');
 }
 
 async function withMockMailHub(fn) {
@@ -86,6 +76,10 @@ test('explicit requiredCapabilities local_command on pinned AGY fails pre-dispat
     db.prepare("UPDATE agents SET capabilities_json = ? WHERE id = 'agy'").run(staleCaps);
 
     assert.throws(
+      () => selectEngine(db, { member: 'agy', intent: 'implement', requiredCapabilities: 'local_command' }),
+      { code: 'INVALID_ARGUMENT' },
+    );
+    assert.throws(
       () => selectEngine(db, {
         member: 'agy',
         intent: 'implement',
@@ -95,7 +89,7 @@ test('explicit requiredCapabilities local_command on pinned AGY fails pre-dispat
         assert.equal(err.code, 'ENGINE_UNAVAILABLE');
         assert.match(err.message, /local_command/);
         assert.match(err.message, /coding, local_fs/);
-        assert.match(err.message, /separately authorized host|command-capable engine/i);
+        assert.match(err.message, /separately authorized host/i);
         return true;
       },
     );

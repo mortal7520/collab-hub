@@ -23,12 +23,9 @@ CollabHub is a modular, local-first orchestration control plane wiring real MIT/
 - Outbound external writes (including GitHub bus handoffs for OpenAI Dots) and destructive worktree/branch merges require explicit Tier-2 human approval.
 - Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_STOP_GATE=remind|block|off` configures end-of-turn review reminders; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
 
-## AGY Native Implement Preflight & Safe `verify_cmd`
+## AGY native editing and local commands
 
-- **File edits vs `local_command`**: Pinned `agy` with explicit `intent="implement"` runs AGY native implement (`--mode accept-edits`), which supports local file edits (`coding`, `local_fs`) only and does not guarantee `local_command` execution (even if stale agent metadata advertises `local_command`). Permissions are never inferred from prompt text.
-- **Explicit capability declaration (CLI & MCP)**: When a task requires shell or local tool execution, declare `local_command` explicitly—CLI `--caps local_command` or MCP `collab_run` `required_capabilities: ["local_command"]`. Combining `local_command` with pinned `member="agy"` fails pre-dispatch with `ENGINE_UNAVAILABLE` (zero tasks or processes launched); either remove `local_command` when AGY only edits files, or route to a command-capable engine (`codex`, `claude`, `gemini`, `dsh`, or `member="auto"`).
-- **External CLI / `gflow` workflow**: Use AGY (`intent="implement"`) to edit and prepare manifests, prompts, configs, and assets; execute production `gflow` or other CLI invocations in a separately authorized host step after verifying tool availability (for example via `collab_status(verify_tools=true)`, `collab-hub doctor`, or host binary checks).
-- **No auto-retry on permission denied**: `AGY_PERMISSION_DENIED` is never auto-retried and never escalates sandbox, ACP, or approval settings; split file preparation from host command execution instead.
-- **Safe `verify_cmd` examples**: `verify_cmd` strings are validated shell-free and reject `|`, `&`, `;`, `<`, `>`, backticks, `$`, and newlines—including `<`/`>` inside quoted Python `-c` expressions such as `>=` (which fails with `UNSAFE_VERIFY_CMD` without echoing raw command text). Use `operator.ge` without `;` or move checks into a script:
-  - `python -c "assert __import__('operator').ge(2, 1)"`
-  - `python check.py`
+- Pin `member="agy"` with `intent="implement"` for native file edits (`coding,local_fs`) within the sandbox. ACP remains plan-only. A prompt cannot grant command access.
+- If a local tool must run, explicitly require `local_command` via CLI `--caps coding,local_fs,local_command` or MCP `required_capabilities: ["coding","local_fs","local_command"]`. Pinned AGY rejects this before dispatch with `ENGINE_UNAVAILABLE`, even if cached metadata claims support. Do not switch members or retry a permission denial automatically.
+- For gflow, assign only manifest and asset preparation to AGY. Verify the executable, inputs and permissions on the intended host before a separately authorized production step. Stop on `AGY_PERMISSION_DENIED`. Never use CI to run production commands.
+- The shell-free `verify_cmd` string guard rejects pipes, chaining, redirects and even quoted `>=`. Prefer `python check.py` with the comparison in a trusted script. For an inline comparison use `python -c "assert __import__('operator').ge(4, 3)"` without a semicolon.

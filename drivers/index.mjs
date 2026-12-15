@@ -42,15 +42,8 @@ export function inferTaskDomain(prompt = '', role = 'implementer', requiredCapab
 }
 
 const AGY_PINNED_IMPLEMENT_CAPS = Object.freeze(['coding', 'local_fs']);
-const AGY_LOCAL_COMMAND_CAP = 'local_command';
-const AGY_LOCAL_COMMAND_REASON = 'missing_capability:local_command';
-
 function isLocalCommandCap(cap) {
-  return String(cap || '').trim().toLowerCase() === AGY_LOCAL_COMMAND_CAP;
-}
-
-function buildAgyLocalCommandErrorMessage(member) {
-  return `Engine "${member}" unavailable (${AGY_LOCAL_COMMAND_REASON}): AGY pinned native implement supports local file edits (coding, local_fs) but does not guarantee local_command execution. Route command execution to a command-capable engine (e.g. codex, claude, gemini, dsh, or member="auto"), or remove local_command if AGY only prepares files/manifests for separately authorized host invocation.`;
+  return String(cap || '').trim().toLowerCase() === 'local_command';
 }
 
 function withDerivedAgentAccess(agent, { isAuto, intent }) {
@@ -72,17 +65,17 @@ export function selectEngine(db, {
   const now = nowIso();
   const banned = new Set(exclude || []);
   const agents = listAgents(db, { onlyEnabled: true });
-  const reqCaps = Array.isArray(requiredCapabilities) ? requiredCapabilities : [];
-  const requiresLocalCommand = reqCaps.some(isLocalCommandCap);
+  if (!Array.isArray(requiredCapabilities)) throw makeError('INVALID_ARGUMENT', 'required_capabilities must be an array');
+  const requiresLocalCommand = requiredCapabilities.some(isLocalCommandCap);
 
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
     if (isAuto && a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
     const effective = withDerivedAgentAccess(a, { isAuto, intent });
     if (a.driver === 'agy-acp' && requiresLocalCommand) {
-      return { ok: false, reason: AGY_LOCAL_COMMAND_REASON, message: buildAgyLocalCommandErrorMessage(a.id) };
+      return { ok: false, reason: 'missing_capability:local_command' };
     }
-    if (reqCaps.length && !reqCaps.every((c) => effective.capabilities.includes(c))) {
+    if (requiredCapabilities.length && !requiredCapabilities.every((c) => effective.capabilities.includes(c))) {
       return { ok: false, reason: 'missing_capability' };
     }
     const cd = getActiveCooldown(db, a.id, 'default', now);
@@ -96,7 +89,10 @@ export function selectEngine(db, {
     const picked = agents.find((a) => a.id === member);
     if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
     const check = isEligible(picked, false);
-    if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', check.message || `Engine "${member}" unavailable (${check.reason})`);
+    if (check.reason === 'missing_capability:local_command') {
+      throw makeError('ENGINE_UNAVAILABLE', 'AGY cannot guarantee local_command. Use native implement for file preparation only (coding, local_fs) and a separately authorized host for commands.');
+    }
+    if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
     return { agent: check.agent, fallback_used: false, skipped: [], domain: null };
   }
 
