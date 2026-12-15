@@ -1146,6 +1146,16 @@ test('AGY native fails on session/model mismatch, permission_denied, result erro
     })];
     const deniedScopeCases = [
       {
+        name: 'conflicting tool and action cannot establish read scope',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', action: 'write_file', path: insidePath }]),
+        mustInclude: ['read_scope=unknown'],
+      },
+      {
+        name: 'conflicting nested denial tool cannot establish read scope',
+        stdoutLines: [JSON.stringify({ event: 'tool_result', denied: true, tool: 'read_file', path: insidePath, error: { tool: 'write_file' } })],
+        mustInclude: ['read_scope=unknown'],
+      },
+      {
         name: 'read_file inside tree via direct path',
         stdoutLines: mkDeniedResult([{ tool: 'read_file', path: insidePath, detail: 'RAW_DENIAL_DETAIL' }]),
         mustInclude: ['read_file', 'read_scope=inside_tree'],
