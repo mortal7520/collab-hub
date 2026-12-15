@@ -1146,6 +1146,18 @@ test('AGY native fails on session/model mismatch, permission_denied, result erro
     })];
     const deniedScopeCases = [
       {
+        name: 'untyped denial must not borrow read_file from the enclosing result',
+        stdoutLines: [JSON.stringify({ event: 'result', result: {
+          tool: 'read_file', denied_actions: [{ path: insidePath }], status: 'SUCCESS', conversation_id: 'conv-scope',
+        } })],
+        mustInclude: ['unknown', 'read_scope=unknown'],
+      },
+      {
+        name: 'untyped action remains visible as unknown alongside a read',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: insidePath }, {}]),
+        mustInclude: ['read_file, unknown', 'read_scope=unknown'],
+      },
+      {
         name: 'conflicting tool and action cannot establish read scope',
         stdoutLines: mkDeniedResult([{ tool: 'read_file', action: 'write_file', path: insidePath }]),
         mustInclude: ['read_scope=unknown'],

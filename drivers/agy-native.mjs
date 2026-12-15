@@ -342,12 +342,13 @@ function deniedSummary(sources, cwd) {
   const actions = sources.flatMap(s => Array.isArray(s.denied_actions) ? s.denied_actions : []);
   const evidence = [...actions, ...sources];
   const tools = new Set(evidence.flatMap(deniedToolNames));
+  if (actions.some(action => !deniedToolNames(action).length)) tools.add('unknown');
   const names = [...tools].slice(0, 5).join(', ') || 'unknown';
   if (!tools.has('read_file')) return names;
   const paths = new Set(evidence.filter(isPlainObject).flatMap(structuredPaths));
   const target = actions.length ? actions[0] : sources.find(s => deniedToolNames(s).includes('read_file'));
   const unique = tools.size === 1 && actions.length <= 1 && paths.size === 1;
-  const scope = unique && isPlainObject(target)
+  const scope = unique && isPlainObject(target) && deniedToolNames(target).includes('read_file')
     ? classifyLexicalReadScope(structuredPaths(target)[0], cwd)
     : 'unknown';
   return `${names} read_scope=${scope}`;
