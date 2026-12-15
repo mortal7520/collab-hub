@@ -1133,6 +1133,121 @@ test('AGY native fails on session/model mismatch, permission_denied, result erro
       );
     }
 
+    // AGY_PERMISSION_DENIED emits only allowlisted tool names + lexical read_scope for read_file, never raw paths/labels/body
+    const insidePath = path.join(h.workDir, 'src', 'inside-secret.mjs');
+    const insideDotDotName = path.join(h.workDir, '..dotfile-inside.txt');
+    const insideSubTraversal = `${h.workDir}${path.sep}sub${path.sep}..${path.sep}kept-inside.mjs`;
+    const siblingPath = path.join(path.dirname(h.workDir), `${path.basename(h.workDir)}-sibling`, 'outside-secret.env');
+    const escapeTraversalPath = `${h.workDir}${path.sep}sub${path.sep}..${path.sep}..${path.sep}escaped-secret.env`;
+    const mixedFlavorPath = process.platform === 'win32' ? '/etc/mixed-secret.conf' : 'C:\\mixed-secret.conf';
+    const mkDeniedResult = (deniedActions) => [JSON.stringify({
+      event: 'result',
+      result: { conversation_id: 'conv-scope', status: 'SUCCESS', response: 'RAW_RESPONSE_BODY', denied_actions: deniedActions },
+    })];
+    const deniedScopeCases = [
+      {
+        name: 'read_file inside tree via direct path',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: insidePath, detail: 'RAW_DENIAL_DETAIL' }]),
+        mustInclude: ['read_file', 'read_scope=inside_tree'],
+      },
+      {
+        name: 'read_file inside tree dotdot-prefixed filename via input.file_path',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', input: { file_path: insideDotDotName }, reason: 'RAW_DENIAL_DETAIL' }]),
+        mustInclude: ['read_file', 'read_scope=inside_tree'],
+      },
+      {
+        name: 'read_file inside tree with lexical in-tree .. via args.filePath',
+        stdoutLines: mkDeniedResult([{ action: 'read_file', args: { filePath: insideSubTraversal } }]),
+        mustInclude: ['read_file', 'read_scope=inside_tree'],
+      },
+      {
+        name: 'read_file sibling prefix dir is outside_tree',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: siblingPath, detail: 'RAW_DENIAL_DETAIL' }]),
+        mustInclude: ['read_file', 'read_scope=outside_tree'],
+      },
+      {
+        name: 'read_file lexical traversal escaping cwd is outside_tree',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', input: { path: escapeTraversalPath }, message: 'RAW_DENIAL_DETAIL' }]),
+        mustInclude: ['read_file', 'read_scope=outside_tree'],
+      },
+      {
+        name: 'read_file relative path stays unknown',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: 'src/rel-secret.mjs' }]),
+        mustInclude: ['read_file', 'read_scope=unknown'],
+      },
+      {
+        name: 'read_file ignores command/prose paths and stays unknown',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', command: `cat ${insidePath}`, detail: `Blocked ${insidePath}` }]),
+        mustInclude: ['read_file', 'read_scope=unknown'],
+      },
+      {
+        name: 'read_file mixed posix/win32 path stays unknown',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: mixedFlavorPath }]),
+        mustInclude: ['read_file', 'read_scope=unknown'],
+      },
+      {
+        name: 'read_file ambiguous conflicting paths stay unknown',
+        stdoutLines: mkDeniedResult([{ tool: 'read_file', path: insidePath, input: { file_path: siblingPath } }]),
+        mustInclude: ['read_file', 'read_scope=unknown'],
+      },
+      {
+        name: 'multiple denied actions prefer read_scope=unknown',
+        stdoutLines: mkDeniedResult([
+          { tool: 'read_file', path: insidePath },
+          { tool: 'write_file', path: insidePath },
+        ]),
+        mustInclude: ['read_file', 'write_file', 'read_scope=unknown'],
+      },
+      {
+        name: 'non-allowlisted tool emits unknown without leaking raw label or path',
+        stdoutLines: mkDeniedResult([{ tool: 'secret_custom_tool', path: insidePath, detail: 'RAW_DENIAL_DETAIL' }]),
+        mustInclude: ['unknown'],
+        mustExclude: ['read_scope='],
+      },
+      {
+        name: 'explicit permission_denied event never leaks raw detail or path',
+        stdoutLines: [JSON.stringify({ event: 'permission_denied', detail: `RAW_DENIAL_DETAIL ${siblingPath}` })],
+        mustInclude: ['AGY native permission denied'],
+        mustExclude: ['read_scope='],
+      },
+      {
+        name: 'explicit denied flag with non-allowlisted tool emits unknown without leaking raw label/message',
+        stdoutLines: [JSON.stringify({ event: 'tool_result', denied: true, tool: 'secret_custom_tool', message: `RAW_DENIAL_DETAIL ${insidePath}` })],
+        mustInclude: ['unknown'],
+        mustExclude: ['read_scope='],
+      },
+      {
+        name: 'explicit denied flag with read_file emits lexical read_scope without leaking path/message',
+        stdoutLines: [JSON.stringify({ event: 'tool_result', status: 'DENIED', tool: 'read_file', args: { file_path: siblingPath }, message: `RAW_DENIAL_DETAIL ${siblingPath}` })],
+        mustInclude: ['read_file', 'read_scope=outside_tree'],
+      },
+    ];
+    const forbiddenLeaks = [
+      insidePath, siblingPath, escapeTraversalPath, mixedFlavorPath,
+      'inside-secret.mjs', '..dotfile-inside.txt', 'kept-inside.mjs',
+      'outside-secret.env', 'escaped-secret.env', 'rel-secret.mjs', 'mixed-secret.conf',
+      'secret_custom_tool', 'RAW_DENIAL_DETAIL', 'RAW_RESPONSE_BODY',
+    ];
+    for (const tc of deniedScopeCases) {
+      h.setScenario({ exitCode: 0, stdoutLines: tc.stdoutLines });
+      await assert.rejects(
+        () => runEngineTurn(db, agyAgent, { cwd: h.workDir, prompt: 'Apply fix', intent: 'implement', cfg: h.cfg }),
+        (err) => {
+          assert.equal(err.code, 'AGY_PERMISSION_DENIED', `${tc.name}: got ${err.code} (${err.message})`);
+          for (const tok of tc.mustInclude) {
+            assert.ok(err.message.includes(tok), `${tc.name}: expected "${tok}" in "${err.message}"`);
+          }
+          for (const tok of (tc.mustExclude || [])) {
+            assert.ok(!err.message.includes(tok), `${tc.name}: unexpected "${tok}" in "${err.message}"`);
+          }
+          for (const leak of forbiddenLeaks) {
+            assert.ok(!err.message.includes(leak), `${tc.name}: leaked "${leak}" in "${err.message}"`);
+          }
+          return true;
+        },
+      );
+    }
+
     // Allowed permission frames, legitimate progress, and arbitrary tool output mentioning failure/model still succeed
     h.setScenario({
       exitCode: 0,

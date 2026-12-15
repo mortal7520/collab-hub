@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { makeError, parseRetryAfterSeconds, safeJsonParse } from '../core/config.mjs';
 import {
   RATE_LIMIT_RE,
@@ -42,7 +43,17 @@ const RETRY_FIELDS = [
   ['retry_after_s', 1], ['retryAfterS', 1], ['retry_after_seconds', 1], ['retryAfterSeconds', 1],
   ['retry_after', 1], ['retryAfter', 1], ['retry_after_ms', 0.001], ['retryAfterMs', 0.001],
 ];
-const DENIED_ACTION_KEYS = ['action', 'tool', 'name', 'type'];
+const DENIED_ACTION_KEYS = ['tool', 'action', 'name', 'type'];
+const ALLOWED_DENIED_TOOLS = new Set([
+  'read_file', 'write_file', 'edit_file', 'delete_file', 'list_dir',
+  'list_files', 'search_files', 'find_files', 'grep', 'glob',
+  'command', 'run_command', 'shell', 'bash', 'exec',
+  'web_fetch', 'web_search', 'network', 'mcp',
+]);
+const READ_PATH_KEYS = ['path', 'file_path', 'filePath'];
+const READ_ARG_KEYS = ['input', 'args'];
+const WIN32_ABS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const POSIX_DRIVE_PREFIX_RE = /^\/[A-Za-z]:(?:\/|$)/;
 const DENIED_SIGNAL_KEYS = ['code', 'status', 'error_code', 'errorCode', 'outcome', 'decision', 'verdict'];
 const MODEL_KEYS = ['model', 'model_id', 'modelId', 'model_name', 'modelName'];
 const SESSION_ID_KEYS = ['conversation_id', 'conversationId', 'session_id', 'sessionId'];
@@ -143,19 +154,74 @@ function classifyAgyError(rawError, fallbackCode, extraSources = [], retrySource
   return makeError(is429 ? 'RATE_LIMITED' : fallbackCode, safeDetail, extra);
 }
 
+function normalizeDeniedToolName(raw) {
+  if (typeof raw !== 'string') return 'unknown';
+  const norm = raw.trim().toLowerCase();
+  return ALLOWED_DENIED_TOOLS.has(norm) ? norm : 'unknown';
+}
+
 function extractDeniedActionLabel(item) {
   const raw = typeof item === 'string' ? item : pickFirstString(item, DENIED_ACTION_KEYS);
-  return redactSecrets(raw).slice(0, 40);
+  return normalizeDeniedToolName(raw);
 }
 
 function summarizeDeniedActions(actions) {
   const labels = [];
+  let hasReadFile = false;
   for (const item of actions) {
     const clean = extractDeniedActionLabel(item);
-    if (clean && !labels.includes(clean)) labels.push(clean);
-    if (labels.length >= 5) break;
+    if (clean === 'read_file') hasReadFile = true;
+    if (labels.length < 5 && !labels.includes(clean)) labels.push(clean);
   }
-  return labels.join(', ');
+  return { summary: labels.join(', '), hasReadFile };
+}
+
+function detectAbsolutePathFlavor(p) {
+  if (typeof p !== 'string' || !p || /[\0\r\n]/.test(p)) return null;
+  if (WIN32_ABS_DRIVE_RE.test(p)) return p.slice(2).includes(':') ? null : 'win32';
+  if (p.startsWith('/')) {
+    return (p.startsWith('//') || p.includes('\\') || POSIX_DRIVE_PREFIX_RE.test(p)) ? null : 'posix';
+  }
+  return null;
+}
+
+function collectReadPathContainers(roots) {
+  const containers = [];
+  for (const root of roots) {
+    if (!isPlainObject(root)) continue;
+    containers.push(root);
+    for (const argKey of READ_ARG_KEYS) {
+      if (isPlainObject(root[argKey])) containers.push(root[argKey]);
+    }
+  }
+  return containers;
+}
+
+function extractStructuredReadPath(roots) {
+  let found = null;
+  for (const obj of collectReadPathContainers(roots)) {
+    for (const key of READ_PATH_KEYS) {
+      if (!Object.hasOwn(obj, key)) continue;
+      const val = obj[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val !== 'string' || !val.trim()) return null;
+      if (found !== null && found !== val) return null;
+      found = val;
+    }
+  }
+  return found;
+}
+
+function classifyLexicalReadScope(targetPath, cwd) {
+  const cwdFlavor = detectAbsolutePathFlavor(cwd);
+  const targetFlavor = detectAbsolutePathFlavor(targetPath);
+  if (!cwdFlavor || !targetFlavor || cwdFlavor !== targetFlavor) return 'unknown';
+  const pathImpl = cwdFlavor === 'win32' ? path.win32 : path.posix;
+  const rel = pathImpl.relative(cwd, targetPath);
+  if (rel === '..' || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel)) {
+    return 'outside_tree';
+  }
+  return 'inside_tree';
 }
 
 export function buildAgyNativeImplementArgs({ sessionId = null } = {}) {
@@ -249,34 +315,53 @@ function hasDeniedFlag(obj) {
   return DENIED_SIGNAL_KEYS.some((k) => isDeniedSignal(obj[k]));
 }
 
-function checkDeniedActions(deniedActions) {
+function checkDeniedActions(deniedActions, cwd = null) {
   if (deniedActions === undefined || deniedActions === null) return null;
   if (!Array.isArray(deniedActions)) {
     return makeError('AGY_INVALID_RESULT', 'AGY native result denied_actions must be an array');
   }
   if (!deniedActions.length) return null;
-  const summary = summarizeDeniedActions(deniedActions);
-  const detail = summary
-    ? `AGY native execution denied ${deniedActions.length} action(s): ${summary}`
-    : `AGY native execution denied ${deniedActions.length} action(s)`;
+  const { summary, hasReadFile } = summarizeDeniedActions(deniedActions);
+  let detail = `AGY native execution denied ${deniedActions.length} action(s): ${summary}`;
+  if (hasReadFile) {
+    const scope = deniedActions.length === 1
+      ? classifyLexicalReadScope(extractStructuredReadPath([deniedActions[0]]), cwd)
+      : 'unknown';
+    detail = `${detail} read_scope=${scope}`;
+  }
   return makeError('AGY_PERMISSION_DENIED', detail, { denied_count: deniedActions.length });
 }
 
-function makeDeniedError(raw, fallback) {
-  const detail = extractErrorDetail(raw) || fallback;
-  return makeError('AGY_PERMISSION_DENIED', redactSecrets(detail).slice(0, 320));
-}
-
-function checkExplicitDenied(obj, fallback = 'AGY native execution denied') {
-  if (!isPlainObject(obj)) return null;
-  return checkDeniedActions(obj.denied_actions) || (hasDeniedFlag(obj) ? makeDeniedError(obj.error || obj, fallback) : null);
-}
-
-function checkDeniedIn(objects, fallback = 'AGY native execution denied') {
-  for (const obj of objects) {
-    const err = checkExplicitDenied(obj, fallback);
-    if (err) return err;
+function extractRawDeniedAction(sources) {
+  for (const key of DENIED_ACTION_KEYS) {
+    for (const obj of sources) {
+      const val = pickFirstString(obj, [key]);
+      if (val) return val;
+    }
   }
+  return '';
+}
+
+function makeDeniedError(raw, fallback, cwd = null, extra = null) {
+  const sources = [raw, extra].filter(isPlainObject);
+  const rawAction = extractRawDeniedAction(sources);
+  if (!rawAction) return makeError('AGY_PERMISSION_DENIED', fallback);
+  const tool = normalizeDeniedToolName(rawAction);
+  if (tool !== 'read_file') return makeError('AGY_PERMISSION_DENIED', `${fallback}: ${tool}`);
+  const scope = classifyLexicalReadScope(extractStructuredReadPath(sources), cwd);
+  return makeError('AGY_PERMISSION_DENIED', `${fallback}: read_file read_scope=${scope}`);
+}
+
+function checkExplicitDenied(obj, fallback = 'AGY native execution denied', cwd = null, extra = null) {
+  if (!isPlainObject(obj)) return null;
+  return checkDeniedActions(obj.denied_actions, cwd)
+    || (hasDeniedFlag(obj) ? makeDeniedError(obj, fallback, cwd, extra) : null);
+}
+
+function checkContainerDenied(obj, fallback, cwd) {
+  const err = checkExplicitDenied(obj, fallback, cwd, obj.error);
+  if (err) return err;
+  if (isPlainObject(obj.error)) return checkExplicitDenied(obj.error, fallback, cwd, obj);
   return null;
 }
 
@@ -302,19 +387,18 @@ function getContainerSources(obj) {
   return isPlainObject(obj.error) ? [obj, obj.error] : [obj];
 }
 
-function getFrameSignalSources(frame) {
-  return getFrameContainers(frame).flatMap(getContainerSources);
-}
-
 function isDeniedContainer(obj, frame) {
   if (obj === frame && isDeniedSignal(frame.event)) return true;
   return checkExplicitDenied(obj)?.code === 'AGY_PERMISSION_DENIED'
     || (isPlainObject(obj.error) && checkExplicitDenied(obj.error)?.code === 'AGY_PERMISSION_DENIED');
 }
 
-function checkFrameDenied(frame, fallback = 'AGY native permission denied') {
-  return checkDeniedIn(getFrameSignalSources(frame), fallback)
-    || (isDeniedSignal(frame.event) ? makeDeniedError(frame.error || frame, fallback) : null);
+function checkFrameDenied(frame, fallback = 'AGY native permission denied', cwd = null) {
+  for (const obj of getFrameContainers(frame)) {
+    const err = checkContainerDenied(obj, fallback, cwd);
+    if (err) return err;
+  }
+  return isDeniedSignal(frame.event) ? makeDeniedError(frame, fallback, cwd, frame.error) : null;
 }
 
 function parseNumericCode(value) {
@@ -508,9 +592,9 @@ function recordDeniedOrResultError(state, err) {
   else state.resultError = err;
 }
 
-function handleResultFrame(state, outerFrame, expectedModel, failureErr = null) {
+function handleResultFrame(state, outerFrame, expectedModel, failureErr = null, cwd = null) {
   const payload = outerFrame.result;
-  const deniedErr = checkFrameDenied(outerFrame, isPlainObject(payload) ? 'AGY native execution denied' : 'AGY native permission denied');
+  const deniedErr = checkFrameDenied(outerFrame, isPlainObject(payload) ? 'AGY native execution denied' : 'AGY native permission denied', cwd);
   if (deniedErr) { recordDeniedOrResultError(state, deniedErr); return; }
   if (!isPlainObject(payload)) {
     state.resultError = makeError('AGY_INVALID_RESULT', 'AGY native result event missing valid result object');
@@ -521,7 +605,7 @@ function handleResultFrame(state, outerFrame, expectedModel, failureErr = null) 
   state.finalResult = { conversation_id: payload.conversation_id, response: payload.response.trim() };
 }
 
-function createAgyNativeStreamParser({ expectedSessionId = null, expectedModel = AGY_NATIVE_MODEL } = {}) {
+function createAgyNativeStreamParser({ expectedSessionId = null, expectedModel = AGY_NATIVE_MODEL, cwd = null } = {}) {
   const state = {
     invalidLines: 0, streamError: null, permissionError: null,
     modelError: null, sessionError: null, seenSessionId: expectedSessionId || null,
@@ -531,11 +615,11 @@ function createAgyNativeStreamParser({ expectedSessionId = null, expectedModel =
 
   function handleResultEvent(frame, failureErr) {
     if (state.duplicateResult) {
-      const deniedErr = checkFrameDenied(frame, 'AGY native permission denied');
+      const deniedErr = checkFrameDenied(frame, 'AGY native permission denied', cwd);
       if (deniedErr?.code === 'AGY_PERMISSION_DENIED') state.permissionError ||= deniedErr;
       return;
     }
-    handleResultFrame(state, frame, expectedModel, failureErr);
+    handleResultFrame(state, frame, expectedModel, failureErr, cwd);
   }
 
   function pushLine(rawLine) {
@@ -555,7 +639,7 @@ function createAgyNativeStreamParser({ expectedSessionId = null, expectedModel =
       return;
     }
     if (frame.event === 'result') { handleResultEvent(frame, failureErr); return; }
-    const deniedErr = checkFrameDenied(frame, 'AGY native permission denied');
+    const deniedErr = checkFrameDenied(frame, 'AGY native permission denied', cwd);
     if (deniedErr) { state.permissionError ||= deniedErr; return; }
     if (failureErr) {
       state.streamError ||= failureErr;
@@ -615,6 +699,7 @@ export async function runAgyNativeImplementTurn({
   const parser = createAgyNativeStreamParser({
     expectedSessionId: requestedSessionId,
     expectedModel: AGY_NATIVE_MODEL,
+    cwd,
   });
 
   const preserveVerifiedSession = (err) => {
