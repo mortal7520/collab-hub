@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { assertSafeGitRev, boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
+import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
   advanceCiRound, assertTaskResumableLive, attachTaskWorktree, createTask,
@@ -761,11 +762,16 @@ function validateDeclaredFileSets(fileSets, projectDir, intent, { requireNonEmpt
  * Step 1 of unified orchestration (shared by MCP, HTTP POST /api/runs, and CLI):
  * plans single vs parallel disjoint workers, validates & normalizes fileSets against sandbox policy, and persists tasks.
  */
-export async function createOrchestratedRun(db, {
+export async function createOrchestratedRun(db, opts = {}) {
+  const register = runReceipt(db, opts);
+  return register?.() ?? prepareRun(db, opts, register);
+}
+
+async function prepareRun(db, {
   prompt = '', title = '', member = 'auto', role = 'implementer', intent,
   projectDir = null, fileSets = [], requiredCapabilities = [], maxCiRounds = 2,
   useWorktree = null, verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(),
-} = {}) {
+}, register) {
   const resolvedIntent = resolveRunIntent(db, member, intent);
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
   const normFileSets = validateDeclaredFileSets(fileSets === undefined ? [] : fileSets, dir, resolvedIntent);
@@ -805,7 +811,8 @@ export async function createOrchestratedRun(db, {
   const task = createTask(db, {
     title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent,
     projectDir: dir, fileSets: normFileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
-  });
+  }, register);
+  if (task.replayed) return task;
   return { plan, task, _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent: resolvedIntent, flatFiles: plan.workers[0].files || [] } };
 }
 
@@ -1070,6 +1077,7 @@ export async function executeOrchestratedRun(db, created, {
 
 export async function runOrchestratedTask(db, opts = {}) {
   const created = await createOrchestratedRun(db, opts);
+  if (created.replayed) return created;
   if (!opts.execute) {
     const { _meta, ...pub } = created;
     return pub;

@@ -253,7 +253,7 @@ export function createTask(db, {
   projectDir = process.cwd(), fileSets = [], requiredCapabilities = [], worktreePath = null,
   branchName = null, baseRef = null, batchId = null, parentId = null, maxCiRounds = MAX_CI_ROUNDS,
   pinned = null, verifyCmd = null, sandboxProfile = null, wantWorktree = false,
-} = {}) {
+} = {}, registerRequest = null) {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
   const chosen = selectEngine(db, {
@@ -288,14 +288,16 @@ export function createTask(db, {
     throw makeError('CONSTRAINTS_TOO_LARGE', `Execution constraints (${constraintsBytes} bytes) exceed maximum ${MAX_CONSTRAINTS_JSON_BYTES} bytes`, { status_code: 400 });
   }
 
-  runInTx(db, () => {
+  const replay = runInTx(db, () => {
+    const prior = registerRequest?.(taskId);
+    if (prior) return prior;
     db.prepare(`INSERT INTO tasks
       (id, title, prompt, member, role, project_dir, status, parent_id, batch_id, worktree_path, branch_name, base_ref, file_set_json, boot_id, owner_pid, ci_round, max_ci_rounds, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
       .run(taskId, String(title || prompt.slice(0, 80)), String(prompt || ''), chosen.agent.id, role, path.resolve(projectDir), parentId, batchId, worktreePath, branchName, baseRef, fileSetJson, SERVER_BOOT_ID, process.pid, cappedCi, now, now);
     writeTaskConstraints(db, taskId, constraintsObj);
   });
-  return getTask(db, taskId);
+  return replay || getTask(db, taskId);
 }
 
 export function attachTaskWorktree(db, taskId, { worktreePath, branchName, baseRef, expectedExecGen = null }) {
