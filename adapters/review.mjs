@@ -120,6 +120,13 @@ function selectAutoBlindReviewer(db, agents, authorFamily, excluded) {
   return selectEngine(db, { member: 'auto', role: 'reviewer', intent: 'review', exclude: excluded }).agent;
 }
 
+function requireReviewText(turn) {
+  if (turn.dry_run || turn.ok === false || typeof turn.text !== 'string' || !turn.text.trim()) {
+    throw makeError('REVIEW_INCOMPLETE', 'No completed review response');
+  }
+  return turn.text;
+}
+
 export async function runBlindReview(db, {
   repoDir, baseRef = 'HEAD~1', headRef = 'HEAD', spec = '', taskId = null, workingTree = false,
   authorMember = null, reviewerMember = 'auto', compressDiff = false,
@@ -154,13 +161,14 @@ export async function runBlindReview(db, {
   const scope = {
     author: author.id, author_source, verified_commit_author: !workingTree, author_family: authorFamily,
     reviewer: reviewer.id, reviewer_family: reviewer.family, diff_truncated: packet.diff_truncated,
-    ok: !packet.diff_truncated,
-    review_status: packet.diff_truncated ? 'incomplete' : execute ? 'executed' : 'prepared',
-    ...(packet.diff_truncated ? {
-      error_code: 'REVIEW_SCOPE_INCOMPLETE', error: 'Diff truncated. Split the changes and review each complete diff.',
-    } : {}),
   };
-  if (!execute) return { ...scope, executed: false, packet };
+  if (packet.diff_truncated) {
+    return {
+      ...scope, ok: false, executed: false, review_status: 'incomplete', packet,
+      error_code: 'REVIEW_SCOPE_INCOMPLETE', error: 'Diff truncated. Split the changes and review each complete diff.',
+    };
+  }
+  if (!execute) return { ...scope, ok: true, executed: false, review_status: 'prepared', packet };
 
   const turn = await runEngineTurn(db, reviewer, { cwd: repoDir, prompt: packet.prompt, intent: 'review', cfg, testExecutor });
   const route = turn.model_route ? { model_route: turn.model_route } : {};
@@ -170,14 +178,12 @@ export async function runBlindReview(db, {
       pending_remote: true, external_id: turn.external_id || null, ...route,
     };
   }
-  if (turn.dry_run || turn.ok === false || typeof turn.text !== 'string' || !turn.text.trim()) {
-    throw makeError('REVIEW_INCOMPLETE', 'No completed review response');
-  }
-  const factLock = verifyFactLock ? await checkWriteHubFactLock({ draftText: turn.text, evidenceText: `${packet.stat}\n${packet.prompt}` }) : null;
+  const reviewText = requireReviewText(turn);
+  const factLock = verifyFactLock ? await checkWriteHubFactLock({ draftText: reviewText, evidenceText: `${packet.stat}\n${packet.prompt}` }) : null;
   return {
-    ...scope, executed: true, sem_ok: packet.sem.ok,
+    ...scope, ok: true, executed: true, review_status: 'executed', sem_ok: packet.sem.ok,
     contains_author_transcript: false,
     ...(factLock ? { fact_lock: factLock } : {}),
-    review_text: turn.text, ...route,
+    review_text: reviewText, ...route,
   };
 }

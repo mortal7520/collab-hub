@@ -32,17 +32,19 @@ function fixture(t) {
   return { db, git, repoDir, cfg };
 }
 
-function assertIncomplete(result, executed) {
+function assertIncomplete(result) {
   assert.equal(result.ok, false);
   assert.equal(result.diff_truncated, true);
   assert.equal(result.review_status, 'incomplete');
   assert.equal(result.error_code, 'REVIEW_SCOPE_INCOMPLETE');
-  assert.equal(result.executed, executed);
-  if (executed) assert.equal(result.review_text, 'PASS');
-  else assert.equal(result.packet.diff_truncated, true);
+  assert.equal(result.executed, false);
+  assert.equal(result.packet.diff_truncated, true);
+  assert.equal(result.review_text, undefined);
+  assert.equal(result.pending_remote, undefined);
+  assert.equal(result.external_id, undefined);
 }
 
-test('CLI and MCP expose incomplete commit previews and PASS cannot restore missing scope', async (t) => {
+test('CLI and MCP expose incomplete previews and execution stops before any reviewer call', async (t) => {
   const { db, git, repoDir, cfg } = fixture(t);
   git('checkout', '-q', '-b', 'collab/codex/intake');
   fs.writeFileSync(path.join(repoDir, 'data.txt'), large);
@@ -53,15 +55,17 @@ test('CLI and MCP expose incomplete commit previews and PASS cannot restore miss
       name: 'collab_review', arguments: { repo_dir: repoDir, reviewer_member: 'claude' },
     },
   }, cfg);
-  assertIncomplete(cli, false);
-  assertIncomplete(mcp.result.structuredContent, false);
-  const result = await runBlindReview(db, {
-    repoDir, cfg, reviewerMember: 'claude', execute: true, testExecutor: async () => ({ ok: true, text: 'PASS' }),
-  });
-  assertIncomplete(result, true);
-  assert.equal(result.verified_commit_author, true);
-  assert.equal(result.author_source, 'collab_branch');
-  assert.notEqual(result.author_family, result.reviewer_family);
+  assertIncomplete(cli);
+  assertIncomplete(mcp.result.structuredContent);
+  for (const response of [{ ok: true, text: 'PASS' }, { pending_remote: true, external_id: 'remote' }]) {
+    const testExecutor = t.mock.fn(async () => response);
+    const result = await runBlindReview(db, { repoDir, cfg, reviewerMember: 'claude', execute: true, testExecutor });
+    assert.equal(testExecutor.mock.callCount(), 0);
+    assertIncomplete(result);
+    assert.equal(result.verified_commit_author, true);
+    assert.equal(result.author_source, 'collab_branch');
+    assert.notEqual(result.author_family, result.reviewer_family);
+  }
 });
 
 test('working tree preserves host attribution and distinguishes pending, executed and clipped untracked files', async (t) => {
@@ -91,20 +95,23 @@ test('working tree preserves host attribution and distinguishes pending, execute
   assert.equal(done.diff_truncated, false);
   assert.equal(done.ok, true);
   fs.writeFileSync(file, 'x'.repeat(4001));
-  assertIncomplete(await run(), false);
-  const clipped = await run({ ok: true, text: 'PASS' });
-  assertIncomplete(clipped, true);
+  assertIncomplete(await run());
+  const testExecutor = t.mock.fn(async () => ({ ok: true, text: 'PASS' }));
+  const clipped = await runBlindReview(db, { ...opts, execute: true, testExecutor });
+  assert.equal(testExecutor.mock.callCount(), 0);
+  assertIncomplete(clipped);
   assert.equal(clipped.author_source, 'working_tree_host');
   assert.equal(clipped.verified_commit_author, false);
 });
 
-test('delegate blocks incomplete previews and executed reviews of the pinned task branch', async (t) => {
+test('delegate blocks incomplete pinned branches before review dispatch', async (t) => {
   const { db, repoDir, cfg } = fixture(t);
   for (const executeReview of [false, true]) {
+    const reviewer = t.mock.fn(async () => ({ ok: true, text: 'PASS' }));
     const result = await runDelegatePipeline(db, {
       repoDir, cfg, member: 'codex', reviewerMember: 'claude', prompt: 'update data', executeReview,
       testExecutor: async (_agent, { intent, cwd }) => {
-        if (intent === 'review') return { ok: true, text: 'PASS' };
+        if (intent === 'review') return reviewer();
         fs.writeFileSync(path.join(cwd, 'data.txt'), large);
         return { ok: true, text: 'updated' };
       },
@@ -116,7 +123,8 @@ test('delegate blocks incomplete previews and executed reviews of the pinned tas
     assert.equal(result.merge_status, 'blocked');
     assert.equal(result.review.status, 'incomplete');
     assert.equal(result.review.author_source, 'task_db');
-    assertIncomplete(result.review, executeReview);
+    assert.equal(reviewer.mock.callCount(), 0);
+    assertIncomplete(result.review);
   }
 });
 
