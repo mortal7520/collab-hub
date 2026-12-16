@@ -264,6 +264,19 @@ def check(browser):
     expect(el("#evidence")).to_have_attribute("open", "")
     expect(el("#evidence pre")).to_contain_text("extra")
     assert run("posts.length") == 1
+    pair()
+    run("fixture.approvals[0].expires_at=new Date(Date.now()+2200).toISOString();void eventRefresh()")
+    expect(el("#deadline")).to_contain_text("秒到期")
+    page.clock.fast_forward(3100)
+    expect(el("h1")).to_contain_text("已过期")
+    expect(el("[data-decide]")).to_have_count(0)
+    assert run("posts.length") == 1
+    reset()
+    el("#pairBar summary").click()
+    el("#pairCodeInput").fill("0000-0000")
+    el("#pairCodeInput").press("Enter")
+    expect(el(ALLOW)).to_be_enabled()
+    assert run("posts.map(x=>x.url)") == ["/api/pair"]
     ctx.close()
     assert not errors, errors
 

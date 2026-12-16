@@ -60,10 +60,9 @@
     .warn { color:var(--warn) }
     .empty { text-align:center; padding:24px 0 }
     .title { gap:8px; margin-bottom:var(--gap) }
-    .title .badge,.badge.warn:not(#pairBadge),.pill-bar span {
+    .badge.warn:not(#pairBadge),.pill-bar span {
       padding:3px 9px; border-radius:5px; background:var(--paper) }
-    .title .badge.warn,.badge.warn:not(#pairBadge) { background:var(--amber) }
-    .title .ok { background:var(--light) }
+    .badge.warn:not(#pairBadge) { background:var(--amber) }
     .lead { margin:8px 0 20px; color:var(--muted) }
     .scope { margin:16px 0; border-block:1px solid var(--line) }
     .row { padding:14px 0; gap:8px }
@@ -78,13 +77,23 @@
     .risk { padding:12px 16px; border-left:3px solid var(--warn); background:var(--amber); color:var(--warn) }
     summary { padding:11px 0; color:var(--muted); font-size:14px }
     summary:hover { color:var(--accent) }
-    .approval-actions,#pairBar { border-top:1px solid var(--line); padding-top:20px; margin-top:10px }
+    .approval-actions { border-top:1px solid var(--line); padding-top:20px; margin-top:10px }
     .approval-actions button { min-height:48px }
     .approval-actions small { flex:1 1 210px }
-    #pairBar { flex-direction:column; gap:8px }
-    #pairBar h2 { margin-bottom:0 }
-    #pairBar button { align-self:flex-start }
+    .reference { font-size:14px; color:var(--muted) }
+    .reference bdi { color:var(--ink); font:600 14px var(--mono); margin-left:4px }
+    #deadline.urgent { color:var(--err); font-weight:600 }
+    #btnAll { margin-top:12px; border:0; padding-inline:4px; color:var(--accent); background:transparent; text-decoration:underline; text-underline-offset:4px }
+    #pairBar { flex-direction:column; padding:0 0 12px; margin-bottom:20px; border-bottom:1px solid var(--line) }
+    .pair-intro { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px }
+    .pair-intro h2 { margin-bottom:4px }
+    .pair-intro p { font-size:14px; color:var(--muted) }
+    #pairBar summary { padding-bottom:6px; color:var(--accent) }
+    #pairBar label { flex:0 1 auto }
+    #pairBar .actions { align-items:flex-end }
     #pairCodeInput { width:13em }
+    #notice:empty { display:none }
+    #notice { scroll-margin-block:20px }
     pre { max-height:320px; padding:14px; margin:8px 0; overflow:auto; white-space:pre-wrap;
       background:var(--paper); border-radius:var(--radius) }
     .grid { display:grid; gap:var(--gap) }
@@ -117,6 +126,9 @@
       .badges .badge { font-size:12px }
       #btnRefresh { padding-left:0; font-size:13px }
       .headline { margin:0 4px 10px }
+      .reference,.reference bdi,#deadline { font-size:13px }
+      .title { gap:4px; margin-bottom:12px }
+      #btnPairHello { width:100%; min-height:48px }
       .repo { grid-template-columns:20px 1fr; gap:3px 8px; padding:9px 0 }
       .versions { grid-column:2; font-size:13px }
       .approval-actions { gap:8px; padding-top:12px }
@@ -153,16 +165,18 @@
     <section id="viewNeeds">
       <div class="headline" id="queue" hidden>
         <strong><span id="pendingAprCount"></span> 项待确认</strong>
-        <button id="btnAll" hidden>查看全部待办</button>
         <select id="choose" aria-label="切换申请" hidden></select>
       </div>
       <div class="card">
         <div id="notice" role="status" tabindex="-1"></div>
-        <div id="approvalsList">正在读取申请…</div>
         <div id="pairBar" style="display:none">
-          <h2>先配对此浏览器</h2>
-          <p>这一步只配对浏览器。之后，请核对申请并单独验证本次决定。</p>
-          <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
+          <div class="pair-intro">
+            <div>
+              <h2>先配对这个浏览器</h2>
+              <p>配对不会放行申请。核对内容后，再单独确认。</p>
+            </div>
+            <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
+          </div>
           <details>
             <summary>改用控制台的一次性配对码</summary>
             <div class="actions">
@@ -171,8 +185,10 @@
             </div>
           </details>
         </div>
+        <div id="approvalsList">正在读取申请…</div>
       </div>
-      <details class="history">
+      <button id="btnAll" hidden>返回全部待办</button>
+      <details class="history" id="recent" hidden>
         <summary>最近的决定与结果</summary>
         <div id="history"></div>
       </details>

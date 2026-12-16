@@ -225,6 +225,14 @@ function note(message, error = false) {
   $('notice').textContent = message;
 }
 
+function showDeadline(a) {
+  const line = $('deadline');
+  const seconds = Math.ceil((expires(a) - Date.now()) / 1000);
+  if (!line || !Number.isFinite(seconds) || seconds > 300) return;
+  line.className = 'urgent';
+  line.textContent = seconds > 0 ? `还有 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒到期` : '已到期';
+}
+
 function renderDesk(rows, pending) {
   const currentPending = pending.some(r => r.id === selected);
   if (currentPending || !selected) resultSince = 0;
@@ -242,7 +250,7 @@ function renderDesk(rows, pending) {
   const choose = $('choose');
   $('btnAll').hidden = !activeAddress;
   choose.hidden = !!activeAddress || choices.length < 2 && (!selected || !!a || !choices.length);
-  $('queue').hidden = choose.hidden && !activeAddress;
+  $('queue').hidden = choose.hidden;
   choose.innerHTML = (a ? '' : '<option value="">选择其他申请</option>') + choices.map(r => {
     const name = manifestOwners.has(r) ? '同步到 GitHub' : actions.get(r.action)?.[3].slice(2) || '未知操作';
     return `<option value="${esc(r.id)}">${esc(name)} ／ ${esc(r.id)}</option>`;
@@ -258,7 +266,9 @@ function renderDesk(rows, pending) {
   }
   $('pairBar').style.display = state.paired || (activeAddress && !a) ? 'none' : 'flex';
   if (state.paired) $('pairCodeInput').value = '';
+  if (a && statusOf(a) === 'pending') showDeadline(a);
   const history = rows.filter(r => statusOf(r) !== 'pending');
+  $('recent').hidden = !history.length;
   $('history').innerHTML = history.map(r => `<div class="row"><strong>${esc(decisions.get(statusOf(r)) || r.status)}</strong>
     <span class="meta">${esc(r.id)}</span><div>${esc(r.target_id)}</div></div>`).join('') || '暂无记录';
   if (a && uncertain.has(a.id) && statusOf(a) !== 'pending') {
@@ -276,7 +286,7 @@ function renderNeeds() {
 
   $('pendingAprCount').textContent = String(pending.length);
   $('blockedCount').textContent = String(blocked.length);
-  $('needsCount').textContent = String(pending.length);
+  $('needsCount').textContent = pending.length || '';
 
   renderDesk(state.approvals, pending);
 
@@ -301,7 +311,7 @@ function renderNeeds() {
 
 function renderRuns() {
   const tasks = state.tasks || [];
-  $('runsCount').textContent = String(tasks.length);
+  $('runsCount').textContent = tasks.length || '';
   $('runsList').innerHTML = tasks.length ? tasks.map((t) => {
     const cls = t.status === 'completed' ? 'ok' : (['failed', 'orphaned'].includes(t.status) ? 'err' : 'warn');
     return `
@@ -338,7 +348,7 @@ async function refresh() {
     state = data;
     online = true;
     $('connection').textContent = '';
-    $('healthBadge').textContent = '已连接';
+    $('healthBadge').textContent = '';
     $('version').textContent = `v${state.version}`;
     $('healthBadge').className = 'badge';
     const ac = state.audit_chain || { ok: false, count: 0 };
@@ -356,6 +366,7 @@ async function refresh() {
     online = false;
     lockControls();
     $('connection').textContent = '无法更新本机状态，已暂停审批。请检查服务后刷新。';
+    $('pairBadge').textContent = '';
     $('healthBadge').textContent = '连接失败';
     $('healthBadge').className = 'badge err';
   }
@@ -363,7 +374,7 @@ async function refresh() {
 
 const errors = new Map([
   ['WINHELLO_UNAVAILABLE', '本机暂不能使用 Windows Hello 配对，可改用控制台配对码。'],
-  ['HUMAN_PRESENCE_FAILED', '未通过本人验证。请检查系统提示后再决定。'],
+  ['HUMAN_PRESENCE_FAILED', '未通过本人验证。本次未生效，请检查 Windows Hello 提示后重试。'],
   ['HUMAN_AUTH_REQUIRED', '配对已失效，请重新配对。'],
   ['INVALID_PAIRING_CODE', '配对码无效或已使用。请核对控制台，或使用 Windows Hello。'],
   ['PAIRING_LOCKED', '配对码已锁定。请改用 Windows Hello。'],
@@ -388,8 +399,10 @@ async function respond(btn) {
   sequence++;
   lockControls();
   const body = pairing ? (viaCode ? { code } : { mode: 'winhello' }) : { approval_id: id, decision: decide };
-  note(viaCode ? '正在核对配对码…' : '正在等待系统验证，请查看 Windows Hello 窗口。');
+  const purpose = pairing ? '配对浏览器' : (decide === 'approve' ? '同意本次申请' : '拒绝本次申请');
+  note(viaCode ? '正在核对配对码…' : `正在等待 Windows Hello 验证（${purpose}）。请查看系统窗口，无需重复点击。`);
   $('notice').scrollIntoView({ block: 'nearest' });
+  let pairedNow = false;
   try {
     const result = await api(pairing ? '/api/pair' : '/api/approvals', {
       method: 'POST', body: JSON.stringify(body), signal: window.AbortSignal?.timeout?.(120000),
@@ -397,7 +410,8 @@ async function respond(btn) {
     if (pairing) {
       if (result.paired !== true) throw Error();
       $('pairCodeInput').value = '';
-      note('浏览器已配对。尚未提交任何决定。');
+      pairedNow = true;
+      note('配对已受理，正在核对浏览器状态…');
     } else {
       const receipt = result.approval;
       if (receipt?.id !== id || receipt.payload_sha256 !== row.payload_sha256
@@ -416,11 +430,18 @@ async function respond(btn) {
     }
   } finally {
     busy = false;
-    if (activeAddress !== address()) return followAddress();
-    online = false;
-    lockControls();
-    await refresh();
-    if ($('viewNeeds').style.display !== 'none') $('notice').focus();
+    if (activeAddress !== address()) await followAddress();
+    else {
+      online = false;
+      lockControls();
+      await refresh();
+      if (pairedNow && online) {
+        const pending = state.approvals.some(r => r.id === selected && statusOf(r) === 'pending');
+        if (!state.paired) note('浏览器未保留配对状态。请检查本站 Cookie 设置并刷新。', true);
+        else note(pending ? '浏览器已配对。请核对下方申请，再选择同意或拒绝。' : '浏览器已配对。');
+      }
+      if ($('viewNeeds').style.display !== 'none') $('notice').focus();
+    }
   }
 }
 
@@ -603,6 +624,20 @@ $('choose').onchange = () => {
   resultSince = 0;
   note('');
   renderNeeds();
+};
+
+// Expiry affects this view only. The server still checks its own clock.
+window.setInterval?.(() => {
+  if (busy || document.hidden || !online) return;
+  const a = state.approvals.find(row => row.id === selected && row.status === 'pending');
+  if (!a || !$('deadline') || !$('deadline').textContent) return;
+  if (statusOf(a) === 'expired') {
+    note('');
+    renderNeeds();
+  } else showDeadline(a);
+}, 1000);
+$('pairCodeInput').onkeydown = e => {
+  if (e.key === 'Enter' && !e.repeat && !e.isComposing) $('btnPairCode').click();
 };
 
 // Local tools can write requests without emitting an HTTP event.
