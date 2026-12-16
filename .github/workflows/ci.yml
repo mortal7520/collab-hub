@@ -67,5 +67,46 @@ jobs:
           execFileSync(outBin, ['dead-code', '--fail-on-issues', '--quiet'], { stdio: 'inherit' });
           execFileSync(outBin, ['dupes', '--fail-on-issues', '--quiet'], { stdio: 'inherit' });
           EOF
+      - name: Install pinned weave-driver for behavioral tests
+        shell: bash
+        run: |
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const { tools } = JSON.parse(fs.readFileSync('tools.json', 'utf8'));
+          const version = tools.find(t => t.name === 'weave-driver')?.version;
+          if (version !== '0.7.1') throw new Error('Update weave-driver archive hashes for the new version');
+          const { RUNNER_OS, RUNNER_ARCH, RUNNER_TEMP, GITHUB_ENV } = process.env;
+          const runner = `${RUNNER_OS}-${RUNNER_ARCH}`;
+          const asset = {
+            'Windows-X64': {
+              target: 'x86_64-pc-windows-msvc', file: 'weave-driver.exe',
+              sha256: 'ba9727c655b45e6e865ff20f12abec08c3c5b5ee6cb0369886a4dfa341343bf0',
+            },
+            'Linux-X64': {
+              target: 'x86_64-unknown-linux-gnu', file: 'weave-driver',
+              sha256: 'cab92e62f673212850f5089031c59d381d5bfb3d89d7bfb491647cd3f9fbcd19',
+            },
+          }[runner];
+          if (!asset) throw new Error(`Unsupported weave-driver runner: ${runner}`);
+
+          const url = `https://github.com/Ataraxy-Labs/weave/releases/download/v${version}/weave-driver-${asset.target}.tar.gz`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`Failed downloading ${url}: HTTP ${res.status}`);
+          const archive = Buffer.from(await res.arrayBuffer());
+          if (createHash('sha256').update(archive).digest('hex') !== asset.sha256) {
+            throw new Error(`SHA-256 mismatch for ${url}`);
+          }
+
+          const cwd = fs.mkdtempSync(path.resolve(RUNNER_TEMP, 'weave-driver-'));
+          execFileSync('tar', ['-xzf', '-', asset.file], { cwd, input: archive });
+          const bin = path.join(cwd, asset.file);
+          if (RUNNER_OS === 'Linux') fs.chmodSync(bin, 0o755);
+          execFileSync(bin, ['--version'], { stdio: 'inherit' });
+          fs.appendFileSync(GITHUB_ENV, `COLLAB_HUB_TOOL_WEAVE_DRIVER_BIN=${bin}\n`);
+          EOF
       - name: Run behavioral & adapter tests
         run: node --test test/*.test.mjs
