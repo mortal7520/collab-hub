@@ -1,6 +1,7 @@
 import readline from 'node:readline';
 import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
+import { runGoal } from '../core/goal.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
@@ -33,6 +34,8 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
+        goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
+        reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
         request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
         title: { type: 'string' },
@@ -141,6 +144,17 @@ async function handleStatus(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
+  if (args.goal !== undefined) {
+    const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute'];
+    if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
+        typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
+      throw makeError('INVALID_GOAL', 'Use goal with a dedicated project_dir, request_id, optional member, reviewer_member and execute only.');
+    }
+    return runGoal(db, {
+      prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
+      member: args.member, reviewer: args.reviewer_member, execute: args.execute === true, cfg,
+    });
+  }
   if (args.request_id !== undefined && (args.resume_task_id !== undefined || args.issue_plan_handle)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
   }
