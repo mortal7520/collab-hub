@@ -38,8 +38,8 @@ export function runReceipt(db, opts) {
     }
     const saved = safeJsonParse(row.value_json);
     const task = typeof saved?.taskId === 'string' &&
-      db.prepare('SELECT project_dir FROM tasks WHERE id = ?').get(saved.taskId);
-    if (!task?.project_dir || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
+      db.prepare("SELECT project_dir FROM tasks WHERE id = ? AND project_dir <> ''").get(saved.taskId);
+    if (!task || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
       throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid saved request. Inspect existing tasks.', { status_code: 409 });
     }
     if (saved.fingerprint !== fingerprint) {

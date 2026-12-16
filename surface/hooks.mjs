@@ -68,7 +68,7 @@ export function classifyPromptIntent(promptText, client = 'claude') {
       ? '/codex:adversarial-review is available for Claude↔Codex checks.'
       : 'The working tree CLI option is collab-hub review --working.';
     return advisory(text, 'review',
-      `For authorized read-only code review, collab_review supports cross-family blind review, required for critical changes. ${option}`);
+      `Review intent detected. For authorized read-only checks, collab_review supports cross-family blind review, required for critical changes. ${option}`);
   }
   return noRoute();
 }

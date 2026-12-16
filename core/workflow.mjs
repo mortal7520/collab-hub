@@ -764,17 +764,16 @@ function validateDeclaredFileSets(fileSets, projectDir, intent, { requireNonEmpt
  */
 export async function createOrchestratedRun(db, opts = {}) {
   const register = runReceipt(db, opts);
-  return register?.() ?? prepareRun(db, opts, register);
-}
-
-async function prepareRun(db, {
-  prompt = '', title = '', member = 'auto', role = 'implementer', intent,
-  projectDir = null, fileSets = [], requiredCapabilities = [], maxCiRounds = 2,
-  useWorktree = null, verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(),
-}, register) {
+  const prior = register?.();
+  if (prior) return prior;
+  const {
+    prompt = '', title = '', member = 'auto', role = 'implementer', intent,
+    projectDir = null, fileSets = [], requiredCapabilities = [], maxCiRounds = 2,
+    useWorktree = null, verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(),
+  } = opts;
   const resolvedIntent = resolveRunIntent(db, member, intent);
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
-  const normFileSets = validateDeclaredFileSets(fileSets === undefined ? [] : fileSets, dir, resolvedIntent);
+  const normFileSets = validateDeclaredFileSets(fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
   const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
   const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
