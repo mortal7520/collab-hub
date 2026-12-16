@@ -19,13 +19,17 @@ function choose(db, prompt, member, otherFamily) {
   return agent;
 }
 
+function completeText(text) {
+  return text.length < 32000 && text.isWellFormed() ? text : null;
+}
+
 function snapshot(db, goal, draft) {
   const work = goal.steps.map(({ task, ...step }) => {
     const t = getTask(db, task);
     const ready = t?.status === 'completed' && !t.remote_active && !t.error_code &&
       !t.constraints_corrupt && !t.file_set_corrupt && t.member === step.member && t.result_text?.trim();
     // The runtime caps stored turn results. Never certify an ambiguous prefix.
-    const output = goal.check ? ready && t.result_text.length < 32000 && t.result_text : ready;
+    const output = ready && goal.check ? completeText(t.result_text) : ready;
     return { ...step, task_id: task, status: t?.status, error_code: t?.error_code, output: output || null };
   });
   if (draft !== undefined && goal.draft) work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
@@ -77,14 +81,12 @@ function brief(stage, goal, work) {
   return [rules, job[stage], '目标与材料', goal + sources].join('\n');
 }
 
-export async function runGoal(db, { prompt, projectDir, requestId, member = 'auto', reviewer = 'auto',
-  execute = false, cfg, testExecutor, outputCheck, draft, checkProvider = loadCheck }) {
+function identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft }) {
   if (!prompt?.trim() || typeof requestId !== 'string' || !/^[\w.-][\w.:-]{0,95}$/.test(requestId)) {
     throw makeError('INVALID_GOAL', 'Provide --prompt and a stable --request-id (1-96 characters).');
   }
   const supplied = draft !== undefined;
-  if (supplied && (typeof draft !== 'string' || !draft.trim() || !draft.isWellFormed() ||
-      draft.length >= 32000 || !outputCheck || reviewer !== 'auto')) {
+  if (supplied && (typeof draft !== 'string' || !draft.trim() || !completeText(draft) || !outputCheck || reviewer !== 'auto')) {
     throw makeError('INVALID_DRAFT', 'Use draft with a named output check and optional member for a single correction.');
   }
   const dir = path.resolve(projectDir);
@@ -94,6 +96,23 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   if (outputCheck !== undefined) identity.push(outputCheck);
   if (supplied) identity.push(draft);
   const fingerprint = digest(identity);
+  return { dir, scope, key, supplied, fingerprint };
+}
+
+function planContributions(db, prompt, { member, reviewer, method, supplied }) {
+  if (supplied) return [{ stage: 'repair', member, conditional: true }];
+  const author = choose(db, prompt, member);
+  const produce = { stage: 'produce', member: author.id, family: author.family };
+  if (method && reviewer === 'auto') return [produce, { stage: 'repair', member: reviewer, conditional: true }];
+  const peer = choose(db, prompt, reviewer, author.family);
+  const alternate = { member: peer.id, family: peer.family };
+  if (method) return [produce, { ...alternate, stage: 'repair', conditional: true }];
+  return [produce, { ...alternate, stage: 'challenge' }, { ...produce, stage: 'synthesize' }];
+}
+
+export async function runGoal(db, { prompt, projectDir, requestId, member = 'auto', reviewer = 'auto',
+  execute = false, cfg, testExecutor, outputCheck, draft, checkProvider = loadCheck }) {
+  const { scope, key, fingerprint, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
   const inspect = prior => {
     if (prior.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Goal ID already used for different input.');
     return { ...snapshot(db, prior, draft), replayed: true, inspection_only: true };
@@ -102,13 +121,8 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   if (prior) return inspect(prior);
   const method = outputCheck === undefined ? null : checkProvider(cfg, outputCheck);
   const memoryKey = method && 'check-focus:' + digest([scope, method.name, method.revision]);
-  const author = supplied ? null : choose(db, prompt, member);
-  // For checked work only a failed inspection calls for a second specialist.
-  const peer = !method || reviewer !== 'auto' ? choose(db, prompt, reviewer, author.family) : null;
-  const stages = supplied ? [['repair', null]] : method ? [['produce', author], ['repair', peer]] :
-    [['produce', author], ['challenge', peer], ['synthesize', author]];
-  if (!execute) return { status: 'preview', stages: stages.map(([stage, a]) =>
-    ({ stage, member: a?.id || (supplied ? member : 'auto'), family: a?.family, ...(stage === 'repair' ? { conditional: true } : {}) })) };
+  const stages = planContributions(db, prompt, { member, reviewer, method, supplied });
+  if (!execute) return { status: 'preview', stages };
   const goal = { fingerprint, steps: [] };
   if (method) goal.check = { name: method.name, revision: method.revision, focus: remembered(db, memoryKey) };
   const race = runInTx(db, () => {
@@ -117,33 +131,39 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
     return saved;
   });
   if (race) return inspect(race);
-  const read = () => snapshot(db, goal, draft);
   if (supplied) {
     goal.draft = await method.run(draft);
     kvSetLossless(db, key, goal);
-    if (goal.draft.status !== 'revise') return read();
+    if (goal.draft.status !== 'revise') return snapshot(db, goal, draft);
   }
-  for (const [stage, picked] of stages) {
+  return executeContributions(db, goal, stages, { key, memoryKey, draft, prompt, requestId, dir, cfg, testExecutor, method });
+}
+
+async function executeContributions(db, goal, stages, { key, memoryKey, draft, prompt, requestId, dir, cfg, testExecutor, method }) {
+  const read = () => snapshot(db, goal, draft);
+  const instruction = method
+    ? (_stage, steps) => deliveryBrief(goal, prompt, steps.at(-1))
+    : (stage, steps) => brief(stage, prompt, steps);
+  for (const {stage, member: assigned} of stages) {
     const before = read();
     if (before.steps.some(s => !s.output)) return before;
-    const agent = picked || choose(db, prompt, supplied ? member : reviewer, author?.family);
+    const agent = choose(db, prompt, assigned, goal.steps.at(-1)?.family);
     const created = await createOrchestratedRun(db, {
       ...review, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
       requestId: 'goal.' + key.slice(5) + '.' + stage, title: 'goal/' + requestId + '/' + stage,
-      prompt: method ? deliveryBrief(goal, prompt, before.steps.at(-1)) : brief(stage, prompt, before.steps),
+      prompt: instruction(stage, before.steps),
     });
     if (created.replayed) return { ...before, inspection_only: true };
     goal.steps.push({ stage, member: agent.id, family: agent.family, task: created.task.id });
     kvSetLossless(db, key, goal);
     await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
-    if (method) {
-      const output = read().steps.at(-1).output;
-      if (!output) break;
-      const check = await method.run(output);
-      goal.steps.at(-1).check = check;
-      kvSetLossless(db, key, goal);
-      if (check.status !== 'revise') break;
-    }
+    if (!method) continue;
+    const output = read().steps.at(-1).output;
+    if (!output) break;
+    const check = await method.run(output);
+    goal.steps.at(-1).check = check;
+    kvSetLossless(db, key, goal);
+    if (check.status !== 'revise') break;
   }
   const result = read();
   if (method) learn(db, memoryKey, result);

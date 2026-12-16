@@ -46,17 +46,8 @@ async function checkDelivery({ text, projectDir, cfg }) {
 }
 
 export function parseCheckResult(res, sha256) {
-  if (
-    !res
-    || typeof res !== 'object'
-    || !isOsEnforced(res.enforcement)
-    || res.stdout_truncated !== false
-    || res.signal
-    || (res.code !== 0 && res.code !== 1)
-    || (res.ok !== undefined && res.ok !== (res.code === 0))
-    || typeof res.stdout !== 'string'
-    || !res.stdout.trim()
-  ) {
+  if (!isOsEnforced(res?.enforcement) || res.stdout_truncated !== false || res.signal ||
+      ![0, 1].includes(res.code) || res.ok !== (res.code === 0) || typeof res.stdout !== 'string') {
     return unavailable(sha256);
   }
 
@@ -67,16 +58,7 @@ export function parseCheckResult(res, sha256) {
     return unavailable(sha256);
   }
 
-  if (
-    !payload
-    || typeof payload !== 'object'
-    || Array.isArray(payload)
-    || !Object.hasOwn(payload, 'sha256')
-    || payload.sha256 !== sha256
-    || !Object.hasOwn(payload, 'failed')
-    || !Array.isArray(payload.failed)
-    || Object.keys(payload).length !== 2
-  ) {
+  if (payload?.sha256 !== sha256 || !Array.isArray(payload.failed) || Object.keys(payload).length !== 2) {
     return unavailable(sha256);
   }
 
