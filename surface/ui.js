@@ -29,7 +29,7 @@ async function api(url, opts = {}, expectedStatus = null) {
     headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1', ...(opts.headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { code:data?.code });
   assertApiStatus(res, data, expectedStatus);
   return data;
 }
@@ -71,8 +71,139 @@ function renderEngines() {
   $('engineBar').innerHTML = [...enginePills, ...extraPills, ...surfPills].join('');
 }
 
+const actions = new Map([
+  ['external_send', ['允许将内容发到外部？', '内容会离开本机，需要你本人同意。', '发出后可能无法撤回。请核对接收方和完整内容。', '允许外发']],
+  ['merge_worktree', ['合并本机的修改？', '这会改动目标分支，需要你本人同意。', '需要撤销时，须另做一次回退。本次不授权推送。', '允许合并']],
+  ['delete_branch', ['删除本地分支？', '这会移除分支名称，需要你本人同意。', '独有的提交可能难以找回。请先确认已有备份。', '允许删除分支']],
+  ['delete_dirty_worktree', ['删除带有未提交修改的工作区？', '这会删除本地文件，需要你本人同意。', '未提交的内容可能永久丢失。请先确认已有备份。', '允许删除工作区']],
+]);
+const decisions = new Map([
+  ['approved', '已同意，等待使用'], ['rejected', '已拒绝，本次不放行'],
+  ['expired', '已过期，不能再使用'], ['consumed', '授权已使用，执行结果以实际回执为准'],
+]);
+let selected = '';
+let snapshot = '';
+let busy = false;
+let online = false;
+let sequence = 0;
+const uncertain = new Set();
+const expires = a => Date.parse(a.expires_at);
+const statusOf = a => ['pending', 'approved'].includes(a.status) && expires(a) <= Date.now() ? 'expired' : a.status;
+const short = s => String(s || '').slice(0, 9);
+const keys = obj => Object.keys(obj).sort().join(',');
+const hex = s => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s);
+
+// Describe only the known fast-forward manifest. Other sends show their original scope.
+function githubBatch(a, p) {
+  if (a.action !== 'external_send' || !/^github:[A-Za-z0-9-]+\/main:[a-f0-9]{64}$/.test(a.target_id)
+    || !p || keys(p) !== 'adapter,installed,targets' || !Array.isArray(p.targets) || !p.targets.length) return null;
+  const owner = a.target_id.split(':')[1].split('/')[0];
+  const matches = p.targets.every(t => t && keys(t) === 'from,mode,permission,ref,repo,source,to,tree,url'
+    && typeof t.repo === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(t.repo)
+    && t.url === `https://github.com/${owner}/${t.repo}.git` && t.source === 'D:/workspace/' + t.repo
+    && t.ref === 'refs/heads/main' && t.mode === 'fast-forward only' && t.permission === 'push'
+    && hex(t.from) && hex(t.to) && hex(t.tree) && t.from !== t.to);
+  return matches ? owner : null;
+}
+
+function batchRows(targets) {
+  return targets.map(t => `<div class="row repo">
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+      <path d="M4 18V5a2 2 0 012-2h13v14H6a2 2 0 000 4h13v-4M8 3v7l2-1 2 1V3"/>
+    </svg>
+    <div><strong>${esc(t.repo)}</strong><small>main</small></div>
+    <div class="versions"><span title="${t.from}">${short(t.from)}</span>→<b title="${t.to}">${short(t.to)}</b></div>
+  </div>`).join('');
+}
+
+function requestSheet(a) {
+  const p = a.payload || {};
+  const owner = githubBatch(a, p);
+  const action = actions.get(a.action);
+  const [title, why, warning, allow] = owner ? [
+    `将 ${p.targets.length} 个仓库同步到 GitHub？`, `这次会更新 github.com/${owner} 下的 main 分支，需你本人同意。`,
+    '保留已有提交。若中途停止，已同步的内容不会自动撤回。', '允许同步',
+  ] : action || ['核对未知操作', '无法识别此申请。', '请先向申请方核实操作范围。', '同意'];
+  const local = a.action !== 'external_send' && action;
+  const scope = owner ? batchRows(p.targets) : `
+    <div class="row"><span class="meta">申请目标</span><code>${esc(a.target_id)}</code></div>
+    ${local && p.repo_dir ? `<div class="row"><span class="meta">本机仓库</span><bdi>${esc(p.repo_dir)}</bdi></div>` : ''}
+    ${a.action === 'merge_worktree' ? `<div class="row"><span class="meta">合入分支</span><bdi>${esc(p.base_ref)}　来自 ${esc(short(p.head_sha))}</bdi></div>` : ''}
+    <div class="row"><span class="meta">申请说明</span><bdi>${esc(a.summary)}</bdi></div>`;
+  const status = statusOf(a);
+  const pending = status === 'pending';
+  const until = Number.isFinite(expires(a)) ? new Date(expires(a)).toLocaleString('zh-CN', {
+    month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+  }) : '';
+  const incomplete = !action || !a.payload_sha256 || !a.target_id || p._truncated || p._unserializable;
+  const raw = esc(JSON.stringify(p, null, 2));
+  const show = !local && !owner && !(keys(p) === 'target' && p.target === a.target_id);
+  return `<div class="title"><span class="badge ${pending ? 'warn' : 'ok'}">${pending ? '本人确认' : '决定记录'}</span>
+      <small>${pending && until ? '有效至 ' + until + '（本地时间）' : ''}</small></div>
+    <h1>${pending ? title : esc(decisions.get(status) || status)}</h1>
+    <p class="lead">${pending ? why : esc(title.replace('？', '')) + (owner ? ' ／ github.com/' + owner : '')}</p>
+    <div class="scope">${scope}</div>
+    ${pending ? `<p class="risk">${incomplete ? '申请信息不完整，无法核对。请联系申请方。' : warning}</p>` : ''}
+    <details id="evidence"${show ? ' open' : ''}>
+      <summary>查看完整申请与校验信息</summary>
+      <p class="meta">申请编号　${esc(a.id)}<br>操作　${esc(a.action)}<br>SHA-256　${esc(a.payload_sha256)}</p>
+      ${owner ? `<p class="meta">目标　<code>${esc(a.target_id)}</code><br>申请说明　${esc(a.summary)}</p>` : ''}
+      <pre tabindex="0">${raw}</pre>
+    </details>
+    ${pending && state.paired ? `<div class="approval-actions">
+      <small>仅限本次。按 Windows Hello 提示验证身份。</small>
+      <button class="${String(a.action).startsWith('delete_') ? 'destructive' : 'primary'}" data-decide="approve"
+        data-id="${esc(a.id)}" ${incomplete ? 'data-incomplete disabled' : ''}>${allow}</button>
+      <button data-decide="reject" data-id="${esc(a.id)}">拒绝本次</button>
+    </div>` : ''}`;
+}
+
+function lockControls() {
+  const locked = busy || !online;
+  $('choose').disabled = locked;
+  $('btnPairHello').disabled = $('btnPairCode').disabled = $('pairCodeInput').disabled = locked;
+  for (const b of $('approvalsList').querySelectorAll?.('[data-decide]') || []) {
+    b.disabled = locked || uncertain.has(b.dataset.id) || b.hasAttribute('data-incomplete');
+  }
+}
+
+function note(message, error = false) {
+  $('notice').className = error ? 'err' : '';
+  $('notice').textContent = message;
+}
+
+function renderDesk(rows, pending) {
+  if (!selected) selected = pending[0]?.id || '';
+  const a = rows.find(row => row.id === selected);
+  const choices = [a, ...pending.filter(r => r.id !== selected)].filter(Boolean);
+  const choose = $('choose');
+  choose.hidden = choices.length < 2 && (!selected || !!a || !choices.length);
+  $('queue').hidden = choose.hidden;
+  choose.innerHTML = (a ? '' : '<option value="">选择其他申请</option>') + choices.map(r => {
+    const name = githubBatch(r, r.payload) ? '同步到 GitHub' : actions.get(r.action)?.[3].slice(2) || '未知操作';
+    return `<option value="${esc(r.id)}">${esc(name)} ／ ${esc(r.id)}</option>`;
+  }).join('');
+  choose.value = selected;
+  const stamp = JSON.stringify([selected, state.paired, a, a && statusOf(a)]);
+  if (stamp !== snapshot) {
+    snapshot = stamp;
+    $('approvalsList').innerHTML = a ? requestSheet(a) : `<div class="empty"><h1>${selected ? '当前申请已不在最近记录中' : '暂无待确认申请'}</h1>
+      <p>${selected ? '请核对原申请的回执。' : '有新的申请时，会自动显示在这里。'}</p></div>`;
+  }
+  $('pairBar').style.display = !state.paired && (!a || statusOf(a) === 'pending') ? 'flex' : 'none';
+  if (state.paired) $('pairCodeInput').value = '';
+  const history = rows.filter(r => statusOf(r) !== 'pending');
+  $('history').innerHTML = history.map(r => `<div class="row"><strong>${esc(decisions.get(statusOf(r)) || r.status)}</strong>
+    <span class="meta">${esc(r.id)}</span><div>${esc(r.target_id)}</div></div>`).join('') || '暂无记录';
+  if (a && uncertain.has(a.id) && statusOf(a) !== 'pending') {
+    uncertain.delete(a.id);
+    note('已从最近记录核对结果。');
+  }
+  lockControls();
+}
+
 function renderNeeds() {
-  const pending = (state.approvals || []).filter((a) => a.status === 'pending');
+  const pending = (state.approvals || []).filter((a) => statusOf(a) === 'pending');
   const blocked = (state.tasks || []).filter((t) => ['needs_human', 'orphaned', 'ci_failed', 'imported_legacy'].includes(t.status));
   const cds = state.cooldowns || [];
 
@@ -80,20 +211,7 @@ function renderNeeds() {
   $('blockedCount').textContent = String(blocked.length);
   $('needsCount').textContent = String(pending.length);
 
-  $('approvalsList').innerHTML = pending.length ? pending.map((a) => `
-    <div class="row" style="flex-direction:column;align-items:stretch">
-      <div class="approval-header">
-        <div class="approval-summary">
-          <div><strong>${esc(a.action)}</strong> -> <code>${esc(a.target_id)}</code></div>
-          <div class="meta">${esc(a.summary)} | id=${esc(a.id)} | sha=${esc(String(a.payload_sha256 || '').slice(0, 12))}</div>
-        </div>
-        <div class="approval-actions">
-          <button class="primary" data-decide="approve" data-id="${esc(a.id)}">Approve</button>
-          <button class="danger" data-decide="reject" data-id="${esc(a.id)}">Reject</button>
-        </div>
-      </div>
-      <details style="margin-top:6px"><summary class="meta" style="cursor:pointer">Inspect Tier-2 payload</summary><pre>${esc(JSON.stringify(a.payload || {}, null, 2))}</pre></details>
-    </div>`).join('') : '<div class="empty">No pending Tier-2 approvals.</div>';
+  renderDesk(state.approvals, pending);
 
   $('blockedList').innerHTML = blocked.length ? blocked.map((t) => `
     <div class="row">
@@ -140,24 +258,96 @@ function renderRuns() {
 }
 
 async function refresh() {
+  if (busy) return;
+  const ticket = ++sequence;
   try {
-    state = await api('/api/status');
+    const data = await api('/api/status', window.AbortSignal?.timeout ? { signal: window.AbortSignal.timeout(15000) } : {});
+    if (ticket !== sequence) return;
+    if (data.ok === false || !Array.isArray(data.approvals) || typeof data.paired !== 'boolean') throw Error();
+    state = data;
+    online = true;
+    $('connection').textContent = '';
     $('healthBadge').textContent = '已连接';
     $('version').textContent = `v${state.version}`;
     $('healthBadge').className = 'badge';
     const ac = state.audit_chain || { ok: false, count: 0 };
     $('auditBadge').textContent = `审计记录${ac.ok ? '连续' : '异常'}（${ac.count}）`;
     $('auditBadge').className = `badge ${ac.ok ? 'ok' : 'err'}`;
+    if (!ac.ok) $('connection').textContent = '审计记录异常，请到系统页核对。';
     $('pairBadge').textContent = state.paired ? '已配对' : '未配对';
     $('pairBadge').className = `badge ${state.paired ? '' : 'warn'}`;
-    $('pairBar').style.display = state.paired ? 'none' : 'flex';
+
     renderEngines();
     renderNeeds();
     renderRuns();
   } catch (err) {
+    if (ticket !== sequence) return;
+    online = false;
+    lockControls();
+    $('connection').textContent = '无法更新本机状态，已暂停审批。请检查服务后刷新。';
     $('healthBadge').textContent = '连接失败';
     $('healthBadge').className = 'badge err';
-    toast(err.message, true);
+  }
+}
+
+const errors = new Map([
+  ['WINHELLO_UNAVAILABLE', '本机暂不能使用 Windows Hello 配对，可改用控制台配对码。'],
+  ['HUMAN_PRESENCE_FAILED', '未通过本人验证。请检查系统提示后再决定。'],
+  ['HUMAN_AUTH_REQUIRED', '配对已失效，请重新配对。'],
+  ['INVALID_PAIRING_CODE', '配对码无效或已使用。请核对控制台，或使用 Windows Hello。'],
+  ['PAIRING_LOCKED', '配对码已锁定。请改用 Windows Hello。'],
+  ['APPROVAL_EXPIRED', '申请已过期，请核对原申请记录。'],
+  ['APPROVAL_ALREADY_DECIDED', '此申请已有决定，请核对下方记录。'],
+]);
+
+async function respond(btn) {
+  if (busy || !online || btn.disabled) return;
+  const { id, decide } = btn.dataset;
+  const row = state.approvals.find(r => r.id === selected);
+  const pairing = !decide;
+  const viaCode = btn.id === 'btnPairCode';
+  const code = $('pairCodeInput').value.trim();
+  if (pairing) {
+    if (state.paired) return;
+    if (viaCode && !code) return note('请输入控制台的一次性配对码。', true);
+  } else if (!state.paired || !row || row.id !== id || statusOf(row) !== 'pending' || uncertain.has(id)) {
+    return refresh();
+  }
+  busy = true;
+  sequence++;
+  lockControls();
+  const body = pairing ? (viaCode ? { code } : { mode: 'winhello' }) : { approval_id: id, decision: decide };
+  note(viaCode ? '正在核对配对码…' : '正在等待系统验证，请查看 Windows Hello 窗口。');
+  $('notice').scrollIntoView({ block: 'nearest' });
+  try {
+    const result = await api(pairing ? '/api/pair' : '/api/approvals', {
+      method: 'POST', body: JSON.stringify(body),
+    }, 200);
+    if (pairing) {
+      if (result.paired !== true) throw Error();
+      $('pairCodeInput').value = '';
+      note('浏览器已配对。尚未提交任何决定。');
+    } else {
+      const receipt = result.approval;
+      if (receipt?.id !== id || receipt.payload_sha256 !== row.payload_sha256
+          || receipt.status !== (decide === 'approve' ? 'approved' : 'rejected')) throw Error();
+      row.status = receipt.status;
+      note(decide === 'approve' ? '已记录你的同意。执行结果请看后续回执。' : '已记录你的拒绝。此申请不能再使用。');
+      renderNeeds();
+    }
+  } catch (err) {
+    if (errors.has(err.code)) note(errors.get(err.code), true);
+    else if (pairing) note('配对结果不明，请刷新核对浏览器状态。', true);
+    else {
+      uncertain.add(id);
+      note('未收到有效回执。请核对原申请，切勿重复提交。', true);
+    }
+  } finally {
+    busy = false;
+    online = false;
+    lockControls();
+    await refresh();
+    if ($('viewNeeds').style.display !== 'none') $('notice').focus();
   }
 }
 
@@ -275,37 +465,14 @@ document.addEventListener('click', async (e) => {
     if (e.detail > 1) return;
     return submitRun(btn.id === 'btnExec');
   }
-  if (btn.id === 'btnPairHello') {
-    try {
-      await api('/api/pair', { method: 'POST', body: JSON.stringify({ mode: 'winhello' }) });
-      toast('Browser paired via Windows Hello');
-      refresh();
-    } catch (err) { toast(err.message, true); }
-    return;
-  }
-  if (btn.id === 'btnPairCode') {
-    const code = $('pairCodeInput').value.trim();
-    if (!code) return toast('Enter the one-time pairing code from console.', true);
-    try {
-      await api('/api/pair', { method: 'POST', body: JSON.stringify({ code }) });
-      $('pairCodeInput').value = '';
-      toast('Browser session paired');
-      refresh();
-    } catch (err) { toast(err.message, true); }
-    return;
+  if (btn.id === 'btnPairHello' || btn.id === 'btnPairCode' || btn.dataset.decide) {
+    if (e.detail > 1) return;
+    return respond(btn);
   }
   if (btn.id === 'btnReconcile') {
     try {
       const r = await api('/api/reconcile', { method: 'POST', body: '{}' });
       toast(`Reconciled: orphans=${r.orphaned_tasks.length}, expired=${r.expired_approvals}`);
-      refresh();
-    } catch (err) { toast(err.message, true); }
-    return;
-  }
-  if (btn.dataset.decide) {
-    try {
-      await api('/api/approvals', { method: 'POST', body: JSON.stringify({ approval_id: btn.dataset.id, decision: btn.dataset.decide }) });
-      toast(`Approval ${btn.dataset.id}: ${btn.dataset.decide}`);
       refresh();
     } catch (err) { toast(err.message, true); }
     return;
@@ -337,6 +504,18 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+$('choose').onchange = () => {
+  if (busy || !online) return;
+  selected = $('choose').value;
+  note('');
+  renderNeeds();
+};
+
+// Local tools can write requests without emitting an HTTP event.
+window.setInterval?.(() => {
+  if (!document.hidden && !busy) refresh();
+}, 20000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 const sse = new EventSource('/api/events');
 for (const ev of ['task', 'approval', 'reconcile']) sse.addEventListener(ev, () => refresh());
 refresh();

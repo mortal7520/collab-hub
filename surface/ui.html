@@ -82,12 +82,12 @@
     .approval-actions button { min-height:48px }
     .approval-actions small { flex:1 1 210px }
     #pairBar { flex-direction:column; gap:8px }
+    #pairBar h2 { margin-bottom:0 }
     #pairBar button { align-self:flex-start }
     #pairCodeInput { width:13em }
     pre { max-height:320px; padding:14px; margin:8px 0; overflow:auto; white-space:pre-wrap;
       background:var(--paper); border-radius:var(--radius) }
-    .grid,.form-grid { display:grid; gap:var(--gap) }
-    .form-grid { grid-template-columns:1fr 160px 120px auto }
+    .grid { display:grid; gap:var(--gap) }
     label { display:grid; gap:4px; color:var(--muted); font-size:14px }
     textarea { width:100%; min-height:110px; resize:vertical }
     .actions label { flex:1 1 200px }
@@ -102,9 +102,7 @@
       .bar { gap:0; padding:10px 16px 0 }
       nav { order:3; width:100%; gap:0 }
       nav button { flex:1; height:52px; padding-inline:4px }
-      .form-grid { grid-template-columns:1fr 1fr }
-      .form-grid label:first-child { grid-column:1/-1 }
-    }
+        }
     @media(max-width:580px) {
       main { padding:16px 10px 32px }
       .bar { padding:4px 12px 0 }
@@ -119,8 +117,7 @@
       .approval-actions { gap:8px; padding-top:12px }
       .approval-actions small { flex-basis:100% }
       .approval-actions button { flex:1 1 auto; padding-inline:8px }
-      .form-grid { grid-template-columns:1fr }
-      .lead { margin:6px 0 12px }
+        .lead { margin:6px 0 12px }
       .scope { margin:12px 0 }
       .risk { font-size:14px; padding:8px 10px }
     }
@@ -149,8 +146,8 @@
   <main>
     <div id="connection" role="alert"></div>
     <section id="viewNeeds">
-      <div class="headline">
-        <strong>需要你确认 <span id="pendingAprCount"></span></strong>
+      <div class="headline" id="queue" hidden>
+        <strong>还有 <span id="pendingAprCount"></span> 项待确认</strong>
         <select id="choose" aria-label="切换申请" hidden></select>
       </div>
       <div class="card">
@@ -158,7 +155,7 @@
         <div id="approvalsList">正在读取申请…</div>
         <div id="pairBar" style="display:none">
           <h2>先配对此浏览器</h2>
-          <p>配对只验证你的身份，不会批准申请。配对后请再核对内容，单独决定。</p>
+          <p>配对不会批准任何申请。配对后，再由你本人决定。</p>
           <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
           <details>
             <summary>改用控制台的一次性配对码</summary>

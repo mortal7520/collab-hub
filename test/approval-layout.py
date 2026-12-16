@@ -24,7 +24,7 @@ MEASURE = """button => {
   const card = button.closest('.card').getBoundingClientRect();
   const hit = [0.15, 0.5, 0.85].every(f =>
     document.elementFromPoint(box.x + f * box.width, box.y + box.height / 2) === button);
-  return {action: button.dataset.decide, x: Math.round(box.x), y: Math.round(box.y),
+  return {action: button.dataset.decide || button.id, x: Math.round(box.x), y: Math.round(box.y),
     width: Math.round(box.width), cardRight: Math.round(card.right), hit,
     inside: box.left >= card.left && box.right <= Math.min(card.right, innerWidth)
       && box.top >= 0 && box.bottom <= Math.min(card.bottom, innerHeight)};
@@ -52,13 +52,16 @@ def measure(browser, paired):
     context.route("**/*", serve)
     page.add_init_script("window.EventSource = class { addEventListener() {} }")
     page.goto("https://fixture.invalid/")
-    page.wait_for_selector("#approvalsList [data-decide]", timeout=5000)
-    assert page.locator("#pairBadge").inner_text() == ("paired" if paired else "locked")
+    page.wait_for_selector("#approvalsList code", timeout=5000)
+    assert page.locator("#pairBadge").inner_text() == ("已配对" if paired else "未配对")
     assert page.locator("#approvalsList code").text_content() == TARGET
+    # Until paired the only primary action is pairing. Never offer an unusable decision.
+    assert page.locator("[data-decide]").count() == (2 if paired else 0)
+    selector = "#approvalsList button[data-decide]" if paired else "#btnPairHello"
     for width in (390, 700, 768, 1024, 1366):
         page.set_viewport_size({"width": width, "height": 844})
-        buttons = [b.evaluate(MEASURE) for b in page.locator("#approvalsList button[data-decide]").all()]
-        assert [b["action"] for b in buttons] == ["approve", "reject"]
+        buttons = [b.evaluate(MEASURE) for b in page.locator(selector).all()]
+        assert [b["action"] for b in buttons] == (["approve", "reject"] if paired else ["btnPairHello"])
         yield {"width": width, "paired": paired, "buttons": buttons,
                "overflow": page.evaluate("document.documentElement.scrollWidth - innerWidth")}
     context.close()
