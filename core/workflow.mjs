@@ -713,6 +713,7 @@ export async function runSandboxedCommand({
     return {
       ok: res.code === 0,
       code: res.code,
+      signal: res.signal, stdout_truncated: res.stdout.length > 8000,
       enforcement: wrapped.enforcement || 'none',
       stdout: String(res.stdout || '').slice(-8000),
       stderr: String(res.stderr || '').slice(-4000),

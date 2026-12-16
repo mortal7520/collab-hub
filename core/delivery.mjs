@@ -1,9 +1,10 @@
-import { sha256Hex } from './config.mjs';
-import { parseSafeVerifyCmd, runSandboxedCommand } from './workflow.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { sha256Hex, makeError } from './config.mjs';
+import { validateSandboxPath } from './sandbox.mjs';
+import { runSandboxedCommand } from './workflow.mjs';
 
 const OS_ENFORCED_RE = /^os_enforced(?::[A-Za-z0-9._-]+)?$/;
-const PASS_STATUSES = new Set(['passed', 'pass', 'ok']);
-const REVISE_STATUSES = new Set(['revise', 'failed', 'fail']);
 const MAX_FAILED_IDS = 16;
 const MIN_RULE_ID = 1;
 const MAX_RULE_ID = 99;
@@ -28,61 +29,28 @@ function parseFailedIds(raw) {
   return [...seen];
 }
 
-function hasPayloadConflict(payload, code) {
-  const passed = code === 0;
-  if (Object.hasOwn(payload, 'ok') && payload.ok !== passed) return true;
-  if (Object.hasOwn(payload, 'passed') && payload.passed !== passed) return true;
-  if (Object.hasOwn(payload, 'status')) {
-    if (typeof payload.status !== 'string') return true;
-    const allowed = passed ? PASS_STATUSES : REVISE_STATUSES;
-    if (!allowed.has(payload.status)) return true;
-  }
-  return false;
-}
-
-export async function checkDelivery({ text, verifyCmd, projectDir, cfg } = {}) {
-  if (typeof text !== 'string' || !text.trim()) return unavailable();
+async function checkDelivery({ text, projectDir, cfg }) {
   const sha256 = sha256Hex(text);
-
-  if (typeof verifyCmd !== 'string' || !verifyCmd.trim()) return unavailable(sha256);
-  if (typeof projectDir !== 'string' || !projectDir.trim()) return unavailable(sha256);
-
-  let parsedCmd;
-  try {
-    parsedCmd = parseSafeVerifyCmd(verifyCmd);
-  } catch {
-    return unavailable(sha256);
-  }
-  if (
-    !parsedCmd
-    || typeof parsedCmd.exe !== 'string'
-    || !parsedCmd.exe
-    || !Array.isArray(parsedCmd.args)
-    || !parsedCmd.args.every((arg) => typeof arg === 'string')
-  ) {
-    return unavailable(sha256);
-  }
-
-  const argv = [parsedCmd.exe, ...parsedCmd.args];
   let res;
   try {
     res = await runSandboxedCommand({
       cwd: projectDir,
-      commandArgs: argv,
-      stdinText: text,
+      commandArgs: [process.execPath, 'check.mjs'],
       sandboxProfile: 'strict',
-      cfg: cfg ?? undefined,
+      cfg,
     });
   } catch {
     return unavailable(sha256);
   }
+  return parseCheckResult(res, sha256);
+}
 
+export function parseCheckResult(res, sha256) {
   if (
     !res
     || typeof res !== 'object'
     || !isOsEnforced(res.enforcement)
-    || res.stdout_truncated === true
-    || (res.stdout_truncated !== undefined && typeof res.stdout_truncated !== 'boolean')
+    || res.stdout_truncated !== false
     || res.signal
     || (res.code !== 0 && res.code !== 1)
     || (res.ok !== undefined && res.ok !== (res.code === 0))
@@ -107,7 +75,7 @@ export async function checkDelivery({ text, verifyCmd, projectDir, cfg } = {}) {
     || payload.sha256 !== sha256
     || !Object.hasOwn(payload, 'failed')
     || !Array.isArray(payload.failed)
-    || hasPayloadConflict(payload, res.code)
+    || Object.keys(payload).length !== 2
   ) {
     return unavailable(sha256);
   }
@@ -120,4 +88,34 @@ export async function checkDelivery({ text, verifyCmd, projectDir, cfg } = {}) {
 
   const failed = parseFailedIds(payload.failed);
   return failed ? { status: 'revise', sha256, failed } : unavailable(sha256);
+}
+
+// The host installs single-file checkers. No code or arguments from the working
+// directory, the supplied objective, or another member enter the command line.
+export function loadCheck(cfg, name) {
+  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(name)) {
+    throw makeError('INVALID_CHECK', 'Expected a host check name.');
+  }
+  const rel = 'local/goal-checks/' + name + '.mjs';
+  const file = validateSandboxPath(rel, cfg.appRoot).canonical;
+  if (path.relative(fs.realpathSync(cfg.appRoot), file).split(path.sep).join('/') !== rel ||
+      !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    throw makeError('CHECK_UNAVAILABLE', 'Requested host check is not installed.');
+  }
+  const bytes = fs.readFileSync(file);
+  const revision = sha256Hex(bytes);
+  const pin = process.env['COLLAB_HUB_CHECK_' + name.replaceAll('-', '_').toUpperCase() + '_SHA256'];
+  if (revision !== pin) throw makeError('CHECK_NOT_PINNED', 'Host check does not match its configured SHA-256.');
+  const run = async text => {
+    const room = fs.mkdtempSync(path.join(cfg.dataDir, 'evaluate-'));
+    try {
+      fs.writeFileSync(path.join(room, 'check.mjs'), bytes, { flag: 'wx' });
+      // srt-win does not forward stdin. Keep untrusted data off argv and separate from source.
+      fs.writeFileSync(path.join(room, 'candidate.txt'), text, { flag: 'wx' });
+      return await checkDelivery({ cfg, projectDir: room, text });
+    } finally {
+      fs.rmSync(room, { recursive: true, force: true, maxRetries: 1 });
+    }
+  };
+  return { name, revision, run };
 }
