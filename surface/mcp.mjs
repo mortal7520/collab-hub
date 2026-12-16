@@ -3,7 +3,8 @@ import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs
 import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
 import { resumeOrchestratedTask, runOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
@@ -50,11 +51,13 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'collab_poll',
-    description: 'Poll one task by task_id (with durable step checkpoints) or list recent tasks.',
+    description: 'List recent tasks or read one task with steps. For one task, wait_ms waits up to 25000 ms for a decision. Pass since to watch any change to the previous revision, including steps. Either option returns a revision. Unchanged replies omit the task.',
     inputSchema: {
       type: 'object',
       properties: {
         task_id: { type: 'string' },
+        wait_ms: { type: 'integer', minimum: 0, maximum: 25000 },
+        since: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
         status: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
       },
@@ -165,11 +168,11 @@ async function handleRun(db, args, cfg) {
   });
 }
 
-function handlePoll(db, args) {
+async function handlePoll(db, args) {
   if (args.task_id) {
-    const task = getTask(db, args.task_id);
-    if (!task) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
-    return { task };
+    const result = await pollTask(db, args.task_id, args);
+    if (result.task === null) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
+    return result;
   }
   return { tasks: listTasks(db, { status: args.status || null, limit: args.limit || 25 }) };
 }

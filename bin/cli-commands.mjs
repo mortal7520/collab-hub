@@ -4,7 +4,8 @@ import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
+import { pollTask } from '../core/task-poll.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
 import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
 import { resumeOrchestratedTask, runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
@@ -81,7 +82,12 @@ const DB_COMMANDS = Object.freeze({
       }),
     };
   },
-  poll: (db, sub, f) => (sub ? { task: getTask(db, sub) } : { tasks: listTasks(db, { limit: Number(f.limit) || 25 }) }),
+  poll: (db, sub, f) => {
+    if (!sub) return { tasks: listTasks(db, { limit: Number(f.limit) || 25 }) };
+    const raw = f['wait-ms'];
+    const wait_ms = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+    return pollTask(db, sub, { wait_ms, since: f.since });
+  },
   steer: (db, sub, f, cfg) => (f.cancel ? { task: cancelTask(db, sub, f.reason || 'cancelled_via_cli') } : steerTask(db, sub, String(f.message || ''), cfg)),
   approve: (db, sub, f) => {
     if ((sub === 'list' || !sub) && !f.decision) return { approvals: listApprovals(db, { limit: 50 }) };
