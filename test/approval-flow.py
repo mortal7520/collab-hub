@@ -1,0 +1,204 @@
+"""Run with python -B test/approval-flow.py. Offline synthetic requests only."""
+import json
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+UI = Path(__file__).resolve().parents[1] / "surface"
+ROOT = "https://offline.invalid/"
+ALLOW = '[data-decide="approve"]'
+DENY = '[data-decide="reject"]'
+
+
+def batch():
+    targets = []
+    for i, repo in enumerate(["docs-lab", "index-lab", "team-lab"]):
+        targets.append({
+            "repo": repo, "source": f"D:/workspace/{repo}",
+            "url": f"https://github.com/demo-owner/{repo}.git",
+            "ref": "refs/heads/main", "from": str(i + 1) * 40, "to": str(i + 4) * 40,
+            "tree": "7" * 40, "permission": "push", "mode": "fast-forward only",
+        })
+    return {
+        "id": "apr_123456789abc", "status": "pending", "action": "external_send",
+        "target_id": "github:demo-owner/main:" + "9" * 64,
+        "payload_sha256": "5" * 64, "expires_at": "2099-11-30T08:15:45.000Z",
+        "summary": "GitHub demo-owner main only. Fast-forward once.",
+        "payload": {"installed": "demo", "adapter": "8" * 64, "targets": targets},
+    }
+
+
+MOCK = """
+window.EventSource = class {
+  addEventListener(name, callback) { if(name==='approval') window.eventRefresh = callback; }
+};
+window.posts = [];
+window.fetch = async (url, options) => {
+  const response = (data, status=200) => ({ok:status===200,status,json:async()=>structuredClone(data)});
+  if (url==='/api/status') {
+    if (window.disconnected) throw Error();
+    if (window.delay) {
+      const old=structuredClone(fixture);
+      window.delay=false;
+      await new Promise(done=>window.releaseStale=done);
+      return response(old);
+    }
+    return response(fixture);
+  }
+  const body=JSON.parse(options.body);
+  posts.push({url,body,method:options.method,credentials:options.credentials,headers:options.headers});
+  if(window.waiting) await new Promise(done=>window.finish=done);
+  if(window.failure) return response({ok:false,code:failure,error:'fixture'},403);
+  if(url==='/api/pair'){
+    fixture.paired=true;
+    return response({ok:true,paired:true});
+  }
+  if(url!=='/api/approvals') throw Error('Unexpected URL');
+  if(window.lost) throw Error();
+  const row=fixture.approvals.find(r=>r.id===body.approval_id);
+  if(window.mismatch) return response({ok:true,approval:{...row,status:'approved',payload_sha256:'wrong'}});
+  row.status = body.decision==='approve'?'approved':'rejected';
+  return response({ok:true,approval:row});
+};
+"""
+
+
+def check(browser):
+    ctx = browser.new_context(offline=True, service_workers="block")
+    page = ctx.new_page()
+    page.set_default_timeout(3000)
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+
+    def serve(route):
+        url = route.request.url
+        if route.request.method == "GET":
+            if url == ROOT:
+                return route.fulfill(path=UI / "ui.html")
+            if url == ROOT + "ui.js":
+                return route.fulfill(path=UI / "ui.js", content_type="text/javascript")
+        errors.append(url)
+        route.abort()
+
+    ctx.route("**/*", serve)
+    page.clock.install()
+    page.add_init_script("window.fixture=" + json.dumps({
+        "version": "fixture", "paired": False, "approvals": [batch()], "tasks": [],
+        "audit_chain": {"ok": True, "count": 3},
+    }) + ";" + MOCK)
+    el, run = page.locator, page.evaluate
+
+    def reset():
+        page.goto(ROOT)
+        expect(el("#pairBadge")).to_have_text("未配对")
+        expect(el("[data-decide]")).to_have_count(0)
+        assert not run("posts.length")
+
+    def pair():
+        reset()
+        el("#btnPairHello").click()
+        expect(el(ALLOW)).to_be_enabled()
+        assert run("posts.map(x=>x.body)") == [{"mode": "winhello"}]
+
+    def assert_decision(kind):
+        assert run("posts.length") == 2
+        post = run("posts[1]")
+        assert post["url"] == "/api/approvals" and post["method"] == "POST"
+        assert post["credentials"] == "same-origin" and post["headers"]["X-CollabHub-CSRF"] == "1"
+        assert post["body"] == {"approval_id": batch()["id"], "decision": kind}
+
+    pair()
+    expect(el(".repo")).to_have_count(3)
+    for width in (320, 390, 700, 768, 1024, 1280, 1366):
+        page.set_viewport_size({"width": width, "height": 720 if width >= 1024 else 844})
+        assert run("document.documentElement.scrollWidth === innerWidth")
+        for selector in (ALLOW, DENY):
+            box = el(selector).bounding_box()
+            assert box["height"] >= 44 and (width == 320 or box["y"] + box["height"] <= page.viewport_size["height"])
+    el("#evidence summary").press("Enter")
+    run("eventRefresh()")
+    expect(el("#evidence")).to_have_attribute("open", "")
+    el("#evidence summary").press("Enter")
+    run("window.waiting=true;window.delay=true;void eventRefresh()")
+    run("document.querySelector('[data-decide]').click();document.querySelector('[data-decide]').click();eventRefresh()")
+    expect(el("#notice")).to_contain_text("等待")
+    expect(el(DENY)).to_be_disabled()
+    run("window.finish()")
+    expect(el("h1")).to_contain_text("已同意")
+    run("window.releaseStale()")
+    assert_decision("approve")
+    expect(el("[data-decide]")).to_have_count(0)
+    el(".history summary").click()
+    expect(el("#history")).to_contain_text(batch()["id"])
+    run("fixture.approvals[0].status='consumed';eventRefresh()")
+    expect(el("h1")).to_contain_text("已使用")
+    run("fixture.approvals.unshift({...fixture.approvals[0],status:'pending',id:'apr_222222222222'});eventRefresh()")
+    page.clock.fast_forward(21000)
+    expect(el(ALLOW)).to_have_attribute("data-id", "apr_222222222222")
+    assert_decision("approve")
+
+    reset()
+    el("#pairBar summary").click()
+    el("#pairCodeInput").fill("0000-0000")
+    run("window.failure='INVALID_PAIRING_CODE'")
+    el("#btnPairCode").click()
+    expect(el("#notice")).to_contain_text("无效")
+    run("window.failure=null")
+    el("#btnPairCode").click()
+    expect(el(ALLOW)).to_be_enabled()
+    assert run("posts.every(p=>p.url==='/api/pair') && posts.length===2")
+    expect(el("#pairCodeInput")).to_have_value("")
+
+    pair()
+    run("fixture.audit_chain.ok=false;eventRefresh()")
+    expect(el("#connection")).to_contain_text("审计记录异常")
+    run("window.disconnected=true; eventRefresh()")
+    expect(el(ALLOW)).to_be_disabled()
+    expect(el(DENY)).to_be_disabled()
+    run("window.disconnected=false;fixture.audit_chain.ok=true;eventRefresh()")
+    expect(el(ALLOW)).to_be_enabled()
+    run("fixture.approvals.unshift({...fixture.approvals[0],id:'apr_333333333333'});eventRefresh()")
+    expect(el(ALLOW)).to_have_attribute("data-id", batch()["id"])
+    el(DENY).press("Enter")
+    expect(el("h1")).to_contain_text("已拒绝")
+    assert_decision("reject")
+
+    for error in ["lost", "mismatch"]:
+        pair()
+        run("window." + error + "=true")
+        el(ALLOW).click()
+        expect(el("#notice")).to_contain_text("未收到有效回执")
+        run("eventRefresh()")
+        expect(el(ALLOW)).to_be_disabled()
+        assert_decision("approve")
+
+    pair()
+    run("window.failure='HUMAN_PRESENCE_FAILED'")
+    el(ALLOW).click()
+    expect(el("#notice")).to_contain_text("未通过本人验证")
+    assert_decision("approve")
+    run("""fixture.approvals[0].payload.targets[0].url='https://invalid.example/org/repo';
+        fixture.approvals[0].summary='<img src=x onerror=alert(1)>';eventRefresh()""")
+    expect(el(".repo")).to_have_count(0)
+    expect(el("#evidence pre")).to_contain_text("invalid.example")
+    expect(el("#approvalsList img")).to_have_count(0)
+    run("fixture.approvals[0].payload={_truncated:true};eventRefresh()")
+    expect(el(ALLOW)).to_be_disabled()
+    run("fixture.approvals[0].expires_at='2000-01-01T00:00:00.000Z';eventRefresh()")
+    expect(el("[data-decide]")).to_have_count(0)
+    expect(el("h1")).to_contain_text("过期")
+    el("#tabRuns").click()
+    expect(el("#btnPlan")).to_be_visible()
+    expect(el("#btnExec")).to_be_visible()
+    el("#tabSystem").click()
+    expect(el("#btnReconcile")).to_be_visible()
+    ctx.close()
+    assert not errors, errors
+
+
+if __name__ == "__main__":
+    with sync_playwright() as driver:
+        chrome = driver.chromium.launch(channel="chrome", headless=True)
+        check(chrome)
+        print("PASS offline approval flows, Chrome", chrome.version)
+        chrome.close()
