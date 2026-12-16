@@ -3,6 +3,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { boundedJson, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
 
+// Read projection only. A legacy DSH completion must prove the same run and generation.
+export const REMOTE_ACTIVE_SQL = `CASE WHEN tasks.remote_active = 1
+  AND tasks.status = 'completed' AND tasks.member = 'dsh' AND length(tasks.external_id) > 0
+  AND NOT EXISTS (SELECT 1 FROM steps WHERE task_id = tasks.id AND status IN ('running','dispatched'))
+  AND EXISTS (SELECT 1 FROM steps s WHERE s.rowid = (
+      SELECT max(rowid) FROM steps WHERE task_id = tasks.id AND kind = 'engine_turn')
+    AND s.exec_gen = tasks.exec_gen AND s.status = 'completed'
+    AND CASE WHEN json_valid(s.output_json) THEN
+      json_type(s.output_json,'$.pending_remote') = 'false'
+      AND json_type(s.output_json,'$.reattached') = 'true'
+      AND json_extract(s.output_json,'$.external_id') = tasks.external_id END)
+  THEN 0 ELSE tasks.remote_active END`;
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,

@@ -84,3 +84,28 @@ test('CLI and MCP status require explicit unscoped details and preserve poll', a
   assert.equal(cli('poll').tasks[0].prompt, 'PRIVATE');
   assert.equal((await rpc({ task_id: 'mine' }, 'collab_poll')).task.prompt, 'PRIVATE');
 });
+
+test('legacy occupancy requires a matching last DSH receipt and never edits history', async t => {
+  const { getTask, listTasks } = await import('../core/runtime.mjs');
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  db.exec("INSERT INTO tasks(id,status,member,external_id,remote_active,created_at,updated_at) VALUES('legacy','completed','dsh','run',1,'a','a')");
+  db.exec("INSERT INTO steps(id,task_id,step_key,kind,status) VALUES('s','legacy','turn','engine_turn','completed')");
+  const proof = { external_id: 'run', pending_remote: false, reattached: true };
+  const check = n => {
+    assert.equal(receiptSummary(db).counts.uncertain, n);
+    assert.equal(getTask(db,'legacy').remote_active, n);
+    assert.equal(listTasks(db)[0].remote_active, n);
+    assert.equal(db.prepare('SELECT remote_active FROM tasks').get().remote_active, 1);
+  };
+  for (const data of ['{', '{}', JSON.stringify({...proof, external_id:'other'}), JSON.stringify({...proof, pending_remote:true})]) {
+    db.prepare('UPDATE steps SET output_json=?').run(data);
+    check(1);
+  }
+  db.prepare('UPDATE steps SET output_json=?').run(JSON.stringify(proof));
+  check(0);
+  db.exec("UPDATE steps SET exec_gen=1");
+  check(1);
+  db.exec("UPDATE steps SET exec_gen=0; UPDATE tasks SET member='muse', status='failed'");
+  check(1);
+});

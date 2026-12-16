@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { assertSafeGitRev, boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
-import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
+import { REMOTE_ACTIVE_SQL, kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
@@ -544,7 +544,7 @@ export async function dispatchQueuedBatchTasks(db, batchId, { cfg = resolveRunti
   const dispatched = [];
   const attempted = new Set();
   for (;;) {
-    const activeCount = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE batch_id = ? AND (status IN ('running', 'dispatched', 'finalizing') OR remote_active = 1)").get(batchId).n;
+    const activeCount = db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE batch_id = ? AND (status IN ('running', 'dispatched', 'finalizing') OR ${REMOTE_ACTIVE_SQL} = 1)`).get(batchId).n;
     if (activeCount >= maxConc) break;
     const candidates = db.prepare("SELECT id FROM tasks WHERE batch_id = ? AND status = 'created' AND ci_round = 0 ORDER BY rowid ASC").all(batchId);
     const nextRow = candidates.find((r) => !attempted.has(r.id));

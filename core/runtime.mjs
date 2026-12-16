@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { assertSafeId, boundedJson, makeError, nowIso, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
-import { kvGet, kvSet, kvSetLossless, listAgents, runInTx } from './db.mjs';
+import { REMOTE_ACTIVE_SQL, kvGet, kvSet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { runEngineTurn, selectEngine, steerEngine } from '../drivers/index.mjs';
 import { resolveCodexRequest } from '../drivers/cli.mjs';
 import { normLeasePath } from '../adapters/mail.mjs';
@@ -348,9 +348,19 @@ export function quarantineCorruptFileSet(db, taskId, expectedExecGen = null, rea
   return db.prepare(sql).run(...args).changes === 1;
 }
 
+function projectRemote(row) {
+  const { effective_active } = row;
+  delete row.effective_active;
+  if (row.remote_active !== effective_active) {
+    row.remote_active_stored = row.remote_active;
+    row.remote_active = effective_active;
+  }
+}
+
 export function getTask(db, taskId) {
-  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  const row = db.prepare(`SELECT *, ${REMOTE_ACTIVE_SQL} AS effective_active FROM tasks WHERE id = ?`).get(taskId);
   if (!row) return null;
+  projectRemote(row);
   const steps = db.prepare('SELECT * FROM steps WHERE task_id = ? ORDER BY rowid ASC').all(taskId)
     .map((s) => ({ ...s, output: safeJsonParse(s.output_json, {}) }));
   const { constraints, constraints_corrupt, has_constraints_row } = parsePersistedConstraints(db, taskId);
@@ -369,9 +379,10 @@ export function getTask(db, taskId) {
 export function listTasks(db, { status = null, limit = 50 } = {}) {
   const cap = Math.max(1, Math.min(200, Number(limit) || 50));
   const rows = status
-    ? db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?').all(status, cap)
-    : db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?').all(cap);
+    ? db.prepare(`SELECT *, ${REMOTE_ACTIVE_SQL} AS effective_active FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?`).all(status, cap)
+    : db.prepare(`SELECT *, ${REMOTE_ACTIVE_SQL} AS effective_active FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(cap);
   return rows.map((r) => {
+    projectRemote(r);
     const { constraints, constraints_corrupt, has_constraints_row } = parsePersistedConstraints(db, r.id);
     const { file_set, file_set_corrupt } = parsePersistedFileSet(r.file_set_json, {
       batchId: r.batch_id,
@@ -755,7 +766,7 @@ export async function executeTask(db, taskId, {
       const batchCfg = kvGet(db, `batch:${fresh.batch_id}`, null);
       const maxConc = Number(batchCfg?.max_concurrency || 0);
       if (maxConc > 0) {
-        const activeInBatch = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE batch_id = ? AND id != ? AND (status IN ('running', 'dispatched', 'finalizing') OR remote_active = 1)")
+        const activeInBatch = db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE batch_id = ? AND id != ? AND (status IN ('running', 'dispatched', 'finalizing') OR ${REMOTE_ACTIVE_SQL} = 1)`)
           .get(fresh.batch_id, taskId).n;
         if (activeInBatch >= maxConc) {
           return { kind: 'batch_concurrency_full', active: activeInBatch, max: maxConc, task: fresh };
