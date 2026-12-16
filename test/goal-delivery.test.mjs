@@ -6,7 +6,7 @@ import {runGoal} from '../core/goal.mjs';
 import {parseCheckResult, loadCheck} from '../core/delivery.mjs';
 import {handleMcpJsonRpc} from '../surface/mcp.mjs';
 
-function lab(t) {
+function lab(t, initialOutput = 'first') {
   const db = openDb(':memory:');
   t.after(() => db.close());
   db.exec("UPDATE agents SET status='online'");
@@ -16,7 +16,7 @@ function lab(t) {
     execute: true, member: 'codex', reviewer: 'agy', cfg: resolveRuntimeConfig(),
     testExecutor: async (agent, args) => {
       inputs.push({member: agent.id, prompt: args.prompt, intent: args.intent});
-      return {ok:true, text: inputs.length === 1 ? 'first' : 'fixed'};
+      return {ok:true, text: inputs.length === 1 ? initialOutput : 'fixed'};
     },
     checkProvider: (_, name) => ({name, revision: 'rev1', run: async text => {
       checks.push(text);
@@ -87,7 +87,8 @@ test('MCP rejects paths and executable arguments even in checked goal mode',asyn
   assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,0);
 });
 test('check a supplied artifact before selecting a worker, never autoaccept, never rerun a replay', async t=>{
-  const {db,opts,inputs,checks}=lab(t);
+  // The user already supplied attempt one. The first model invocation is the repair.
+  const {db,opts,inputs,checks}=lab(t, 'fixed');
   const job={...opts, draft:'fixed', reviewer:'auto'};
   db.exec("UPDATE agents SET enabled=0");
   const result=await runGoal(db,job);
@@ -101,11 +102,22 @@ test('check a supplied artifact before selecting a worker, never autoaccept, nev
   db.exec("UPDATE agents SET enabled=1");
   const updated=await runGoal(db,{...job,requestId:'subsequent',draft:'wrong'});
   assert.equal(updated.output,'fixed');
+  assert.deepEqual(updated.steps.map(s=>[s.stage,s.check.status]), [['supplied','revise'],['repair','passed']]);
   assert.deepEqual(checks,['fixed','wrong','fixed']);
   assert.equal(inputs.length,1);
   assert.match(inputs[0].prompt,/wrong/);
   const other=await runGoal(db,{...opts,outputCheck:'different',requestId:'other'});
   assert.deepEqual(other.method.focus,[]);
+});
+
+test('a rejected correction of supplied work stops after its single model turn',async t=>{
+  const {db,opts,inputs,checks}=lab(t);
+  const r=await runGoal(db,{...opts, draft:'wrong', reviewer:'auto'});
+  assert.equal(r.ok,false);
+  assert.equal(r.output,null);
+  assert.equal(inputs.length,1);
+  assert.deepEqual(checks,['wrong','first']);
+  assert.deepEqual(r.steps.map(s=>s.check.status),['revise','revise']);
 });
 
 test('failed retries, missing tools and supplied material leave verified reminders alone', async t => {
@@ -117,6 +129,8 @@ test('failed retries, missing tools and supplied material leave verified reminde
   const unverified = await runGoal(db,{...opts,requestId:'lost-check',checkProvider:()=>({
     name:'house',revision:'rev1',run:async()=>({status:'unavailable'})
   })});
+  assert.equal(unverified.ok, false);
+  assert.equal(unverified.steps.length, 1);
   assert.deepEqual(unverified.method.focus,[2]);
   const external=await runGoal(db,{...opts,requestId:'external',draft:'supplied',reviewer:'auto',
     checkProvider:()=>({name:'house',revision:'rev1',run:async text=>({
