@@ -37,6 +37,20 @@ test('Gate #8: tools --verify validates real binaries, SHA-256, SPDX licenses, a
   const failedPresent = report.tools.filter((x) => x.enabled && x.status === 'failed');
   assert.deepEqual(failedPresent, [], `Present enabled tools must pass verification: ${JSON.stringify(failedPresent)}`);
   const coreTools = report.tools.filter((x) => x.role === 'core' && x.enabled);
+  if (process.env.COLLAB_HUB_CI_WEAVE_PAIR === '1') {
+    assert.ok(!report.overlay_corrupt, report.overlay_error);
+    for (const name of ['fallow', 'weave', 'weave-driver']) {
+      const tool = report.tools.find((x) => x.name === name && x.enabled);
+      assert.equal(tool?.status, 'verified', `${name} must be enabled and verified in CI`);
+    }
+    const missing = coreTools.filter((x) => x.status === 'missing');
+    for (const { name } of missing) {
+      assert.ok(['sem', 'mcp-agent-mail', 'magpie-cli'].includes(name), `Unexpected missing core tool: ${name}`);
+    }
+    assert.equal(report.core_failures, missing.length);
+    assert.equal(report.ok, missing.length === 0);
+    return;
+  }
   const presentCore = coreTools.filter((x) => x.status !== 'missing');
   if (presentCore.length === 0) {
     t.skip('No core OSS binaries installed in this environment');
