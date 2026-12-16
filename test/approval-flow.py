@@ -10,7 +10,7 @@ ALLOW = '[data-decide="approve"]'
 DENY = '[data-decide="reject"]'
 
 
-def batch():
+def batch(source_name=None, branch_name=None):
     targets = []
     for i, repo in enumerate(["docs-lab", "index-lab", "team-lab"]):
         targets.append({
@@ -19,6 +19,11 @@ def batch():
             "ref": "refs/heads/main", "from": str(i + 1) * 40, "to": str(i + 4) * 40,
             "tree": "7" * 40, "permission": "push", "mode": "fast-forward only",
         })
+    if source_name:
+        targets = [{**targets[0], "repo": "collab-hub",
+                    "url": "https://github.com/demo-owner/collab-hub.git",
+                    "source": "/".join(["C:", "Users", "Demo", ".codex", "worktrees", source_name, "collab-hub"]),
+                    "localRef": "refs/heads/codex/" + branch_name}]
     payload = {"installed": "v35-8-demo-deadbeef0", "adapter": "8" * 64, "targets": targets}
 
     def digest(obj):
@@ -277,6 +282,15 @@ def check(browser):
     el("#pairCodeInput").press("Enter")
     expect(el(ALLOW)).to_be_enabled()
     assert run("posts.map(x=>x.url)") == ["/api/pair"]
+    run("row=>{fixture.approvals=[row];return eventRefresh()}", batch("sample-ui", "sample-ui"))
+    expect(el("h1")).to_have_text("将 CollabHub 同步到 GitHub？")
+    for text in ("worktrees/sample-ui/collab-hub", "codex/sample-ui", "github.com/demo-owner/collab-hub / main"):
+        expect(el(".scope")).to_contain_text(text)
+    for row in (batch("sample-ui", "wrong-branch"), batch("..", "..")):
+        run("row=>{fixture.approvals=[row];return eventRefresh()}", row)
+        expect(el(".risk")).to_contain_text("无法核对同步清单")
+        expect(el("#evidence")).to_have_attribute("open", "")
+    assert run("posts.length") == 1
     ctx.close()
     assert not errors, errors
 

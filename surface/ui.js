@@ -98,7 +98,19 @@ const expires = a => Date.parse(a.expires_at);
 const statusOf = a => ['pending', 'approved'].includes(a.status) && expires(a) <= Date.now() ? 'expired' : a.status;
 const short = s => String(s || '').slice(0, 9);
 const keys = obj => Object.keys(obj).sort().join(',');
-const hex = s => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s);
+const hex = s => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s) && !/^0+$/.test(s);
+
+function sourceMatches(t, count) {
+  const common = 'from,mode,permission,ref,repo,source,to,tree,url';
+  if (keys(t) === common) return t.source === 'D:/workspace/' + t.repo;
+  if (count !== 1 || t.repo !== 'collab-hub' || typeof t.source !== 'string'
+      || keys(t) !== 'from,localRef,mode,permission,ref,repo,source,to,tree,url') return false;
+  const parts = t.source.split('/');
+  const [drive, users, profile, home, trees, name, repo] = parts;
+  return parts.length === 7 && drive === 'C:' && users === 'Users' && /^[A-Za-z0-9_-]+$/.test(profile)
+    && home === '.codex' && trees === 'worktrees' && /^[a-z0-9][a-z0-9-]*$/.test(name)
+    && repo === t.repo && t.localRef === 'refs/heads/codex/' + name;
+}
 
 // Describe only the known fast-forward manifest. Other sends show their original scope.
 const manifestOwners = new WeakMap();
@@ -111,9 +123,9 @@ async function identifyManifest(a) {
     || typeof p.installed !== 'string' || !/^v\d+(?:[.-]\d+)+(?:-[a-z][a-z0-9]*)*-[a-f0-9]{7,40}$/.test(p.installed)
     || !window.crypto?.subtle) return;
   const owner = a.target_id.split(':')[1].split('/')[0];
-  const matches = p.targets.every(t => t && keys(t) === 'from,mode,permission,ref,repo,source,to,tree,url'
+  const matches = p.targets.every(t => t && sourceMatches(t, p.targets.length)
     && typeof t.repo === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(t.repo)
-    && t.url === `https://github.com/${owner}/${t.repo}.git` && t.source === 'D:/workspace/' + t.repo
+    && t.url === `https://github.com/${owner}/${t.repo}.git`
     && t.ref === 'refs/heads/main' && t.mode === 'fast-forward only' && t.permission === 'push'
     && hex(t.from) && hex(t.to) && hex(t.tree) && t.from !== t.to);
   if (!matches || new Set(p.targets.map(t => t.repo.toLowerCase())).size !== p.targets.length) return;
@@ -157,20 +169,30 @@ function dashboardSwitch(a, p) {
     && a.summary === `Only switch idle CollabHub 5290, ${p.from} -> ${p.to} commit ${p.commit}`;
 }
 
+function singleSource(t) {
+  return `<div class="row"><span class="meta">来源目录</span><code>${esc(t.source)}</code></div>
+    <div class="row"><span class="meta">本机分支</span><strong>${esc(t.localRef.slice(11))}</strong></div>
+    <div class="row"><span class="meta">目标分支</span><strong>${esc(t.url.slice(8, -4))} / main</strong></div>
+    <div class="row"><span class="meta">版本变化</span><div class="versions"><span title="${t.from}">${short(t.from)}</span>→<b title="${t.to}">${short(t.to)}</b></div></div>`;
+}
+
 function requestSheet(a) {
   const p = a.payload || {};
   const owner = manifestOwners.get(a);
+  const single = owner && p.targets.length === 1 ? p.targets[0] : null;
+  const singleName = single?.repo === 'collab-hub' ? 'CollabHub' : single?.repo;
   const release = dashboardSwitch(a, p);
   const action = actions.get(a.action);
   const [title, why, warning, allow] = owner ? [
-    `将 ${p.targets.length} 个仓库同步到 GitHub？`, `代码将发到 github.com/${owner}，需要你本人同意。`,
-    '按申请保留已有提交。中途停止时，已同步的内容不会自动撤回。', '允许同步',
+    single ? `将 ${esc(singleName)} 同步到 GitHub？` : `将 ${p.targets.length} 个仓库同步到 GitHub？`,
+    single?.localRef ? '申请从独立工作区更新远端主分支。代码将离开本机，需要你本人同意。' : `代码将发到 github.com/${owner}，需要你本人同意。`,
+    single ? '申请保留原有提交。同步后，他人可能已下载代码，无法保证收回。' : '按申请保留已有提交。中途停止时，已同步的内容不会自动撤回。', '允许同步',
   ] : release ? [
     '切换本机 CollabHub 版本？', '申请仅在空闲时重启本机工作台（5290）。这会短暂中断页面，需要你本人同意。',
     '申请约定失败时恢复原版。请等重启回执，确认实际启用的版本。', '允许切换版本',
   ] : action || ['核对未知操作', '无法识别此申请。', '请先向申请方核实操作范围。', '同意'];
   const local = a.action !== 'external_send' && action;
-  const scope = owner ? batchRows(p.targets) : release ? `
+  const scope = single?.localRef ? singleSource(single) : owner ? batchRows(p.targets) : release ? `
     <div class="row"><span class="meta">当前版本</span><code>${esc(p.from)}</code></div>
     <div class="row"><span class="meta">申请切换到</span><strong>${esc(p.to)}</strong></div>` : `
     <div class="row"><span class="meta">申请目标</span><code>${esc(a.target_id)}</code></div>
