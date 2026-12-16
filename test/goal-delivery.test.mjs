@@ -107,3 +107,23 @@ test('check a supplied artifact before selecting a worker, never autoaccept, nev
   const other=await runGoal(db,{...opts,outputCheck:'different',requestId:'other'});
   assert.deepEqual(other.method.focus,[]);
 });
+
+test('failed retries, missing tools and supplied material leave verified reminders alone', async t => {
+  const { db, opts } = lab(t);
+  const repaired = await runGoal(db, opts);
+  assert.equal(repaired.ok, true);
+  const failed = await runGoal(db,{...opts,requestId:'two-fails',testExecutor:async()=>({ok:true,text:'invalid'})});
+  assert.equal(failed.ok,false);
+  const unverified = await runGoal(db,{...opts,requestId:'lost-check',checkProvider:()=>({
+    name:'house',revision:'rev1',run:async()=>({status:'unavailable'})
+  })});
+  assert.deepEqual(unverified.method.focus,[2]);
+  const external=await runGoal(db,{...opts,requestId:'external',draft:'supplied',reviewer:'auto',
+    checkProvider:()=>({name:'house',revision:'rev1',run:async text=>({
+      sha256:sha256Hex(text),failed:text==='supplied'?[8]:[],status:text==='supplied'?'revise':'passed'
+    })})});
+  assert.ok(external.ok);
+  const next=await runGoal(db,{...opts,requestId:'after'});
+  assert.deepEqual(next.method.focus,[2]);
+  assert.deepEqual((await runGoal(db,{...opts,requestId:'clean'})).method.focus,[]);
+});

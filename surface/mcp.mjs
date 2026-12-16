@@ -150,7 +150,7 @@ async function handleRun(db, args, cfg) {
     const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
-      throw makeError('INVALID_GOAL', 'Use goal with a dedicated project_dir, request_id, optional member, reviewer_member and execute only.');
+      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are member, reviewer_member, output_check, draft and execute.');
     }
     return runGoal(db, {
       prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,

@@ -56,8 +56,9 @@ function remembered(db, key) {
 
 function learn(db, key, result) {
   const first = result.steps[0];
-  if (!first?.check || first.check.status === 'unavailable') return;
-  const failed = result.ok && first.check.status === 'revise' ? first.check.failed : [];
+  // A supplied draft, failed repair or unavailable check cannot teach or retire a lesson.
+  if (!result.ok || first?.stage !== 'produce') return;
+  const failed = first.check.status === 'revise' ? first.check.failed : [];
   kvSetLossless(db, key, { failed, source: result.steps.at(-1)?.task_id });
 }
 
@@ -120,7 +121,7 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   const prior = kvGet(db, key);
   if (prior) return inspect(prior);
   const method = outputCheck === undefined ? null : checkProvider(cfg, outputCheck);
-  const memoryKey = method && 'check-focus:' + digest([scope, method.name, method.revision]);
+  const memoryKey = method && 'check-focus:generated:' + digest([scope, method.name, method.revision]);
   const stages = planContributions(db, prompt, { member, reviewer, method, supplied });
   if (!execute) return { status: 'preview', stages };
   const goal = { fingerprint, steps: [] };

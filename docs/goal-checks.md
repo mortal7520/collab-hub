@@ -18,4 +18,4 @@ On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir
 
 Only `checks_passed` includes a verified top-level output. Keep the exact bytes when saving. Inspect quality and sources separately. Repeat the identical request to read the recorded outcome without dispatching or executing a checker again. Use a new ID only for a genuinely new assignment.
 
-After a successful repair, the next generated draft for the same project, checker name and checker revision receives the failed rule numbers. No previous content is reused as a lesson. A clean first generation retires the reminder. Check version changes start with no inherited hints. Measure the effect on later work separately.
+After a successful repair of a generated first attempt, the next generation for the same project, checker name and revision receives the failed rule numbers. No previous content is reused as a lesson. A clean first generation retires the reminder. Supplied drafts and unsuccessful runs leave prior reminders intact. Check version changes start with no inherited hints. Measure the effect on later work separately.
