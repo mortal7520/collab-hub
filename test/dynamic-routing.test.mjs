@@ -12,10 +12,10 @@ function fixture(t) {
   return db;
 }
 
-function history(db, member, { status = 'completed', role = 'implementer', ci = 0, age = 10000, code = null, detail = null } = {}) {
+function history(db, member, { status = 'completed', role = 'implementer', ci = 0, age = 10000, code = null, detail = null, prompt = '' } = {}) {
   const ts = new Date(Date.now() - age).toISOString();
-  db.prepare(`INSERT INTO tasks(id,title,member,role,status,ci_round,error_code,error_message,created_at,updated_at)
-    VALUES(lower(hex(randomblob(8))), 'private', ?,?,?,?,?,?,?,?)`).run(member, role, status, ci, code, detail, ts, ts);
+  db.prepare(`INSERT INTO tasks(id,title,member,role,status,ci_round,error_code,error_message,created_at,updated_at,prompt)
+    VALUES(lower(hex(randomblob(8))), 'private', ?,?,?,?,?,?,?,?,?)`).run(member, role, status, ci, code, detail, ts, ts, prompt);
 }
 
 test('auto enforces role, health, exclusions, cooldown and channel opt-in', (t) => {
@@ -125,6 +125,55 @@ test('only repeated recent comparable CI affects priority, preserving domain cho
   assert.equal(selectEngine(db, { prompt: 'backend SQLite' }).agent.id, 'codex');
   assert.equal(selectEngine(db, { prompt: 'WSL bash' }).agent.id, 'dsh');
   assert.equal(selectEngine(db, { prompt: 'frontend CSS' }).agent.id, 'claude');
+});
+
+const backend = { prompt: 'backend SQLite' };
+const backendPass = { ci: 1, prompt: 'backend SQLite PRIVATE_HISTORY' };
+const backendMiss = { ...backendPass, status: 'ci_failed', code: 'CI_FAILED' };
+
+test('matched backend CI overrides domain order only for eligible automatic choices', (t) => {
+  const db = fixture(t);
+  for (let i = 0; i < 4; i++) history(db, 'claude', backendPass);
+  history(db, 'codex', backendMiss);
+  assert.equal(selectEngine(db, backend).agent.id, 'codex');
+  for (let i = 0; i < 3; i++) history(db, 'codex', backendMiss);
+  const result = selectEngine(db, backend);
+  assert.equal(result.agent.id, 'claude');
+  assert.deepEqual(result.routing.domain_override, { reason: 'matched_ci', from: 'codex', to: 'claude' });
+  assert.doesNotMatch(JSON.stringify(result.routing), /PRIVATE_HISTORY|SQLite/);
+  assert.equal(selectEngine(db, { ...backend, member: 'codex' }).agent.id, 'codex');
+  assert.equal(selectEngine(db, { ...backend, preferredMember: 'codex' }).agent.id, 'codex');
+  history(db, 'claude', { ...claudeFailure, age: 100 });
+  assert.equal(selectEngine(db, backend).agent.id, 'codex');
+});
+
+test('a listed winner can pass a neutral runner-up, an unlisted winner cannot', (t) => {
+  const db = fixture(t);
+  for (let i = 0; i < 4; i++) {
+    history(db, 'codex', backendMiss);
+    history(db, 'gemini', backendPass);
+    history(db, 'dsh', backendPass);
+  }
+  history(db, 'codex', backendPass);
+  history(db, 'dsh', backendMiss);
+  assert.equal(selectEngine(db, backend).agent.id, 'dsh');
+  setCooldown(db, 'dsh', 90);
+  assert.equal(selectEngine(db, backend).agent.id, 'codex');
+});
+
+test('both sides need recent backend CI for the same role', (t) => {
+  for (const mismatch of [{ prompt: 'frontend CSS' }, { age: 8 * 86400000 }, { role: 'tester' }]) {
+    for (const side of ['codex', 'claude']) {
+      const db = fixture(t);
+      for (let i = 0; i < 4; i++) {
+        history(db, 'codex', side === 'codex' ? { ...backendMiss, ...mismatch } : backendMiss);
+        history(db, 'claude', side === 'claude' ? { ...backendPass, ...mismatch } : backendPass);
+      }
+      const result = selectEngine(db, backend);
+      assert.equal(result.agent.id, 'codex');
+      if (side === 'codex') assert.equal(result.routing.ci_adjustment, 0);
+    }
+  }
 });
 
 test('parallel plans carry per-worker evidence and preserve eligible assignments', (t) => {

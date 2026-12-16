@@ -19,7 +19,7 @@ export function channelAllowed(agent, caps) {
 }
 
 // Probe success alone does not prove that the account can run a turn.
-export function recentEvidence(db, agent, role, now) {
+export function recentEvidence(db, agent, role, now, matchesDomain = null) {
   const since = (hours) => new Date(Date.parse(now) - hours * 3600000).toISOString();
   const cutoff = since(1);
   const day = since(24);
@@ -52,15 +52,15 @@ export function recentEvidence(db, agent, role, now) {
   if (blocked) return { blocked: true };
 
   const week = since(168);
-  const samples = db.prepare(`
-    SELECT status, COALESCE(finished_at, updated_at) AS event_at FROM tasks
+  const recentCi = db.prepare(`
+    SELECT status, COALESCE(finished_at, updated_at) AS event_at${matchesDomain ? ', prompt' : ''} FROM tasks
     WHERE member = ? AND role = ? AND updated_at >= ? AND event_at BETWEEN ? AND ?
       AND status IN ('completed','needs_human','failed','ci_failed')
       AND ci_round > 0 AND (status = 'completed' OR error_code = 'CI_FAILED')
     ORDER BY event_at DESC, rowid DESC LIMIT 12
   `).all(agent.id, role, week, week, now);
+  const samples = matchesDomain ? recentCi.filter((s) => matchesDomain(s.prompt)) : recentCi;
   const passes = samples.filter((s) => s.status === 'completed').length;
-  // Only strong, repeated evidence can move a close priority tie.
   const ci = passes / Math.max(1, samples.length);
   const adjustment = samples.length < 4 ? 0 : ci >= .8 ? -6 : ci <= .2 ? 6 : 0;
   return { adjustment };

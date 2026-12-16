@@ -108,6 +108,9 @@ export function selectEngine(db, {
 
   const effDomain = domain || inferTaskDomain(prompt, role, requiredCapabilities);
   const prefs = Object.hasOwn(DOMAIN_PREFS, effDomain) ? DOMAIN_PREFS[effDomain] : [];
+  const matchesDomain = prefs.length
+    ? (historicalPrompt) => historicalPrompt && inferTaskDomain(historicalPrompt, role) === effDomain
+    : null;
   const skipped = [];
   const eligible = [];
   for (const a of agents) {
@@ -116,7 +119,7 @@ export function selectEngine(db, {
       skipped.push({ id: a.id, reason: check.reason });
       continue;
     }
-    const evidence = recentEvidence(db, a, role, now);
+    const evidence = recentEvidence(db, a, role, now, matchesDomain);
     if (evidence.blocked) {
       skipped.push({ id: a.id, reason: 'recent_access_failure' });
       continue;
@@ -128,11 +131,18 @@ export function selectEngine(db, {
     });
   }
   eligible.sort((a, b) => a.rank - b.rank || a.score - b.score || a.agent.priority - b.agent.priority);
-  const pick = eligible.find((e) => e.agent.id === preferredMember) || eligible[0];
+  const preferred = eligible.find((e) => e.agent.id === preferredMember);
+  const first = eligible[0];
+  // Keep the sort transitive even when a neutral member separates the two.
+  const alternative = !preferred && first?.rank < prefs.length && first.adjustment > 0
+    ? eligible.find((e) => e.rank < prefs.length && e.adjustment < 0)
+    : null;
+  const pick = preferred || alternative || first;
   if (pick) {
     const routing = { mode: 'auto', domain: effDomain, eligible: eligible.length,
       priority: pick.agent.priority, ci_adjustment: pick.adjustment,
       filtered: [...new Set(skipped.map((s) => s.reason.split(':')[0]))] };
+    if (alternative) routing.domain_override = { reason: 'matched_ci', from: first.agent.id, to: pick.agent.id };
     return { agent: pick.agent, fallback_used: skipped.some((s) => s.reason === 'recent_access_failure' ||
       agents.some((a) => a.id === s.id && a.priority < pick.agent.priority)), skipped, domain: effDomain, routing };
   }
