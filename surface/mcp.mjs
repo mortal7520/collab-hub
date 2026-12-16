@@ -36,6 +36,8 @@ const MCP_TOOLS = Object.freeze([
         prompt: { type: 'string' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
         reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
+        output_check: { type: 'string', description: 'Host-pinned professional check for goal. Verify the first output and request a cross-family repair only when necessary.' },
+        draft: { type: 'string', description: 'Existing material to check first. With goal and output_check only. If it fails, member may revise once.' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
         request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
         title: { type: 'string' },
@@ -145,14 +147,14 @@ async function handleStatus(db, args, cfg) {
 
 async function handleRun(db, args, cfg) {
   if (args.goal !== undefined) {
-    const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute'];
+    const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
       throw makeError('INVALID_GOAL', 'Use goal with a dedicated project_dir, request_id, optional member, reviewer_member and execute only.');
     }
     return runGoal(db, {
       prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
-      member: args.member, reviewer: args.reviewer_member, execute: args.execute === true, cfg,
+      member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
     });
   }
   if (args.request_id !== undefined && (args.resume_task_id !== undefined || args.issue_plan_handle)) {

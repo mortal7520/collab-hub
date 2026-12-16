@@ -28,8 +28,8 @@ function parseList(raw) {
 
 const DB_COMMANDS = Object.freeze({
   goal: (db, sub, f, cfg) => runGoal(db, {
-    prompt: String(f.prompt || sub || '').trim(), requestId: f['request-id'],
-    member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot,
+    prompt: String(f.prompt || sub || '').trim(), requestId: f['request-id'], outputCheck: f['output-check'],
+    member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
     execute: f.execute === true, cfg,
   }),
   status: (db, _sub, f, cfg) => ({

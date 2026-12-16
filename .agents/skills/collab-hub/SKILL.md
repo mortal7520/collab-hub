@@ -11,6 +11,8 @@ The lead owns planning, handoffs, correction and delivery. Leave direction, tast
 
 When advertised by the host, use `collab_run(goal=TEXT, project_dir=DIR, request_id=ID, execute=true)` for read-only collaboration. Supply no prompt or implementation options in this mode.
 
+If a professional tool can check the work, specify its host-pinned name in `output_check` (CLI `--output-check`) and explain its numbered checks to contributors. Supply existing text in `draft` (CLI `--draft`) to check it before spending a model call. A failed draft gets one correction by the chosen member. Without a draft, only failed work goes to another family. A passing check is evidence, never personal approval. Reuse prior corrections only for the same project and check revision.
+
 1. Define a usable deliverable and a real acceptance check. Reuse proven industry tools and verified lessons. Keep simple work local. Choose specialists by capability, recent results, cost and available capacity.
 2. For decisions or writing, preview `collab-hub goal --cwd DIR --request-id ID --prompt TEXT`. Add `--execute` for two independent read-only contributions from distinct families and a synthesis by the first member. Use a dedicated directory and material allowed for both accounts. Pin via `--member` and `--reviewer` if needed. The lead generates the ID. Repeating the same request only inspects it.
 3. Verify the candidate against sources and audience needs. Use run or delegate for actual actions and files. Validate the result, keep code review separate, and inspect uncertain receipts without resending. Deliver the work and explain which challenges changed it. Preserve evidence for the next comparable case.

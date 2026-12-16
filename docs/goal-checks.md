@@ -1,0 +1,21 @@
+# Goal checks
+
+The lead chooses the work and retains final responsibility for its quality. Use independent proposals for open questions. Use a check when a specific requirement can be tested with a trusted tool. Use the existing implementation workflow for edits and commands.
+
+For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Critical code review and human approvals remain separate.
+
+## Host installation
+
+Only host operators install checks. Put a reviewed, standalone Node ESM file in `<appRoot>/local/goal-checks/<name>.mjs`. Choose a short lowercase name, starting with a letter. Set the host process variable `COLLAB_HUB_CHECK_<NAME>_SHA256` to the expected lowercase hex digest of the reviewed bytes. Capitalize the name and replace hyphens with underscores for this variable. Do not derive the pin from a downloaded file at run time.
+
+The host snapshots the pinned file in an isolated working directory. Strict OS enforcement is required. The checker reads `candidate.txt` as UTF-8 data, never as instructions or a command. It must not rely on the original project, a network connection or credentials. Use installed, trusted tools with fixed arguments. Reject missing tools separately from content defects.
+
+Write exactly one JSON object to stdout, with only `sha256` (the lowercase SHA-256 of the untouched input bytes) and `failed` (an array). Exit 0 with no failed rules to pass. Exit 1 with one to sixteen unique integer rule IDs from 1 through 99 to request revision. Other exits, ambiguous receipts and missing enforcement stop the job. A check cannot return extra instructions to the worker.
+
+## Running a goal
+
+On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir`, `request_id`, `output_check`, and optionally `draft`. Equivalently, supply `--output-check NAME` and optionally `--draft TEXT` to `collab-hub goal`. Preview first when useful. Execution requires `execute=true` or `--execute`. Use only material permitted for the selected accounts. Keep drafts under 32,000 UTF-16 code units. Number the requirements consistently with the check.
+
+Only `checks_passed` includes a verified top-level output. Keep the exact bytes when saving. Inspect quality and sources separately. Repeat the identical request to read the recorded outcome without dispatching or executing a checker again. Use a new ID only for a genuinely new assignment.
+
+After a successful repair, the next generated draft for the same project, checker name and checker revision receives the failed rule numbers. No previous content is reused as a lesson. A clean first generation retires the reminder. Check version changes start with no inherited hints. Measure the effect on later work separately.
