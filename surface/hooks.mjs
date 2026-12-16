@@ -1,3 +1,4 @@
+import { ACTIVE_TASK_SQL as ONGOING } from '../core/receipt-summary.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -88,20 +89,41 @@ function runUltraBurnBrief(cfg, timeoutMs = 600) {
   });
 }
 
-function readDbSummaryReadOnly(cfg) {
-  const empty = { agents_online: 0, agents_total: 0, active_tasks: 0, pending_approvals: 0, cooldowns: 0 };
+function sessionProject(stdinText, cwd) {
+  const input = stdinText.trim() ? safeJsonParse(stdinText, null) : { cwd };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const roots = input.workspacePaths ?? input.workspaceRoots;
+  const dir = Object.hasOwn(input.common ?? {}, 'cwd') ? input.common.cwd :
+    Object.hasOwn(input, 'cwd') ? input.cwd : Array.isArray(roots) && roots.length === 1 ? roots[0] : null;
+  return typeof dir === 'string' && path.isAbsolute(dir) && !dir.includes('\0') ? path.resolve(dir) : null;
+}
+
+function projectReceipts(db, project) {
+  const members = MEMBER_PATTERNS.map(([name]) => name);
+  const collation = process.platform === 'win32' ? 'NOCASE' : 'BINARY';
+  return db.prepare(`SELECT id, status, member FROM tasks
+    WHERE project_dir = ? COLLATE ${collation} AND ${ONGOING}
+      AND length(CAST(id AS BLOB)) = 12 AND id GLOB 't_${'[0-9a-f]'.repeat(10)}'
+      AND member IN (${members.map(() => '?').join(',')})
+    ORDER BY updated_at DESC, id DESC LIMIT 3`).all(project, ...members);
+}
+
+function readDbSummaryReadOnly(cfg, project) {
+  const empty = { agents_online: 0, agents_total: 0, active_tasks: 0, unresolved: 0, pending_approvals: 0, cooldowns: 0 };
   if (!cfg.dbPath || !fs.existsSync(cfg.dbPath)) return empty;
   let db = null;
   try {
     db = new DatabaseSync(cfg.dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 100;');
     const agents = db.prepare('SELECT status FROM agents WHERE enabled = 1').all();
-    const active = db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('running', 'dispatched', 'finalizing')").get().n;
-    const pending = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'").get().n;
+    const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE ${ONGOING}) AS active_tasks,
+      COUNT(*) FILTER (WHERE remote_active = 1 AND NOT (${ONGOING})) AS unresolved FROM tasks`).get();
+    const pending = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND expires_at > ?").get(nowIso()).n;
     const cooldowns = db.prepare('SELECT COUNT(*) AS n FROM cooldowns WHERE until_at > ?').get(nowIso()).n;
     return {
       agents_online: agents.filter((a) => a.status === 'online').length,
-      agents_total: agents.length, active_tasks: active, pending_approvals: pending, cooldowns,
+      agents_total: agents.length, ...counts, pending_approvals: pending, cooldowns,
+      ...(project && { receipts: projectReceipts(db, project) }),
     };
   } catch { return empty; }
   finally { try { db?.close(); } catch { /* ignore */ } }
@@ -161,8 +183,8 @@ function handleStopHook({ client, stdinText, cwd, env }) {
     fs.writeFileSync(markerFile, dirty.diffHash, 'utf8');
   } catch { /* ignore temp marker failures */ }
 
-  const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working --execute`' : '`collab-hub review --working --execute`';
-  const msg = `[CollabHub] ${dirty.files.length} modified code file(s) detected (${dirty.files.slice(0, 3).join(', ')}). Consider running cross-family blind review via ${cmd} (toggle via COLLAB_HUB_STOP_GATE=remind|block|off).`;
+  const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working`' : '`collab-hub review --working`';
+  const msg = `[CollabHub] ${dirty.files.length} changed files. Critical changes require cross-family blind review. Preview: ${cmd} (COLLAB_HUB_STOP_GATE=remind|block|off).`;
   if (client === 'antigravity') return JSON.stringify({ decision: 'continue', reason: msg });
   if (mode === 'block') return JSON.stringify({ decision: client === 'gemini' ? 'deny' : 'block', reason: msg });
   return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });
@@ -204,12 +226,16 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
     if (ev === 'stop' || ev === 'afteragent') {
       return { ok: true, output: handleStopHook({ client, stdinText, cwd, env }) };
     }
-    const summary = readDbSummaryReadOnly(cfg);
+    const summary = readDbSummaryReadOnly(cfg, sessionProject(stdinText, cwd));
     const ultra = await runUltraBurnBrief(cfg, 650);
     const lines = [
-      `[CollabHub v${PKG_VERSION} | client=${client} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | approvals=${summary.pending_approvals} | cooldowns=${summary.cooldowns}]`,
-      'Tools (6): collab_status, collab_run (worktree+lease+CI), collab_poll, collab_steer, collab_approve, collab_review (--working supported). Auto-route active (COLLAB_HUB_AUTO_ROUTE=0 to disable).',
+      `[CollabHub v${PKG_VERSION} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | unresolved=${summary.unresolved} | approvals=${summary.pending_approvals} | cooldowns=${summary.cooldowns}]`,
+      'On continuation, honor the user’s latest decisions and rejections. Never revive work from references alone.',
     ];
+    if (summary.receipts?.length) {
+      const refs = summary.receipts.map(({ id, status, member }) => `${id} ${status} ${member}`);
+      lines.push(`Project receipts for inspection only (collab_poll): ${refs.join(', ')}. Never automatically resend or resume.`);
+    }
     if (ultra) lines.push(ultra);
     return { ok: true, output: formatContextPayload(client, 'SessionStart', lines.join('\n')) };
   } catch {
