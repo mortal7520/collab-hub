@@ -1,26 +1,62 @@
-<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/masthead-dark.svg"><img src="assets/masthead-light.svg" alt="CollabHub"></picture>
 
-# CollabHub
+<p align="center"><strong>愿我们共同创造的，超出每个人最初的想象。</strong><br>一个开源的多智能体协作系统，从软件开发开始。</p>
 
-**零运行时依赖、模块化分层的多智能体编排控制面，直接串联真实 MIT / Apache-2.0 开源工具链。**
+<p align="center"><a href="#快速开始">快速开始</a> · <a href="#mcp-与常用命令">CLI / MCP</a> · <a href="https://github.com/mortal7520/collab-hub/releases/latest">版本</a> · <a href="LICENSE">MIT</a> · <a href="README.md">English</a></p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+## 为什么做 CollabHub
 
-[![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![架构门禁](https://img.shields.io/badge/architecture-layered_zero_deps-informational.svg)](scripts/check-budget.mjs)
-[![运行时依赖](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
+我希望在心中有了方向、尚未想清路径的时候，就能把想法交给一支团队。有人质疑最初的假设，有人从质疑中看见新的机会。最终做成的事，或许比我最初设想的更值得做。
 
-</div>
+这是我想用 CollabHub 培养的集体智慧。我期待一支各有所长的 AI 团队，能借鉴各行各业的经验，调动已有的模型、算力和工具，自行筹划、分工协作，在实践中修正判断，直到把事情做成。
 
-CollabHub 用一个模块化本机控制面协同调度 **11 个本地与云端编码引擎**（`codex`、`claude`、`gemini`、WSL `dsh`、`codync`、`agy`、`codex-cloud`、`muse`、`jules`、`dots` 以及 API-Key `magpie`），并通过单一源码生成器 [`scripts/sync-hosts.mjs`](scripts/sync-hosts.mjs) 向 Claude Code、Codex CLI、Gemini CLI、Antigravity 与 WSL DSH 输出统一插件和 Hook。详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 四层零重叠分工。自身代码只保留**三件事**：
+我便能把心力留给愿景、审美和关键取舍。将来即便投身全然不同的事业，这支团队也能带着我们从成败中学到的一切，再次出发。
 
-1. **持久执行、真实隔离与崩溃恢复** — SQLite 步骤检查点（`v10.db`）、真实 `git worktree` + `mcp-agent-mail` 租约编排（单任务、并行互不相交批次、`delegate` 与 `race`）、基于 `owner_pid` 判活的 15 秒异步对账器（跨进程绝不误杀活着的 MCP/CLI 子进程），以及真实 OS 沙箱策略（`sandbox.json` + Windows `srt-win.exe` WFP/SID + WSL `bwrap`/`unshare`）。
-2. **代码级安全闸门** — 高危操作默认拒绝、配对浏览器 + Windows Hello 人工放行、服务端校验作者身份的跨家族盲审（支持提交态与 `--working`）、显式点名引擎 429 绝不静默跨家族偷换，底层命令与密钥安全交给 `cc-safety-net`。
-3. **零摩擦多宿主入口** — 6 个 MCP 工具、10 条本机 HTTP 路由、零构建 2 视图 Web UI（诚实三态健康：`online | needs_auth | offline`）、`<20ms` 中英文意图路由、防死循环 `Stop`/`AfterAgent` 审查提醒，以及接入 CI 漂移校验的五端统一清单。
+## 今天的 CollabHub
 
-其余能力（实体级语义合并、28 语言树解析 Diff、死代码与克隆体检、邮箱与文件租约、API 故障转移、只读 Diff 压缩）全部交给成熟维护的 MIT / Apache-2.0 上游二进制执行，并在 [`tools.json`](tools.json) 中统一校验 SHA-256 与 SPDX 许可证。
+- **因才分工**　将 Codex、Claude Code、Gemini CLI 等助手接入同一项目。可指定成员，也可按能力和可用状态自动分配。
+
+- **分工协作**　为互不重叠的任务预留文件，在独立的 Git 工作区内并行开发，并根据本机可用内存调整并发量。
+
+- **探索不同解法**　同一难题可以交给两到三个助手各自尝试，在彼此隔离的环境中用同一组测试检验方案。
+
+- **接续工作**　按任务查阅进度、改动、测试结果与已有回执。支持恢复的任务可在中断后继续执行。
+
+- **独立复核**　另一系列的模型只依据要求与改动独立审查，不附原始对话。是否合并，仍由你决定。
+
+## 开始使用
+
+需要 Node.js 22.13+ 和 Git。并行开发还需配置文件预留服务，实际派工前请先连接助手。
+
+[快速开始](#快速开始) · [完整文档](#为什么要拆掉旧版-53000-行单体)
+
+<details><summary>展开演示 · 预览两个文件的分工</summary>
+
+在仓库根目录运行。这里只创建两条任务记录，预览如何分工，不调用助手。
+
+```sh
+node bin/collab-hub.mjs run --prompt "Update docs" --file-sets "README.md;FAQ.md"
+```
+
+实测输出节选，版本 [61b523d](https://github.com/mortal7520/collab-hub/tree/61b523ddfd79f549e58ebe34bdffe10505260d41)
+
+```json
+{
+  "plan": {
+    "mode": "parallel_disjoint"
+  },
+  "tasks": [
+    {
+      "status": "created"
+    },
+    {
+      "status": "created"
+    }
+  ]
+}
+```
+
+</details>
 
 ---
 

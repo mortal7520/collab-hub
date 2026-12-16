@@ -1,26 +1,62 @@
-<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/masthead-dark.svg"><img src="assets/masthead-light.svg" alt="CollabHub"></picture>
 
-# CollabHub
+<p align="center"><strong>The best idea is often one nobody brought to the table.</strong><br>An open-source system for coordinating AI agents, starting with software development.</p>
 
-**A zero-dependency, modular multi-agent orchestration control plane built on real MIT / Apache-2.0 open-source tools.**
+<p align="center"><a href="#quick-start">Start</a> · <a href="#mcp--cli-reference">CLI / MCP</a> · <a href="https://github.com/mortal7520/collab-hub/releases/latest">Releases</a> · <a href="LICENSE">MIT</a> · <a href="README.zh-CN.md">中文</a></p>
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+## Why CollabHub
 
-[![CI](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/collab-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)](package.json)
-[![Architecture](https://img.shields.io/badge/architecture-layered_zero_deps-informational.svg)](scripts/check-budget.mjs)
-[![Runtime Deps](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](package.json)
+I like to bring an idea to a team while it’s still taking shape. Someone questions an assumption I’ve made. Someone else follows that thought a little further, and suddenly we’re working on an idea none of us would have arrived at alone.
 
-</div>
+That’s the kind of collective intelligence I want to foster with CollabHub. I envision a team of AI agents that draws on expertise across fields, organizes its own work, and makes the most of the models, computing power, and tools at hand to see a project through.
 
-CollabHub coordinates **11 local and cloud coding engines** (`codex`, `claude`, `gemini`, WSL `dsh`, `codync`, `agy`, `codex-cloud`, `muse`, `jules`, `dots`, and API-key `magpie`) from a single modular local control plane and ships **native auto-activating plugins and hooks** (`scripts/sync-hosts.mjs`) into Claude Code, Codex CLI, Gemini CLI, Antigravity, and WSL DSH. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full 4-layer zero-overlap division of labor. It keeps **three crisp responsibilities** inside its own codebase:
+I’d be free to set the direction, shape the character of the work, and make the decisions that matter most. And whatever we take on next, we’d bring along what we learned, especially from the things we got wrong.
 
-1. **Durable execution, real isolation & recovery** — SQLite step checkpoints (`v10.db`), real `git worktree` + `mcp-agent-mail` lease orchestration (single, disjoint parallel batches, `delegate`, and `race`), `owner_pid`-verified 15-second async reconciliation (so sibling MCP/CLI processes never have their live children killed), and OS-level sandbox policy (`sandbox.json` + Windows `srt-win.exe` WFP/SID + WSL `bwrap`/`unshare`).
-2. **Code-level safety gates** — Fail-closed human approval gates for high-risk mutations (paired browser + Windows Hello `UserConsentVerifier`), server-derived cross-family blind review (committed & `--working`), pinned-member 429 protection (never silently swaps families on explicit `member`), and zero-overlap pre-execution safety via `cc-safety-net`.
-3. **Zero-friction multi-host surfaces** — 6 MCP tools, 10 loopback HTTP endpoints, a zero-build 2-view Web UI with honest 3-state health (`online | needs_auth | offline`), `<20ms` bilingual intent-routing hooks, anti-loop `Stop`/`AfterAgent` review reminders, and canonical 5-host plugin manifests verified in CI.
+## What CollabHub does today
 
-Everything else — semantic merges, tree-sitter diffs, dead-code audits, agent mailboxes, file leases, API failover, and read-only diff compression — is delegated to maintained upstream MIT / Apache-2.0 binaries verified by SHA-256 and SPDX license policy in [`tools.json`](tools.json).
+- **Choose the right agent**. Assign work directly to agents like Codex, Claude Code, and Gemini CLI, or let CollabHub choose based on skills and availability.
+
+- **Divide the work**. Each agent works in a separate Git worktree with its own reserved files. Available memory limits how many agents run locally at once.
+
+- **Try different approaches**. Let two or three agents tackle the same problem independently. Run the same checks against each solution.
+
+- **Pick up where you left off**. Review the changes and test results for each task. Resume interrupted work from a saved checkpoint when available.
+
+- **Get a fresh review**. A model from a different family sees the brief and the diff, but none of the original conversation. You decide what to merge.
+
+## Get started
+
+Start with Node.js 22.13+ and Git. Connect your coding agents and set up file reservations for parallel work.
+
+[Start](#quick-start) · [Full documentation](#why-v10-deleted-53000-lines)
+
+<details><summary>Try it · Preview a plan for two files</summary>
+
+From the cloned repository, run the planner. This creates two task records without dispatching any agent.
+
+```sh
+node bin/collab-hub.mjs run --prompt "Update docs" --file-sets "README.md;FAQ.md"
+```
+
+Selected fields from a run at [61b523d](https://github.com/mortal7520/collab-hub/tree/61b523ddfd79f549e58ebe34bdffe10505260d41)
+
+```json
+{
+  "plan": {
+    "mode": "parallel_disjoint"
+  },
+  "tasks": [
+    {
+      "status": "created"
+    },
+    {
+      "status": "created"
+    }
+  ]
+}
+```
+
+</details>
 
 ---
 
