@@ -87,6 +87,8 @@ let busy = false;
 let online = false;
 let sequence = 0;
 const uncertain = new Set();
+const confirmed = new Set();
+let resultSince = 0;
 const expires = a => Date.parse(a.expires_at);
 const statusOf = a => ['pending', 'approved'].includes(a.status) && expires(a) <= Date.now() ? 'expired' : a.status;
 const short = s => String(s || '').slice(0, 9);
@@ -103,7 +105,7 @@ function githubBatch(a, p) {
     && t.url === `https://github.com/${owner}/${t.repo}.git` && t.source === 'D:/workspace/' + t.repo
     && t.ref === 'refs/heads/main' && t.mode === 'fast-forward only' && t.permission === 'push'
     && hex(t.from) && hex(t.to) && hex(t.tree) && t.from !== t.to);
-  return matches ? owner : null;
+  return matches && new Set(p.targets.map(t => t.repo)).size === p.targets.length ? owner : null;
 }
 
 function batchRows(targets) {
@@ -121,7 +123,7 @@ function requestSheet(a) {
   const owner = githubBatch(a, p);
   const action = actions.get(a.action);
   const [title, why, warning, allow] = owner ? [
-    `将 ${p.targets.length} 个仓库同步到 GitHub？`, `这次会更新 github.com/${owner} 下的 main 分支，需你本人同意。`,
+    `将 ${p.targets.length} 个仓库同步到 GitHub？`, `代码将发到 github.com/${owner}，需要你本人同意。`,
     '保留已有提交。若中途停止，已同步的内容不会自动撤回。', '允许同步',
   ] : action || ['核对未知操作', '无法识别此申请。', '请先向申请方核实操作范围。', '同意'];
   const local = a.action !== 'external_send' && action;
@@ -132,13 +134,14 @@ function requestSheet(a) {
     <div class="row"><span class="meta">申请说明</span><bdi>${esc(a.summary)}</bdi></div>`;
   const status = statusOf(a);
   const pending = status === 'pending';
+  const scopeLabel = owner ? '远程仓库' : (local ? '本机变更' : '对外发送');
   const until = Number.isFinite(expires(a)) ? new Date(expires(a)).toLocaleString('zh-CN', {
     month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
   }) : '';
   const incomplete = !action || !a.payload_sha256 || !a.target_id || p._truncated || p._unserializable;
   const raw = esc(JSON.stringify(p, null, 2));
-  const show = !local && !owner && !(keys(p) === 'target' && p.target === a.target_id);
-  return `<div class="title"><span class="badge ${pending ? 'warn' : 'ok'}">${pending ? '本人确认' : '决定记录'}</span>
+  const show = pending && !local && !owner && !(keys(p) === 'target' && p.target === a.target_id);
+  return `<div class="title"><span class="badge ${pending ? 'warn' : 'ok'}">${pending ? scopeLabel : '决定记录'}</span>
       <small>${pending && until ? '有效至 ' + until + '（本地时间）' : ''}</small></div>
     <h1>${pending ? title : esc(decisions.get(status) || status)}</h1>
     <p class="lead">${pending ? why : esc(title.replace('？', '')) + (owner ? ' ／ github.com/' + owner : '')}</p>
@@ -173,7 +176,17 @@ function note(message, error = false) {
 }
 
 function renderDesk(rows, pending) {
-  if (!selected) selected = pending[0]?.id || '';
+  const currentPending = pending.some(r => r.id === selected);
+  if (currentPending || !selected) resultSince = 0;
+  else resultSince ||= Date.now();
+  // Never swap the target of a live decision. Leave a just-finished receipt
+  // readable before showing the next request, and preserve open evidence.
+  if (!selected || (pending.length && resultSince && Date.now() - resultSince >= 10000
+      && !$('evidence')?.open && !uncertain.has(selected))) {
+    selected = pending[0]?.id || '';
+    resultSince = 0;
+    if (selected && !uncertain.has(selected)) note('');
+  }
   const a = rows.find(row => row.id === selected);
   const choices = [a, ...pending.filter(r => r.id !== selected)].filter(Boolean);
   const choose = $('choose');
@@ -199,6 +212,7 @@ function renderDesk(rows, pending) {
     uncertain.delete(a.id);
     note('已从最近记录核对结果。');
   }
+  if (uncertain.has(selected)) note('未收到有效回执。请核对原申请，切勿重复提交。', true);
   lockControls();
 }
 
@@ -217,19 +231,19 @@ function renderNeeds() {
     <div class="row">
       <div>
         <div><strong>${esc(t.title || t.id)}</strong> <span class="badge warn">${esc(t.status)}</span></div>
-        <div class="meta">${esc(t.member)} | ci=${t.ci_round}/${t.max_ci_rounds} | ${esc(t.error_message || t.error_code || '')}</div>
+        <div class="meta">${esc(t.member)} | ci=${esc(t.ci_round ?? 0)}/${esc(t.max_ci_rounds ?? '—')} | ${esc(t.error_message || t.error_code || '')}</div>
       </div>
-      <div style="display:flex;gap:6px">
-        ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">Resume</button>` : ''}
-        <button class="danger" data-cancel="${esc(t.id)}">Cancel</button>
+      <div class="actions">
+        ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">恢复</button>` : ''}
+        <button class="danger" data-cancel="${esc(t.id)}">取消</button>
       </div>
-    </div>`).join('') : '<div class="empty">No blocked or orphaned tasks.</div>';
+    </div>`).join('') : '<div class="empty">暂无需要处理的任务。</div>';
 
   $('cooldownsList').innerHTML = cds.length ? cds.map((c) => `
     <div class="row">
       <div><strong>${esc(c.member)}</strong> (${esc(c.channel)})</div>
-      <div class="meta">until ${esc(c.until_at)} | ${esc(c.reason)}</div>
-    </div>`).join('') : '<div class="empty">No active cooldowns.</div>';
+      <div class="meta">等待至 ${esc(c.until_at)} | ${esc(c.reason)}</div>
+    </div>`).join('') : '<div class="empty">目前没有成员在等待。</div>';
 }
 
 function renderRuns() {
@@ -239,22 +253,22 @@ function renderRuns() {
     const cls = t.status === 'completed' ? 'ok' : (['failed', 'orphaned'].includes(t.status) ? 'err' : 'warn');
     return `
       <div class="row" style="flex-direction:column;align-items:stretch">
-        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+        <div class="headline">
           <div>
             <strong>${esc(t.title || t.id)}</strong>
             <span class="badge ${cls}">${esc(t.status)}</span>
-            <span class="meta">${esc(t.id)} | ${esc(t.member)} | ci ${t.ci_round}/${t.max_ci_rounds}${t.branch_name ? ` | ${esc(t.branch_name)}` : ''}</span>
+            <span class="meta">${esc(t.id)} | ${esc(t.member)} | ci ${esc(t.ci_round ?? 0)}/${esc(t.max_ci_rounds ?? '—')}${t.branch_name ? ` | ${esc(t.branch_name)}` : ''}</span>
           </div>
-          <div style="display:flex;gap:6px">
-            ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">Resume</button>` : ''}
-            <button data-steer="${esc(t.id)}">Steer</button>
-            ${['running', 'dispatched', 'created', 'needs_human', 'orphaned'].includes(t.status) ? `<button class="danger" data-cancel="${esc(t.id)}">Cancel</button>` : ''}
+          <div class="actions">
+            ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">恢复</button>` : ''}
+            <button data-steer="${esc(t.id)}">补充指令</button>
+            ${['running', 'dispatched', 'created', 'needs_human', 'orphaned'].includes(t.status) ? `<button class="danger" data-cancel="${esc(t.id)}">取消</button>` : ''}
           </div>
         </div>
         ${t.result_text ? `<pre>${esc(t.result_text.slice(0, 800))}</pre>` : ''}
-        ${t.error_message ? `<div class="meta" style="color:#f87171">${esc(t.error_code || '')}: ${esc(t.error_message)}</div>` : ''}
+        ${t.error_message ? `<div class="meta" style="color:var(--err)">${esc(t.error_code || '')}: ${esc(t.error_message)}</div>` : ''}
       </div>`;
-  }).join('') : '<div class="empty">No runs recorded yet.</div>';
+  }).join('') : '<div class="empty">暂无运行记录。</div>';
 }
 
 async function refresh() {
@@ -264,6 +278,8 @@ async function refresh() {
     const data = await api('/api/status', window.AbortSignal?.timeout ? { signal: window.AbortSignal.timeout(15000) } : {});
     if (ticket !== sequence) return;
     if (data.ok === false || !Array.isArray(data.approvals) || typeof data.paired !== 'boolean') throw Error();
+    if (data.approvals.some(a => a.status === 'pending' && confirmed.has(a.id))) throw Error();
+    if (new Set(data.approvals.map(a => a.id)).size !== data.approvals.length) throw Error();
     state = data;
     online = true;
     $('connection').textContent = '';
@@ -321,7 +337,7 @@ async function respond(btn) {
   $('notice').scrollIntoView({ block: 'nearest' });
   try {
     const result = await api(pairing ? '/api/pair' : '/api/approvals', {
-      method: 'POST', body: JSON.stringify(body),
+      method: 'POST', body: JSON.stringify(body), signal: window.AbortSignal?.timeout?.(120000),
     }, 200);
     if (pairing) {
       if (result.paired !== true) throw Error();
@@ -331,6 +347,7 @@ async function respond(btn) {
       const receipt = result.approval;
       if (receipt?.id !== id || receipt.payload_sha256 !== row.payload_sha256
           || receipt.status !== (decide === 'approve' ? 'approved' : 'rejected')) throw Error();
+      confirmed.add(id);
       row.status = receipt.status;
       note(decide === 'approve' ? '已记录你的同意。执行结果请看后续回执。' : '已记录你的拒绝。此申请不能再使用。');
       renderNeeds();
@@ -354,15 +371,15 @@ async function respond(btn) {
 const RUN_MODES = {
   true: {
     extra: { execute: true },
-    err: 'Run delivery uncertain — check Runs.',
-    label: 'Started',
-    guard: (onlyForm) => ({ onlyForm, block: 'Last direct Run delivery uncertain — check Runs, edit form, or click Plan.' }),
+    err: '任务是否送达尚不确定，请先查看近期任务。',
+    label: '已启动',
+    guard: (onlyForm) => ({ onlyForm, block: '上次运行结果不明，请先核对近期任务，避免重复运行。' }),
   },
   false: {
     extra: { execute: false, issue_plan_handle: true },
-    err: 'Plan response incomplete — click Plan again before running.',
-    label: 'Planned',
-    guard: () => ({ block: 'Last Plan failed or was lost — click Plan again before running.' }),
+    err: '计划不完整，请重新生成后再运行。',
+    label: '计划已生成',
+    guard: () => ({ block: '未收到可用的计划，请重新生成。' }),
   },
 };
 
@@ -412,19 +429,19 @@ function parseRunReply(res, execute) {
 
 async function runSavedPlan(form, formJson) {
   if (savedPlan.block) return toast(savedPlan.block, true);
-  if (formJson !== savedPlan.formJson) return toast('Form changed after Plan — click Plan again before running.', true);
+  if (formJson !== savedPlan.formJson) return toast('任务要求已更改，请重新生成计划。', true);
   const { taskId, handle } = savedPlan;
-  savedPlan = { block: `Start for ${taskId} uncertain or already attempted — check Runs or click Plan again.` };
+  savedPlan = { block: `已尝试启动 ${taskId}，请先核对近期任务。` };
   const res = await api(`/api/runs/${encodeURIComponent(taskId)}/start`, {
     method: 'POST',
     body: JSON.stringify({ plan_handle: handle, form }),
   }, 202);
   refresh();
   if (res.accepted !== true || res.task_id !== taskId) {
-    return toast(`Start status uncertain for ${taskId} — check Runs.`, true);
+    return toast(`无法确认 ${taskId} 是否已启动，请先核对近期任务。`, true);
   }
-  savedPlan = { onlyForm: formJson, block: `Plan ${taskId} already started — edit form or click Plan again.` };
-  toast(`Accepted ${taskId}`);
+  savedPlan = { onlyForm: formJson, block: `计划 ${taskId} 已启动，请核对近期任务。` };
+  toast(`已受理 ${taskId}`);
 }
 
 async function postNewRun(execute, form, formJson) {
@@ -443,7 +460,7 @@ async function postNewRun(execute, form, formJson) {
 async function submitRun(execute) {
   if (runBusy) return;
   const form = readRunForm();
-  if (!form.prompt) return toast('Enter a task prompt first.', true);
+  if (!form.prompt) return toast('请先填写任务要求。', true);
   const formJson = JSON.stringify(form);
   runBusy = true;
   try {
@@ -472,7 +489,7 @@ document.addEventListener('click', async (e) => {
   if (btn.id === 'btnReconcile') {
     try {
       const r = await api('/api/reconcile', { method: 'POST', body: '{}' });
-      toast(`Reconciled: orphans=${r.orphaned_tasks.length}, expired=${r.expired_approvals}`);
+      toast(`已核对，失联任务 ${r.orphaned_tasks.length} 项，过期申请 ${r.expired_approvals} 项。`);
       refresh();
     } catch (err) { toast(err.message, true); }
     return;
@@ -480,7 +497,7 @@ document.addEventListener('click', async (e) => {
   if (btn.dataset.resume) {
     try {
       await api(`/api/runs/${encodeURIComponent(btn.dataset.resume)}/resume`, { method: 'POST', body: '{}' });
-      toast(`Resuming ${btn.dataset.resume} from durable checkpoint`);
+      toast(`正在从上次进度恢复 ${btn.dataset.resume}`);
       refresh();
     } catch (err) { toast(err.message, true); }
     return;
@@ -488,17 +505,17 @@ document.addEventListener('click', async (e) => {
   if (btn.dataset.cancel) {
     try {
       await api(`/api/runs/${encodeURIComponent(btn.dataset.cancel)}/cancel`, { method: 'POST', body: '{}' });
-      toast(`Cancelled ${btn.dataset.cancel}`);
+      toast(`已取消 ${btn.dataset.cancel}`);
       refresh();
     } catch (err) { toast(err.message, true); }
     return;
   }
   if (btn.dataset.steer) {
-    const msg = window.prompt(`Steering note for ${btn.dataset.steer}:`);
+    const msg = window.prompt(`为 ${btn.dataset.steer} 补充指令`);
     if (!msg) return;
     try {
       const r = await api(`/api/runs/${encodeURIComponent(btn.dataset.steer)}/steer`, { method: 'POST', body: JSON.stringify({ message: msg }) });
-      toast(`Steered via ${r.transport}`);
+      toast(`已通过 ${r.transport} 发送指令`);
       refresh();
     } catch (err) { toast(err.message, true); }
   }
@@ -507,6 +524,7 @@ document.addEventListener('click', async (e) => {
 $('choose').onchange = () => {
   if (busy || !online) return;
   selected = $('choose').value;
+  resultSince = 0;
   note('');
   renderNeeds();
 };

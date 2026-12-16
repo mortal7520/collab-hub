@@ -98,6 +98,11 @@
     #notice.err:not(:empty),#connection:not(:empty),.toast.err { background:var(--rose); color:var(--err) }
     .toast { position:fixed; bottom:0; left:50%; transform:translateX(-50%); width:min(90%,540px);
       display:none; border:1px solid var(--line); box-shadow:0 4px 20px #11292122; pointer-events:none }
+    @media(max-height:780px) and (min-width:821px) {
+      main { padding-top:24px }
+      .card { padding-block:24px }
+      .title,.lead { margin-bottom:12px }
+    }
     @media(max-width:820px) {
       .bar { gap:0; padding:10px 16px 0 }
       nav { order:3; width:100%; gap:0 }
@@ -147,7 +152,7 @@
     <div id="connection" role="alert"></div>
     <section id="viewNeeds">
       <div class="headline" id="queue" hidden>
-        <strong>还有 <span id="pendingAprCount"></span> 项待确认</strong>
+        <strong><span id="pendingAprCount"></span> 项待确认</strong>
         <select id="choose" aria-label="切换申请" hidden></select>
       </div>
       <div class="card">
@@ -155,7 +160,7 @@
         <div id="approvalsList">正在读取申请…</div>
         <div id="pairBar" style="display:none">
           <h2>先配对此浏览器</h2>
-          <p>配对不会批准任何申请。配对后，再由你本人决定。</p>
+          <p>这一步只配对浏览器。之后，请核对申请并单独验证本次决定。</p>
           <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
           <details>
             <summary>改用控制台的一次性配对码</summary>
