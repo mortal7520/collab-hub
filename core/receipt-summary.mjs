@@ -1,3 +1,5 @@
+import { recentEvidence } from '../drivers/routing.mjs';
+import { getActiveCooldown, listAgents } from './db.mjs';
 import path from 'node:path';
 import { nowIso, safeJsonParse } from './config.mjs';
 import { listTasks } from './runtime.mjs';
@@ -8,6 +10,16 @@ function projectKey(dir) {
   if (typeof dir !== 'string' || !dir.trim()) return null;
   const resolved = path.resolve(dir);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function agentAvailability(db) {
+  const now = nowIso();
+  return listAgents(db).map(a => {
+    const blocked = recentEvidence(db, a, 'implementer', now).blocked || !!getActiveCooldown(db, a.id, 'default', now);
+    return { ...a, transport_status: a.status,
+      status: blocked && a.status === 'online' ? 'degraded' : a.status,
+      execution_ready: blocked || !a.enabled || a.status !== 'online' ? false : null };
+  });
 }
 
 export function receiptSummary(db, { project_dir, details } = {}) {

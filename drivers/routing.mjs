@@ -36,6 +36,7 @@ export function recentEvidence(db, agent, role, now, matchesDomain = null) {
     (agent.driver === 'claude-cli' && CLAUDE_SUBSCRIPTION.test(agent.last_error)) ||
     (probe >= cutoff && LOGIN_ERROR.test(agent.last_error)));
   let blocked = probeBlocked;
+  let turnFailures = 0;
   for (const row of recent) {
     if (row.status === 'completed') {
       blocked = probeBlocked && probe > row.event_at;
@@ -43,6 +44,7 @@ export function recentEvidence(db, agent, role, now, matchesDomain = null) {
     }
     const code = row.error_code || '';
     const short = row.event_at >= cutoff;
+    if (short && ['PROVIDER_TURN_FAILED', 'MUSE_ERROR'].includes(code) && ++turnFailures >= 3) return { blocked: true };
     if (AUTH_CODES.has(code) && (short || code.startsWith('SUBSCRIPTION_'))) return { blocked: true };
     if (agent.driver === 'claude-cli' && code === 'PROVIDER_TURN_FAILED' &&
         CLAUDE_SUBSCRIPTION.test(row.detail)) return { blocked: true };

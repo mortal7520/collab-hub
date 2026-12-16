@@ -1,9 +1,9 @@
 import readline from 'node:readline';
 import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
-import { listAgents, verifyAuditChain } from '../core/db.mjs';
+import { verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { receiptSummary } from '../core/receipt-summary.mjs';
+import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
@@ -129,7 +129,7 @@ async function handleStatus(db, args, cfg) {
   const mail = await checkMailHubAvailable(cfg);
   return {
     version: PKG_VERSION,
-    agents: listAgents(db),
+    agents: agentAvailability(db),
     local_surfaces: probeLocalSurfaces(cfg),
     cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
     ...receiptSummary(db, args),

@@ -127,7 +127,7 @@ export function resolveLocalConcurrencyCap({ maxConcurrency = 4, freeMemBytes = 
 }
 
 export function planExecution(db, {
-  prompt = '', member = 'auto', role = 'implementer', intent = 'implement',
+  prompt = '', member = 'auto', role = 'implementer', intent = 'implement', allowAutoAgy = false,
   fileSets = [], requiredCapabilities = [], leasesAvailable = true,
   projectDir = null, maxConcurrency = 4, freeMemBytes = null,
 } = {}) {
@@ -140,7 +140,7 @@ export function planExecution(db, {
   const normSets = fsCheck.groups;
   const disjoint = areFileSetsDisjoint(normSets);
   if (!disjoint || !leasesAvailable) {
-    const chosen = selectEngine(db, { member, role, intent, requiredCapabilities, prompt });
+    const chosen = selectEngine(db, { member, role, intent, allowAutoAgy, requiredCapabilities, prompt });
     return {
       mode: 'single_agent',
       reason: normSets.length < 2
@@ -154,7 +154,7 @@ export function planExecution(db, {
   }
 
   const isPinned = Boolean(member && member !== 'auto');
-  const pinnedPick = isPinned ? selectEngine(db, { member, role, intent, requiredCapabilities, prompt }) : null;
+  const pinnedPick = isPinned ? selectEngine(db, { member, role, intent, allowAutoAgy, requiredCapabilities, prompt }) : null;
   const workers = [];
   const workerAgents = [];
   let used = [];
@@ -163,10 +163,10 @@ export function planExecution(db, {
     if (pinnedPick) {
       pick = pinnedPick;
     } else {
-      try { pick = selectEngine(db, { member: 'auto', role, intent, exclude: used, requiredCapabilities, prompt }); }
+      try { pick = selectEngine(db, { member: 'auto', role, intent, allowAutoAgy, exclude: used, requiredCapabilities, prompt }); }
       catch {
         used = [];
-        pick = selectEngine(db, { member: 'auto', role, intent, requiredCapabilities, prompt });
+        pick = selectEngine(db, { member: 'auto', role, intent, allowAutoAgy, requiredCapabilities, prompt });
       }
       used.push(pick.agent.id);
     }
@@ -249,7 +249,7 @@ function parsePersistedConstraints(db, taskId) {
 }
 
 export function createTask(db, {
-  id = null, title = '', prompt = '', member = 'auto', role = 'implementer', intent = 'implement',
+  id = null, title = '', prompt = '', member = 'auto', role = 'implementer', intent = 'implement', allowAutoAgy = false,
   projectDir = process.cwd(), fileSets = [], requiredCapabilities = [], worktreePath = null,
   branchName = null, baseRef = null, batchId = null, parentId = null, maxCiRounds = MAX_CI_ROUNDS,
   pinned = null, verifyCmd = null, sandboxProfile = null, wantWorktree = false,
@@ -257,7 +257,7 @@ export function createTask(db, {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
   const chosen = selectEngine(db, {
-    member: isPinned ? member : 'auto', preferredMember: member, role, intent, requiredCapabilities, prompt,
+    member: isPinned ? member : 'auto', preferredMember: member, role, intent, allowAutoAgy, requiredCapabilities, prompt,
   });
   const now = nowIso();
   const cappedCi = Math.max(1, Math.min(MAX_CI_ROUNDS, Number(maxCiRounds) || MAX_CI_ROUNDS));
@@ -277,7 +277,7 @@ export function createTask(db, {
 
   const constraintsObj = {
     intent, role, required_capabilities: requiredCapabilities,
-    original_member: chosen.agent.id, pinned: isPinned, engine_input_version: 2,
+    allowAutoAgy, original_member: chosen.agent.id, pinned: isPinned, engine_input_version: 2,
     file_set_sha256: sha256Hex(fileSetJson),
     ...(wantWorktree ? { want_worktree: true } : {}),
     ...(verifyCmd ? { verify_cmd: verifyCmd } : {}),
@@ -912,7 +912,7 @@ export async function executeTask(db, taskId, {
       const auto = attempt > 0 || (frozen.pinned === false && !hasBoundRemoteRef);
       agent = selectEngine(db, {
         member: auto ? 'auto' : activeMember, preferredMember: activeMember,
-        role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps, prompt: task.prompt,
+        role: task.role, intent: effIntent, allowAutoAgy: frozen.allowAutoAgy === true, exclude: tried, requiredCapabilities: reqCaps, prompt: task.prompt,
       }).agent;
       if (attempt === 0 && !canFailover && agent.id !== activeMember) {
         throw makeError('ENGINE_UNAVAILABLE', 'Assigned engine no longer eligible');

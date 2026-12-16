@@ -233,3 +233,39 @@ test('pinned 429 pauses without switching provider', async (t) => {
   assert.equal(done.error_code, 'RATE_LIMITED');
   assert.equal(selectEngine(db).agent.id, 'claude');
 });
+
+test('auto native edits require explicit intent, both caps and reachable transport', async t => {
+  const db = fixture(t);
+  db.exec("UPDATE agents SET enabled=(id='agy')");
+  const req = { prompt: 'edit', requiredCapabilities: ['coding','local_fs'], useWorktree: false };
+  await assert.rejects(createOrchestratedRun(db, req), { code: 'NO_AVAILABLE_ENGINE' });
+  const explicit = { ...req, intent: 'implement' };
+  for (const caps of [['coding'], [...req.requiredCapabilities, 'local_command']]) {
+    assert.throws(() => selectEngine(db, { ...explicit, requiredCapabilities: caps }), /agy/);
+  }
+  const { task, plan } = await createOrchestratedRun(db, explicit);
+  assert.equal(task.member, 'agy');
+  assert.equal(task.constraints.pinned, false);
+  assert.equal(task.constraints.allowAutoAgy, true);
+  assert.equal(plan.capability_note.local_command, 'not_guaranteed');
+  db.exec("UPDATE agents SET status='offline'");
+  assert.throws(() => selectEngine(db, explicit), /agy/);
+});
+
+test('three recent provider failures override probe until success', async t => {
+  const db = fixture(t);
+  const { agentAvailability } = await import('../core/receipt-summary.mjs');
+  const view = () => agentAvailability(db).find(a => a.id === 'claude');
+  for (let i = 0; i < 3; i++) history(db, 'claude', { status:'failed', code:'PROVIDER_TURN_FAILED' });
+  assert.equal(view().status, 'degraded');
+  assert.equal(view().transport_status, 'online');
+  assert.equal(view().execution_ready, false);
+  history(db, 'claude', { age: 100 });
+  assert.equal(view().status, 'online');
+});
+
+test('Muse reports WSL UTF16 timeout without echoing private text', async () => {
+  const { museFailure } = await import('../drivers/muse.mjs');
+  const stdout = Buffer.from('private Wsl/Service/WSAETIMEDOUT', 'utf16le').toString();
+  assert.equal(museFailure({ stdout, stderr: 'private' }), 'Wsl/Service/WSAETIMEDOUT');
+});

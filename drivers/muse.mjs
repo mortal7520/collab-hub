@@ -12,6 +12,12 @@ const MUSE_FAILED = new Set(['failed', 'error', 'cancelled', 'canceled', 'expire
 const MUSE_RUNNING = new Set(['pending', 'queued', 'running', 'in_progress', 'dispatched', 'accepted', 'waiting', 'delivered', 'claimed', 'processing', 'started']);
 const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied', 'answered']);
 
+export function museFailure(res) {
+  const diagnostic = [res.stderr, res.stdout].join('\n').replaceAll('\0', '');
+  if (/Wsl\/Service\/WSAETIMEDOUT/i.test(diagnostic)) return 'Wsl/Service/WSAETIMEDOUT';
+  return (res.stderr || res.stdout || 'exit ' + res.code).slice(0, 240);
+}
+
 async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRuntimeConfig()) {
   const { wslDistro, wslUser, museOperatorClient, musePublisherSocket } = cfg.integrations;
   if (!museOperatorClient || !musePublisherSocket || (process.platform === 'win32' && (!wslDistro || !wslUser))) {
@@ -35,7 +41,7 @@ async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRunt
       }
       return parsed.result ?? parsed;
     }
-    throw makeError('MUSE_ERROR', (res.stderr || res.stdout || `exit ${res.code}`).slice(0, 240));
+    throw makeError('MUSE_ERROR', museFailure(res));
   } finally {
     if (tmpFile) try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
   }

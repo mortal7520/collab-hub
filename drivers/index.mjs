@@ -42,12 +42,12 @@ export function inferTaskDomain(prompt = '', role = 'implementer', requiredCapab
   return best;
 }
 
-const AGY_PINNED_IMPLEMENT_CAPS = Object.freeze(['coding', 'local_fs']);
+const AGY_IMPLEMENT_CAPS = Object.freeze(['coding', 'local_fs']);
 function isLocalCommandCap(cap) {
   return String(cap || '').trim().toLowerCase() === 'local_command';
 }
 
-function withDerivedAgentAccess(agent, { isAuto, intent, role }) {
+function withDerivedAgentAccess(agent, { intent, role }) {
   if (agent.driver === 'codex-cli') {
     const capabilities = agent.capabilities.filter((c) => !isLocalCommandCap(c));
     if (intent === 'implement' && ['implementer', 'tester'].includes(role) && agent.roles.includes(role)
@@ -57,20 +57,21 @@ function withDerivedAgentAccess(agent, { isAuto, intent, role }) {
     return { ...agent, capabilities };
   }
   const baseCaps = (agent.capabilities || []).filter((c) => !isLocalCommandCap(c));
-  if (agent.driver !== 'agy-acp' || isAuto || intent !== 'implement') {
+  if (agent.driver !== 'agy-acp' || intent !== 'implement') {
     return baseCaps.length === (agent.capabilities || []).length
       ? agent
       : { ...agent, capabilities: baseCaps };
   }
   const roles = agent.roles.includes('implementer') ? agent.roles : [...agent.roles, 'implementer'];
-  const capabilities = [...new Set([...baseCaps, ...AGY_PINNED_IMPLEMENT_CAPS])];
+  const capabilities = [...new Set([...baseCaps, ...AGY_IMPLEMENT_CAPS])];
   return { ...agent, roles, capabilities };
 }
 
 export function selectEngine(db, {
-  member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null, preferredMember = null,
+  member = 'auto', role = 'implementer', intent: declaredIntent, allowAutoAgy = declaredIntent === 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null, preferredMember = null,
 } = {}) {
   const now = nowIso();
+  const intent = declaredIntent === undefined ? 'implement' : declaredIntent;
   const banned = new Set(exclude || []);
   const agents = listAgents(db, { onlyEnabled: true });
   if (!Array.isArray(requiredCapabilities)) throw makeError('INVALID_ARGUMENT', 'required_capabilities must be an array', { status_code: 400 });
@@ -78,10 +79,12 @@ export function selectEngine(db, {
 
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
-    if (isAuto && a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
-    if (isAuto && (!Array.isArray(a.roles) || !a.roles.includes(role))) return { ok: false, reason: 'missing_role' };
+    if (isAuto && a.driver === 'agy-acp' && intent === 'implement' &&
+        (!allowAutoAgy || role !== 'implementer' || a.status !== 'online' ||
+         !AGY_IMPLEMENT_CAPS.every(c => requiredCapabilities.includes(c)))) return { ok: false, reason: 'agy_review_only' };
+    const effective = withDerivedAgentAccess(a, { intent, role });
+    if (isAuto && (!Array.isArray(effective.roles) || !effective.roles.includes(role))) return { ok: false, reason: 'missing_role' };
     if (isAuto && !channelAllowed(a, requiredCapabilities)) return { ok: false, reason: 'channel_not_requested' };
-    const effective = withDerivedAgentAccess(a, { isAuto, intent, role });
     if (a.driver === 'agy-acp' && requiresLocalCommand) {
       return { ok: false, reason: 'missing_capability:local_command' };
     }

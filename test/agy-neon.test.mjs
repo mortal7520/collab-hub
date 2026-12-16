@@ -191,7 +191,7 @@ process.stdin.on('end', () => {
   return { workDir, appRoot, cfg, setScenario, readCapture };
 }
 
-test('selection keeps 11 agent IDs, excludes agy from auto implement, and allows pinned agy implement with derived capabilities', () => {
+test('selection keeps 11 agent IDs, excludes agy from unspecified auto edits, and allows pinned agy implement with derived capabilities', () => {
   const db = openDb(':memory:');
   try {
     const allAgents = listAgents(db);

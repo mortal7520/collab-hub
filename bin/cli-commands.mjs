@@ -1,10 +1,10 @@
 import { makeError, PKG_VERSION } from '../core/config.mjs';
-import { listAgents, verifyAuditChain } from '../core/db.mjs';
+import { verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
-import { receiptSummary } from '../core/receipt-summary.mjs';
+import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
@@ -28,7 +28,7 @@ function parseList(raw) {
 const DB_COMMANDS = Object.freeze({
   status: (db, _sub, f, cfg) => ({
     version: PKG_VERSION, db: cfg.dbPath,
-    agents: listAgents(db), local_surfaces: probeLocalSurfaces(cfg), sandbox: probeSandbox(cfg),
+    agents: agentAvailability(db), local_surfaces: probeLocalSurfaces(cfg), sandbox: probeSandbox(cfg),
     cooldowns: db.prepare('SELECT * FROM cooldowns').all(),
     ...receiptSummary(db, { project_dir: f['project-dir'], details: f.details }),
     audit_chain: verifyAuditChain(db),

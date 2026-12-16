@@ -776,8 +776,8 @@ export async function createOrchestratedRun(db, opts = {}) {
   const normFileSets = validateDeclaredFileSets(fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
   const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
-  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
-  if (resolvedIntent === 'implement' && isAgyMember(db, member)) {
+  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+  if (resolvedIntent === 'implement' && plan.workers.some(w => isAgyMember(db, w.member))) {
     plan.capability_note = {
       file_edits: 'supported',
       local_command: 'not_guaranteed',
@@ -800,7 +800,7 @@ export async function createOrchestratedRun(db, opts = {}) {
         : String(prompt || '');
       return createTask(db, {
         title: title ? `${title} [${w.index + 1}/${plan.workers.length}]` : '',
-        prompt: scopedPrompt, member: w.member, role, intent: resolvedIntent, projectDir: dir,
+        prompt: scopedPrompt, member: w.member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', projectDir: dir,
         fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
       });
     });
@@ -808,7 +808,7 @@ export async function createOrchestratedRun(db, opts = {}) {
   }
 
   const task = createTask(db, {
-    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent,
+    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement',
     projectDir: dir, fileSets: normFileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
   }, register);
   if (task.replayed) return task;
@@ -1281,7 +1281,7 @@ function recommendCrossFamilyEscalation(db, failedTask) {
     const alt = selectEngine(db, {
       member: 'auto',
       role: failedTask.role || 'implementer',
-      intent: failedTask.constraints?.intent || 'implement',
+      intent: failedTask.constraints?.intent || 'implement', allowAutoAgy: failedTask.constraints?.allowAutoAgy === true,
       requiredCapabilities: reqCaps,
       prompt: failedTask.prompt || '',
       exclude,
