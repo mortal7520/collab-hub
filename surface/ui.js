@@ -79,12 +79,12 @@ function renderNeeds() {
 
   $('approvalsList').innerHTML = pending.length ? pending.map((a) => `
     <div class="row" style="flex-direction:column;align-items:stretch">
-      <div style="display:flex;justify-content:space-between;gap:10px;align-items:center">
-        <div>
+      <div class="approval-header">
+        <div class="approval-summary">
           <div><strong>${esc(a.action)}</strong> -> <code>${esc(a.target_id)}</code></div>
           <div class="meta">${esc(a.summary)} | id=${esc(a.id)} | sha=${esc(String(a.payload_sha256 || '').slice(0, 12))}</div>
         </div>
-        <div style="display:flex;gap:6px">
+        <div class="approval-actions">
           <button class="primary" data-decide="approve" data-id="${esc(a.id)}">Approve</button>
           <button class="danger" data-decide="reject" data-id="${esc(a.id)}">Reject</button>
         </div>
