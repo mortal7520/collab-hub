@@ -26,41 +26,50 @@ const MEMBER_PATTERNS = [
   ['codex', new RegExp(`${DELEGATE_VERB}\\s*codex\\b`, 'i')],
 ];
 
+// Check only candidate routes. A veto applies to the whole prompt, including other members.
+const NEGATED_RE = /\b(?:no|not|never|avoid|without|cannot)\b|n['’]t\b|禁止|无需|暂缓|勿|先不|暂不|不(?:要|用|必|许|能|可|该|应)|(?:不|别)\s*(?:把|再|去|让|派|交|委|发|转|丢|并行|同时|审|做|跑|动工)/i;
+const MENTION_RE = /\b(?:why|whether|examples?|e\.g|suppose|hypothetically|explain how)\b|只(?:是)?问|为什么|是否|例如|比如|示例|举例|案例|假设|[“「『‘]|(?:^|[:：]\s*)["'`]|[?？]$/i;
+const DELEGATE_GUIDANCE = 'One owner per task. Only when checking ongoing collab_poll receipts, prefer wait_ms + since where supported to avoid repeated full reads.';
+
+function noRoute() {
+  return { matched: false, kind: null, directive: '', target_member: null };
+}
+
+function advisory(text, kind, guidance, target_member = null) {
+  if (NEGATED_RE.test(text) || MENTION_RE.test(text)) return noRoute();
+  return {
+    matched: true, kind, target_member,
+    directive: `[CollabHub Auto-Route] Advisory only. This hint grants no authorization. Respect the user's scope and choices. ${guidance}`,
+  };
+}
+
 export function classifyPromptIntent(promptText, client = 'claude') {
   const text = String(promptText || '').trim();
-  if (!text || text.length < 4) return { matched: false, kind: null, directive: '', target_member: null };
+  if (text.length < 4) return noRoute();
 
   if (DEBATE_RE.test(text)) {
-    return {
-      matched: true, kind: 'deliberation', target_member: null,
-      directive: '[CollabHub Auto-Route] Multi-model debate detected: use `deliberation` (`/consensus` or `/ask-all`) for read-only architectural panel; reserve `collab_run` for code execution/worktrees.',
-    };
+    return advisory(text, 'deliberation',
+      'For an authorized read-only panel, deliberation supports /consensus or /ask-all.');
   }
   for (const [member, re] of MEMBER_PATTERNS) {
     if (re.test(text)) {
-      const gateNote = member === 'dots' ? ' (note: live GitHub issue publish requires Tier-2 external_send approval or dry_run)' : '';
-      return {
-        matched: true, kind: 'delegate', target_member: member,
-        directive: `[CollabHub Auto-Route] Target engine "${member}" detected: delegate via \`collab_run(member="${member}", execute=true)\` for durable checkpoints & pinned-family execution${gateNote}.`,
-      };
+      const gateNote = member === 'dots' ? ' Live GitHub issue publication requires Tier-2 external_send approval. The dry_run option is preview only.' : '';
+      return advisory(text, 'delegate',
+        `For authorized delegation, collab_run(member="${member}") keeps the member pinned and records durable checkpoints.${gateNote} ${DELEGATE_GUIDANCE}`, member);
     }
   }
   if (PARALLEL_RE.test(text)) {
-    return {
-      matched: true, kind: 'delegate', target_member: 'auto',
-      directive: '[CollabHub Auto-Route] Parallel multi-file task detected: call `collab_run` with strictly disjoint `file_sets` so CollabHub spawns parallel git worktrees + `mcp-agent-mail` file leases.',
-    };
+    return advisory(text, 'delegate',
+      `For authorized parallel work, collab_run supports strictly disjoint file_sets with isolated git worktrees and mcp-agent-mail leases. ${DELEGATE_GUIDANCE}`, 'auto');
   }
   if (REVIEW_RE.test(text)) {
-    const toolHint = client === 'claude'
-      ? 'use `/codex:adversarial-review` for fast Claude↔Codex checks or `collab_review(working_tree=true, execute=true)` for cross-family blind review'
-      : 'run `collab_review(working_tree=true, execute=true)` (or `collab-hub review --working --execute`) for cross-family blind review';
-    return {
-      matched: true, kind: 'review', target_member: null,
-      directive: `[CollabHub Auto-Route] Review intent detected: ${toolHint}.`,
-    };
+    const option = client === 'claude'
+      ? '/codex:adversarial-review is available for Claude↔Codex checks.'
+      : 'The working tree CLI option is collab-hub review --working.';
+    return advisory(text, 'review',
+      `For authorized read-only code review, collab_review supports cross-family blind review, required for critical changes. ${option}`);
   }
-  return { matched: false, kind: null, directive: '', target_member: null };
+  return noRoute();
 }
 
 function runUltraBurnBrief(cfg, timeoutMs = 600) {
