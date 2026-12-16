@@ -148,7 +148,7 @@ export function planExecution(db, {
         : (!disjoint ? 'overlapping_file_sets_collapsed_to_single_agent' : 'mail_leases_unavailable'),
       domain: chosen.domain || null,
       required_capabilities: requiredCapabilities,
-      workers: [{ index: 0, member: chosen.agent.id, family: chosen.agent.family, pinned: Boolean(member && member !== 'auto'), files: fsCheck.flatPaths }],
+      workers: [{ index: 0, member: chosen.agent.id, family: chosen.agent.family, routing: chosen.routing, pinned: Boolean(member && member !== 'auto'), files: fsCheck.flatPaths }],
       prompt_preview: String(prompt || '').slice(0, 120),
     };
   }
@@ -171,7 +171,7 @@ export function planExecution(db, {
       used.push(pick.agent.id);
     }
     workerAgents.push(pick.agent);
-    workers.push({ index: i, member: pick.agent.id, family: pick.agent.family, pinned: isPinned, files: normSets[i] });
+    workers.push({ index: i, member: pick.agent.id, family: pick.agent.family, routing: pick.routing, pinned: isPinned, files: normSets[i] });
   }
   const hasLocalWorkers = workerAgents.some((a) => !isRemoteOnlyAgent(a));
   const memoryCap = resolveLocalConcurrencyCap({ maxConcurrency, freeMemBytes, hasLocalWorkers });
@@ -256,7 +256,9 @@ export function createTask(db, {
 } = {}) {
   const taskId = id ? assertSafeId(id, 'task_id') : `t_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
   const isPinned = pinned !== null ? Boolean(pinned) : Boolean(member && member !== 'auto');
-  const chosen = selectEngine(db, { member, role, intent, requiredCapabilities, prompt });
+  const chosen = selectEngine(db, {
+    member: isPinned ? member : 'auto', preferredMember: member, role, intent, requiredCapabilities, prompt,
+  });
   const now = nowIso();
   const cappedCi = Math.max(1, Math.min(MAX_CI_ROUNDS, Number(maxCiRounds) || MAX_CI_ROUNDS));
   const resolvedProjectDir = path.resolve(projectDir);
@@ -905,9 +907,14 @@ export async function executeTask(db, taskId, {
     try {
       // P23-H02: Re-verify fence + claimed file_set_json on EVERY attempt (including 429 cross-engine failover)
       assertFenceHolds(db, taskId, fence);
-      agent = attempt === 0
-        ? selectEngine(db, { member: activeMember, role: task.role, intent: effIntent, requiredCapabilities: reqCaps, prompt: task.prompt }).agent
-        : selectEngine(db, { member: 'auto', role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps, prompt: task.prompt }).agent;
+      const auto = attempt > 0 || (frozen.pinned === false && !hasBoundRemoteRef);
+      agent = selectEngine(db, {
+        member: auto ? 'auto' : activeMember, preferredMember: activeMember,
+        role: task.role, intent: effIntent, exclude: tried, requiredCapabilities: reqCaps, prompt: task.prompt,
+      }).agent;
+      if (attempt === 0 && !canFailover && agent.id !== activeMember) {
+        throw makeError('ENGINE_UNAVAILABLE', 'Assigned engine no longer eligible');
+      }
       activeMember = agent.id;
       activeDriver = agent.driver;
       tried.push(agent.id);

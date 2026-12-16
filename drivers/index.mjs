@@ -1,3 +1,4 @@
+import { channelAllowed, recentEvidence } from './routing.mjs';
 import { makeError, nowIso, parseRetryAfterSeconds, resolveRuntimeConfig } from '../core/config.mjs';
 import { getActiveCooldown, listAgents, setCooldown } from '../core/db.mjs';
 import { runProcess } from '../core/proc.mjs';
@@ -46,10 +47,17 @@ function isLocalCommandCap(cap) {
   return String(cap || '').trim().toLowerCase() === 'local_command';
 }
 
-function withDerivedAgentAccess(agent, { isAuto, intent }) {
-  if (agent.driver !== 'agy-acp') return agent;
+function withDerivedAgentAccess(agent, { isAuto, intent, role }) {
+  if (agent.driver === 'codex-cli') {
+    const capabilities = agent.capabilities.filter((c) => !isLocalCommandCap(c));
+    if (intent === 'implement' && ['implementer', 'tester'].includes(role) && agent.roles.includes(role)
+        && capabilities.includes('local_fs') && !['offline', 'needs_auth'].includes(agent.status)) {
+      capabilities.push('local_command');
+    }
+    return { ...agent, capabilities };
+  }
   const baseCaps = (agent.capabilities || []).filter((c) => !isLocalCommandCap(c));
-  if (isAuto || intent !== 'implement') {
+  if (agent.driver !== 'agy-acp' || isAuto || intent !== 'implement') {
     return baseCaps.length === (agent.capabilities || []).length
       ? agent
       : { ...agent, capabilities: baseCaps };
@@ -60,7 +68,7 @@ function withDerivedAgentAccess(agent, { isAuto, intent }) {
 }
 
 export function selectEngine(db, {
-  member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null,
+  member = 'auto', role = 'implementer', intent = 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null, preferredMember = null,
 } = {}) {
   const now = nowIso();
   const banned = new Set(exclude || []);
@@ -71,7 +79,9 @@ export function selectEngine(db, {
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
     if (isAuto && a.driver === 'agy-acp' && intent === 'implement') return { ok: false, reason: 'agy_review_only' };
-    const effective = withDerivedAgentAccess(a, { isAuto, intent });
+    if (isAuto && (!Array.isArray(a.roles) || !a.roles.includes(role))) return { ok: false, reason: 'missing_role' };
+    if (isAuto && !channelAllowed(a, requiredCapabilities)) return { ok: false, reason: 'channel_not_requested' };
+    const effective = withDerivedAgentAccess(a, { isAuto, intent, role });
     if (a.driver === 'agy-acp' && requiresLocalCommand) {
       return { ok: false, reason: 'missing_capability:local_command' };
     }
@@ -81,7 +91,7 @@ export function selectEngine(db, {
     const cd = getActiveCooldown(db, a.id, 'default', now);
     if (cd) return { ok: false, reason: `cooldown_until:${cd.until_at}` };
     if (isAuto && a.status === 'needs_auth') return { ok: false, reason: 'needs_auth' };
-    if (a.status === 'offline' && a.fail_streak >= 3) return { ok: false, reason: 'offline' };
+    if (a.status === 'offline' && (isAuto || a.fail_streak >= 3)) return { ok: false, reason: 'offline' };
     return { ok: true, agent: effective };
   };
 
@@ -93,33 +103,38 @@ export function selectEngine(db, {
       throw makeError('ENGINE_UNAVAILABLE', 'AGY cannot guarantee local_command. Use native implement for file preparation only (coding, local_fs) and a separately authorized host for commands.');
     }
     if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
-    return { agent: check.agent, fallback_used: false, skipped: [], domain: null };
+    return { agent: check.agent, fallback_used: false, skipped: [], domain: null, routing: { mode: 'pinned' } };
   }
 
   const effDomain = domain || inferTaskDomain(prompt, role, requiredCapabilities);
-  const prefs = effDomain ? (DOMAIN_PREFS[effDomain] || []) : [];
-  const wantsLocal = intent === 'implement' && !requiredCapabilities.includes('remote_cloud');
-  const isLocalCapable = (a) => a.capabilities.some((c) => c === 'local_fs' || c === 'local_linux' || c === 'isolated_bot');
+  const prefs = Object.hasOwn(DOMAIN_PREFS, effDomain) ? DOMAIN_PREFS[effDomain] : [];
   const skipped = [];
-  const sorted = [...agents].sort((a, b) => {
-    const aRole = a.roles.includes(role) ? 0 : 1;
-    const bRole = b.roles.includes(role) ? 0 : 1;
-    if (aRole !== bRole) return aRole - bRole;
-    if (wantsLocal) {
-      const aLoc = isLocalCapable(a) ? 0 : 1;
-      const bLoc = isLocalCapable(b) ? 0 : 1;
-      if (aLoc !== bLoc) return aLoc - bLoc;
-    }
-    const aDom = prefs.indexOf(a.id);
-    const bDom = prefs.indexOf(b.id);
-    const domDiff = (aDom === -1 ? 99 : aDom) - (bDom === -1 ? 99 : bDom);
-    return domDiff || (a.priority - b.priority);
-  });
-
-  for (const a of sorted) {
+  const eligible = [];
+  for (const a of agents) {
     const check = isEligible(a, true);
-    if (check.ok) return { agent: check.agent, fallback_used: skipped.length > 0, skipped, domain: effDomain };
-    skipped.push({ id: a.id, reason: check.reason });
+    if (!check.ok) {
+      skipped.push({ id: a.id, reason: check.reason });
+      continue;
+    }
+    const evidence = recentEvidence(db, a, role, now);
+    if (evidence.blocked) {
+      skipped.push({ id: a.id, reason: 'recent_access_failure' });
+      continue;
+    }
+    const rank = prefs.indexOf(a.id);
+    eligible.push({
+      agent: check.agent, rank: rank < 0 ? prefs.length : rank,
+      adjustment: evidence.adjustment, score: a.priority + evidence.adjustment,
+    });
+  }
+  eligible.sort((a, b) => a.rank - b.rank || a.score - b.score || a.agent.priority - b.agent.priority);
+  const pick = eligible.find((e) => e.agent.id === preferredMember) || eligible[0];
+  if (pick) {
+    const routing = { mode: 'auto', domain: effDomain, eligible: eligible.length,
+      priority: pick.agent.priority, ci_adjustment: pick.adjustment,
+      filtered: [...new Set(skipped.map((s) => s.reason.split(':')[0]))] };
+    return { agent: pick.agent, fallback_used: skipped.some((s) => s.reason === 'recent_access_failure' ||
+      agents.some((a) => a.id === s.id && a.priority < pick.agent.priority)), skipped, domain: effDomain, routing };
   }
   throw makeError('NO_AVAILABLE_ENGINE', `No eligible engine available (skipped: ${skipped.map((s) => `${s.id}:${s.reason}`).join(', ')})`);
 }

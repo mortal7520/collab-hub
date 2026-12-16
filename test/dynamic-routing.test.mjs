@@ -1,0 +1,186 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb, setCooldown } from '../core/db.mjs';
+import { createTask, executeTask, planExecution } from '../core/runtime.mjs';
+import { createOrchestratedRun } from '../core/workflow.mjs';
+import { selectEngine } from '../drivers/index.mjs';
+
+function fixture(t) {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  db.exec("UPDATE agents SET status='online'");
+  return db;
+}
+
+function history(db, member, { status = 'completed', role = 'implementer', ci = 0, age = 10000, code = null, detail = null } = {}) {
+  const ts = new Date(Date.now() - age).toISOString();
+  db.prepare(`INSERT INTO tasks(id,title,member,role,status,ci_round,error_code,error_message,created_at,updated_at)
+    VALUES(lower(hex(randomblob(8))), 'private', ?,?,?,?,?,?,?,?)`).run(member, role, status, ci, code, detail, ts, ts);
+}
+
+test('auto enforces role, health, exclusions, cooldown and channel opt-in', (t) => {
+  const db = fixture(t);
+  assert.throws(() => selectEngine(db, { role: 'unknown' }), { code: 'NO_AVAILABLE_ENGINE' });
+  db.exec("UPDATE agents SET status='offline' WHERE id='codex'; UPDATE agents SET status='needs_auth' WHERE id='claude'");
+  setCooldown(db, 'gemini', 90);
+  assert.equal(selectEngine(db).agent.id, 'dsh');
+  assert.throws(() => selectEngine(db, { exclude: ['dsh'] }), { code: 'NO_AVAILABLE_ENGINE' });
+  db.exec("UPDATE agents SET enabled=0 WHERE id='dsh'");
+  assert.throws(() => selectEngine(db), { code: 'NO_AVAILABLE_ENGINE' });
+  assert.equal(selectEngine(db, { requiredCapabilities: ['remote_cloud'] }).agent.id, 'codex-cloud');
+  db.exec("UPDATE agents SET enabled=(id='magpie')");
+  const review = { role: 'reviewer', intent: 'review' };
+  assert.throws(() => selectEngine(db, review), { code: 'NO_AVAILABLE_ENGINE' });
+  assert.equal(selectEngine(db, { ...review, requiredCapabilities: ['api_key_pool'] }).agent.id, 'magpie');
+});
+
+test('local_command is derived only on writable Codex, never persisted', (t) => {
+  const db = fixture(t);
+  const opts = { requiredCapabilities: ['local_command'] };
+  assert.equal(selectEngine(db, opts).agent.id, 'codex');
+  assert.equal(selectEngine(db, { ...opts, role: 'tester' }).agent.id, 'codex');
+  for (const extra of [{ intent: 'review' }, { role: 'planner' }, { member: 'agy' }, { member: 'claude' }, { exclude: ['codex'] }]) {
+    assert.throws(() => selectEngine(db, { ...opts, ...extra }), /local_command|missing_capability|No eligible/);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM agents WHERE capabilities_json LIKE '%local_command%'").get().n, 0);
+  assert.ok(selectEngine(db, { member: 'agy' }).agent.roles.includes('implementer'));
+});
+
+test('online subscription failure is redacted, explicit pin and newer success recover', (t) => {
+  const db = fixture(t);
+  history(db, 'codex', { status: 'failed', code: 'CLI_EXIT_FAILED', detail: 'subscription expired PRIVATE_TOKEN' });
+  const plan = planExecution(db);
+  assert.equal(plan.workers[0].member, 'claude');
+  assert.match(JSON.stringify(plan), /recent_access_failure/);
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE_TOKEN/);
+  assert.equal(selectEngine(db, { member: 'codex' }).agent.id, 'codex');
+  history(db, 'codex', { age: 100 });
+  assert.equal(selectEngine(db).agent.id, 'codex');
+});
+
+test('expired login failure and unrelated CI messages do not block', (t) => {
+  const db = fixture(t);
+  history(db, 'codex', { status: 'failed', code: 'LOGIN_FAILED', age: 86400000 });
+  history(db, 'codex', { status: 'needs_human', ci: 2, code: 'CI_FAILED', detail: 'login failed' });
+  assert.equal(selectEngine(db).agent.id, 'codex');
+});
+
+const claudeFailure = {
+  status: 'failed', code: 'PROVIDER_TURN_FAILED',
+  detail: "Claude Code can't use your Claude subscription, usually because a payment is past due",
+};
+
+test('online Claude stays blocked after ten hours until a later successful turn', (t) => {
+  const db = fixture(t);
+  const pick = () => selectEngine(db, { exclude: ['codex'] }).agent.id;
+  for (const hours of [11, 10]) history(db, 'claude', { ...claudeFailure, age: hours * 3600000 });
+  for (let i = 0; i < 13; i++) history(db, 'claude', { status: 'failed', code: 'COMMAND_FAILED' });
+  history(db, 'claude');
+  db.prepare("UPDATE tasks SET finished_at=? WHERE status='completed'")
+    .run(new Date(Date.now() - 12 * 3600000).toISOString());
+  assert.equal(pick(), 'gemini');
+  history(db, 'claude', { age: 100 });
+  assert.equal(pick(), 'claude');
+});
+
+test('edited old failures, expired login, command output and quoted billing text do not block', (t) => {
+  const db = fixture(t);
+  history(db, 'claude', claudeFailure);
+  db.prepare('UPDATE tasks SET finished_at=?').run(new Date(Date.now() - 25 * 3600000).toISOString());
+  history(db, 'claude', { status: 'failed', code: 'LOGIN_FAILED', age: 2 * 3600000 });
+  history(db, 'claude', { ...claudeFailure, code: 'COMMAND_FAILED' });
+  history(db, 'claude', { ...claudeFailure, detail: 'Example: ' + claudeFailure.detail });
+  assert.equal(selectEngine(db, { exclude: ['codex'] }).agent.id, 'claude');
+});
+
+test('ci_failed counts, ordinary completions and stale CI results do not', (t) => {
+  const db = fixture(t);
+  const adjustment = () => selectEngine(db).routing.ci_adjustment;
+  for (let i = 0; i < 4; i++) history(db, 'codex');
+  assert.equal(adjustment(), 0);
+  for (let i = 0; i < 4; i++) history(db, 'codex', { ci: 1, status: 'ci_failed', code: 'CI_FAILED' });
+  assert.equal(adjustment(), 6);
+  const old = new Date(Date.now() - 8 * 86400000).toISOString();
+  db.prepare('UPDATE tasks SET finished_at=?').run(old);
+  assert.equal(adjustment(), 0);
+  for (let i = 0; i < 4; i++) history(db, 'codex', { ci: 1 });
+  assert.equal(adjustment(), -6);
+  db.prepare('UPDATE tasks SET finished_at=?').run(old);
+  assert.equal(adjustment(), 0);
+});
+
+test('only repeated recent comparable CI affects priority, preserving domain choices', (t) => {
+  const db = fixture(t);
+  for (let i = 0; i < 6; i++) {
+    history(db, 'claude');
+    history(db, 'claude', { ci: 1, role: 'tester' });
+    history(db, 'claude', { ci: 1, age: 30 * 86400000 });
+  }
+  for (let i = 0; i < 4; i++) {
+    assert.equal(selectEngine(db).agent.id, 'codex');
+    history(db, 'codex', { ci: 2, status: 'needs_human', code: 'CI_FAILED' });
+    history(db, 'claude', { ci: 1 });
+  }
+  assert.equal(selectEngine(db).agent.id, 'claude');
+  assert.equal(selectEngine(db, { prompt: 'backend SQLite' }).agent.id, 'codex');
+  assert.equal(selectEngine(db, { prompt: 'WSL bash' }).agent.id, 'dsh');
+  assert.equal(selectEngine(db, { prompt: 'frontend CSS' }).agent.id, 'claude');
+});
+
+test('parallel plans carry per-worker evidence and preserve eligible assignments', (t) => {
+  const db = fixture(t);
+  const plan = planExecution(db, { fileSets: [['a.js'], ['b.js']] });
+  assert.equal(plan.mode, 'parallel_disjoint');
+  assert.deepEqual(plan.workers.map(w => w.member), ['codex', 'claude']);
+  for (const w of plan.workers) {
+    assert.equal(w.routing.mode, 'auto');
+    assert.equal(createTask(db, { member: w.member, pinned: false }).member, w.member);
+  }
+});
+
+test('orchestration rechecks auto before launch and after 429', async (t) => {
+  const db = fixture(t);
+  const { task, plan } = await createOrchestratedRun(db, { prompt: 'SQLite', cfg: { workspaceRoot: process.cwd() }, useWorktree: false });
+  assert.equal(task.member, plan.workers[0].member);
+  history(db, task.member, { status: 'failed', code: 'LOGIN_FAILED' });
+  const calls = [];
+  const done = await executeTask(db, task.id, { cfg: {}, testExecutor: async (agent) => {
+    calls.push(agent.id);
+    if (calls.length === 1) throw Object.assign(new Error('429'), { is429: true });
+    return { ok: true, text: 'ok' };
+  } });
+  assert.deepEqual(calls, ['claude', 'dsh']);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.member, 'dsh');
+});
+
+test('recent probe failure survives online status until a successful turn', (t) => {
+  const db = fixture(t);
+  db.prepare("UPDATE agents SET last_probe_at=?, last_error='authentication failed' WHERE id='codex'")
+    .run(new Date(Date.now() - 5000).toISOString());
+  assert.equal(createTask(db, { member: 'codex', pinned: false }).member, 'claude');
+  history(db, 'codex', { age: 100 });
+  assert.equal(selectEngine(db).agent.id, 'codex');
+});
+
+test('stale command declarations cannot promote another driver or read-only turn', (t) => {
+  const db = fixture(t);
+  db.exec("UPDATE agents SET capabilities_json=json_insert(capabilities_json, '$[#]', 'local_command')");
+  const opts = { requiredCapabilities: ['local_command'] };
+  assert.throws(() => selectEngine(db, { ...opts, intent: 'review' }), { code: 'NO_AVAILABLE_ENGINE' });
+  assert.throws(() => selectEngine(db, { ...opts, member: 'claude' }), { code: 'ENGINE_UNAVAILABLE' });
+  assert.throws(() => selectEngine(db, { ...opts, member: 'agy' }), /local_command/);
+});
+
+test('pinned 429 pauses without switching provider', async (t) => {
+  const db = fixture(t);
+  const task = createTask(db, { member: 'codex' });
+  const calls = [];
+  const done = await executeTask(db, task.id, { cfg: {}, testExecutor: async (agent) => {
+    calls.push(agent.id);
+    throw Object.assign(new Error('429'), { is429: true });
+  } });
+  assert.deepEqual(calls, ['codex']);
+  assert.equal(done.error_code, 'RATE_LIMITED');
+  assert.equal(selectEngine(db).agent.id, 'claude');
+});
