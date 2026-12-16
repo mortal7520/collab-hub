@@ -3,6 +3,7 @@ import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs
 import { listAgents, verifyAuditChain } from '../core/db.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
+import { receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
@@ -18,6 +19,8 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
+        project_dir: { type: 'string', description: 'Restrict task receipts and counts to this project and omit approvals.' },
+        details: { type: 'boolean', description: 'Include full private records only when project_dir is absent.' },
         verify_tools: { type: 'boolean', description: 'Run live OSS binary verification.' },
         reconcile: { type: 'boolean', description: 'Run async orphan/cooldown reconciliation before reporting.' },
       },
@@ -128,8 +131,7 @@ async function handleStatus(db, args, cfg) {
     agents: listAgents(db),
     local_surfaces: probeLocalSurfaces(cfg),
     cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
-    pending_approvals: listApprovals(db, { status: 'pending', limit: 20 }),
-    recent_tasks: listTasks(db, { limit: 15 }),
+    ...receiptSummary(db, args),
     audit_chain: verifyAuditChain(db),
     mail_hub: mail,
     ...(rec ? { reconcile: rec } : {}),
