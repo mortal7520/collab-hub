@@ -39,6 +39,7 @@ const DB_COMMANDS = Object.freeze({
     const prompt = String(f.prompt || sub || '').trim();
     if (!prompt) throw new Error('Usage: collab-hub run --prompt "..." [--member auto] [--intent review|implement] [--verify "..."] [--execute]');
     return runOrchestratedTask(db, {
+      requestId: f['request-id'],
       prompt, title: f.title || '', member: f.member || 'auto',
       role: f.role || 'implementer', intent: f.intent,
       projectDir: f.cwd || cfg.workspaceRoot, fileSets: parseFileSets(f['file-sets']),
@@ -47,7 +48,8 @@ const DB_COMMANDS = Object.freeze({
       verifyCmd: typeof f.verify === 'string' ? f.verify : null,
       sandboxProfile: f.sandbox || null,
       allowFailover: f['allow-failover'] ? true : null,
-      execute: Boolean(f.execute), approvalId: f.approval || null, dryRun: Boolean(f['dry-run']), cfg,
+      execute: f['request-id'] === undefined ? Boolean(f.execute) : f.execute,
+      approvalId: f.approval || null, dryRun: Boolean(f['dry-run']), cfg,
     });
   },
   delegate: (db, sub, f, cfg) => {
@@ -121,6 +123,9 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
+  if (flags?.['request-id'] !== undefined && (cmd !== 'run' || flags['resume-task-id'] !== undefined)) {
+    throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');
+  }
   const fn = DB_COMMANDS[cmd];
   return fn ? fn(db, sub, flags, cfg) : null;
 }

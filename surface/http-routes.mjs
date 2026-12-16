@@ -171,6 +171,7 @@ async function handleRunControlPost(ctx, req, res, p) {
   const [, , , rawId, op] = p.split('/');
   const taskId = decodeURIComponent(rawId);
   const body = await readJsonBody(req);
+  if (body.request_id !== undefined) throw httpErr(400, 'REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
   let out;
   if (op === 'cancel') {
     out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
@@ -239,7 +240,15 @@ async function handlePostRoutes(ctx, req, res, p, url) {
   if (p === '/api/runs') {
     guards.assertPostGuard(req);
     const body = await readJsonBody(req);
+    if (body.request_id !== undefined && (body.issue_plan_handle || body.resume_task_id !== undefined)) {
+      throw httpErr(400, 'REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
+    }
+    const execution = {
+      approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
+      allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
+    };
     const created = await createOrchestratedRun(db, {
+      requestId: body.request_id, execute: body.execute, ...execution,
       prompt: body.prompt || '', title: body.title || '', member: body.member || 'auto',
       role: body.role || 'implementer', intent: body.intent,
       projectDir: body.project_dir || cfg.workspaceRoot, fileSets: body.file_sets === undefined ? [] : body.file_sets,
@@ -248,12 +257,13 @@ async function handlePostRoutes(ctx, req, res, p, url) {
       verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null,
       maxCiRounds: body.max_ci_rounds || 2, cfg,
     });
+    if (created.replayed) {
+      sendJson(res, 200, created);
+      return true;
+    }
     let planHandle = null;
     if (body.execute) {
-      dispatchOrchestratedRun(ctx, created, {
-        approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
-        allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
-      });
+      dispatchOrchestratedRun(ctx, created, execution);
     } else if (body.issue_plan_handle === true && pendingPlans) {
       planHandle = savePendingPlan(pendingPlans, req, isPaired, created, body);
     }

@@ -34,6 +34,7 @@ const MCP_TOOLS = Object.freeze([
       properties: {
         prompt: { type: 'string' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
+        request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
         title: { type: 'string' },
         member: { type: 'string', description: 'Engine id or "auto". Pinned members refuse silent cross-family failover unless allow_failover=true.' },
         role: { type: 'string', enum: ['implementer', 'planner', 'reviewer', 'tester', 'researcher', 'synthesizer'] },
@@ -140,6 +141,9 @@ async function handleStatus(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
+  if (args.request_id !== undefined && (args.resume_task_id !== undefined || args.issue_plan_handle)) {
+    throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
+  }
   if (args.resume_task_id) {
     const resumed = await resumeOrchestratedTask(db, String(args.resume_task_id), {
       intent: args.intent || null, approvalId: args.approval_id || null,
@@ -153,6 +157,7 @@ async function handleRun(db, args, cfg) {
   }
   if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
   return runOrchestratedTask(db, {
+    requestId: args.request_id,
     prompt: args.prompt, title: args.title || '', member: args.member || 'auto',
     role: args.role || 'implementer', intent: args.intent,
     projectDir: args.project_dir || cfg.workspaceRoot,
@@ -163,7 +168,7 @@ async function handleRun(db, args, cfg) {
     sandboxProfile: args.sandbox_profile || null,
     allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
     maxCiRounds: args.max_ci_rounds || 2,
-    execute: Boolean(args.execute),
+    execute: args.request_id === undefined ? Boolean(args.execute) : args.execute,
     approvalId: args.approval_id || null,
     dryRun: Boolean(args.dry_run),
     cfg,
