@@ -151,20 +151,23 @@ export async function runBlindReview(db, {
   }
 
   const packet = buildBlindReviewPacket({ repoDir, baseRef, headRef, spec, workingTree, compressDiff, cfg });
-  if (!execute) {
-    return {
-      ok: true, executed: false, author: author.id, author_source,
-      verified_commit_author: !workingTree, author_family: authorFamily,
-      reviewer: reviewer.id, reviewer_family: reviewer.family, packet,
-    };
-  }
+  const scope = {
+    author: author.id, author_source, verified_commit_author: !workingTree, author_family: authorFamily,
+    reviewer: reviewer.id, reviewer_family: reviewer.family, diff_truncated: packet.diff_truncated,
+    ok: !packet.diff_truncated,
+    review_status: packet.diff_truncated ? 'incomplete' : execute ? 'executed' : 'prepared',
+    ...(packet.diff_truncated ? {
+      error_code: 'REVIEW_SCOPE_INCOMPLETE', error: 'Diff truncated. Split the changes and review each complete diff.',
+    } : {}),
+  };
+  if (!execute) return { ...scope, executed: false, packet };
 
   const turn = await runEngineTurn(db, reviewer, { cwd: repoDir, prompt: packet.prompt, intent: 'review', cfg, testExecutor });
   const route = turn.model_route ? { model_route: turn.model_route } : {};
   if (turn.pending_remote) {
     return {
-      ok: false, executed: false, pending_remote: true, external_id: turn.external_id || null,
-      author: author.id, reviewer: reviewer.id, ...route,
+      ...scope, ok: false, executed: false, review_status: 'pending',
+      pending_remote: true, external_id: turn.external_id || null, ...route,
     };
   }
   if (turn.dry_run || turn.ok === false || typeof turn.text !== 'string' || !turn.text.trim()) {
@@ -172,10 +175,7 @@ export async function runBlindReview(db, {
   }
   const factLock = verifyFactLock ? await checkWriteHubFactLock({ draftText: turn.text, evidenceText: `${packet.stat}\n${packet.prompt}` }) : null;
   return {
-    ok: true, executed: true, author: author.id, author_source,
-    verified_commit_author: !workingTree, author_family: authorFamily,
-    reviewer: reviewer.id, reviewer_family: reviewer.family,
-    sem_ok: packet.sem.ok, diff_truncated: packet.diff_truncated,
+    ...scope, executed: true, sem_ok: packet.sem.ok,
     contains_author_transcript: false,
     ...(factLock ? { fact_lock: factLock } : {}),
     review_text: turn.text, ...route,

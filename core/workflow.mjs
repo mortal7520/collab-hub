@@ -1310,15 +1310,12 @@ export async function runDelegatePipeline(db, {
         if (!base || !head) throw makeError('REVIEW_REF_MISSING', 'Cannot pin delegate review revisions');
         const result = await runBlindReview(db, {
           repoDir: dir, baseRef: base, headRef: head,
-          taskId: t.id, spec: spec || prompt, reviewerMember, execute: executeReview, testExecutor, cfg,
+          taskId: t.id, spec, reviewerMember, execute: executeReview, testExecutor, cfg,
         });
-        rev = { ...result, task_id: t.id, base_sha: base, head_sha: head };
+        rev = { ...result, status: result.review_status, task_id: t.id, base_sha: base, head_sha: head };
       } catch (err) {
-        rev = { ok: false, task_id: t.id, error_code: err.code || 'REVIEW_ERROR', error: err.message };
+        rev = { ok: false, status: 'failed', task_id: t.id, error_code: err.code || 'REVIEW_ERROR', error: err.message };
       }
-      if (rev.pending_remote) rev.status = 'pending';
-      else if (!rev.ok) rev.status = 'failed';
-      else rev.status = rev.executed ? 'executed' : 'prepared';
       reviews.push(rev);
       previews.push(previewMergeWithWeave(dir, t.branch_name, cfg));
     } else if (t.status === 'needs_human' && t.ci_round >= 2) {

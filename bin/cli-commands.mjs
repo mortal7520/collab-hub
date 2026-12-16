@@ -56,7 +56,7 @@ const DB_COMMANDS = Object.freeze({
     return runDelegatePipeline(db, {
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
       member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
-      verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: f.spec || prompt,
+      verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: typeof f.spec === 'string' ? f.spec : '',
       reviewerMember: f.reviewer || 'auto', sandboxProfile: f.sandbox || null,
       executeReview: Boolean(f['execute-review']), cfg,
     });
