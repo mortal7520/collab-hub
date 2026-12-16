@@ -10,7 +10,7 @@ function esc(s) {
 function toast(msg, isErr = false) {
   const el = $('toast');
   el.textContent = msg;
-  el.style.borderColor = isErr ? '#f87171' : '#52a8ff';
+  el.className = isErr ? 'toast err' : 'toast';
   el.style.display = 'block';
   clearTimeout(toast._t);
   toast._t = setTimeout(() => { el.style.display = 'none'; }, 3600);
@@ -35,10 +35,13 @@ async function api(url, opts = {}, expectedStatus = null) {
 }
 
 function setView(view) {
-  $('viewNeeds').style.display = view === 'needs' ? '' : 'none';
-  $('viewRuns').style.display = view === 'runs' ? '' : 'none';
-  $('tabNeeds').classList.toggle('active', view === 'needs');
-  $('tabRuns').classList.toggle('active', view === 'runs');
+  for (const key of ['Needs', 'Runs', 'System']) {
+    const current = view === key.toLowerCase();
+    $('view' + key).style.display = current ? '' : 'none';
+    const tab = $('tab' + key);
+    tab.classList.toggle('active', current);
+    tab.setAttribute('aria-current', current ? 'page' : 'false');
+  }
 }
 
 function renderEngines() {
@@ -75,7 +78,7 @@ function renderNeeds() {
 
   $('pendingAprCount').textContent = String(pending.length);
   $('blockedCount').textContent = String(blocked.length);
-  $('needsCount').textContent = String(pending.length + blocked.length);
+  $('needsCount').textContent = String(pending.length);
 
   $('approvalsList').innerHTML = pending.length ? pending.map((a) => `
     <div class="row" style="flex-direction:column;align-items:stretch">
@@ -139,19 +142,20 @@ function renderRuns() {
 async function refresh() {
   try {
     state = await api('/api/status');
-    $('healthBadge').textContent = `v${state.version} ok`;
-    $('healthBadge').className = 'badge ok';
+    $('healthBadge').textContent = '已连接';
+    $('version').textContent = `v${state.version}`;
+    $('healthBadge').className = 'badge';
     const ac = state.audit_chain || { ok: false, count: 0 };
-    $('auditBadge').textContent = `audit ${ac.ok ? 'ok' : 'BROKEN'} (${ac.count})`;
+    $('auditBadge').textContent = `审计记录${ac.ok ? '连续' : '异常'}（${ac.count}）`;
     $('auditBadge').className = `badge ${ac.ok ? 'ok' : 'err'}`;
-    $('pairBadge').textContent = state.paired ? 'paired' : 'locked';
-    $('pairBadge').className = `badge ${state.paired ? 'ok' : 'warn'}`;
+    $('pairBadge').textContent = state.paired ? '已配对' : '未配对';
+    $('pairBadge').className = `badge ${state.paired ? '' : 'warn'}`;
     $('pairBar').style.display = state.paired ? 'none' : 'flex';
     renderEngines();
     renderNeeds();
     renderRuns();
   } catch (err) {
-    $('healthBadge').textContent = 'offline';
+    $('healthBadge').textContent = '连接失败';
     $('healthBadge').className = 'badge err';
     toast(err.message, true);
   }

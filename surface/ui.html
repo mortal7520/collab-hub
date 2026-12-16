@@ -1,140 +1,229 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>CollabHub v11 — Modular Control Plane</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CollabHub 本机工作台</title>
   <style>
     :root {
-      --bg: #0c0e12; --panel: #141820; --border: #232938; --text: #e6ebf5;
-      --muted: #8b95ab; --accent: #52a8ff; --ok: #34d399; --warn: #fbbf24; --err: #f87171;
-      --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
-      --sans: system-ui, -apple-system, Segoe UI, sans-serif;
+      --paper:#f4f6f5; --panel:#fff; --ink:#172e2b; --muted:#53665f; --line:#dce4df;
+      --brand:#123b36; --accent:#086654; --light:#e6f4ed; --warn:#855416;
+      --amber:#fff5df; --err:#aa302e; --rose:#fff0ee; --edge:#899b94;
+      --mono:ui-monospace,Consolas,monospace; --radius:8px; --gap:16px;
+      --pad:clamp(16px,4vw,36px);
     }
-    * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
-    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -.01em; }
-    .badge { font: 11px/1 var(--mono); padding: 4px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-    .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.35); }
-    .badge.warn { color: var(--warn); border-color: rgba(251,191,36,.35); }
-    .badge.err { color: var(--err); border-color: rgba(248,113,113,.35); }
-    nav { display: flex; gap: 8px; }
-    button, input, select, textarea { font: inherit; color: var(--text); background: #0f131a; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
-    button { cursor: pointer; background: #1a2130; }
-    button:hover { border-color: var(--accent); }
-    button.primary { background: #1d4ed8; border-color: #2563eb; }
-    button.danger { background: #7f1d1d; border-color: #991b1b; }
-    nav button.active { background: var(--accent); color: #08111e; border-color: var(--accent); font-weight: 600; }
-    main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 48px; }
-    .grid { display: grid; gap: 14px; }
-    .cols-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-    .card h2 { margin: 0 0 10px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
-    .row:first-of-type { border-top: 0; }
-    .approval-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-    .approval-summary { flex: 1 1 20rem; min-width: 0; overflow-wrap: anywhere; }
-    .approval-actions { display: flex; flex: none; gap: 6px; }
-    .meta { font: 12px/1.4 var(--mono); color: var(--muted); }
-    .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
-    .form-grid { display: grid; gap: 8px; grid-template-columns: 1fr 140px 120px auto; }
-    textarea { width: 100%; min-height: 62px; resize: vertical; }
-    pre { margin: 8px 0 0; padding: 10px; background: #0a0c10; border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 var(--mono); overflow: auto; max-height: 220px; }
-    .pill-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-    .toast { position: fixed; right: 16px; bottom: 16px; background: #1e293b; border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; max-width: 420px; font-size: 13px; }
-    @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+    * { box-sizing:border-box; min-width:0 }
+    [hidden] { display:none !important }
+    body { margin:0; background:var(--paper); color:var(--ink); overflow-wrap:anywhere;
+      font:15px/1.6 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif }
+    header { background:var(--brand); color:var(--panel) }
+    .bar,.brand,nav,.actions,.headline,.row,.badges,.approval-actions,.title,.versions {
+      display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+    .bar { max-width:1160px; padding:0 24px; margin:auto; gap:36px }
+    .brand { font-size:20px; font-weight:650; letter-spacing:-.5px; gap:10px }
+    .brand svg { width:31px; height:31px; color:#a3eac7 }
+    .badges { margin-left:auto; color:#e1f1eb }
+    .badges .warn { color:#ffda95 }
+    .badges .err { color:#ffd5ce }
+    button,input,textarea,select {
+      max-width:100%; min-height:44px; border:1px solid var(--edge); border-radius:var(--radius);
+      background:var(--panel); color:var(--ink); font:inherit; padding:8px 15px }
+    button,summary { cursor:pointer; font-weight:600 }
+    button:hover { border-color:var(--accent); background:var(--light) }
+    button.primary { color:var(--panel); background:var(--accent); border-color:var(--accent) }
+    button.primary:hover { background:var(--brand) }
+    button.danger { color:var(--err) }
+    button.danger:hover { background:var(--rose); border-color:var(--err) }
+    button.destructive { background:var(--err); color:var(--panel); border-color:var(--err) }
+    button:disabled { background:var(--paper); border-color:var(--line); color:var(--muted); cursor:default }
+    :focus-visible { outline:3px solid #206bda; outline-offset:3px }
+    header :focus-visible { outline-color:#ffda95; outline-offset:-4px }
+    nav button,#btnRefresh { border:0; background:none; color:#d5e7e1; padding:8px 12px }
+    nav button { border-radius:0; height:68px; border-bottom:3px solid transparent; padding-top:11px }
+    header button:hover,nav button.active { color:var(--panel); background:#ffffff0d; border-color:#a3eac7 }
+    nav span { font-size:13px; margin-left:4px; font-variant-numeric:tabular-nums }
+    #btnRefresh { font-weight:400; padding:4px 0 4px 8px; text-decoration:underline; text-underline-offset:4px }
+    main { max-width:1000px; margin:auto; padding:clamp(24px,5vw,64px) 20px 56px }
+    #viewNeeds,#connection { max-width:800px; margin:auto }
+    .headline,.row,.title { justify-content:space-between }
+    .headline { margin-bottom:var(--gap) }
+    .headline strong { font-size:17px }
+    h1,h2,p { margin:0 }
+    h1 { font-size:clamp(22px,3vw,29px); line-height:1.35; letter-spacing:-.4px }
+    h2 { font-size:18px; margin-bottom:12px }
+    .card { padding:var(--pad); background:var(--panel); border:1px solid var(--line);
+      border-radius:16px; box-shadow:0 8px 24px #163d3010,0 1px 2px #163d3006 }
+    .badge,.meta,small,.empty { font-size:14px }
+    .meta,.empty,small { color:var(--muted) }
+    .ok { color:var(--accent) }
+    .err { color:var(--err) }
+    .warn { color:var(--warn) }
+    .empty { text-align:center; padding:24px 0 }
+    .title { gap:8px; margin-bottom:var(--gap) }
+    .title .badge,.badge.warn:not(#pairBadge),.pill-bar span {
+      padding:3px 9px; border-radius:5px; background:var(--paper) }
+    .title .badge.warn,.badge.warn:not(#pairBadge) { background:var(--amber) }
+    .title .ok { background:var(--light) }
+    .lead { margin:8px 0 20px; color:var(--muted) }
+    .scope { margin:16px 0; border-block:1px solid var(--line) }
+    .row { padding:14px 0; gap:8px }
+    .row+.row { border-top:1px solid var(--line) }
+    .repo { display:grid; grid-template-columns:24px 1fr auto; gap:10px }
+    .repo svg { color:var(--accent); width:22px; height:22px }
+    .repo strong { font-size:16px }
+    .repo small { margin-left:10px }
+    code,pre,.versions { font:14px/1.6 var(--mono); unicode-bidi:isolate }
+    .versions { gap:8px; color:var(--muted); font-variant-numeric:tabular-nums }
+    .versions b { color:var(--accent); background:var(--light); padding:2px 6px; border-radius:4px }
+    .risk { padding:12px 16px; border-left:3px solid var(--warn); background:var(--amber); color:var(--warn) }
+    summary { padding:11px 0; color:var(--muted); font-size:14px }
+    summary:hover { color:var(--accent) }
+    .approval-actions,#pairBar { border-top:1px solid var(--line); padding-top:20px; margin-top:10px }
+    .approval-actions button { min-height:48px }
+    .approval-actions small { flex:1 1 210px }
+    #pairBar { flex-direction:column; gap:8px }
+    #pairBar button { align-self:flex-start }
+    #pairCodeInput { width:13em }
+    pre { max-height:320px; padding:14px; margin:8px 0; overflow:auto; white-space:pre-wrap;
+      background:var(--paper); border-radius:var(--radius) }
+    .grid,.form-grid { display:grid; gap:var(--gap) }
+    .form-grid { grid-template-columns:1fr 160px 120px auto }
+    label { display:grid; gap:4px; color:var(--muted); font-size:14px }
+    textarea { width:100%; min-height:110px; resize:vertical }
+    .actions label { flex:1 1 200px }
+    .pill-bar { display:flex; flex-wrap:wrap; gap:8px }
+    .history { margin-top:16px }
+    #notice:not(:empty),#connection:not(:empty),.toast {
+      padding:12px 16px; margin-bottom:16px; background:var(--light); border-radius:var(--radius) }
+    #notice.err:not(:empty),#connection:not(:empty),.toast.err { background:var(--rose); color:var(--err) }
+    .toast { position:fixed; bottom:0; left:50%; transform:translateX(-50%); width:min(90%,540px);
+      display:none; border:1px solid var(--line); box-shadow:0 4px 20px #11292122; pointer-events:none }
+    @media(max-width:820px) {
+      .bar { gap:0; padding:10px 16px 0 }
+      nav { order:3; width:100%; gap:0 }
+      nav button { flex:1; height:52px; padding-inline:4px }
+      .form-grid { grid-template-columns:1fr 1fr }
+      .form-grid label:first-child { grid-column:1/-1 }
+    }
+    @media(max-width:580px) {
+      main { padding:16px 10px 32px }
+      .bar { padding:4px 12px 0 }
+      .brand { font-size:16px; gap:6px }
+      .brand svg { width:23px }
+      .badges { gap:6px }
+      .badges .badge { font-size:12px }
+      #btnRefresh { padding-left:0; font-size:13px }
+      .headline { margin:0 4px 10px }
+      .repo { grid-template-columns:20px 1fr; gap:3px 8px; padding:9px 0 }
+      .versions { grid-column:2; font-size:13px }
+      .approval-actions { gap:8px; padding-top:12px }
+      .approval-actions small { flex-basis:100% }
+      .approval-actions button { flex:1 1 auto; padding-inline:8px }
+      .form-grid { grid-template-columns:1fr }
+      .lead { margin:6px 0 12px }
+      .scope { margin:12px 0 }
+      .risk { font-size:14px; padding:8px 10px }
+    }
   </style>
 </head>
 <body>
   <header>
-    <div class="brand">
-      <span>CollabHub v11</span>
-      <span id="healthBadge" class="badge">connecting</span>
-      <span id="auditBadge" class="badge">audit</span>
-      <span id="pairBadge" class="badge warn">locked</span>
+    <div class="bar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true">
+          <path d="M21 10V7a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v10a4 4 0 0 0 4 4h4M11 22v3a4 4 0 0 0 4 4h10a4 4 0 0 0 4-4V15a4 4 0 0 0-4-4h-4M10 16h12"/>
+        </svg>CollabHub
+      </div>
+      <nav aria-label="工作台">
+        <button id="tabNeeds" class="active" data-view="needs" aria-current="page">待确认 <span id="needsCount"></span></button>
+        <button id="tabRuns" data-view="runs">任务 <span id="runsCount"></span></button>
+        <button id="tabSystem" data-view="system">系统</button>
+      </nav>
+      <div class="badges">
+        <span id="healthBadge" class="badge">连接中</span>
+        <span id="pairBadge" class="badge"></span>
+        <button id="btnRefresh">刷新</button>
+      </div>
     </div>
-    <nav>
-      <button id="tabNeeds" class="active" data-view="needs">Needs You <span id="needsCount">0</span></button>
-      <button id="tabRuns" data-view="runs">Runs <span id="runsCount">0</span></button>
-      <button id="btnReconcile" title="Run orphan & cooldown reconciliation">Reconcile</button>
-      <button id="btnRefresh">Refresh</button>
-    </nav>
   </header>
-
   <main>
-    <div id="engineBar" class="pill-bar"></div>
-
-    <section id="viewNeeds" class="grid cols-2">
-      <div class="card">
-        <h2>Pending Tier-2 Approvals <span id="pendingAprCount" class="badge">0</span></h2>
-        <div id="pairBar" class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
-          <button id="btnPairHello" class="primary">Unlock via Windows Hello</button>
-          <input id="pairCodeInput" placeholder="Or console code (XXXX-XXXX)" style="max-width:200px" />
-          <button id="btnPairCode">Pair</button>
-        </div>
-        <div id="approvalsList" class="empty">Loading...</div>
+    <div id="connection" role="alert"></div>
+    <section id="viewNeeds">
+      <div class="headline">
+        <strong>需要你确认 <span id="pendingAprCount"></span></strong>
+        <select id="choose" aria-label="切换申请" hidden></select>
       </div>
       <div class="card">
-        <h2>Blocked, Orphaned &amp; Needs Human <span id="blockedCount" class="badge">0</span></h2>
-        <div id="blockedList" class="empty">Loading...</div>
-      </div>
-      <div class="card">
-        <h2>Active Rate-Limit Cooldowns</h2>
-        <div id="cooldownsList" class="empty">None</div>
-      </div>
-    </section>
-
-    <section id="viewRuns" class="grid" style="display:none">
-      <div class="card">
-        <h2>New Run (Single-Agent Default; Disjoint File Sets for Parallel)</h2>
-        <div class="grid" style="gap:8px">
-          <textarea id="runPrompt" placeholder="Task specification and acceptance criteria..."></textarea>
-          <div class="form-grid">
-            <input id="runFiles" placeholder="Optional disjoint file sets: a.mjs;b.mjs" />
-            <select id="runMember">
-              <option value="auto">auto (domain-aware)</option>
-              <option value="codex">codex</option>
-              <option value="claude">claude</option>
-              <option value="gemini">gemini</option>
-              <option value="dsh">dsh</option>
-              <option value="codync">codync</option>
-              <option value="agy">agy</option>
-              <option value="codex-cloud">codex-cloud</option>
-              <option value="muse">muse</option>
-              <option value="jules">jules</option>
-              <option value="dots">dots</option>
-              <option value="magpie">magpie</option>
-            </select>
-            <select id="runIntent">
-              <option value="review">review</option>
-              <option value="implement">implement</option>
-            </select>
-            <div style="display:flex;gap:6px">
-              <button id="btnPlan">Plan</button>
-              <button id="btnExec" class="primary">Run</button>
+        <div id="notice" role="status" tabindex="-1"></div>
+        <div id="approvalsList">正在读取申请…</div>
+        <div id="pairBar" style="display:none">
+          <h2>先配对此浏览器</h2>
+          <p>配对只验证你的身份，不会批准申请。配对后请再核对内容，单独决定。</p>
+          <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
+          <details>
+            <summary>改用控制台的一次性配对码</summary>
+            <div class="actions">
+              <label>一次性配对码<input id="pairCodeInput" type="password" autocomplete="off"></label>
+              <button id="btnPairCode">使用配对码</button>
             </div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <input id="runVerify" placeholder="Optional verify_cmd (e.g. node --test)" style="flex:1;min-width:220px" />
-            <select id="runSandbox">
-              <option value="">sandbox: default</option>
-              <option value="implement">sandbox: implement</option>
-              <option value="strict">sandbox: strict (OS WFP/SID)</option>
-              <option value="review">sandbox: review (read-only)</option>
-            </select>
-          </div>
-          <pre id="planPreview" style="display:none"></pre>
+          </details>
         </div>
       </div>
+      <details class="history">
+        <summary>最近的决定与结果</summary>
+        <div id="history"></div>
+      </details>
+    </section>
+    <section id="viewRuns" style="display:none" class="grid">
       <div class="card">
-        <h2>Recent Runs &amp; Checkpoints</h2>
-        <div id="runsList" class="empty">Loading...</div>
+        <h2>需要处理的任务 <span id="blockedCount"></span></h2>
+        <div id="blockedList"></div>
+      </div>
+      <div class="card grid">
+        <h2>新建任务</h2>
+        <label>任务要求与验收条件<textarea id="runPrompt"></textarea></label>
+        <label>文件范围（可选）<input id="runFiles" placeholder="同组用逗号，不重叠的并行组用分号"></label>
+        <div class="actions">
+          <label>执行成员<select id="runMember">
+            <option value="auto">自动选择</option>
+            <option value="codex">codex</option>
+            <option value="claude">claude</option>
+            <option value="gemini">gemini</option>
+            <option value="dsh">dsh</option>
+            <option value="codync">codync</option>
+            <option value="agy">agy</option>
+            <option value="codex-cloud">codex-cloud</option>
+            <option value="jules">jules</option>
+            <option value="muse">muse</option>
+            <option value="dots">dots</option>
+            <option value="magpie">magpie</option>
+          </select></label>
+          <label>目的<select id="runIntent"><option value="review">审查</option><option value="implement">实施</option></select></label>
+          <label>运行环境<select id="runSandbox">
+            <option value="">默认</option><option value="implement">实施</option>
+            <option value="strict">严格隔离 (WFP/SID)</option><option value="review">只读审查</option>
+          </select></label>
+        </div>
+        <label>验证命令（可选）<input id="runVerify" placeholder="node --test"></label>
+        <div class="actions"><button id="btnPlan">生成计划</button><button id="btnExec" class="primary">运行任务</button></div>
+        <pre id="planPreview" style="display:none"></pre>
+      </div>
+      <div class="card"><h2>近期任务与进度</h2><div id="runsList"></div></div>
+    </section>
+    <section id="viewSystem" class="grid" style="display:none">
+      <div class="card">
+        <h2>本机服务 <span id="version"></span></h2>
+        <p id="auditBadge"></p>
+        <div id="engineBar" class="pill-bar"></div>
+      </div>
+      <div class="card">
+        <h2>限流等待</h2>
+        <div id="cooldownsList"></div>
+        <button id="btnReconcile">核对失联任务与过期申请</button>
       </div>
     </section>
   </main>
-
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status"></div>
   <script type="module" src="/ui.js"></script>
 </body>
 </html>
