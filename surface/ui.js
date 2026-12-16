@@ -73,6 +73,7 @@ function renderEngines() {
 
 const actions = new Map([
   ['external_send', ['允许将内容发到外部？', '内容会离开本机，需要你本人同意。', '发出后可能无法撤回。请核对接收方和完整内容。', '允许外发']],
+  ['modify_production', ['允许更改正在运行的服务？', '这会影响本机的正式服务，需要你本人同意。', '请核对下方原始申请和恢复方法，服务可能暂时中断。', '允许更改服务']],
   ['merge_worktree', ['合并本机的修改？', '这会改动目标分支，需要你本人同意。', '需要撤销时，须另做一次回退。本次不授权推送。', '允许合并']],
   ['delete_branch', ['删除本地分支？', '这会移除分支名称，需要你本人同意。', '独有的提交可能难以找回。请先确认已有备份。', '允许删除分支']],
   ['delete_dirty_worktree', ['删除带有未提交修改的工作区？', '这会删除本地文件，需要你本人同意。', '未提交的内容可能永久丢失。请先确认已有备份。', '允许删除工作区']],
@@ -81,7 +82,11 @@ const decisions = new Map([
   ['approved', '已同意，等待使用'], ['rejected', '已拒绝，本次不放行'],
   ['expired', '已过期，不能再使用'], ['consumed', '授权已使用，执行结果以实际回执为准'],
 ]);
-let selected = '';
+// An explicit fragment is a view, never a decision or a fallback to the first item.
+const address = () => window.location?.hash || '';
+const addressedId = hash => /^#(?:approval=)?(apr_[0-9a-f]{12})$/.exec(hash)?.[1] || '';
+let activeAddress = address();
+let selected = addressedId(activeAddress);
 let snapshot = '';
 let busy = false;
 let online = false;
@@ -139,23 +144,41 @@ function batchRows(targets) {
   </div>`).join('');
 }
 
+function dashboardSwitch(a, p) {
+  const name = s => typeof s === 'string' && /^v\d+-\d+-[a-z0-9-]+-[0-9a-f]{9}$/.test(s);
+  return a.action === 'modify_production'
+    && a.target_id === 'D:\\Apps\\CollabHub\\local\\dashboard-release.txt'
+    && keys(p) === 'commit,dashboard_before,from,from_sha256,scope,selector_before,to,to_sha256'
+    && name(p.from) && name(p.to) && p.to !== p.from && hex(p.commit) && p.to.endsWith(p.commit.slice(0, 9))
+    && [p.from_sha256, p.to_sha256, p.dashboard_before, p.selector_before]
+      .every(s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s))
+    && p.from_sha256 !== p.to_sha256
+    && p.scope === 'Only switch selector and idle loopback dashboard 5290. Restore on failure. No other services.'
+    && a.summary === `Only switch idle CollabHub 5290, ${p.from} -> ${p.to} commit ${p.commit}`;
+}
+
 function requestSheet(a) {
   const p = a.payload || {};
   const owner = manifestOwners.get(a);
+  const release = dashboardSwitch(a, p);
   const action = actions.get(a.action);
   const [title, why, warning, allow] = owner ? [
     `将 ${p.targets.length} 个仓库同步到 GitHub？`, `代码将发到 github.com/${owner}，需要你本人同意。`,
     '按申请保留已有提交。中途停止时，已同步的内容不会自动撤回。', '允许同步',
+  ] : release ? [
+    '切换本机 CollabHub 版本？', '申请仅在空闲时重启本机工作台（5290）。这会短暂中断页面，需要你本人同意。',
+    '申请约定失败时恢复原版。请等重启回执，确认实际启用的版本。', '允许切换版本',
   ] : action || ['核对未知操作', '无法识别此申请。', '请先向申请方核实操作范围。', '同意'];
   const local = a.action !== 'external_send' && action;
-  const scope = owner ? batchRows(p.targets) : `
+  const scope = owner ? batchRows(p.targets) : release ? `
+    <div class="row"><span class="meta">当前版本</span><code>${esc(p.from)}</code></div>
+    <div class="row"><span class="meta">申请切换到</span><strong>${esc(p.to)}</strong></div>` : `
     <div class="row"><span class="meta">申请目标</span><code>${esc(a.target_id)}</code></div>
     ${local && p.repo_dir ? `<div class="row"><span class="meta">本机仓库</span><bdi>${esc(p.repo_dir)}</bdi></div>` : ''}
     ${a.action === 'merge_worktree' ? `<div class="row"><span class="meta">合入分支</span><bdi>${esc(p.base_ref)}　来自 ${esc(short(p.head_sha))}</bdi></div>` : ''}
     <div class="row"><span class="meta">申请说明</span><bdi>${esc(a.summary)}</bdi></div>`;
   const status = statusOf(a);
   const pending = status === 'pending';
-  const scopeLabel = owner ? '远程仓库' : (local ? '本机变更' : '对外发送');
   const until = Number.isFinite(expires(a)) ? new Date(expires(a)).toLocaleString('zh-CN', {
     month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
   }) : '';
@@ -163,18 +186,20 @@ function requestSheet(a) {
     && (String(a.target_id).startsWith('github:') || 'targets' in Object(p));
   const incomplete = !action || !a.payload_sha256 || !a.target_id || p._truncated || p._unserializable;
   const raw = esc(JSON.stringify(p, null, 2));
-  const show = pending && !local && !owner && !(keys(p) === 'target' && p.target === a.target_id);
+  const show = pending && ((!local && !owner && !(keys(p) === 'target' && p.target === a.target_id))
+    || (a.action === 'modify_production' && !release));
   const caution = unrecognized ? '无法核对同步清单。请先检查原始申请，确认接收方、版本和范围。' : warning;
-  return `<div class="title"><span class="badge ${pending ? 'warn' : 'ok'}">${pending ? scopeLabel : '决定记录'}</span>
-      <small>${pending && until ? '有效至 ' + until + '（本地时间）' : ''}</small></div>
+  return `<div class="title"><span class="reference">申请 <bdi>${esc(a.id)}</bdi></span>
+      <small id="deadline">${pending && until ? '有效至 ' + until + '（本机时间）' : ''}</small></div>
     <h1>${pending ? title : esc(decisions.get(status) || status)}</h1>
     <p class="lead">${pending ? why : esc(title.replace('？', '')) + (owner ? ' ／ github.com/' + owner : '')}</p>
+    ${status === 'expired' ? '<p class="risk">这张申请已失效。如仍需操作，请联系发起人核对后重新申请。</p>' : ''}
     <div class="scope">${scope}</div>
     ${pending ? `<p class="risk">${incomplete ? '申请信息不完整，无法核对。请联系申请方。' : caution}</p>` : ''}
     <details id="evidence"${show ? ' open' : ''}>
       <summary>查看完整申请与校验信息</summary>
       <p class="meta">申请编号　${esc(a.id)}<br>操作　${esc(a.action)}<br>SHA-256　${esc(a.payload_sha256)}</p>
-      ${owner ? `<p class="meta">目标　<code>${esc(a.target_id)}</code><br>申请说明　${esc(a.summary)}</p>` : ''}
+      ${owner || release ? `<p class="meta">目标　<code>${esc(a.target_id)}</code><br>申请说明　${esc(a.summary)}</p>` : ''}
       <pre tabindex="0">${raw}</pre>
     </details>
     ${pending && state.paired ? `<div class="approval-actions">
@@ -188,6 +213,7 @@ function requestSheet(a) {
 function lockControls() {
   const locked = busy || !online;
   $('choose').disabled = locked;
+  $('btnAll').disabled = busy;
   $('btnPairHello').disabled = $('btnPairCode').disabled = $('pairCodeInput').disabled = locked;
   for (const b of $('approvalsList').querySelectorAll?.('[data-decide]') || []) {
     b.disabled = locked || uncertain.has(b.dataset.id) || b.hasAttribute('data-incomplete');
@@ -205,29 +231,32 @@ function renderDesk(rows, pending) {
   else resultSince ||= Date.now();
   // Never swap the target of a live decision. Leave a just-finished receipt
   // readable before showing the next request, and preserve open evidence.
-  if (!selected || (pending.length && resultSince && Date.now() - resultSince >= 10000
-      && !$('evidence')?.open && !uncertain.has(selected))) {
+  if (!activeAddress && (!selected || (pending.length && resultSince && Date.now() - resultSince >= 10000
+      && !$('evidence')?.open && !uncertain.has(selected)))) {
     selected = pending[0]?.id || '';
     resultSince = 0;
     if (selected && !uncertain.has(selected)) note('');
   }
-  const a = rows.find(row => row.id === selected);
+  const a = selected && rows.find(row => row.id === selected);
   const choices = [a, ...pending.filter(r => r.id !== selected)].filter(Boolean);
   const choose = $('choose');
-  choose.hidden = choices.length < 2 && (!selected || !!a || !choices.length);
-  $('queue').hidden = choose.hidden;
+  $('btnAll').hidden = !activeAddress;
+  choose.hidden = !!activeAddress || choices.length < 2 && (!selected || !!a || !choices.length);
+  $('queue').hidden = choose.hidden && !activeAddress;
   choose.innerHTML = (a ? '' : '<option value="">选择其他申请</option>') + choices.map(r => {
     const name = manifestOwners.has(r) ? '同步到 GitHub' : actions.get(r.action)?.[3].slice(2) || '未知操作';
     return `<option value="${esc(r.id)}">${esc(name)} ／ ${esc(r.id)}</option>`;
   }).join('');
   choose.value = selected;
-  const stamp = JSON.stringify([selected, state.paired, a, a && statusOf(a), manifestOwners.has(a)]);
+  const stamp = JSON.stringify([activeAddress, selected, state.paired, a, a && statusOf(a), manifestOwners.has(a)]);
   if (stamp !== snapshot) {
     snapshot = stamp;
-    $('approvalsList').innerHTML = a ? requestSheet(a) : `<div class="empty"><h1>${selected ? '当前申请已不在最近记录中' : '暂无待确认申请'}</h1>
-      <p>${selected ? '请核对原申请的回执。' : '有新的申请时，会自动显示在这里。'}</p></div>`;
+    const missing = selected || activeAddress;
+    $('approvalsList').innerHTML = a ? requestSheet(a) : `<div class="empty">
+      <h1>${missing ? (selected ? '最近记录中找不到这张申请' : '申请链接的编号无效') : '暂无待确认申请'}</h1>
+      <p>${missing ? esc(selected) + ' 请核对原始链接，或请发起人确认申请状态。' : '有新的申请时，会自动显示在这里。'}</p></div>`;
   }
-  $('pairBar').style.display = state.paired ? 'none' : 'flex';
+  $('pairBar').style.display = state.paired || (activeAddress && !a) ? 'none' : 'flex';
   if (state.paired) $('pairCodeInput').value = '';
   const history = rows.filter(r => statusOf(r) !== 'pending');
   $('history').innerHTML = history.map(r => `<div class="row"><strong>${esc(decisions.get(statusOf(r)) || r.status)}</strong>
@@ -343,7 +372,7 @@ const errors = new Map([
 ]);
 
 async function respond(btn) {
-  if (busy || !online || btn.disabled) return;
+  if (busy || !online || btn.disabled || activeAddress !== address()) return;
   const { id, decide } = btn.dataset;
   const row = state.approvals.find(r => r.id === selected);
   const pairing = !decide;
@@ -387,6 +416,7 @@ async function respond(btn) {
     }
   } finally {
     busy = false;
+    if (activeAddress !== address()) return followAddress();
     online = false;
     lockControls();
     await refresh();
@@ -504,6 +534,10 @@ document.addEventListener('click', async (e) => {
   if (!btn) return;
   if (btn.dataset.view) return setView(btn.dataset.view);
   if (btn.id === 'btnRefresh') return refresh();
+  if (btn.id === 'btnAll' && !busy) {
+    window.location.hash = '';
+    return;
+  }
   if (btn.id === 'btnPlan' || btn.id === 'btnExec') {
     if (e.detail > 1) return;
     return submitRun(btn.id === 'btnExec');
@@ -547,6 +581,22 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+async function followAddress() {
+  if (busy || activeAddress === address()) return;
+  activeAddress = address();
+  selected = addressedId(activeAddress);
+  resultSince = 0;
+  online = false;
+  snapshot = '';
+  note('');
+  $('approvalsList').textContent = '正在核对申请编号…';
+  $('pairBar').style.display = 'none';
+  lockControls();
+  setView('needs');
+  await refresh();
+}
+
+window.addEventListener?.('hashchange', followAddress);
 $('choose').onchange = () => {
   if (busy || !online) return;
   selected = $('choose').value;

@@ -215,6 +215,55 @@ def check(browser):
     expect(el("#btnExec")).to_be_visible()
     el("#tabSystem").click()
     expect(el("#btnReconcile")).to_be_visible()
+    # A direct link is read-only, pins exactly one ID and survives pairing.
+    reset()
+    run("""fixture.approvals.push({...fixture.approvals[0],id:'apr_778899aabbcc'});
+        location.hash='apr_778899aabbcc'""")
+    expect(el(".reference")).to_contain_text("apr_778899aabbcc")
+    assert not run("posts.length")
+    el("#btnPairHello").click()
+    expect(el(ALLOW)).to_have_attribute("data-id", "apr_778899aabbcc")
+    assert run("posts.map(x=>x.url)") == ["/api/pair"]
+    run("fixture.approvals[1].status='expired';void eventRefresh()")
+    expect(el("h1")).to_contain_text("已过期")
+    page.clock.fast_forward(41000)
+    expect(el("[data-decide]")).to_have_count(0)
+    expect(el(".reference")).to_contain_text("apr_778899aabbcc")
+    run("location.hash='approval=apr_999999999999'")
+    expect(el("h1")).to_contain_text("找不到")
+    page.clock.fast_forward(41000)
+    expect(el("[data-decide]")).to_have_count(0)
+    run("location.hash='apr_123456789abc&decision=approve'")
+    expect(el("h1")).to_contain_text("编号无效")
+    expect(el("[data-decide]")).to_have_count(0)
+    run("location.hash='approval=apr_123456789abc'")
+    expect(el(ALLOW)).to_have_attribute("data-id", "apr_123456789abc")
+    assert run("posts.length") == 1
+    el("#btnAll").click()
+    expect(el("#btnAll")).to_be_hidden()
+    assert run("posts.length") == 1
+
+    # Use an entirely synthetic switch manifest. No host config is read.
+    run(r"""() => {
+        const p={ from:'v11-1-demo-aabbccdde',to:'v11-1-ui-112233445',commit:'112233445'.padEnd(40,'6'),
+          from_sha256:'a'.repeat(64),to_sha256:'b'.repeat(64),
+          selector_before:'c'.repeat(64),dashboard_before:'d'.repeat(64),
+          scope:'Only switch selector and idle loopback dashboard 5290. Restore on failure. No other services.' };
+        Object.assign(fixture.approvals[0], {
+          action:'modify_production',target_id:'D:\\Apps\\CollabHub\\local\\dashboard-release.txt',
+          summary:'Only switch idle CollabHub 5290, '+p.from+' -> '+p.to+' commit '+p.commit,
+          payload:p
+        });
+        return eventRefresh();
+    }""")
+    expect(el("h1")).to_contain_text("切换本机 CollabHub")
+    expect(el(".scope")).to_contain_text("v11-1-ui-112233445")
+    expect(el(ALLOW)).to_be_enabled()
+    expect(el(".risk")).to_contain_text("恢复")
+    run("fixture.approvals[0].payload.scope+=' extra';void eventRefresh()")
+    expect(el("#evidence")).to_have_attribute("open", "")
+    expect(el("#evidence pre")).to_contain_text("extra")
+    assert run("posts.length") == 1
     ctx.close()
     assert not errors, errors
 
