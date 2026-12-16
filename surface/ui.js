@@ -96,16 +96,37 @@ const keys = obj => Object.keys(obj).sort().join(',');
 const hex = s => typeof s === 'string' && /^[a-f0-9]{40}$/.test(s);
 
 // Describe only the known fast-forward manifest. Other sends show their original scope.
-function githubBatch(a, p) {
-  if (a.action !== 'external_send' || !/^github:[A-Za-z0-9-]+\/main:[a-f0-9]{64}$/.test(a.target_id)
-    || !p || keys(p) !== 'adapter,installed,targets' || !Array.isArray(p.targets) || !p.targets.length) return null;
+const manifestOwners = new WeakMap();
+
+async function identifyManifest(a) {
+  const p = a.payload;
+  if (a.action !== 'external_send' || typeof a.target_id !== 'string' || !/^github:[A-Za-z0-9-]+\/main:[a-f0-9]{64}$/.test(a.target_id)
+    || !p || keys(p) !== 'adapter,installed,targets' || !Array.isArray(p.targets) || !p.targets.length
+    || typeof p.adapter !== 'string' || !/^[a-f0-9]{64}$/.test(p.adapter)
+    || typeof p.installed !== 'string' || !/^v\d+(?:[.-]\d+)+(?:-[a-z][a-z0-9]*)*-[a-f0-9]{7,40}$/.test(p.installed)
+    || !window.crypto?.subtle) return;
   const owner = a.target_id.split(':')[1].split('/')[0];
   const matches = p.targets.every(t => t && keys(t) === 'from,mode,permission,ref,repo,source,to,tree,url'
     && typeof t.repo === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(t.repo)
     && t.url === `https://github.com/${owner}/${t.repo}.git` && t.source === 'D:/workspace/' + t.repo
     && t.ref === 'refs/heads/main' && t.mode === 'fast-forward only' && t.permission === 'push'
     && hex(t.from) && hex(t.to) && hex(t.tree) && t.from !== t.to);
-  return matches && new Set(p.targets.map(t => t.repo)).size === p.targets.length ? owner : null;
+  if (!matches || new Set(p.targets.map(t => t.repo.toLowerCase())).size !== p.targets.length) return;
+  const changes = p.targets.map(t => `${t.repo} ${short(t.from)} -> ${short(t.to)}`).join(', ');
+  if (a.summary !== `GitHub ${owner} main only. Fast-forward once. ${changes}`) return;
+  // Check internal consistency only. Neither digest authenticates the requester
+  // or the software installed on the host. The native gate remains authoritative.
+  const digest = async obj => {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    const buffer = await window.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(buffer), x => x.toString(16).padStart(2, '0')).join('');
+  };
+  const sorted = obj => Object.fromEntries(Object.keys(obj).sort().map(k => [k, obj[k]]));
+  const bound = { action:a.action, target_id:a.target_id,
+    payload:sorted({ ...p, targets:p.targets.map(sorted) }) };
+  if (a.target_id === `github:${owner}/main:${await digest(p)}` && a.payload_sha256 === await digest(bound)) {
+    manifestOwners.set(a, owner);
+  }
 }
 
 function batchRows(targets) {
@@ -120,11 +141,11 @@ function batchRows(targets) {
 
 function requestSheet(a) {
   const p = a.payload || {};
-  const owner = githubBatch(a, p);
+  const owner = manifestOwners.get(a);
   const action = actions.get(a.action);
   const [title, why, warning, allow] = owner ? [
     `将 ${p.targets.length} 个仓库同步到 GitHub？`, `代码将发到 github.com/${owner}，需要你本人同意。`,
-    '保留已有提交。若中途停止，已同步的内容不会自动撤回。', '允许同步',
+    '按申请保留已有提交。中途停止时，已同步的内容不会自动撤回。', '允许同步',
   ] : action || ['核对未知操作', '无法识别此申请。', '请先向申请方核实操作范围。', '同意'];
   const local = a.action !== 'external_send' && action;
   const scope = owner ? batchRows(p.targets) : `
@@ -138,15 +159,18 @@ function requestSheet(a) {
   const until = Number.isFinite(expires(a)) ? new Date(expires(a)).toLocaleString('zh-CN', {
     month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
   }) : '';
+  const unrecognized = a.action === 'external_send' && !owner
+    && (String(a.target_id).startsWith('github:') || 'targets' in Object(p));
   const incomplete = !action || !a.payload_sha256 || !a.target_id || p._truncated || p._unserializable;
   const raw = esc(JSON.stringify(p, null, 2));
   const show = pending && !local && !owner && !(keys(p) === 'target' && p.target === a.target_id);
+  const caution = unrecognized ? '无法核对同步清单。请先检查原始申请，确认接收方、版本和范围。' : warning;
   return `<div class="title"><span class="badge ${pending ? 'warn' : 'ok'}">${pending ? scopeLabel : '决定记录'}</span>
       <small>${pending && until ? '有效至 ' + until + '（本地时间）' : ''}</small></div>
     <h1>${pending ? title : esc(decisions.get(status) || status)}</h1>
     <p class="lead">${pending ? why : esc(title.replace('？', '')) + (owner ? ' ／ github.com/' + owner : '')}</p>
     <div class="scope">${scope}</div>
-    ${pending ? `<p class="risk">${incomplete ? '申请信息不完整，无法核对。请联系申请方。' : warning}</p>` : ''}
+    ${pending ? `<p class="risk">${incomplete ? '申请信息不完整，无法核对。请联系申请方。' : caution}</p>` : ''}
     <details id="evidence"${show ? ' open' : ''}>
       <summary>查看完整申请与校验信息</summary>
       <p class="meta">申请编号　${esc(a.id)}<br>操作　${esc(a.action)}<br>SHA-256　${esc(a.payload_sha256)}</p>
@@ -193,17 +217,17 @@ function renderDesk(rows, pending) {
   choose.hidden = choices.length < 2 && (!selected || !!a || !choices.length);
   $('queue').hidden = choose.hidden;
   choose.innerHTML = (a ? '' : '<option value="">选择其他申请</option>') + choices.map(r => {
-    const name = githubBatch(r, r.payload) ? '同步到 GitHub' : actions.get(r.action)?.[3].slice(2) || '未知操作';
+    const name = manifestOwners.has(r) ? '同步到 GitHub' : actions.get(r.action)?.[3].slice(2) || '未知操作';
     return `<option value="${esc(r.id)}">${esc(name)} ／ ${esc(r.id)}</option>`;
   }).join('');
   choose.value = selected;
-  const stamp = JSON.stringify([selected, state.paired, a, a && statusOf(a)]);
+  const stamp = JSON.stringify([selected, state.paired, a, a && statusOf(a), manifestOwners.has(a)]);
   if (stamp !== snapshot) {
     snapshot = stamp;
     $('approvalsList').innerHTML = a ? requestSheet(a) : `<div class="empty"><h1>${selected ? '当前申请已不在最近记录中' : '暂无待确认申请'}</h1>
       <p>${selected ? '请核对原申请的回执。' : '有新的申请时，会自动显示在这里。'}</p></div>`;
   }
-  $('pairBar').style.display = !state.paired && (!a || statusOf(a) === 'pending') ? 'flex' : 'none';
+  $('pairBar').style.display = state.paired ? 'none' : 'flex';
   if (state.paired) $('pairCodeInput').value = '';
   const history = rows.filter(r => statusOf(r) !== 'pending');
   $('history').innerHTML = history.map(r => `<div class="row"><strong>${esc(decisions.get(statusOf(r)) || r.status)}</strong>
@@ -280,6 +304,8 @@ async function refresh() {
     if (data.ok === false || !Array.isArray(data.approvals) || typeof data.paired !== 'boolean') throw Error();
     if (data.approvals.some(a => a.status === 'pending' && confirmed.has(a.id))) throw Error();
     if (new Set(data.approvals.map(a => a.id)).size !== data.approvals.length) throw Error();
+    await Promise.all(data.approvals.map(identifyManifest));
+    if (ticket !== sequence) return;
     state = data;
     online = true;
     $('connection').textContent = '';

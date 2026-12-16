@@ -1,4 +1,5 @@
 """Run with python -B test/approval-flow.py. Offline synthetic requests only."""
+import hashlib
 import json
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
@@ -18,12 +19,21 @@ def batch():
             "ref": "refs/heads/main", "from": str(i + 1) * 40, "to": str(i + 4) * 40,
             "tree": "7" * 40, "permission": "push", "mode": "fast-forward only",
         })
+    payload = {"installed": "v35-8-demo-deadbeef0", "adapter": "8" * 64, "targets": targets}
+
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj, separators=(",", ":")).encode()).hexdigest()
+
+    target = "github:demo-owner/main:" + digest(payload)
+    bound = {"action": "external_send", "target_id": target,
+             "payload": json.loads(json.dumps(payload, sort_keys=True))}
+    changes = ", ".join(f"{t['repo']} {t['from'][:9]} -> {t['to'][:9]}" for t in targets)
     return {
         "id": "apr_123456789abc", "status": "pending", "action": "external_send",
-        "target_id": "github:demo-owner/main:" + "9" * 64,
-        "payload_sha256": "5" * 64, "expires_at": "2099-11-30T08:15:45.000Z",
-        "summary": "GitHub demo-owner main only. Fast-forward once.",
-        "payload": {"installed": "demo", "adapter": "8" * 64, "targets": targets},
+        "target_id": target,
+        "payload_sha256": digest(bound), "expires_at": "2099-11-30T08:15:45.000Z",
+        "summary": "GitHub demo-owner main only. Fast-forward once. " + changes,
+        "payload": payload,
     }
 
 
@@ -177,6 +187,15 @@ def check(browser):
     el(ALLOW).click()
     expect(el("#notice")).to_contain_text("未通过本人验证")
     assert_decision("approve")
+    for change in [
+        "row.payload.installed='unidentified'", "row.payload.adapter='short'",
+        "row.payload.targets.push(row.payload.targets[0])", "row.summary+=' Also send a message'",
+        "row.payload_sha256='0'.repeat(64)", "row.target_id='github:demo-owner/main:'+'0'.repeat(64)",
+    ]:
+        run("(row) => {" + change + ";fixture.approvals=[row];return eventRefresh()}", batch())
+        expect(el(".repo")).to_have_count(0)
+        expect(el(".risk")).to_contain_text("无法核对同步清单")
+        expect(el("#evidence")).to_have_attribute("open", "")
     run("""fixture.approvals[0].payload.targets[0].url='https://invalid.example/org/repo';
         fixture.approvals[0].summary='<img src=x onerror=alert(1)>';eventRefresh()""")
     expect(el(".repo")).to_have_count(0)
@@ -187,6 +206,10 @@ def check(browser):
     run("fixture.approvals[0].expires_at='2000-01-01T00:00:00.000Z';eventRefresh()")
     expect(el("[data-decide]")).to_have_count(0)
     expect(el("h1")).to_contain_text("过期")
+    for status in ("expired", "approved", "rejected", "consumed"):
+        run("s=>{fixture.paired=false;fixture.approvals[0].status=s;return eventRefresh()}", status)
+        expect(el("#btnPairHello")).to_be_visible()
+        expect(el("[data-decide]")).to_have_count(0)
     el("#tabRuns").click()
     expect(el("#btnPlan")).to_be_visible()
     expect(el("#btnExec")).to_be_visible()
