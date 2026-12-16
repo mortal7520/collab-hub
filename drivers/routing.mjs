@@ -18,6 +18,13 @@ export function channelAllowed(agent, caps) {
     caps.includes(cap) || (cap === 'remote_relay' && caps.includes('isolated_bot')));
 }
 
+function probeDenied(agent, day, cutoff, now) {
+  const probe = agent.last_probe_at;
+  return probe >= day && probe <= now && (SUBSCRIPTION_ERROR.test(agent.last_error) ||
+    (agent.driver === 'claude-cli' && CLAUDE_SUBSCRIPTION.test(agent.last_error)) ||
+    (probe >= cutoff && LOGIN_ERROR.test(agent.last_error)));
+}
+
 // Probe success alone does not prove that the account can run a turn.
 export function recentEvidence(db, agent, role, now, matchesDomain = null) {
   const since = (hours) => new Date(Date.parse(now) - hours * 3600000).toISOString();
@@ -31,15 +38,12 @@ export function recentEvidence(db, agent, role, now, matchesDomain = null) {
       AND status IN ('failed','needs_human','completed')
     ORDER BY event_at DESC, rowid DESC
   `).iterate(agent.id, day, day, now);
-  const probe = agent.last_probe_at;
-  const probeBlocked = probe >= day && probe <= now && (SUBSCRIPTION_ERROR.test(agent.last_error) ||
-    (agent.driver === 'claude-cli' && CLAUDE_SUBSCRIPTION.test(agent.last_error)) ||
-    (probe >= cutoff && LOGIN_ERROR.test(agent.last_error)));
+  const probeBlocked = probeDenied(agent, day, cutoff, now);
   let blocked = probeBlocked;
   let turnFailures = 0;
   for (const row of recent) {
     if (row.status === 'completed') {
-      blocked = probeBlocked && probe > row.event_at;
+      blocked = probeBlocked && agent.last_probe_at > row.event_at;
       break;
     }
     const code = row.error_code || '';

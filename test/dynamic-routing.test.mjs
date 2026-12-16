@@ -269,3 +269,28 @@ test('Muse reports WSL UTF16 timeout without echoing private text', async () => 
   const stdout = Buffer.from('private Wsl/Service/WSAETIMEDOUT', 'utf16le').toString();
   assert.equal(museFailure({ stdout, stderr: 'private' }), 'Wsl/Service/WSAETIMEDOUT');
 });
+
+test('Muse CLI returns a failed receipt and exit 1 without a configured relay', async t => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { fileURLToPath } = await import('node:url');
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'muse-offline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../bin/collab-hub.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [cli, 'run', '--execute', '--member', 'muse',
+    '--intent', 'review', '--role', 'researcher', '--no-worktree', '--cwd', root,
+    '--prompt', 'fixture', '--request-id', 'offline-muse'], {
+    encoding: 'utf8', timeout: 15000,
+    env: { ...process.env, COLLAB_HUB_MUSE_CLIENT: '', COLLAB_HUB_MUSE_SOCKET: '',
+      COLLAB_HUB_APP_ROOT: root, COLLAB_HUB_INTEGRATIONS_PATH: path.join(root, 'absent'),
+      COLLAB_HUB_DB_PATH: path.join(root, 'fixture.db') },
+  });
+  assert.equal(result.status, 1);
+  const { task } = JSON.parse(result.stdout);
+  assert.equal(task.status, 'failed');
+  assert.equal(task.error_code, 'MUSE_UNCONFIGURED');
+  assert.equal(task.external_id, null);
+  assert.equal(task.remote_active, 0);
+});

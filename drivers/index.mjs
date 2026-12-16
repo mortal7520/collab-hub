@@ -67,11 +67,31 @@ function withDerivedAgentAccess(agent, { intent, role }) {
   return { ...agent, roles, capabilities };
 }
 
+function autoAccess(agent, intent, role, caps, allowAutoAgy) {
+  if (agent.driver === 'agy-acp' && intent === 'implement' &&
+      (!allowAutoAgy || role !== 'implementer' || agent.status !== 'online' ||
+       !AGY_IMPLEMENT_CAPS.every(c => caps.includes(c)))) return 'agy_review_only';
+  if (!agent.roles.includes(role)) return 'missing_role';
+  if (!channelAllowed(agent, caps)) return 'channel_not_requested';
+  return null;
+}
+
+function pinnedEngine(agents, member, isEligible) {
+  const picked = agents.find((a) => a.id === member);
+  if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
+  const check = isEligible(picked, false);
+  if (check.reason === 'missing_capability:local_command') {
+    throw makeError('ENGINE_UNAVAILABLE', 'AGY cannot guarantee local_command. Use native implement for file preparation only (coding, local_fs) and a separately authorized host for commands.');
+  }
+  if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
+  return { agent: check.agent, fallback_used: false, skipped: [], domain: null, routing: { mode: 'pinned' } };
+}
+
 export function selectEngine(db, {
   member = 'auto', role = 'implementer', intent: declaredIntent, allowAutoAgy = declaredIntent === 'implement', exclude = [], requiredCapabilities = [], prompt = '', domain = null, preferredMember = null,
 } = {}) {
   const now = nowIso();
-  const intent = declaredIntent === undefined ? 'implement' : declaredIntent;
+  const intent = declaredIntent ?? 'implement';
   const banned = new Set(exclude || []);
   const agents = listAgents(db, { onlyEnabled: true });
   if (!Array.isArray(requiredCapabilities)) throw makeError('INVALID_ARGUMENT', 'required_capabilities must be an array', { status_code: 400 });
@@ -79,12 +99,10 @@ export function selectEngine(db, {
 
   const isEligible = (a, isAuto) => {
     if (banned.has(a.id)) return { ok: false, reason: 'excluded' };
-    if (isAuto && a.driver === 'agy-acp' && intent === 'implement' &&
-        (!allowAutoAgy || role !== 'implementer' || a.status !== 'online' ||
-         !AGY_IMPLEMENT_CAPS.every(c => requiredCapabilities.includes(c)))) return { ok: false, reason: 'agy_review_only' };
+    if (!Array.isArray(a.roles)) return { ok: false, reason: 'missing_role' };
     const effective = withDerivedAgentAccess(a, { intent, role });
-    if (isAuto && (!Array.isArray(effective.roles) || !effective.roles.includes(role))) return { ok: false, reason: 'missing_role' };
-    if (isAuto && !channelAllowed(a, requiredCapabilities)) return { ok: false, reason: 'channel_not_requested' };
+    const reason = isAuto && autoAccess(effective, intent, role, requiredCapabilities, allowAutoAgy);
+    if (reason) return { ok: false, reason };
     if (a.driver === 'agy-acp' && requiresLocalCommand) {
       return { ok: false, reason: 'missing_capability:local_command' };
     }
@@ -99,14 +117,7 @@ export function selectEngine(db, {
   };
 
   if (member && member !== 'auto') {
-    const picked = agents.find((a) => a.id === member);
-    if (!picked) throw makeError('AGENT_NOT_FOUND', `Unknown or disabled engine: "${member}"`);
-    const check = isEligible(picked, false);
-    if (check.reason === 'missing_capability:local_command') {
-      throw makeError('ENGINE_UNAVAILABLE', 'AGY cannot guarantee local_command. Use native implement for file preparation only (coding, local_fs) and a separately authorized host for commands.');
-    }
-    if (!check.ok) throw makeError('ENGINE_UNAVAILABLE', `Engine "${member}" unavailable (${check.reason})`);
-    return { agent: check.agent, fallback_used: false, skipped: [], domain: null, routing: { mode: 'pinned' } };
+    return pinnedEngine(agents, member, isEligible);
   }
 
   const effDomain = domain || inferTaskDomain(prompt, role, requiredCapabilities);

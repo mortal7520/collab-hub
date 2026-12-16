@@ -1266,7 +1266,7 @@ function recommendCrossFamilyEscalation(db, failedTask) {
   const allAgents = listAgents(db);
   const failedAgent = allAgents.find((a) => a.id === failedTask.member);
   const failedFamily = String(failedAgent?.family || '').toLowerCase();
-  if (!failedAgent || !failedFamily || AMBIGUOUS_FAMILIES.has(failedFamily)) {
+  if (!failedFamily || AMBIGUOUS_FAMILIES.has(failedFamily)) {
     return {
       recommended: false,
       target_member: null,
@@ -1276,14 +1276,15 @@ function recommendCrossFamilyEscalation(db, failedTask) {
   const exclude = allAgents
     .filter((a) => a.id === failedTask.member || String(a.family || '').toLowerCase() === failedFamily || AMBIGUOUS_FAMILIES.has(String(a.family || '').toLowerCase()))
     .map((a) => a.id);
-  const reqCaps = Array.isArray(failedTask.constraints?.required_capabilities) ? failedTask.constraints.required_capabilities : [];
+  const { intent, allowAutoAgy, required_capabilities: caps } = failedTask.constraints ?? {};
+  const reqCaps = Array.isArray(caps) ? caps : [];
   try {
     const alt = selectEngine(db, {
       member: 'auto',
       role: failedTask.role || 'implementer',
-      intent: failedTask.constraints?.intent || 'implement', allowAutoAgy: failedTask.constraints?.allowAutoAgy === true,
+      intent: intent || 'implement', allowAutoAgy: allowAutoAgy === true,
       requiredCapabilities: reqCaps,
-      prompt: failedTask.prompt || '',
+      prompt: failedTask.prompt,
       exclude,
     });
     return { recommended: true, target_member: alt.agent.id, target_family: alt.agent.family, reason: `2-round CI breaker reached on ${failedTask.member}; escalate to alternate family ${alt.agent.id}` };

@@ -15,7 +15,8 @@ const MUSE_DONE = new Set(['completed', 'done', 'succeeded', 'replied', 'answere
 export function museFailure(res) {
   const diagnostic = [res.stderr, res.stdout].join('\n').replaceAll('\0', '');
   if (/Wsl\/Service\/WSAETIMEDOUT/i.test(diagnostic)) return 'Wsl/Service/WSAETIMEDOUT';
-  return (res.stderr || res.stdout || 'exit ' + res.code).slice(0, 240);
+  const code = diagnostic.match(/Wsl\/(?:[a-z0-9_-]+\/){0,4}[a-z0-9_-]+/i);
+  return code?.[0] || ('Muse operator exit ' + (res.code ?? 'unknown'));
 }
 
 async function callMuseOperator(method, route, bodyObj = null, cfg = resolveRuntimeConfig()) {
