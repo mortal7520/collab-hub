@@ -15,19 +15,28 @@ function decision(text, round) {
   if (p.action !== 'ask' || !line(p.criterion) || !Array.isArray(p.questions) ||
       !p.questions.length || p.questions.length > 6 || !p.questions.every(line) ||
       !Number.isInteger(p.next) || !p.questions[p.next]) return null;
+  const picks = [p.next];
+  if (p.also !== undefined) {
+    if (!Number.isInteger(p.also) || !p.questions[p.also] || p.next === p.also) return null;
+    picks.push(p.also);
+  }
+  const selected = picks.map(i => p.questions[i].trim());
   return { action: 'ask', reason: p.reason, criterion: p.criterion,
-    questions: p.questions, question: p.questions[p.next].trim() };
+    questions: p.questions, question: selected[0], selected };
 }
 
 function readPlan(steps) {
   const decisions = [];
-  for (let i = 0; i < steps.length; i += 2) {
-    const task = steps[i];
-    const plan = task.output && decision(task.output, i / 2);
+  const assigned = new Set();
+  for (const task of steps.filter(s => s.stage.startsWith('plan-'))) {
+    const plan = task.output && decision(task.output, decisions.length);
     if (!plan) return { decisions, stop: task.error_code || 'INCOMPLETE_PLAN' };
     if (plan.action === 'ask') {
-      if (i >= 2 * LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
-      if (decisions.some(d => d.question === plan.question)) return { decisions, stop: 'REPEATED_QUESTION' };
+      for (const q of plan.selected) {
+        if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
+        if (assigned.has(q)) return { decisions, stop: 'REPEATED_QUESTION' };
+        assigned.add(q);
+      }
     }
     decisions.push({ ...plan, task_id: task.task_id });
   }
@@ -52,8 +61,9 @@ function outcome(last) {
 }
 
 function planningBrief(prompt, state) {
-  const answers = state.steps.filter((_,i) => i % 2).map((s,i) => ({
-    question: state.decisions[i].question, answer: s.output,
+  const asked = state.decisions.flatMap(d => d.selected);
+  const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
+    question: asked[i], answer: s.output,
   }));
   const instruction = [
     guard, '你负责解决原问题。自己定义可核验的成功条件、拆出未知点，优先问会改变决策的那个。让成员挑战前提、尝试不同解法。',
@@ -61,21 +71,30 @@ function planningBrief(prompt, state) {
     '需要专业判断时返回 {"action":"ask","criterion":"成功条件","questions":["未解问题"],"next":0,"reason":"先解决它的理由"}。next 是从零开始的序号。每项不超过600字。问题要能独立理解。',
     '缺必要材料、授权或工具时返回 {"action":"gap","reason":"缺什么，为什么无法继续"}。',
   ];
+  if (LIMIT - answers.length >= 2) {
+    instruction.push('两题互不依赖且值得分别探究时，可另填整数 also 指向另一个问题。两位成员不会看到彼此的答案。');
+  }
+  instruction.push('还可提问' + (LIMIT - answers.length) + '次。');
   if (answers.length) instruction.push('已有充分依据时返回 {"action":"finish","candidate":"完整候选","reason":"依据和未决取舍"}。');
   if (answers.length >= LIMIT) instruction.push('本轮必须 finish 或 gap。');
   return [...instruction, JSON.stringify({ goal: prompt, answers })].join('\n');
 }
 
 export function nextTurn(ctx, state) {
-  if (state.stop || state.status !== 'incomplete') return null;
-  const index = state.steps.length;
-  const round = Math.floor(index / 2);
-  if (index % 2 === 0) {
-    return { stage: 'plan-' + round, role: 'planner', pin: state.steps[0]?.member ?? ctx.lead,
+  if (state.status !== 'incomplete') return null;
+  const last = state.decisions.at(-1);
+  const assigned = state.decisions.flatMap(d => d.selected);
+  const count = state.steps.length - state.decisions.length;
+  const question = assigned[count];
+  if (state.stop && !(ctx.independent && question)) return null;
+  if (!question) {
+    return { stage: 'plan-' + state.decisions.length, role: 'planner', pin: state.steps[0]?.member ?? ctx.lead,
       prompt: planningBrief(ctx.prompt, state) };
   }
-  const { criterion, question } = state.decisions.at(-1);
-  return { stage: 'answer-' + round, role: 'reviewer', pin: ctx.worker, routeBy: question,
+  const sibling = state.steps.at(-1).stage.startsWith('answer-');
+  const avoid = [state.steps[0].family];
+  if (sibling && ctx.worker === 'auto') avoid.push(state.steps.at(-1).family);
+  return { stage: 'answer-' + count, role: 'reviewer', pin: ctx.worker, routeBy: question, avoid,
     prompt: [guard, '独立解决指定问题。可以用证据质疑前提或提出更好的做法。只答这一个问题，把待验证之处分开说明。',
-      JSON.stringify({goal: ctx.prompt, criterion, question})].join('\n') };
+      JSON.stringify({goal: ctx.prompt, criterion: last.criterion, question})].join('\n') };
 }

@@ -4,7 +4,7 @@ import { sha256Hex } from './config.mjs';
 // Challenge is blind to production. Only synthesis consumes both branches.
 function dependencies(stage, artifacts) {
   if (stage.startsWith('plan-')) return artifacts.filter(a => a.stage.startsWith('answer-'));
-  if (stage.startsWith('answer-')) return [artifacts.at(-1)];
+  if (stage.startsWith('answer-')) return [artifacts.findLast(a => a.stage.startsWith('plan-'))];
   if (stage === 'synthesize') return ['produce', 'challenge'].map(name => artifacts.find(a => a.stage === name));
   if (stage === 'repair') return [artifacts.at(-1)];
   return [];

@@ -18,7 +18,7 @@ const checkMemoryKey = (scope, method) => 'check-focus:generated:' + digest([sco
 
 function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMember = null) {
   const skip = listAgents(db).filter(a => !families.has(a.driver) || families.get(a.driver) !== a.family ||
-    a.family === otherFamily || !a.roles.includes(role) || ['offline', 'needs_auth', 'degraded'].includes(a.status));
+    [otherFamily].flat().includes(a.family) || !a.roles.includes(role) || ['offline', 'needs_auth', 'degraded'].includes(a.status));
   const { agent } = selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) });
   return agent;
 }
@@ -85,7 +85,10 @@ function snapshot(db, goal, draft) {
     work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
   }
   const graph = goal.sealed ? contributionGraph(goal, work) : null;
-  if (goal.team) return teamSnapshot(work, graph);
+  if (goal.team) {
+    if (goal.stop) graph.issues.push({ artifact: 'goal', reason: goal.stop });
+    return teamSnapshot(work, graph);
+  }
   const result = goal.auto ? selectedSnapshot(db, goal, work) :
     goal.check ? deliverySnapshot(goal, work) : candidateSnapshot(work);
   return graph ? { ...result, graph } : result;
@@ -342,12 +345,27 @@ async function runTeam(db, ctx, inspect) {
   const prior = claimGoal(db, key, goal);
   if (prior) return inspect(prior);
   let state = stopped(db, goal, ctx);
+  let independent = false;
   for (;;) {
-    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer }, state);
+    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer, independent }, state);
     if (!turn) return state;
-    const advanced = await dispatchStage(db, goal, ctx, turn);
+    let advanced;
+    try {
+      advanced = await dispatchStage(db, goal, ctx, turn);
+    } catch (err) {
+      if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+      goal.stop = err.code;
+      kvSetLossless(db, key, goal);
+      return stopped(db, goal, ctx);
+    }
     state = stopped(db, goal, ctx);
-    if (!advanced) return state;
+    if (advanced) { independent = false; continue; }
+    // A planned sibling may still work after a confirmed local timeout. Never
+    // reopen the failed question, change a pin, or proceed on ambiguous delivery.
+    const t = getTask(db, goal.steps.at(-1)?.task);
+    independent = !ctx.inspectionOnly && reviewer === 'auto' && t?.status === 'failed' &&
+      t.error_code === 'TIMEOUT_STEP' && !t.remote_active && !t.external_id && turn.role === 'reviewer';
+    if (!independent) return state;
   }
 }
 

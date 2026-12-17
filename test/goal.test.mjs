@@ -294,3 +294,39 @@ test('team proposals cannot authorize actions or loop on the same question',asyn
   }
   await assert.rejects(runDbCommand(db,'run',null,{team:true,prompt:'x'},opts.cfg),{code:'INVALID_GOAL'});
 });
+
+test('two independently assigned questions share the same plan but not answers or failure',async t=>{
+  const {db,opts}=fixture(t);
+  const first=JSON.stringify({action:'ask',criterion:'adequate',reason:'two independent problems',
+    questions:['first question','second question'],next:0,also:1});
+  for(const mode of ['together','TIMEOUT_STEP','AGY_PERMISSION_DENIED','RATE_LIMITED']){
+    db.exec("UPDATE agents SET status='online'; DELETE FROM cooldowns");
+    const turns=[];
+    const job={...opts,reviewer:'auto',team:true,requestId:mode,testExecutor:async(a,o)=>{
+      turns.push({family:a.family,prompt:o.prompt});
+      const n=turns.length;
+      if(n===2&&mode!=='together')throw Object.assign(Error(mode),{code:mode});
+      return {ok:true,text:[first,'private-first','independent-second',
+        JSON.stringify({action:'finish',candidate:'collect',reason:'both needed'})][n-1]};
+    }};
+    const result=await runGoal(db,job);
+    const count=mode==='together'?4:mode==='TIMEOUT_STEP'?3:2;
+    assert.equal(turns.length,count,mode);
+    if(count>=3){
+      assert.equal(new Set(turns.slice(0,3).map(x=>x.family)).size,3);
+      assert.match(turns[2].prompt,/second question/);
+      assert.doesNotMatch(turns[2].prompt,/first question|private-first/);
+      assert.deepEqual(result.graph.artifacts[2].inputs,[result.steps[0].task_id]);
+      assert.ok(result.graph.branches.includes(result.steps[2].task_id));
+    }
+    if(count===4){
+      assert.match(turns[3].prompt,/private-first/);
+      assert.match(turns[3].prompt,/independent-second/);
+      assert.equal(result.status,'candidate');
+    }else assert.equal(result.status,'incomplete');
+    const replay=await runGoal(db,job);
+    assert.equal(replay.inspection_only,true);
+    assert.deepEqual(replay.graph,result.graph);
+    assert.equal(turns.length,count);
+  }
+});
