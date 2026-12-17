@@ -27,8 +27,12 @@ function measured(row) {
   requireShape(pairs.every(p => Array.isArray(p) && p.length === 2 && p.every(n => count(n) && n <= 1e12)));
   // A failed run can end before all paired measurements are available.
   if (!baseline.passed || !alternative.passed) return 'quality';
-  if (alternative.rework > baseline.rework || alternative.interventions > baseline.interventions) return 'burden';
   requireShape(pairs.length >= 3 && pairs.length % 2 === 1);
+  if (alternative.rework > baseline.rework || alternative.interventions > baseline.interventions) return 'burden';
+  return improvement(pairs);
+}
+
+function improvement(pairs) {
   const median = side => pairs.map(p => p[side]).sort((a, b) => a - b)[pairs.length >> 1];
   const cost = median(0);
   const wins = pairs.filter(([a, b]) => b < a).length;

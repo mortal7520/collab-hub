@@ -37,9 +37,8 @@ test('a failed run, a lost advantage or extra work immediately retires the prefe
     [[0,0],[0,0],[0,0]], [[100,99],[100,99],[100,99]],
     [[100,10],[100,11],[100,101]], [[0,200],[0,1],[0,0]],
   ]) assert.equal(advise(first,{...next,pairs}).reason, 'inconclusive');
-  const pair = (a, b) => [a,b];
-  const wins = Array.from({length:7}, () => pair(101,90));
-  const pairs = [...wins, pair(98,120), pair(98,120)];
+  const wins = Array.from({length:7}, () => [101,90]);
+  const pairs = [...wins, [98,120], [98,120]];
   assert.equal(advise(first,{...next,pairs}).advice, 'prefer');
   pairs[6] = [100,120];
   assert.equal(advise(first,{...next,pairs}).advice, 'baseline');
@@ -50,6 +49,11 @@ test('reject malformed reports instead of inferring quality, identity or cost', 
     {input:'x'}, {baseline:{passed:true}}, {alternative:{...good,rework:-1}}, {context:null}, {extra:true},
     {pairs:[[10,9],[10,9]]}, {pairs:[[1,1],[1,1],[1,Infinity]]}, {pairs:[[1,1,1]]}, {pairs:Array(33).fill([2,1])},
   ]) assert.throws(() => advise({...first,...change}),{code:'INVALID_COMPARISON'});
+  for (const pairs of [[], [[9,8],[9,9]]]) {
+    const incomplete = { ...first, alternative:{...good,rework:1}, pairs };
+    assert.throws(() => advise(incomplete), { code:'INVALID_COMPARISON' });
+  }
+  assert.equal(advise({ ...first, alternative:{...good,passed:false}, pairs:[[11,6]] }).reason, 'quality');
   assert.throws(() => advise(first,first,first),{code:'INVALID_COMPARISON'});
 });
 

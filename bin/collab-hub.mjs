@@ -155,6 +155,17 @@ async function readMessage(invalid) {
   catch { throw invalid(); }
 }
 
+async function readAssignment(cmd, flags) {
+  if (!Object.hasOwn(flags, 'assignment')) return;
+  if (cmd !== 'delegate' || process.argv.length !== 4 || process.argv[3] !== '--assignment=-') {
+    throw makeError('INVALID_DELEGATE', 'Use delegate --assignment=- without overrides.');
+  }
+  const invalid = () => makeError('INVALID_DELEGATE', 'Expected one complete team assignment on stdin.');
+  const args = await readMessage(invalid);
+  if (args?.team !== true || typeof args.delegate !== 'string') throw invalid();
+  return args;
+}
+
 async function main() {
   const { cmd, sub, pos, flags, passthrough } = parseArgs(process.argv.slice(2));
   if (cmd === 'compare') {
@@ -164,15 +175,7 @@ async function main() {
     out(compareMethods(await readMessage(invalid)));
     return;
   }
-  let assignment;
-  if (Object.hasOwn(flags,'assignment')) {
-    if (cmd !== 'delegate' || process.argv.length !== 4 || process.argv[3] !== '--assignment=-') {
-      throw makeError('INVALID_DELEGATE', 'Use delegate --assignment=- without overrides.');
-    }
-    const invalid = () => makeError('INVALID_DELEGATE', 'Expected one complete team assignment on stdin.');
-    assignment = await readMessage(invalid);
-    if (assignment?.team !== true || typeof assignment.delegate !== 'string') throw invalid();
-  }
+  const assignment = await readAssignment(cmd, flags);
   const cfg = resolveRuntimeConfig();
   if (await runFastCommand(cmd, sub, pos, flags, passthrough, cfg)) return;
 
