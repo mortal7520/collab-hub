@@ -12,9 +12,21 @@ The host snapshots the pinned file in an isolated working directory. Strict OS e
 
 Write exactly one JSON object to stdout, with only `sha256` (the lowercase SHA-256 of the untouched input bytes) and `failed` (an array). Exit 0 with no failed rules to pass. Exit 1 with one to sixteen unique integer rule IDs from 1 through 99 to request revision. Other exits, ambiguous receipts and missing enforcement stop the job. A check cannot return extra instructions to the worker.
 
+## Let the team find a check
+
+To publish a check to local clients, put a single public JSON comment on the first line before review and pinning. The short description and numbered requirements will also be shared with members working on that goal. Never include private material.
+
+```js
+// @collab-check {"description":"Check a workload ledger in JSON","rules":["Keep task IDs unique","Sum the duration column in milliseconds"]}
+```
+
+Use 1 to 16 rules in order, starting at 1. Keep the entire line within 1024 UTF-8 bytes. Discovery reads standalone modules up to 256 KiB. Older checks still work by name. A missing or invalid declaration stays out of discovery.
+
+Use `collab_status(checks_only=true)` or `collab-hub status --checks-only`. Only consume the `output_checks` array. An older host can ignore the option and return unrelated private status. Discovery shows up to 16 pinned descriptions without running code. It cannot establish that a dependency is operational. Select only a method that fits the goal, or identify the missing capability. Pass the returned name and revision joined by `@` as the check name to prevent a changed method from being used. The team receives the numbered criteria when working on that goal. Verify facts, meaning and quality separately.
+
 ## Running a goal
 
-On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir`, `request_id`, `output_check`, and optionally `draft`. Equivalently, supply `--output-check NAME` and optionally `--draft TEXT` to `collab-hub goal`. Preview first when useful. Execution requires `execute=true` or `--execute`. Use only material permitted for the selected accounts. Keep drafts under 32,000 UTF-16 code units. Number the requirements consistently with the check.
+On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir`, `request_id`, `output_check`, and optionally `draft`. Equivalently, supply `--output-check NAME` and optionally `--draft TEXT` to `collab-hub goal`. Preview first when useful. Execution requires `execute=true` or `--execute`. Use only material permitted for the selected accounts. Keep drafts under 32,000 UTF-16 code units. For a check without public rules, number the requirements consistently with the check.
 
 Only `checks_passed` includes a verified top-level output. Keep the exact bytes when saving. Inspect quality and sources separately. Repeat the identical request to read the recorded outcome without dispatching or executing a checker again. Use a new ID only for a genuinely new assignment.
 

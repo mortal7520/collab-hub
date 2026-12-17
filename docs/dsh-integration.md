@@ -23,7 +23,7 @@ Let readers choose methods and cite counterevidence with exact quotes. Treat fil
 
 **Explore** via `collab_run(goal=TEXT, project_dir=DIR, request_id=ID, execute=true)` when available. Omit prompt and edit options in MCP goal mode. Preview `collab-hub goal --cwd DIR --request-id ID --prompt TEXT`. Add `--execute` for independent proposals from two families and synthesis. Goal instructs text-only work. Drivers and sandboxes govern access. For both modes isolate authorized non-sensitive copies.
 
-**Check** via host-pinned `output_check` (`--output-check`). Explain numbered rules. Check `draft` (`--draft`) before dispatch. Rejected drafts get one correction. New work can get one cross-family repair. Reuse reminders only for the same project and check revision. Passing grants no approval.
+**Check** discoverable methods with `collab_status(checks_only=true)` or `collab-hub status --checks-only`. Read only `output_checks`. Select a fit by `name@revision` or flag the gap. Use host-pinned `output_check` (`--output-check`). For private checks supply numbered rules. Check `draft` (`--draft`) before dispatch. Rejected drafts get one correction. New work can get one cross-family repair. Reuse reminders only for the same project and check revision. Passing grants no approval.
 
 ## Division of Labor (Zero Overlap)
 
