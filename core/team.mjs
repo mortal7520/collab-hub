@@ -119,7 +119,7 @@ function outcome(last) {
   return 'incomplete';
 }
 
-function planningBrief(prompt, state, width) {
+function planningBrief(prompt, state, width, groupCount) {
   const asked = state.decisions.flatMap(d => d.selected);
   const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
     question: asked[i], answer: s.output,
@@ -142,9 +142,14 @@ function planningBrief(prompt, state, width) {
   }
   if (answers.length) instruction.push('已有充分依据时返回 {"action":"finish","candidate":"完整候选","reason":"依据和未决取舍"}。');
   if (answers.length) instruction.push('如果收束时发现值得另行探索、又不影响当前结论的新方向，在 finish 对象中另附 criterion（怎么判断）和 questions（独立完整的问题数组）。不重复已问内容，不为留题而凑数。这不会自动派单。');
+  if (answers.length && groupCount > 1) {
+    instruction.push('仅当各组能独立制作和验收、无需未定的共享契约时，在 finish 顶层另附 independent 数组。按 file_sets 原顺序写 ' + groupCount + ' 项，每项 {"work":"该组工作","check":"独立验收条件"}。不要提供命令。不能分开时省略。');
+  }
   if (answers.length >= LIMIT) instruction.push('本轮必须 finish 或 gap。');
   const deferred = state.decisions.at(-1)?.deferred;
-  return [...instruction, JSON.stringify({ goal: prompt, answers, deferred, open_questions })].join('\n');
+  instruction.push(JSON.stringify({ goal: prompt, answers, deferred, open_questions }));
+  if (!answers.length && width) instruction.push('首轮只能选择 ask 或 gap。先让独立成员检验最可能改变方案的假设，收到答复后再提交候选。');
+  return instruction.join('\n');
 }
 
 export function nextTurn(ctx, state) {
@@ -157,7 +162,7 @@ export function nextTurn(ctx, state) {
   if (!question) {
     const width = ctx.capacity();
     return { stage: 'plan-' + state.decisions.length, width, role: 'planner', pin: state.steps[0]?.member ?? ctx.lead,
-      prompt: planningBrief(ctx.prompt, state, width) };
+      prompt: planningBrief(ctx.prompt, state, width, ctx.groupCount) };
   }
   const sibling = state.steps.at(-1).stage.startsWith('answer-');
   const avoid = [state.steps[0].family];

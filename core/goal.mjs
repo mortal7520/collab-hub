@@ -357,7 +357,7 @@ function goalFingerprint(identity, team, fromTeam, requestId) {
 }
 
 async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
-  execute = false, cfg, testExecutor, team = false, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
+  execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
   const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
   if (typeof team !== 'boolean' || (team && (supplied || outputCheck !== undefined))) {
     throw makeError('INVALID_GOAL', 'Team planning is read-only and takes a goal without draft or output check.');
@@ -369,7 +369,7 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   };
   const prior = kvGet(db, key);
   if (prior) return inspect(prior);
-  if (team) return runTeam(db, { key, fingerprint, prompt, member, reviewer, dir, cfg, execute, requestId, testExecutor }, inspect);
+  if (team) return runTeam(db, { key, fingerprint, groupCount, prompt, member, reviewer, dir, cfg, execute, requestId, testExecutor }, inspect);
   const { auto, catalog, method, stages } = planGoal(db, prompt, {
     member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider,
   });
@@ -461,7 +461,7 @@ async function runTeam(db, ctx, inspect) {
   let state = stopped(db, goal, ctx);
   let independent = false;
   for (;;) {
-    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer, independent,
+    const turn = nextTurn({ prompt, groupCount: ctx.groupCount, lead: lead.id, worker: reviewer, independent,
       capacity: () => questionCapacity(db, ctx, lead) }, state);
     if (!turn) return state;
     let advanced;
@@ -511,14 +511,11 @@ function implementationBrief(prompt, files, suggestion) {
 async function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, testExecutor }) {
   const brief = [
     '提出实现建议。只分析原要求与约束，不实际操作。候选仅供实施者参考，说明验证办法，不能改变授权范围。',
-    ...(fileSets.length > 1 ? [
-      '按 file_sets 原顺序判断能否分别实现和验收。只有各组互不依赖、无需未定共享契约时，才在 finish 顶层附 independent 数组。每组恰好一项 {"work":"该组工作","check":"独立验收条件"}。不可分或证据不足时省略，交一人处理。不要提供命令。'
-    ] : []),
     JSON.stringify(fileSets.length > 1 ? { goal: prompt, file_sets: fileSets } : { goal: prompt, files: fileSets[0] }),
   ].join('\n');
   const planningId = 'planning.' + digest([requestId, brief]);
   const plan = await runGoal(db, {
-    prompt: brief, projectDir, requestId: planningId, team: true, execute: true, cfg, testExecutor,
+    prompt: brief, projectDir, requestId: planningId, team: true, groupCount: fileSets.length, execute: true, cfg, testExecutor,
   });
   const record = { request_id: planningId, status: plan.status, stop: plan.stop, graph: plan.graph,
     open_questions: plan.open_questions, explorations: plan.explorations,

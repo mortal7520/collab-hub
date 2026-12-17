@@ -928,7 +928,12 @@ async function batchCase(t, mode) {
     member:'codex',reviewerMember:'claude',verifyCmd:mode==='ci'?'node --check index.mjs':'node --version',fileSets,cfg,executeReview:true,
     testExecutor:async(a,o)=>{
       if(plan.length){
-        if(!planning) planning=delegate(db,opts);
+        if(!planning) {
+          assert.match(o.prompt,/首轮只能选择 ask 或 gap/);
+          assert.doesNotMatch(o.prompt,/independent 数组/);
+          planning=delegate(db,opts);
+        }
+        if(plan.length===1) assert.match(o.prompt,/independent 数组/);
         return {ok:true,text:plan.shift()};
       }
       if(o.intent==='implement'){
