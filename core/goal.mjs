@@ -411,43 +411,61 @@ function answerPool({ cfg, scope, groupCount }, team, fromTeam) {
   return pool;
 }
 
-async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
-  execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck,
-  listMethods = listChecks, background = false, lease }) {
-  if (typeof background !== 'boolean' || (background && (!team || groupCount || draft !== undefined || fromTeam !== undefined ||
-      typeof outputCheck !== 'string' || !outputCheck.trim() || outputCheck === '@auto' ||
-      typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || typeof prompt !== 'string' || !completeText(prompt)))) {
+const absoluteProject = dir => typeof dir === 'string' && path.isAbsolute(dir);
+
+function backgroundInput({outputCheck, projectDir, prompt}) {
+  const named = typeof outputCheck === 'string' && outputCheck.trim() && outputCheck !== '@auto';
+  return named && absoluteProject(projectDir) && typeof prompt === 'string' && completeText(prompt);
+}
+
+function validateBackground(input, team, fresh, groupCount, background) {
+  if (typeof background !== 'boolean' || (background && !(team && fresh && !groupCount && backgroundInput(input)))) {
     throw makeError('INVALID_GOAL', 'Background work requires a new team goal, absolute project path and named output check.');
   }
-  const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
-  if (typeof team !== 'boolean' || (team && (supplied || (fromTeam !== undefined && outputCheck !== undefined)))) {
+}
+
+function goalContext({ prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
+  execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck,
+  listMethods = listChecks, background = false, lease }) {
+  const input = { prompt, projectDir, requestId, member, reviewer, outputCheck, draft };
+  const fresh = draft === undefined && (fromTeam === undefined || outputCheck === undefined);
+  validateBackground(input, team, fresh, groupCount, background);
+  const { scope, key, fingerprint: identity, dir, supplied } = identify(input);
+  if (typeof team !== 'boolean' || (team && !fresh)) {
     throw makeError('INVALID_GOAL', 'Use a new team goal without a draft for a final check.');
   }
   const fingerprint = background ? digest(['background',identity]) : goalFingerprint(identity, team, fromTeam, requestId);
   const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider,
     draft, fingerprint, groupCount, background, outputCheck, lease };
   ctx.pool = answerPool(ctx, team, fromTeam);
-  const inspect = saved => inspectGoal(db, saved, ctx);
-  const prior = kvGet(db, key);
-  if (prior && !lease) {
-    const state = inspect(prior);
-    if (background) {
-      // Retired assignments still describe the original host and check.
-      // Historical inspection by ID is independent of today's configuration.
-      const ticket = kvGet(db, 'wake:' + key);
-      const { input, contract } = assignmentFor(ctx, checkProvider(cfg,outputCheck));
-      if (prior.contract !== contract || (ticket && digest(input) !== digest(ticket.input))) {
-        throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
-      }
-      return { ...readTeamVersion(db, dir, requestId, false).task, replayed: true,
-        inspection_only: true, ...(state.stop && { stop: state.stop }) };
-    }
-    return team && outputCheck !== undefined ? checkedTeam(db, ctx, state) : state;
+  return { ctx, team, listMethods, supplied: supplied || team };
+}
+
+// A replay needs the original contract. A historical poll does not need today's check provider.
+function inspectAssignment(db, ctx, prior, state) {
+  const ticket = kvGet(db, 'wake:' + ctx.key);
+  const { checkProvider } = ctx;
+  const { input, contract } = assignmentFor(ctx, checkProvider(ctx.cfg,ctx.outputCheck));
+  if (prior.contract !== contract || (ticket && digest(input) !== digest(ticket.input))) {
+    throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
   }
-  if (team && outputCheck === undefined) return runTeam(db, ctx, inspect);
-  const plan = planGoal(db, prompt, {
-    member, reviewer, outputCheck, supplied: supplied || team, cfg, listMethods, checkProvider,
-  });
+  return { ...readTeamVersion(db, ctx.dir, ctx.requestId, false).task, replayed: true,
+    inspection_only: true, ...(state.stop && { stop: state.stop }) };
+}
+
+async function startGoal(db, options) {
+  const { ctx, team, listMethods, supplied } = goalContext(options);
+  const { key, prompt, member, reviewer, background, outputCheck, cfg, checkProvider } = ctx;
+  const inspect = saved => inspectGoal(db, saved, ctx);
+  const prior = !ctx.lease && kvGet(db, key);
+  const checked = team && outputCheck !== undefined;
+  if (prior) {
+    const state = inspect(prior);
+    if (background) return inspectAssignment(db, ctx, prior, state);
+    return checked ? checkedTeam(db, ctx, state) : state;
+  }
+  if (team && !checked) return runTeam(db, ctx, inspect);
+  const plan = planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider });
   if (!team || !plan.stages.length) return runDelivery(db, ctx, plan);
   const state = await runTeam(db, ctx, inspect, plan);
   if (state.status === 'queued') return state;
@@ -481,69 +499,110 @@ export function planningProgress(db, project, id) {
   return { plan_id: id, steps, active: activeCount(steps) };
 }
 
-// The shared projection deliberately excludes drafts, questions, reasons and paths.
-// Never run a member, select a method or trust an artifact ID without its project binding.
-export function readTeamVersion(db, projectDir, requestId, handoff) {
-  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
+function continuation(db, key) {
+  const ticket = kvGet(db, 'wake:' + key);
+  if (ticket) return {
+    status: ticket.owner ? 'running' : ticket.until ? 'cooldown' : 'queued',
+    generation: ticket.generation, ...(ticket.until && { until: ticket.until }),
+  };
+  const notice = kvGet(db, 'notice:' + key);
+  if (notice) return { status: 'blocked', notice };
+}
+
+function teamActivity(db, state, child, selector) {
+  const work = state.steps.concat(child?.steps ?? []);
+  if (selector) {
+    const task = getTask(db, selector);
+    work.push({ stage: 'select', task_id: selector, status: task?.status, pending_remote: task?.remote_active });
+  }
+  return {
+    active: activeCount(work),
+    pending: work.some(s => s.pending_remote || s.error_code === 'INCOMPLETE_WEB_ANSWER'),
+    executing: work.some(s => ['running','finalizing'].includes(s.status)),
+  };
+}
+
+// The first check input is the supplied body, never a new task. Only its correction
+// can belong to a child request, whose key includes the exact input and sources.
+function boundCheck(db, project, ctx, state, child) {
+  if (!child) return true;
+  return child.steps.every((s,i) => i === 0 ? s.stage === 'supplied' && !s.task_id :
+    i === 1 && s.stage === 'repair' && bound(db, project, checkKey(ctx,state).key, 'repair', s.task_id));
+}
+
+function requireSources(db, project, ctx, state, child, selector) {
+  const boundTurn = s => /^(plan|answer)-\d+$/.test(s.stage) && bound(db, project, ctx.key, s.stage, s.task_id);
+  if (!/^[a-f0-9]{64}$/.test(ctx.fingerprint) || !state.steps.every(boundTurn) ||
+      (selector && !bound(db, project, ctx.key, 'select', selector)) || !boundCheck(db, project, ctx, state, child)) {
+    throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
+  }
+}
+
+function handoffDecision({ pending, active }, status, artifact) {
+  if (pending) return { work: 'uncertain', next: 'inspect_original' };
+  if (active) return { work: 'running', next: 'wait' };
+  if (artifact) return { work: 'complete', next: artifact.status === 'candidate' ? 'verify' : 'collect' };
+  return { work: 'incomplete', next: status === 'capability_gap' ? 'supply_input' : 'inspect_original' };
+}
+
+function artifactRef(state, child, output, legacy) {
+  const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
+  return { status: legacy ? 'candidate' : 'checked', sha256: sha256Hex(output), task_id: author.task_id };
+}
+
+function artifactHandoff(activity, state, child, result, legacy) {
+  const output = activity.pending || activity.active ? null : result.output;
+  const artifact = output && artifactRef(state, child, output, legacy);
+  const { work, next } = handoffDecision(activity, result.status, artifact);
+  const method = child?.method;
+  const handoff = {
+    work, artifact, evidence: state.graph.artifacts, next, delivery: 'no_receipt',
+    ...(method && { check: { name: method.name, revision: method.revision } }),
+    ...(child && { verification: child.graph.artifacts }),
+    ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
+  };
+  return { output, handoff };
+}
+
+function teamSummary(db, key, requestId, state, status, active, contract) {
+  const missing = state.graph.issues.some(issue => issue.optional);
+  const task = { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
+    ...(missing && { optional_missing: true }), accepted: false };
+  const ticket = contract && continuation(db, key);
+  if (ticket) task.continuation = ticket;
+  return task;
+}
+
+function teamKey(projectDir, requestId) {
+  if (!absoluteProject(projectDir) ||
+      !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
     throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
   }
-  const key = goalKey(projectScope(projectDir), requestId);
+  return goalKey(projectScope(projectDir), requestId);
+}
+
+// Only task is public. No drafts, questions, reasons or paths. Bind the local
+// receiver to this same snapshot, without invoking a member or selecting a method.
+export function readTeamVersion(db, projectDir, requestId, handoff) {
+  const key = teamKey(projectDir, requestId);
   const saved = kvGet(db, key);
   if (!saved?.sealed || !(saved.team || saved.emptyCatalog)) return null;
   const state = snapshot(db, saved);
   const ctx = { key, fingerprint: saved.fingerprint };
   const checked = checkedTeam(db, ctx, state);
-  // Before preselection, ordinary team records had no auto marker. An
-  // associated delivery receipt still takes precedence over a candidate.
+  // A historical team without an auto marker can still have a checked delivery.
   const legacy = saved.auto === undefined && checked.stop === 'MISSING_CHECK_RECEIPT';
-  const status = legacy ? state.status : checked.status;
-  const work = state.steps.concat(checked.delivery?.steps ?? []);
-  const selector = saved.selection?.task ?? checked.delivery?.selection?.task_id;
-  if (selector) {
-    const task = getTask(db, selector);
-    work.push({ stage: 'select', task_id: selector, status: task?.status, pending_remote: task?.remote_active });
-  }
-  const active = activeCount(work);
-  const missing = state.graph.issues.some(issue => issue.optional);
-  const summary = { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
-    ...(missing && { optional_missing: true }), accepted: false };
-  if (saved.contract) {
-    const ticket = kvGet(db, 'wake:' + key);
-    const notice = kvGet(db, 'notice:' + key);
-    if (ticket) summary.continuation = {
-      status: ticket.owner ? 'running' : ticket.until ? 'cooldown' : 'queued',
-      generation: ticket.generation, ...(ticket.until && { until: ticket.until }),
-    };
-    else if (notice) summary.continuation = { status: 'blocked', notice };
-  }
-  const pending = work.some(s => s.pending_remote || s.error_code === 'INCOMPLETE_WEB_ANSWER');
-  if (!handoff) return { task: summary, pending };
+  const result = legacy ? state : checked;
   const child = checked.delivery;
-  if (!/^[a-f0-9]{64}$/.test(saved.fingerprint) ||
-      state.steps.some(s => !/^(plan|answer)-\d+$/.test(s.stage) || !bound(db, projectDir, key, s.stage, s.task_id)) ||
-      (selector && !bound(db, projectDir, key, 'select', selector)) ||
-      child?.steps.some((s,i) => i === 0 ? s.stage !== 'supplied' || s.task_id :
-        i > 1 || s.stage !== 'repair' || !bound(db, projectDir, checkKey(ctx,state).key, 'repair', s.task_id))) {
-    throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
-  }
-  const executing = work.some(s => ['running','finalizing'].includes(s.status));
-  const output = pending || active ? null : legacy ? state.output : checked.output;
-  const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
-  const artifact = output && { status: legacy ? 'candidate' : 'checked',
-    sha256: sha256Hex(output), task_id: author.task_id };
-  const method = child?.method;
-  const evidence = state.graph.artifacts;
-  const next = pending ? 'inspect_original' : active ? 'wait' : artifact ?
-    (legacy ? 'verify' : 'collect') : status === 'capability_gap' ? 'supply_input' : 'inspect_original';
-  summary.handoff = {
-    work: pending ? 'uncertain' : active ? 'running' : artifact ? 'complete' : 'incomplete',
-    artifact, evidence, next, delivery: 'no_receipt',
-    ...(method && { check: { name: method.name, revision: method.revision } }),
-    ...(child && { verification: child.graph.artifacts }),
-    ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
-  };
-  // Only task is public. The local receiver consumes the exact body from this snapshot.
-  return { task: summary, pending, executing, key, output, version: digest([key, saved.fingerprint, selector, summary.handoff]) };
+  const selector = saved.selection?.task ?? child?.selection?.task_id;
+  const activity = teamActivity(db, state, child, selector);
+  const { pending, executing } = activity;
+  const task = teamSummary(db, key, requestId, state, result.status, activity.active, saved.contract);
+  if (!handoff) return { task, pending };
+  requireSources(db, projectDir, ctx, state, child, selector);
+  const version = artifactHandoff(activity, state, child, result, legacy);
+  task.handoff = version.handoff;
+  return { task, pending, executing, key, output: version.output, version: digest([key, saved.fingerprint, selector, task.handoff]) };
 }
 
 function checkKey(ctx,state) {
