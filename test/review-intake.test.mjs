@@ -7,7 +7,7 @@ import test from 'node:test';
 import { runBlindReview } from '../adapters/review.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
 import { delegate } from '../core/goal.mjs';
-import { openDb } from '../core/db.mjs';
+import { openDb, kvGet, kvSetLossless } from '../core/db.mjs';
 import { runDelegatePipeline } from '../core/workflow.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
 
@@ -276,6 +276,23 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   assert.deepEqual(JSON.parse(rpc.result.content[0].text),{inspection_only:true,replayed:true,task_id:result.task.id});
   const receipt=await runDbCommand(db,'poll',result.task.id,{},cfg);
   assert.deepEqual(receipt.task.delegation.team,result.review.team);
+  const id=result.task.id;
+  const key='delegate:'+id;
+  const original=kvGet(db,key);
+  await pollCandidate(db,cfg,id,{task_id:id,base_sha:original.base_sha,head_sha:original.head_sha});
+  for(const change of [
+    {reviewer_family:'invented'}, {author_family:'fake'}, {reviewer:undefined}, {reviewer:original.author},
+    {diff_truncated:true}, {verified_commit_author:false}, {contains_author_transcript:true},
+    {review_status:'in_progress'}, {recommendation:'BLOCK'}, {revision_task_id:null}
+  ]){
+    kvSetLossless(db,key,{...original,...change});
+    await pollCandidate(db,cfg,id,null);
+  }
+  kvSetLossless(db,key,original);
+  for (const status of ['failed','running']) {
+    db.prepare("UPDATE steps SET status=? WHERE task_id=? AND step_key='snapshot:r1'").run(status,id);
+    await pollCandidate(db,cfg,id,null);
+  }
   await assert.rejects(delegate(db,{...opts,team:false}),{code:'REQUEST_ID_CONFLICT'});
   assert.equal(actions.length,5);
 });
@@ -298,6 +315,19 @@ test('team planning gap stops before implementation and survives reconnect',asyn
   assert.deepEqual(actions,['review']);
   assert.equal(db.prepare('select count(*) n from tasks').get().n,1);
 });
+
+async function pollCandidate(db,cfg,id,expected) {
+  db.exec('PRAGMA query_only=ON');
+  try {
+    const cli=await runDbCommand(db,'poll',id,{},cfg);
+    const mcp=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'collab_poll',arguments:{task_id:id}}},cfg);
+    for(const result of [cli,mcp.result.structuredContent]){
+      assert.deepEqual(result.task.delegation.reviewed_candidate,expected);
+      assert.equal(result.task.delegation.merge_ready,false);
+    }
+  } finally { db.exec('PRAGMA query_only=OFF'); }
+}
 
 function revisionJob(cfg,repoDir,id) {
   cfg.mailUrl='http://127.0.0.1:1';
@@ -342,6 +372,21 @@ test('team takes a concrete objection into a separate revision, reviews the enti
   assert.equal(r.recommendation,'BLOCK');
   assert.equal(r.revision.review.recommendation,'PASS');
   assert.equal(r.revision.review.head_sha,review.head_sha);
+  // Even a previous PASS must not become the candidate while a replacement is pending.
+  const key='delegate:'+task.id;
+  kvSetLossless(db,key,{...kvGet(db,key),recommendation:'PASS',review_text:'PASS'});
+  const pointer={task_id:revision.id,base_sha:base,head_sha:review.head_sha};
+  await pollCandidate(db,cfg,task.id,pointer);
+  await pollCandidate(db,cfg,revision.id,pointer);
+  const nextKey='delegate:'+revision.id;
+  const next=kvGet(db,nextKey);
+  for (const change of [{recommendation:'BLOCK'},{pending_remote:true},{previous:null},
+    {revision_task_id:'nested'}, {head_sha:first.head_sha}, {task_id:task.id}]) {
+    kvSetLossless(db,nextKey,{...next,...change});
+    await pollCandidate(db,cfg,task.id,null);
+    await pollCandidate(db,cfg,revision.id,null);
+  }
+  kvSetLossless(db,nextKey,next);
   assert.equal((await delegate(db,opts)).task_id,task.id);
   assert.equal(calls.length,7);
   await assert.rejects(runDbCommand(db,'resume',revision.id,{},cfg),{code:'REVISION_INSPECTION_ONLY'});

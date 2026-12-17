@@ -7,7 +7,7 @@ import { buildBlindReviewPacket, checkWriteHubFactLock, resolveGitSha } from './
 
 const AMBIGUOUS_FAMILIES = new Set(['multi', 'api-pool', 'muse', 'unknown']);
 
-function assertCrossFamily(authorFamily, reviewerFamily) {
+export function assertCrossFamily(authorFamily, reviewerFamily) {
   const a = String(authorFamily || '').trim().toLowerCase();
   const r = String(reviewerFamily || '').trim().toLowerCase();
   if (!a || !r) throw makeError('MISSING_FAMILY', 'Both author_family and reviewer_family are required');
