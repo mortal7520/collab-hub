@@ -3,9 +3,8 @@ import os from 'node:os';
 import { getCallSites } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { REPO_ROOT, assertSafeGitRef, boundedJson, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
-import { appendAuditRow, runInTx } from './db.mjs';
+import { REPO_ROOT, assertSafeGitRef, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
+import { appendAuditRow, recordAudit, runInTx } from './db.mjs';
 
 const TIER_0_ACTIONS = new Set(['status', 'poll', 'review', 'verify', 'tools_verify', 'reconcile']);
 const TIER_1_ACTIONS = new Set(['run', 'worktree_create', 'steer', 'import_v7']);
@@ -29,39 +28,6 @@ export function deliveryHash(action, targetId, payload = {}) {
   const sortDeep = (v) => (Array.isArray(v) ? v.map(sortDeep)
     : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortDeep(v[k])])) : v));
   return sha256Hex(JSON.stringify({ action: String(action), target_id: String(targetId || ''), payload: sortDeep(payload || {}) }));
-}
-
-function recordBlockedRequest(db, {
-  action,
-  targetId = '',
-  summary = '',
-  payload = {},
-  ttlMinutes = 60,
-} = {}) {
-  const tier = classifyActionTier(action);
-  const id = `apr_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-  const now = nowIso();
-  const expiresAt = new Date(Date.now() + Math.max(1, Math.min(1440, Number(ttlMinutes) || 60)) * 60000).toISOString();
-  const payloadJson = boundedJson(payload, 16384);
-  const payloadSha = deliveryHash(action, targetId, payload);
-
-  runInTx(db, () => {
-    db.prepare(`INSERT INTO approvals
-      (id, action, tier, target_id, summary, payload_json, payload_sha256, status, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'blocked', ?, ?)`)
-      .run(id, String(action), tier, String(targetId), String(summary || `${action} on ${targetId}`).slice(0, 240), payloadJson, payloadSha, expiresAt, now);
-
-    appendAuditRow(db, {
-      action: 'delivery.blocked',
-      tier,
-      actor: 'gate',
-      targetId: String(targetId),
-      approvalId: id,
-      detail: { requested_action: action, payload_sha256: payloadSha, expires_at: expiresAt },
-    });
-  });
-
-  return { id, action, tier, target_id: String(targetId), summary, payload_sha256: payloadSha, status: 'blocked', expires_at: expiresAt, created_at: now };
 }
 
 // Installed, single-purpose operators run under the local OS account. The
@@ -183,7 +149,7 @@ export function requireApproval(db, action, options = {}) {
   if (options[local]) return reserve(db, action, options);
   const tier = classifyActionTier(action);
   if (tier < 2) return { allowed: true, tier, approval: null };
-  const { targetId = '', summary = '', payload = {}, approvalId, surface } = options;
+  const { targetId = '', payload = {}, approvalId, surface } = options;
   const hash = deliveryHash(action, targetId, payload);
   if (approvalId) {
     const row = db.prepare('SELECT * FROM approvals WHERE id = ?').get(approvalId);
@@ -191,11 +157,10 @@ export function requireApproval(db, action, options = {}) {
     if (row.payload_sha256 !== hash) throw makeError('APPROVAL_PAYLOAD_MISMATCH', 'Scope changed', { status_code: 403 });
     throw makeError('APPROVAL_NOT_APPROVED', 'Historical records are read-only', { status_code: 403 });
   }
-  const existing = db.prepare("SELECT id FROM approvals WHERE payload_sha256=? AND status='blocked' AND expires_at>?")
-    .get(hash, nowIso());
-  const req = existing || recordBlockedRequest(db, { action, targetId, summary, payload });
+  const audit = recordAudit(db, { action: 'delivery.blocked', tier, actor: 'gate',
+    targetId: String(targetId), detail: { requested_action: action, payload_sha256: hash } });
   throw makeError('DELIVERY_NOT_AUTHORIZED', 'Protected action requires an authorized local operator', {
-    status_code: 403, tier: 2, approval_id: req.id, action, target_id: String(targetId), surface,
+    status_code: 403, tier: 2, audit_id: audit.id, action, target_id: String(targetId), surface,
   });
 }
 

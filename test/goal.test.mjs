@@ -29,6 +29,7 @@ test('goal runs independent proposals and returns an unapproved candidate, repla
   assert.equal(a.status, 'candidate');
   assert.equal(a.accepted, false);
   assert.equal(a.steps[2].output, 'changed-C');
+  for (const call of calls) assert.match(call[2], /不让用户审核或监工/);
   assert.deepEqual(calls.map(c => c.slice(0, 2)), [['codex','review'], ['agy','review'], ['codex','review']]);
   assert.doesNotMatch(calls[1][2], /choice-A/);
   assert.match(calls[2][2], /choice-A/);

@@ -7,6 +7,10 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function taskStatus(t) {
+  return t.status === 'needs_human' ? '已暂停' : esc(t.status);
+}
+
 function toast(msg, isErr = false) {
   const el = $('toast');
   el.textContent = msg;
@@ -88,14 +92,14 @@ function renderNeeds() {
   $('blockedList').innerHTML = blocked.length ? blocked.map((t) => `
     <div class="row">
       <div>
-        <div><strong>${esc(t.title || t.id)}</strong> <span class="badge warn">${esc(t.status)}</span></div>
+        <div><strong>${esc(t.title || t.id)}</strong> <span class="badge warn">${taskStatus(t)}</span></div>
         <div class="meta">${esc(t.member)} | ci=${esc(t.ci_round ?? 0)}/${esc(t.max_ci_rounds ?? '—')} | ${esc(t.error_message || t.error_code || '')}</div>
       </div>
       <div class="actions">
         ${['orphaned', 'ci_failed', 'needs_human'].includes(t.status) ? `<button class="primary" data-resume="${esc(t.id)}">恢复</button>` : ''}
         <button class="danger" data-cancel="${esc(t.id)}">取消</button>
       </div>
-    </div>`).join('') : '<div class="empty">暂无需要处理的任务。</div>';
+    </div>`).join('') : '<div class="empty">暂无异常记录。</div>';
 
   $('cooldownsList').innerHTML = cds.length ? cds.map((c) => `
     <div class="row">
@@ -114,7 +118,7 @@ function renderRuns() {
         <div class="headline">
           <div>
             <strong>${esc(t.title || t.id)}</strong>
-            <span class="badge ${cls}">${esc(t.status)}</span>
+            <span class="badge ${cls}">${taskStatus(t)}</span>
             <span class="meta">${esc(t.id)} | ${esc(t.member)} | ci ${esc(t.ci_round ?? 0)}/${esc(t.max_ci_rounds ?? '—')}${t.branch_name ? ` | ${esc(t.branch_name)}` : ''}</span>
           </div>
           <div class="actions">

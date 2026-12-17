@@ -222,7 +222,7 @@ test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, 
   let ghCalled = false;
   await assert.rejects(
     () => runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: false, execRunner: async () => { ghCalled = true; return { code: 0, stdout: '', stderr: '' }; } }),
-    (err) => err.code === 'DELIVERY_NOT_AUTHORIZED' && Boolean(err.approval_id),
+    (err) => err.code === 'DELIVERY_NOT_AUTHORIZED' && !err.approval_id && err.audit_id > 0,
   );
   assert.equal(ghCalled, false);
   const dry = await runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: true });
@@ -325,8 +325,10 @@ test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-
   assert.equal(blocked.status, 'failed');
   assert.equal(blocked.error_code, 'DELIVERY_NOT_AUTHORIZED');
   assert.equal(Number(blocked.remote_active), 0);
-  const row = db.prepare("SELECT id FROM approvals WHERE status = 'blocked' AND action = 'external_send'").get();
-  assert.ok(row);
+  assert.equal(db.prepare("SELECT count(*) n FROM approvals WHERE action='external_send'").get().n,0);
+  const row = {id:'legacy_external'};
+  db.prepare(`INSERT INTO approvals(id,action,payload_sha256,status,expires_at,created_at)
+    VALUES (?,'external_send','old','blocked','2999-01-01','2020-01-01')`).run(row.id);
   await assert.rejects(runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'new target', repoName: 'mortal7520/collab-hub',
     approvalId: row.id, execRunner: () => assert.fail('No external call') }), /Scope changed|Historical records/);
 

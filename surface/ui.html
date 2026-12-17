@@ -127,8 +127,8 @@
         </svg>CollabHub
       </div>
       <nav aria-label="工作台">
-        <button id="tabNeeds" class="active" data-view="needs" aria-current="page">待处理 <span id="needsCount"></span></button>
-        <button id="tabRuns" data-view="runs">任务 <span id="runsCount"></span></button>
+        <button id="tabRuns" class="active" data-view="runs" aria-current="page">任务 <span id="runsCount"></span></button>
+        <button id="tabNeeds" data-view="needs">异常记录 <span id="needsCount"></span></button>
         <button id="tabSystem" data-view="system">系统</button>
       </nav>
       <div class="badges">
@@ -139,9 +139,9 @@
   </header>
   <main>
     <div id="connection" role="alert"></div>
-    <section id="viewNeeds">
+    <section id="viewNeeds" style="display:none">
       <div class="card">
-        <h2>需要处理的任务 <span id="blockedCount"></span></h2>
+        <h2>暂停与历史任务 <span id="blockedCount"></span></h2>
         <div id="blockedList"></div>
       </div>
       <details class="history">
@@ -149,7 +149,8 @@
         <div id="history"></div>
       </details>
     </section>
-    <section id="viewRuns" style="display:none" class="grid">
+    <section id="viewRuns" class="grid">
+      <div class="card"><h2>近期任务与进度</h2><div id="runsList"></div></div>
       <div class="card grid">
         <h2>新建任务</h2>
         <label>任务要求与验收条件<textarea id="runPrompt"></textarea></label>
@@ -179,7 +180,7 @@
         <div class="actions"><button id="btnPlan">生成计划</button><button id="btnExec" class="primary">运行任务</button></div>
         <pre id="planPreview" style="display:none"></pre>
       </div>
-      <div class="card"><h2>近期任务与进度</h2><div id="runsList"></div></div>
+
     </section>
     <section id="viewSystem" class="grid" style="display:none">
       <div class="card">

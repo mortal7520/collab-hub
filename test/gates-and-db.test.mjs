@@ -95,7 +95,11 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
     assert.equal(reply.result.isError, true);
     assert.match(reply.result.content[0].text, /DELIVERY_NOT_AUTHORIZED/);
   }
-  const pendingMerge = db.prepare("SELECT id FROM approvals WHERE action = 'merge_worktree' AND status = 'blocked' LIMIT 1").get();
+  assert.equal(db.prepare('SELECT count(*) n FROM approvals').get().n,0);
+  const pendingMerge = {id:'legacy_merge'};
+  db.prepare(`INSERT INTO approvals(id,action,payload_sha256,status,expires_at,created_at)
+    VALUES (?,'merge_worktree',?,'blocked','2999-01-01','2020-01-01')`)
+    .run(pendingMerge.id,mergeScope(repoDir, wt.branch_name, 'main').expectedHash);
   const selfApprove = await handleMcpJsonRpc(db, {
     jsonrpc: '2.0', id: 2, method: 'tools/call',
     params: { name: 'collab_approve', arguments: { action: 'decide', approval_id: pendingMerge.id, decision: 'approve' } },

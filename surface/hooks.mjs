@@ -183,7 +183,7 @@ function handleStopHook({ client, stdinText, cwd, env }) {
   } catch { /* ignore temp marker failures */ }
 
   const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working`' : '`collab-hub review --working`';
-  const msg = `[CollabHub] ${dirty.files.length} changed files. Critical changes require cross-family blind review. Preview: ${cmd} (COLLAB_HUB_STOP_GATE=remind|block|off).`;
+  const msg = `[CollabHub] ${dirty.files.length} changed files. Team handles cross-family blind review of critical changes and verifies fixes. Preview: ${cmd}. A preview is not a verdict. Do not ask the user to review.`;
   if (client === 'antigravity') return JSON.stringify({ decision: 'continue', reason: msg });
   if (mode === 'block') return JSON.stringify({ decision: client === 'gemini' ? 'deny' : 'block', reason: msg });
   return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });

@@ -674,13 +674,20 @@ test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, m
     // Dirty deletion stops first. Exercise the separate branch guard with a clean fixture below.
     const dirtyWt = createWorktree(dir, { taskId: 't_dirty_preval', member: 'codex', cfg: baseCfg });
     fs.writeFileSync(path.join(dirtyWt.worktree_path, 'dirty.txt'), 'uncommitted', 'utf8');
-    let dirtyAprId = null;
+    const dirtyAprId = 'legacy_dirty';
     try {
       requireApproval(db, 'delete_dirty_worktree', {
         targetId: dirtyWt.worktree_path, summary: 'dirty',
         payload: { repo_dir: path.resolve(dir), worktree_path: path.resolve(dirtyWt.worktree_path) },
       });
-    } catch (e) { dirtyAprId = e.approval_id; }
+    } catch (e) {
+      assert.equal(e.code,'DELIVERY_NOT_AUTHORIZED');
+      assert.equal(e.approval_id,undefined);
+      db.prepare(`INSERT INTO approvals(id,action,payload_sha256,status,expires_at,created_at)
+        SELECT ?, 'delete_dirty_worktree',json_extract(detail_json,'$.payload_sha256'),
+        'blocked','2999-01-01','2020-01-01' FROM audit WHERE id=? AND action='delivery.blocked'`)
+        .run(dirtyAprId,e.audit_id);
+    }
     for (const branchApprovalId of [null, 'apr_nonexistent']) {
       assert.throws(() => removeWorktree(db, { repoDir: dir, worktreePath: dirtyWt.worktree_path,
         branchName: dirtyWt.branch_name, deleteBranch: true, approvalId: dirtyAprId, branchApprovalId }),

@@ -39,7 +39,7 @@ Reuse reminders only for the same project and check revision. Passing proves onl
 ## Core Safety Rules
 
 - Single-agent execution is the default; parallelize only with disjoint `file_sets`.
-- Hard cap `MAX_CI_ROUNDS = 2` (round 3 stops in `needs_human`).
+- The team owns independent review, fixes and acceptance. Use `delegate --execute-review` for authorized implementation with review. A preview is not a verdict. At `MAX_CI_ROUNDS = 2`, stop and diagnose the failure. The legacy `needs_human` status never assigns review to the user.
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
 - Use only the installed operator for explicitly authorized delivery. Never infer authority from a task or historical ID. Unknown destinations, deletions and unrequested external actions remain blocked. Respect the active installation during upgrades.
 - Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_STOP_GATE=remind|block|off` configures end-of-turn review reminders; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.

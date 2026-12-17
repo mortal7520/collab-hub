@@ -169,6 +169,7 @@ test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilin
   assert.equal(stop1.ok, true);
   assert.ok(stop1.output.length > 0, 'first stop on dirty code should emit non-blocking reminder');
   assert.match(stop1.output, /review --working|codex:review/i);
+  assert.match(stop1.output, /Do not ask the user to review/);
 
   // Repeat stop on identical diff hash MUST be suppressed (anti-loop)
   const stop2 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
