@@ -36,7 +36,7 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
-        team: { type: 'boolean', description: 'With goal, coordinate read-only. With explicit delegate, plan within declared file sets. Independent groups use isolated workers only with disjoint scopes and live leases. No publishing.' },
+        team: { type: 'boolean', description: 'With goal, coordinate read-only. Optional output_check validates the final candidate with at most one correction by another family. Omit draft and from_team. With explicit delegate, plan within declared file sets. Independent groups use isolated workers only with disjoint scopes and live leases. No publishing.' },
         evidence: { type: 'string', description: 'After a read-only exploration reports a gap, supply authorized text (max 12000 units) with the same from_team, same member choices and returned evidence_request_id as request_id. No file access or execution permission.' },
         from_team: { type: 'string', description: 'Explore one saved open question read-only. Set team=true, project_dir, from_team to the parent planning request ID and request_id to its explorations entry. Omit goal and prompt. Preview unless execute=true.' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },

@@ -1,0 +1,128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../core/db.mjs';
+import { runGoal } from '../core/goal.mjs';
+import { resolveRuntimeConfig, sha256Hex } from '../core/config.mjs';
+import { runDbCommand } from '../bin/cli-commands.mjs';
+import { handleMcpJsonRpc } from '../surface/mcp.mjs';
+
+function trial(t, outcomes, decision = '1\nfits') {
+  const db = openDb(':memory:');
+  t.after(() => db.close());
+  db.exec("UPDATE agents SET status='online'");
+  const calls = [], checked = [];
+  const original = 'answer\n---\n{"action":"ask"}';
+  const responses = [
+    JSON.stringify({action:'ask',criterion:'evidence',questions:['who?', 'later?'],next:0,reason:'trace'}),
+    'witness', '{"action":"finish","reason":"verified","body":"text"}\n---\n' + original,
+  ];
+  const method = { name:'trace', revision:'1'.repeat(64), description:'trace evidence', rules:['include reference'],
+    goal_input:true, run: async (text, goal) => {
+      checked.push([text, goal]);
+      const status = outcomes.shift();
+      return {status, sha256:sha256Hex(text), failed:status === 'revise' ? [1] : []};
+    } };
+  const spec = method.name + '@' + method.revision;
+  const opts = { cfg:resolveRuntimeConfig(), projectDir:process.cwd(), requestId:'trace-team', prompt:'audit changes',
+    execute:true, team:true, member:'codex', reviewer:'agy', outputCheck:spec,
+    checkProvider:(_, name) => { assert.equal(name, spec); return method; },
+    listMethods:() => [method],
+    testExecutor:async (agent, job) => {
+      calls.push([agent.id, job.intent, job.prompt]);
+      if (responses.length) return {ok:true,text:responses.shift()};
+      return {ok:true,text:job.role === 'planner' ? decision : 'corrected'};
+    } };
+  return { db, opts, method, calls, checked, original };
+}
+
+test('one team ID checks only the final body, preserves exploration and supports CLI and MCP inspection', async t => {
+  const {db,opts,checked,calls,original} = trial(t,['passed']);
+  assert.equal((await runGoal(db,{...opts,execute:false})).output_check,opts.outputCheck);
+  assert.equal(calls.length + checked.length,0);
+  const [result,parallel] = await Promise.all([runGoal(db,opts),runGoal(db,opts)]);
+  assert.equal(parallel.inspection_only,true);
+  assert.equal(parallel.output,null);
+  assert.equal(result.output,original);
+  assert.equal(result.accepted,false);
+  assert.equal(result.status,'checks_passed');
+  assert.deepEqual(checked,[[original,opts.prompt]]);
+  assert.equal(result.delivery.steps[0].check.sha256,result.graph.candidate.sha256);
+  assert.equal(result.explorations[0].question,'later?');
+  const args = {team:true,member:opts.member,execute:true};
+  const cli = await runDbCommand(db,'goal','',{...args,reviewer:opts.reviewer,prompt:opts.prompt,cwd:opts.projectDir,
+    'output-check':opts.outputCheck,'request-id':opts.requestId},opts.cfg);
+  const reply = await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_run',
+    arguments:{...args,reviewer_member:opts.reviewer,goal:opts.prompt,project_dir:opts.projectDir,
+      output_check:opts.outputCheck,request_id:opts.requestId}}});
+  assert.deepEqual(JSON.parse(reply.result.content[0].text),JSON.parse(JSON.stringify(cli)));
+  assert.equal(cli.output,original);
+  assert.equal(cli.inspection_only,true);
+  for (const outputCheck of ['@auto',undefined]) {
+    await assert.rejects(runGoal(db,{...opts,outputCheck}),{code:'REQUEST_ID_CONFLICT'});
+  }
+  assert.equal(calls.length,3);
+  assert.equal(checked.length,1);
+});
+
+test('automatic selection sees no draft, one pinned independent revision retains the original and both checks', async t => {
+  const {db,opts,calls,checked,original} = trial(t,['revise','passed']);
+  opts.outputCheck = '@auto';
+  const result = await runGoal(db,opts);
+  assert.equal(result.output,'corrected');
+  assert.deepEqual(calls.map(c=>c[0]),['codex','agy','codex','codex','agy']);
+  assert.ok(calls.every(c=>c[1]==='review'));
+  assert.doesNotMatch(calls[3][2],/witness|answer/);
+  assert.ok(calls[4][2].includes(JSON.stringify(original)));
+  assert.deepEqual(checked,[[original,opts.prompt],['corrected',opts.prompt]]);
+  const [first,edit] = result.delivery.steps;
+  assert.equal(first.output,original);
+  assert.equal(result.delivery.graph.issues[0].resolved_by,edit.task_id);
+  db.prepare("UPDATE tasks SET result_text='changed' WHERE id=?").run(edit.task_id);
+  assert.equal((await runGoal(db,opts)).output,null);
+  assert.equal(calls.length,5);
+});
+
+for (const status of ['unavailable','revise']) {
+  test('no unverified output or retries on ' + status, async t => {
+    const {db,opts,calls,checked} = trial(t,[status,status]);
+    const result = await runGoal(db,opts);
+    assert.equal(result.status,'incomplete');
+    assert.equal(result.output,null);
+    assert.equal((await runGoal(db,opts)).ok,false);
+    assert.equal(checked.length,status==='revise'?2:1);
+    assert.equal(calls.length,2+checked.length);
+  });
+}
+
+test('a changed source during evaluation blocks repair and invalidates inspection', async t => {
+  const {db,opts,method,calls} = trial(t,['revise']);
+  const run = method.run;
+  method.run = (...args) => {
+    db.exec("UPDATE tasks SET result_text='changed' WHERE title LIKE '%/answer-%'");
+    return run(...args);
+  };
+  const r = await runGoal(db,opts);
+  assert.equal(r.stop,'GOAL_INPUT_CHANGED');
+  assert.equal((await runGoal(db,opts)).output,null);
+  assert.equal(calls.length,3);
+});
+
+test('empty catalog, missing receipt and a changed reviewer cannot silently generate or dispatch again',async t=>{
+  const {db,opts,calls,checked,method} = trial(t,['revise']);
+  const empty = {...opts,requestId:'empty',outputCheck:'@auto',listMethods:()=>[]};
+  assert.equal((await runGoal(db,empty)).status,'capability_gap');
+  assert.equal((await runGoal(db,empty)).inspection_only,true);
+  assert.equal(calls.length,0);
+  const run = method.run;
+  method.run = (...args) => {
+    db.exec("UPDATE agents SET status='offline' WHERE id='agy'");
+    return run(...args);
+  };
+  const r = await runGoal(db,opts);
+  assert.equal(r.output,null);
+  assert.ok(['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(r.delivery.stop));
+  db.exec("DELETE FROM kv WHERE json_extract(value_json,'$.check.name')='trace'");
+  assert.equal((await runGoal(db,opts)).stop,'MISSING_CHECK_RECEIPT');
+  assert.equal(calls.length,3);
+  assert.equal(checked.length,1);
+});

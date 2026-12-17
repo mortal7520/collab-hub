@@ -93,6 +93,7 @@ function snapshot(db, goal, draft) {
   }
   const result = goal.auto ? selectedSnapshot(db, goal, work) :
     goal.check ? deliverySnapshot(goal, work) : candidateSnapshot(work);
+  if (goal.stop) return { ...result, graph, status: 'incomplete', ok: false, output: null, stop: goal.stop };
   return graph ? { ...result, graph } : result;
 }
 
@@ -237,7 +238,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
-  const allowed = () => selecting || canProceed(db, goal);
+  const allowed = () => (!ctx.valid || ctx.valid()) && (selecting || canProceed(db, goal));
   const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
   if (!allowed()) return false;
   const created = await createOrchestratedRun(db, {
@@ -344,9 +345,9 @@ export async function runGoal(db, options) {
     result.source = source;
     if (result.status === 'capability_gap' && !source.gap_task) result.evidence_request_id = supplyId(source);
   }
-  if (options.team && result.graph) {
+  if (options.team && result.open_questions) {
     const key = goalKey(projectScope(path.resolve(options.projectDir)), options.requestId);
-    result.explorations = explorations(key, result);
+    result.explorations = explorations(key, result.delivery ? { ...result, status: 'candidate' } : result);
   }
   return result;
 }
@@ -359,27 +360,79 @@ function goalFingerprint(identity, team, fromTeam, requestId) {
 async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
   execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
   const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
-  if (typeof team !== 'boolean' || (team && (supplied || outputCheck !== undefined))) {
-    throw makeError('INVALID_GOAL', 'Team planning is read-only and takes a goal without draft or output check.');
+  if (typeof team !== 'boolean' || (team && (supplied || (fromTeam !== undefined && outputCheck !== undefined)))) {
+    throw makeError('INVALID_GOAL', 'Use a new team goal without a draft for a final check.');
   }
   const fingerprint = goalFingerprint(identity, team, fromTeam, requestId);
-  const inspect = prior => {
-    if (prior.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Goal ID already used for different input.');
-    return { ...snapshot(db, prior, draft), replayed: true, inspection_only: true };
-  };
+  const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider, draft, fingerprint, groupCount };
+  const inspect = saved => inspectGoal(db, saved, ctx);
   const prior = kvGet(db, key);
-  if (prior) return inspect(prior);
-  if (team) return runTeam(db, { key, fingerprint, groupCount, prompt, member, reviewer, dir, cfg, execute, requestId, testExecutor }, inspect);
-  const { auto, catalog, method, stages } = planGoal(db, prompt, {
-    member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider,
+  if (prior) {
+    const state = inspect(prior);
+    return team && outputCheck !== undefined ? checkedTeam(db, ctx, state) : state;
+  }
+  if (team && outputCheck === undefined) return runTeam(db, ctx, inspect);
+  const plan = planGoal(db, prompt, {
+    member, reviewer, outputCheck, supplied: supplied || team, cfg, listMethods, checkProvider,
   });
+  if (!team || !plan.stages.length) return runDelivery(db, ctx, plan);
+  const state = await runTeam(db, ctx, inspect);
+  if (state.status === 'preview') return { ...state, output_check: outputCheck, repair: reviewer };
+  return checkedTeam(db, ctx, state, plan);
+}
+
+function inspectGoal(db, prior, ctx) {
+  if (prior.fingerprint !== ctx.fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Goal ID already used for different input.');
+  return { ...snapshot(db, prior, ctx.draft), replayed: true, inspection_only: true };
+}
+
+// The final check consumes the sealed body, never the planner envelope. Bind
+// its private receipt to the original turns. Only the first caller may advance.
+async function checkedTeam(db, ctx, state, plan) {
+  if (state.status !== 'candidate') return state;
+  if (!state.decisions) throw makeError('INVALID_TEAM_RECEIPT', 'Missing team source.');
+  const { graph, output: draft } = state;
+  const proof = digest(graph.artifacts);
+  const fingerprint = digest([ctx.fingerprint, proof, sha256Hex(draft)]);
+  const key = 'goal:' + digest(['team-check', ctx.key, fingerprint]);
+  const valid = () => {
+    const saved = kvGet(db, ctx.key);
+    if (!saved?.team || saved.fingerprint !== ctx.fingerprint) return false;
+    const now = snapshot(db, saved);
+    return now.status === 'candidate' && now.output === draft && digest(now.graph.artifacts) === proof;
+  };
+  const child = { ...ctx, key, fingerprint, draft, valid };
+  let delivery;
+  if (!plan || state.inspection_only) {
+    const prior = kvGet(db, key);
+    if (prior) delivery = inspectGoal(db, prior, child);
+  } else if (completeText(draft) && valid()) {
+    // Repair belongs to a reviewer outside the planner family, only on a failed rule.
+    Object.assign(plan.stages.at(-1), { pin: ctx.reviewer, member: ctx.reviewer, avoid: state.steps[0].family });
+    try {
+      delivery = await runDelivery(db, child, plan);
+    } catch (err) {
+      if (!['NO_AVAILABLE_ENGINE', 'ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+      const saved = kvGet(db, key);
+      saved.stop = err.code;
+      kvSetLossless(db, key, saved);
+      delivery = snapshot(db, saved, draft);
+    }
+  }
+  const pending = { ...state, ok: false, output: null, status: 'incomplete' };
+  if (!valid()) return { ...pending, stop: 'GOAL_INPUT_CHANGED' };
+  if (!delivery) return { ...pending, stop: 'MISSING_CHECK_RECEIPT' };
+  return { ...state, delivery, ok: delivery.ok, status: delivery.status, output: delivery.output };
+}
+
+async function runDelivery(db, ctx, { auto, catalog, method, stages }) {
+  const { key, fingerprint, draft, execute } = ctx;
   const goal = { fingerprint, steps: [], auto, sealed: true };
   if (!execute) return { status: 'preview', stages: stages.map(({ pin, avoid, ...step }) => step) };
   if (!stages.length) goal.emptyCatalog = true;
   const saved = claimGoal(db, key, goal);
-  if (saved) return inspect(saved);
+  if (saved) return inspectGoal(db, saved, ctx);
   if (!stages.length) return snapshot(db, goal, draft);
-  const ctx = { cfg, key, scope, dir, prompt, requestId, testExecutor, checkProvider, draft };
   const selected = auto ? await selectMethod(db, goal, ctx, catalog, stages.shift()) : method;
   if (auto && (!selected || !canProceed(db, goal))) return stopped(db, goal, ctx);
   return deliver(db, goal, ctx, selected, stages);
@@ -412,7 +465,7 @@ async function deliver(db, goal, ctx, method, stages) {
   }
   // Re-read after every contribution and every check. No replay enters this loop.
   let result = stopped(db, goal, ctx);
-  while (canProceed(db, goal)) {
+  while ((!ctx.valid || ctx.valid()) && canProceed(db, goal)) {
     const action = nextContribution(result.graph, result.steps, Boolean(method));
     if (!action) break;
     const advanced = await contribute(db, goal, ctx, method, stages, result.steps, action);
