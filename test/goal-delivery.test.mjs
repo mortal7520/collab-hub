@@ -174,6 +174,7 @@ test('discover only explicit pinned descriptions, without dispatch, imports or u
   install('mismatch',header);
   fs.appendFileSync(path.join(dir,'mismatch.mjs'),'changed');
   install('surplus','// @collab-check {"description":"x","rules":["one"],"extra":true}');
+  install('spoof','// @collab-check {"description":"x","rules":["one"],"goal_input":true}');
   install('multiline','// @collab-check '+JSON.stringify({description:'A\nB',rules}));
   install('oversize','// @collab-check '+JSON.stringify({description:'长'.repeat(500),rules}));
   const result=await handleMcpJsonRpc(db,{id:7,method:'tools/call',params:{name:'collab_status',
@@ -184,6 +185,14 @@ test('discover only explicit pinned descriptions, without dispatch, imports or u
   assert.throws(()=>loadCheck(cfg,name+'@bad'),{code:'INVALID_CHECK'});
   assert.throws(()=>loadCheck(cfg,name+'@'+'a'.repeat(64)),{code:'CHECK_REVISION_CHANGED'});
   assert.throws(()=>loadCheck(cfg,'mismatch'),{code:'CHECK_NOT_PINNED'});
+  const reading=install('source',header.replace('@collab-check ', '@collab-check-with-goal '));
+  const trusted=loadCheck(cfg,'source@'+reading);
+  assert.equal(trusted.goal_input,true);
+  assert.equal(listChecks(cfg).find(c=>c.name==='source').goal_input,true);
+  assert.equal(loadCheck(cfg,'spoof').goal_input,undefined);
+  for(const goal of [undefined,null,' ',42,'\ud800','a'.repeat(32000)]) {
+    await assert.rejects(trusted.run('data',goal),{code:'INVALID_CHECK_GOAL'});
+  }
   const names=Array.from({length:17},(_,i)=>'item-'+String(i).padStart(2,'0'));
   for (const key of names.slice().reverse()) install(key,header);
   assert.deepEqual(listChecks(cfg).map(c=>c.name),[name,...names.slice(0,15)]);
@@ -352,4 +361,40 @@ test('a selected check without a selector task cannot certify a replay',async t=
   assert.equal(replay.output,null);
   assert.equal(replay.inspection_only,true);
   assert.equal(calls.length,3);
+});
+
+test('only methods opting in see this goal, consistently through production, draft and repair',async t=>{
+  for(const wantsGoal of [false,true]){
+    const {db,task,inputs}=automatic(t);
+    const seen=[];
+    const prompt='Reconcile records\n[{"id":"甲"}]';
+    const job={...task,prompt,checkProvider:(cfg,spec)=>{
+      const check=task.checkProvider(cfg,spec);
+      return {...check,...(wantsGoal?{goal_input:true}:{}),run:(text,...extra)=>{
+        seen.push(extra);
+        return check.run(text);
+      }};
+    }};
+    const result=await runGoal(db,job);
+    assert.equal(result.output,'fixed');
+    assert.equal(inputs.length,2);
+    assert.equal((await runGoal(db,job)).inspection_only,true);
+    await assert.rejects(runGoal(db,{...job,prompt:prompt+'!'}),{code:'REQUEST_ID_CONFLICT'});
+    const draft=await runGoal(db,{...job,requestId:'draft',reviewer:'auto',outputCheck:'ledger',draft:'fixed'});
+    assert.equal(draft.output,'fixed');
+    assert.equal(inputs.length,2);
+    assert.deepEqual(seen,Array(3).fill(wantsGoal?[prompt]:[]));
+  }
+});
+
+test('incompatible goals cannot open a source-aware check or cause work for it',async t=>{
+  const {db,task,calls}=automatic(t);
+  const method={...task.listMethods()[0],goal_input:true};
+  for(const prompt of ['x'.repeat(32000),'x\udc00']){
+    const job={...task,prompt,listMethods:()=>[method],checkProvider:()=>method};
+    await assert.rejects(runGoal(db,{...job,outputCheck:'ledger'}),{code:'INVALID_CHECK_GOAL'});
+    const preview=await runGoal(db,{...job,execute:false});
+    assert.deepEqual(preview.stages,[]);
+    assert.equal(calls.length,0);
+  }
 });

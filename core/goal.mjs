@@ -221,8 +221,11 @@ function stopped(db, goal, ctx) {
 
 function planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider }) {
   const auto = outputCheck === '@auto';
-  const catalog = auto ? listMethods(cfg) : null;
+  const catalog = auto ? listMethods(cfg).filter(m => !m.goal_input || completeText(prompt)) : null;
   const method = outputCheck === undefined || auto ? null : checkProvider(cfg, outputCheck);
+  if (method?.goal_input && !completeText(prompt)) {
+    throw makeError('INVALID_CHECK_GOAL', 'This check needs a well-formed goal under 32000 UTF-16 units.');
+  }
   const stages = catalog?.length === 0 ? [] :
     planContributions(db, prompt, { member, reviewer, checked: Boolean(method || auto), auto, supplied });
   return { auto, catalog, method, stages };
@@ -252,6 +255,10 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   return deliver(db, goal, ctx, selected, stages);
 }
 
+function checkOutput(method, text, ctx) {
+  return method.goal_input ? method.run(text, ctx.prompt) : method.run(text);
+}
+
 async function deliver(db, goal, ctx, method, stages) {
   const { key, scope, draft } = ctx;
   const memoryKey = method && checkMemoryKey(scope, method);
@@ -260,7 +267,7 @@ async function deliver(db, goal, ctx, method, stages) {
     kvSetLossless(db, key, goal);
   }
   if (draft !== undefined) {
-    goal.draft = await method.run(draft);
+    goal.draft = await checkOutput(method, draft, ctx);
     kvSetLossless(db, key, goal);
     if (goal.draft.status !== 'revise') return snapshot(db, goal, draft);
   }
@@ -281,7 +288,7 @@ async function executeContributions(db, goal, ctx, method, stages) {
     if (!method) continue;
     const output = read().steps.at(-1).output;
     if (!output || !canProceed(db, goal)) break;
-    const check = await method.run(output);
+    const check = await checkOutput(method, output, ctx);
     goal.steps.at(-1).check = check;
     kvSetLossless(db, ctx.key, goal);
     if (check.status !== 'revise') break;

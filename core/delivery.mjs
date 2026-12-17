@@ -46,17 +46,14 @@ function parsePublicHeader(bytes) {
   if (end > MAX_HEADER_BYTES) return null;
   try {
     const line = UTF8_DECODER.decode(first.subarray(0, end));
-    const goalInput = line.startsWith(GOAL_HEADER_PREFIX);
-    const prefix = goalInput ? GOAL_HEADER_PREFIX : (line.startsWith(HEADER_PREFIX) ? HEADER_PREFIX : null);
+    const prefix = [HEADER_PREFIX, GOAL_HEADER_PREFIX].find(p => line.startsWith(p));
     if (!prefix || CONTROL_CHAR_RE.test(line)) return null;
     const value = JSON.parse(line.slice(prefix.length));
     if (value && Object.hasOwn(value, 'description') && Object.hasOwn(value, 'rules') &&
         Object.keys(value).length === 2 && isValidHeaderText(value.description) &&
         Array.isArray(value.rules) && value.rules.length && value.rules.length <= MAX_FAILED_IDS &&
         value.rules.every(isValidHeaderText)) {
-      return goalInput
-        ? { description: value.description, rules: value.rules, goal_input: true }
-        : { description: value.description, rules: value.rules };
+      return prefix === GOAL_HEADER_PREFIX ? { ...value, goal_input: true } : value;
     }
   } catch { /* No readable public declaration. Named checks still work. */ }
   return null;
