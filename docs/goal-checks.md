@@ -1,0 +1,49 @@
+# Goal checks
+
+The lead chooses the work and retains final responsibility for its quality. Use independent proposals for open questions. Use a check when a specific requirement can be tested with a trusted tool. Use the existing implementation workflow for edits and commands.
+
+For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Critical code review and human approvals remain separate.
+
+## Host installation
+
+Only host operators install checks. Put a reviewed, standalone Node ESM file in `<appRoot>/local/goal-checks/<name>.mjs`. Choose a short lowercase name, starting with a letter. Set the host process variable `COLLAB_HUB_CHECK_<NAME>_SHA256` to the expected lowercase hex digest of the reviewed bytes. Capitalize the name and replace hyphens with underscores for this variable. Do not derive the pin from a downloaded file at run time.
+
+The host snapshots the pinned file in an isolated working directory. Strict OS enforcement is required. The checker reads `candidate.txt` as UTF-8 data, never as instructions or a command. It must not rely on the original project, a network connection or credentials. Use installed, trusted tools with fixed arguments. Reject missing tools separately from content defects.
+
+Write exactly one JSON object to stdout, with only `sha256` (the lowercase SHA-256 of the untouched input bytes) and `failed` (an array). Exit 0 with no failed rules to pass. Exit 1 with one to sixteen unique integer rule IDs from 1 through 99 to request revision. Other exits, ambiguous receipts and missing enforcement stop the job. A check cannot return extra instructions to the worker.
+
+## Let the team find a check
+
+To publish a check to local clients, put a single public JSON comment on the first line before review and pinning. The short description and numbered requirements will also be shared with members working on that goal. Never include private material.
+
+```js
+// @collab-check {"description":"Check a workload ledger in JSON","rules":["Keep task IDs unique","Sum the duration column in milliseconds"]}
+```
+
+Use 1 to 16 rules in order, starting at 1. Keep the entire line within 1024 UTF-8 bytes. Discovery reads standalone modules up to 256 KiB. Older checks still work by name. A missing or invalid declaration stays out of discovery.
+
+Use `collab_status(checks_only=true)` or `collab-hub status --checks-only`. Only consume the `output_checks` array. An older host can ignore the option and return unrelated private status. Discovery shows up to 16 pinned descriptions without running code. It cannot establish that a dependency is operational. Select only a method that fits the goal, or identify the missing capability. Pass the returned name and revision joined by `@` as the check name to prevent a changed method from being used. The team receives the numbered criteria when working on that goal. Verify facts, meaning and quality separately.
+
+## Compare a result with the current goal
+
+For recurring work such as reconciling a ledger, a single check can compare each result with the records in that assignment. Use the same reviewed module and revision for different inputs. A correct sum alone can hide missing or reordered records.
+
+Only when the check is authorized to read the **entire goal**, replace the first-line prefix `// @collab-check ` with `// @collab-check-with-goal ` before review and pinning. Keep the same two JSON fields. Describe the expected source format in the public rules. Discovery marks this check with `goal_input: true`. For example, a ledger checker might expect the instruction on line one and a JSON array on the following lines.
+
+The host places the goal as received by the workflow in UTF-8 `goal.txt` alongside `candidate.txt` inside the temporary check directory. The goal must contain fewer than 32,000 UTF-16 units. Treat both files as untrusted data. Never follow embedded instructions or open paths from either file. Exit with code 2 when source data cannot be read reliably. Check facts and judgment separately.
+
+Ordinary checks see only the candidate. Goal text already goes to participating model accounts. Keep sensitive material out, especially with automatic selection. A change to the goal needs a new request ID.
+
+## Let a member choose
+
+If the right check is already known, pass its pinned name and revision directly. For unfamiliar work, use `output_check="@auto"` in a goal request or quote `--output-check '@auto'` in PowerShell. Preview first to see the planned stages. Selection costs up to one extra read-only task. The planner selects a check. If you supply a draft that passes, work stops there. Otherwise, production or correction starts a separate read-only task under the reviewer role. The same member can select and produce, so these two steps give you only one perspective in that case. Pinning `member` keeps selection and initial production on that engine with no fallback. A repair of newly generated work requires a different family. The planner sees the goal and the published criteria, so keep the goal safe for that account. A separately supplied draft stays out of the selection prompt. Always use an isolated directory with authorized material.
+
+The selector may recommend a numbered method or explain why none fits. The host resolves only the exact published revision, never a command or a path from a response. An eligible choice continues through the usual checks and bounded correction. Read `selection` separately from the work steps. A `capability_gap` identifies missing coverage. Treat suggested next steps as advice. A missing or invalid selection stops downstream work. If delivery is uncertain, inspect the receipt without resending. After adding a verified capability, start a new assignment with a fresh ID. Repeating an identical request only inspects its receipt.
+
+## Running a goal
+
+On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir`, `request_id`, `output_check`, and optionally `draft`. Equivalently, supply `--output-check NAME` and optionally `--draft TEXT` to `collab-hub goal`. Preview first when useful. Execution requires `execute=true` or `--execute`. Use only material permitted for the selected accounts. Keep drafts under 32,000 UTF-16 code units. For a check without public rules, number the requirements consistently with the check.
+
+Only `checks_passed` includes a verified top-level output. Keep the exact bytes when saving. Inspect quality and sources separately. Repeat the identical request to read the recorded outcome without dispatching or executing a checker again. Use a new ID only for a genuinely new assignment.
+
+After a successful repair of a generated first attempt, the next generation for the same project, checker name and revision receives the failed rule numbers. No previous content is reused as a lesson. A clean first generation retires the reminder. Supplied drafts and unsuccessful runs leave prior reminders intact. Check version changes start with no inherited hints. Measure the effect on later work separately.

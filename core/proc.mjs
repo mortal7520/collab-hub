@@ -211,6 +211,8 @@ export function runProcess(command, args = [], {
       if (!started) abort('TIMEOUT_SCHEDULE_TO_START', `Process failed to start within ${scheduleToStartMs}ms`);
     }, scheduleToStartMs);
     const stepTimer = setTimeout(() => abort('TIMEOUT_STEP', `Process step exceeded ${stepMs}ms`), stepMs);
+    // A protocol parser may renew this step on verified progress. The total deadline stays fixed.
+    const refreshStep = () => { if (!settled) stepTimer.refresh(); };
     const totalTimer = setTimeout(() => abort('TIMEOUT_TOTAL', `Process total deadline exceeded ${totalMs}ms`), totalMs);
     let hbTimer = null;
     const armHeartbeat = () => {
@@ -267,7 +269,7 @@ export function runProcess(command, args = [], {
         while ((idx = lineBuf.indexOf('\n')) >= 0) {
           const line = lineBuf.slice(0, idx).replace(/\r$/, '');
           lineBuf = lineBuf.slice(idx + 1);
-          try { onStdoutLine(line, child.stdin); } catch (err) { abort(err.code || 'STREAM_PARSE_ERROR', err.message); return; }
+          try { onStdoutLine(line, child.stdin, refreshStep); } catch (err) { abort(err.code || 'STREAM_PARSE_ERROR', err.message); return; }
         }
       }
     });

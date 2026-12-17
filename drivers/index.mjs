@@ -216,6 +216,7 @@ function buildTurnOptions(agent, opts) {
     ...raw,
     intent,
     ...resolveTurnDeadlines(isAgyNative, raw),
+    refreshAgyProgress: agent?.driver === 'agy-acp' && intent === 'review' && raw.stepMs === undefined,
   };
 }
 

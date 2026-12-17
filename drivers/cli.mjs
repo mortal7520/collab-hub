@@ -226,13 +226,42 @@ function handleClaudeEvent(v, state) {
   state.completed = true;
 }
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function resolveAgySession(result, previous) {
+  // Loading an existing session may return {}, but must never switch sessions.
+  const id = Object.hasOwn(result, 'sessionId') ? result.sessionId : previous;
+  if (typeof id !== 'string' || !id.trim() || (previous && id !== previous)) return null;
+  return id;
+}
+
 function extractAgyChunkText(v) {
-  if (v.method !== 'session/update') return '';
-  const update = v.params ? v.params.update : null;
-  if (!update || update.sessionUpdate !== 'agent_message_chunk') return '';
+  if (['id', 'error', 'result'].some(key => Object.hasOwn(v, key))) return '';
+  const update = v.params?.update;
+  if (update?.sessionUpdate !== 'agent_message_chunk') return '';
   const content = update.content;
-  if (!content || content.type !== 'text') return '';
-  return typeof content.text === 'string' ? content.text : '';
+  return content?.type === 'text' && typeof content.text === 'string' ? content.text : '';
+}
+
+function handleAgyUpdate(v, state, { refreshAgyProgress, refreshStep }) {
+  // session/load can replay history before the new prompt has been sent.
+  if (state.acpExpected !== 3 || state.err) return;
+  const chunk = extractAgyChunkText(v);
+  if (!chunk) return;
+  const id = v.params.sessionId;
+  if (id !== undefined && id !== state.sessionId) return;
+  state.text += chunk;
+  // Legacy notifications without a session id are never proof of progress.
+  if (!refreshAgyProgress || v.jsonrpc !== '2.0' || id === undefined) return;
+  noteAgyProgress(state, chunk.trim(), refreshStep);
+}
+
+function noteAgyProgress(state, current, refreshStep) {
+  if (!current || current === state.agyLastProgressChunk) return;
+  if (state.agyLastProgressChunk) refreshStep?.();
+  state.agyLastProgressChunk = current;
 }
 
 function recordAgyPermissionDenied(v, state) {
@@ -243,12 +272,11 @@ function recordAgyPermissionDenied(v, state) {
   state.err = makeError('AGY_PERMISSION_DENIED', `AGY ACP permission request denied in read-only plan mode${suffix}`);
 }
 
-function handleAgyMethod(v, state, stdin) {
-  const chunk = extractAgyChunkText(v);
-  if (chunk) state.text += chunk;
+function handleAgyMethod(v, state, stdin, ctx) {
+  if (v.method === 'session/update') handleAgyUpdate(v, state, ctx);
   const isPerm = v.method === 'session/request_permission';
   if (isPerm) recordAgyPermissionDenied(v, state);
-  if (v.id == null) return;
+  if (v.id == null || stdin.writableEnded) return;
   const reply = isPerm
     ? { jsonrpc: '2.0', id: v.id, result: { outcome: { outcome: 'cancelled' } } }
     : { jsonrpc: '2.0', id: v.id, error: { code: -32601, message: 'Unavailable' } };
@@ -270,7 +298,9 @@ function advanceAgyHandshake(v, state, stdin, { cwd, prompt }) {
     return;
   }
   if (v.id === 2) {
-    if (v.result.sessionId) state.sessionId = v.result.sessionId;
+    const id = resolveAgySession(v.result, state.sessionId);
+    if (!id) return rejectAgyResponse({}, state, stdin);
+    state.sessionId = id;
     const text = prompt == null ? '' : String(prompt);
     stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: state.sessionId, prompt: [{ type: 'text', text }] } })}\n`);
     return;
@@ -282,9 +312,13 @@ function advanceAgyHandshake(v, state, stdin, { cwd, prompt }) {
 }
 
 function handleAgyEvent(v, state, stdin, ctx) {
-  if (v.method) { handleAgyMethod(v, state, stdin); return; }
-  if (v.id !== state.acpExpected) return;
-  if (v.error || !v.result) { rejectAgyResponse(v, state, stdin); return; }
+  if (!isPlainObject(v) || ![undefined, '2.0'].includes(v.jsonrpc)) return;
+  if (v.method) { handleAgyMethod(v, state, stdin, ctx); return; }
+  if (stdin.writableEnded || v.id !== state.acpExpected) return;
+  if (state.err || v.error || !isPlainObject(v.result)) {
+    rejectAgyResponse(v, state, stdin);
+    return;
+  }
   state.acpExpected += 1;
   advanceAgyHandshake(v, state, stdin, ctx);
 }
@@ -374,7 +408,7 @@ function assertOfficialTurnCompleted(protocol, intent, state, res) {
 export async function runOfficialCliTurn(protocol, {
   cwd, prompt, intent = 'review', sessionId = null, cfg = null, trackKey = null,
   sandboxProfile = null, onSpawn = null, stepMs = 180000, totalMs = 300000, heartbeatMs = 90000,
-  scheduleToStartMs = 15000, codexRequest = null,
+  scheduleToStartMs = 15000, codexRequest = null, refreshAgyProgress = false,
 } = {}) {
   const requested = protocol === 'codex'
     ? resolveCodexRequest(intent, cfg, process.env, { sessionId, snapshot: codexRequest })
@@ -385,6 +419,7 @@ export async function runOfficialCliTurn(protocol, {
     text: '',
     completed: false,
     acpExpected: 1,
+    agyLastProgressChunk: null,
     err: null,
     observed: null,
     rawObservedModel: null,
@@ -409,13 +444,13 @@ export async function runOfficialCliTurn(protocol, {
         child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'CollabHub', version: '11' } } })}\n`);
       }
     },
-    onStdoutLine: (line, stdin) => {
+    onStdoutLine: (line, stdin, refreshStep) => {
       if (!line.trim()) return;
       const v = safeJsonParse(line, null);
       if (!v) return;
       if (protocol === 'codex') handleCodexEvent(v, state);
       else if (protocol === 'claude') handleClaudeEvent(v, state);
-      else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt });
+      else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt, refreshAgyProgress, refreshStep });
     },
   });
   // This validates provider errors, process exit and completion before accepting any text.

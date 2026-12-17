@@ -1,5 +1,7 @@
 import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
+import { runGoal } from '../core/goal.mjs';
+import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
@@ -26,7 +28,12 @@ function parseList(raw) {
 }
 
 const DB_COMMANDS = Object.freeze({
-  status: (db, _sub, f, cfg) => ({
+  goal: (db, sub, f, cfg) => runGoal(db, {
+    prompt: String(f.prompt || sub || '').trim(), requestId: f['request-id'], outputCheck: f['output-check'],
+    member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
+    execute: f.execute === true, cfg,
+  }),
+  status: (db, _sub, f, cfg) => f['checks-only'] === true ? { output_checks: listChecks(cfg) } : ({
     version: PKG_VERSION, db: cfg.dbPath,
     agents: agentAvailability(db), local_surfaces: probeLocalSurfaces(cfg), sandbox: probeSandbox(cfg),
     cooldowns: db.prepare('SELECT * FROM cooldowns').all(),
@@ -123,7 +130,7 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
-  if (flags?.['request-id'] !== undefined && (cmd !== 'run' || flags['resume-task-id'] !== undefined)) {
+  if (flags?.['request-id'] !== undefined && (!['run', 'goal'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');
   }
   const fn = DB_COMMANDS[cmd];

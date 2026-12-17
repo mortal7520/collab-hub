@@ -1,6 +1,8 @@
 import readline from 'node:readline';
 import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
+import { runGoal } from '../core/goal.mjs';
+import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
@@ -21,6 +23,7 @@ const MCP_TOOLS = Object.freeze([
       properties: {
         project_dir: { type: 'string', description: 'Restrict task receipts and counts to this project and omit approvals.' },
         details: { type: 'boolean', description: 'Include full private records only when project_dir is absent.' },
+        checks_only: { type: 'boolean', description: 'Return only published output checks, version hashes and numbered rules. No execution or health probe.' },
         verify_tools: { type: 'boolean', description: 'Run live OSS binary verification.' },
         reconcile: { type: 'boolean', description: 'Run async orphan/cooldown reconciliation before reporting.' },
       },
@@ -33,6 +36,10 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
+        goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
+        reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
+        output_check: { type: 'string', description: 'For goal, use name@revision from collab_status(checks_only=true) or @auto for one read-only selection turn before checking. No suitable method returns capability_gap.' },
+        draft: { type: 'string', description: 'With goal and output_check, check existing work before generation. @auto selects from the goal without the draft. One revision allowed.' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
         request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
         title: { type: 'string' },
@@ -124,6 +131,7 @@ const MCP_TOOLS = Object.freeze([
 ]);
 
 async function handleStatus(db, args, cfg) {
+  if (args.checks_only === true) return { output_checks: listChecks(cfg) };
   const rec = args.reconcile ? await reconcileOnce(db, { cfg }) : null;
   const tools = args.verify_tools ? verifyTools({ cfg, writeStatus: false }) : null;
   const mail = await checkMailHubAvailable(cfg);
@@ -141,6 +149,17 @@ async function handleStatus(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
+  if (['goal', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
+    const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
+    if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
+        typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
+      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are member, reviewer_member, output_check, draft and execute.');
+    }
+    return runGoal(db, {
+      prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
+      member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
+    });
+  }
   if (args.request_id !== undefined && (args.resume_task_id !== undefined || args.issue_plan_handle)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
   }

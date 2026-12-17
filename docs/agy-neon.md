@@ -6,11 +6,11 @@ CollabHub keeps its fixed **11 engine IDs** (`agy` remains a single registered e
 
 | Request | Selection | Transport | Effective Flags |
 |---|---|---|---|
-| `member: "auto"`, `intent: "implement"` | Excluded (`agy_review_only`) | None | Default `auto` never selects `agy` for implementation |
+| `member: "auto"`, explicit `intent: "implement"` | AGY must be online. Require role `implementer`, both `coding` and `local_fs`, and no `local_command`. Normal availability checks and ranking still apply. | `drivers/agy-native.mjs` if selected | Same native flags as pinned implementation |
 | `member: "agy"`, `intent: "review"` | Allowed (ACP plan-only) | `drivers/cli.mjs` (`runOfficialCliTurn`) | `--sandbox --mode plan acp --include-default-customizations=false` (replies `cancelled` to permission requests and rejects with `AGY_PERMISSION_DENIED` even if `end_turn` arrives) |
 | Pinned `member: "agy"`, `intent: "implement"` | Allowed (derived `implementer` role + `coding`, `local_fs` capabilities) | `drivers/agy-native.mjs` (`runAgyNativeImplementTurn`) | `--sandbox --mode accept-edits --model gemini-4-neon-high --effort high --input-format stream-json --output-format stream-json` (+ validated `--conversation <id>` on resume; `600s` step / `660s` total / `180s` heartbeat defaults) |
 
-- **Explicit intent required for `member: "agy"`**: CLI (`collab-hub run`), MCP (`collab_run`), HTTP (`POST /api/runs`), and `createOrchestratedRun` all require explicit `intent: "implement"` (native writes) or `intent: "review"` (read-only ACP) when targeting `agy`; missing or unknown values fail closed with `AGY_INTENT_REQUIRED` before any side effects (`auto` and other members preserve their default `"implement"` fallback, and `auto` never selects `agy` for implementation).
+- Pinning `member: "agy"` requires explicit `intent` of `"review"` or `"implement"` across CLI, MCP, HTTP and `createOrchestratedRun`. Missing or unknown intent fails with `AGY_INTENT_REQUIRED`. For `auto`, the default implementation intent does not opt AGY in. Explicit eligibility does not guarantee selection.
 - Repeated offline failures, disabled status, and active rate-limit cooldowns are enforced with **no silent cross-family failover**.
 - Prompts are delivered exclusively as a single newline-terminated JSON object on stdin (`{"event":"user","message":{"content":"..."}}`) — never via argv or shell.
 
@@ -19,6 +19,12 @@ CollabHub keeps its fixed **11 engine IDs** (`agy` remains a single registered e
 - **Upstream CLI documentation**: <https://antigravity.google/docs/cli/headless/>
 - **Runtime target**: Official locally installed proprietary Antigravity CLI (`agy.exe` / `agy`) **v1.5.30**.
 - **Zero redistributed binaries**: CollabHub ships no AGY executables or wrappers; it remains a zero-dependency **MIT-licensed** reusable orchestration control plane that invokes the operator's pre-installed official CLI via `shell: false`.
+
+### Waiting for a read-only ACP response
+
+An AGY review dispatched through the engine starts with a 180-second step and a 300-second total limit. The step timer can restart when a second distinct, nonblank message fragment arrives for the current session during its prompt. A caller-supplied step limit stays fixed. The total limit and heartbeat still apply. A stream of log messages or identical fragments never earns a renewal. Text progress is no guarantee of quality.
+
+The driver ignores load history, other sessions and late fragments. Older notifications without a session identifier can contribute text during a prompt but cannot extend a step. Success still requires a complete turn, nonempty text, a clean exit and no denial. A timeout does not authorize resending a task or changing its member.
 
 ## Sample Pinned Invocation (Avoiding Shell Actions)
 

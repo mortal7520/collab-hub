@@ -73,6 +73,7 @@ const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'));
 const argv = process.argv.slice(2);
 
 if (argv.includes('acp')) {
+  const update = params => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params }) + '\\n');
   const received = [];
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', (line) => {
@@ -82,8 +83,15 @@ if (argv.includes('acp')) {
     if (msg.method === 'initialize') {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
     } else if (msg.method === 'session/new' || msg.method === 'session/load') {
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId || 'acp-sess-1' } }) + '\\n');
+      if (scenario.replay) update({ sessionId: 'acp-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old' } } });
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: scenario.handshake ?? { sessionId: msg.params?.sessionId || 'acp-sess-1' } }) + '\\n');
     } else if (msg.method === 'session/prompt') {
+      if (scenario.updates) {
+        for (const params of scenario.updates) update(params);
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+        if (scenario.late) update({ sessionId: 'acp-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late' } } });
+        return;
+      }
       if (scenario.requestWritePermission) {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { action: 'write_file', path: 'README.md' } }) + '\\n');
         return;
@@ -375,6 +383,49 @@ test('AGY native Neon High implement route uses stream-json stdin, resume --conv
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
   }
+});
+
+test('ACP isolates a single response and only its bound incremental text can renew a default step', async t => {
+  const tmpDir = makeTempDir('collab-acp-bound-');
+  const db = openDb(':memory:');
+  t.after(() => {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 2 });
+  });
+  const h = createFakeAgyHarness(tmpDir);
+  const agent = listAgents(db).find(a => a.id === 'agy');
+  const turn = options => runEngineTurn(db, agent, {
+    cwd: h.workDir, prompt: 'Review', intent: 'review', cfg: h.cfg, ...options,
+  });
+  // Observe actual Node timer renewals without sleeping for a production timeout.
+  const schedule = globalThis.setTimeout;
+  const renewals = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const timer = schedule(fn, ms, ...args);
+    if (ms === 180000 || ms === 300000) {
+      const renew = timer.refresh.bind(timer);
+      timer.refresh = () => { renewals.push(ms); return renew(); };
+    }
+    return timer;
+  });
+  const chunk = (text, sessionId) => ({ sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+  const own = text => chunk(text, 'acp-sess-1');
+  for (const [sessionId, handshake] of [[null, {}], [null, {sessionId:' '}], ['acp-sess-1',{sessionId:'other'}], ['acp-sess-1',true], ['acp-sess-1',[]]]) {
+    h.setScenario({ handshake });
+    await assert.rejects(turn({sessionId}), e => e.code === 'ACP_FAILED');
+    assert.ok(!h.readCapture().received.some(m => m.method === 'session/prompt'));
+  }
+  h.setScenario({ replay: true, updates: [chunk('foreign', 'child')] });
+  await assert.rejects(turn({sessionId:'acp-sess-1'}), {code:'EMPTY_RESPONSE'});
+  h.setScenario({ updates: [own('A'), own('A'), own(' '), chunk('wrong', 'child'), chunk('old CLI'), chunk('invalid', null)] });
+  assert.equal((await turn()).text,'AA old CLI');
+  assert.deepEqual(renewals, []);
+  h.setScenario({ replay: true, updates: [own('A'), own('B')], late: true });
+  assert.equal((await turn({ sessionId:'acp-sess-1', stepMs:180000 })).text, 'AB');
+  assert.deepEqual(renewals, []);
+  assert.equal((await turn({ sessionId:'acp-sess-1' })).text, 'AB');
+  assert.deepEqual(renewals, [180000]);
+  assert.equal(h.readCapture().received.filter(m => m.method === 'session/prompt').length, 1);
 });
 
 test('AGY ACP review route stays sandboxed plan-only, rejects writes, and enforces cross-family review policy', async () => {
