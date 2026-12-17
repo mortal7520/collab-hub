@@ -355,6 +355,18 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
     params:{name:'collab_poll',arguments:{task_id:id,project_dir:opts.projectDir,handoff:true}}},opts.cfg);
   assert.deepEqual(rpc.result.structuredContent.task.handoff,read);
   for(const key of ['draft','text','output','file','prompt'])assert.equal(Object.hasOwn(read,key),false);
+  const row=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'received:goal:%'").get();
+  const update=db.prepare('UPDATE kv SET value_json=? WHERE key=?');
+  const previous=JSON.parse(row.value_json);
+  for(const change of [{version:'v1'},{version:'f'.repeat(64)},{check:'x@1'}]){
+    const altered={...previous,...change};
+    altered.seal=sha256Hex(JSON.stringify([altered.version,altered.check]));
+    update.run(JSON.stringify(altered),row.key);
+    assert.equal((await detail()).delivery,'unconfirmed');
+    await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
+  }
+  update.run(row.value_json,row.key);
+  assert.equal((await detail()).delivery,'read_back');
   fs.writeFileSync(file,'keep this local change');
   assert.equal((await detail()).delivery,'unconfirmed');
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});

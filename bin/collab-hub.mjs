@@ -193,7 +193,7 @@ async function main() {
     const result = assignment ? await handleDelegate(db, assignment, cfg) : await runDbCommand(db, cmd, sub, flags, cfg);
     if (result !== null) {
       out(result);
-      if (((cmd === 'goal' || cmd === 'delegate') && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
+      if ((['goal','delegate','collect'].includes(cmd) && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
     } else {
       process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | collect | steer | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
     }

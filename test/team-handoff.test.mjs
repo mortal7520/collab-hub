@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,6 +44,11 @@ function checkHandoff(writerRoot, readerRoot, dir) {
     {env,cwd,input,windowsHide:true,encoding:'utf8',timeout:30000}));
   const first=invoke(writerRoot,['--input-type=module','-e',producer]);
   const initial=stored(file);
+  const refusal=spawnSync(process.execPath,['bin/collab-hub.mjs','collect','goal:handoff','--cwd',dir],
+    {env,cwd:readerRoot,encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(refusal.status,1);
+  assert.equal(JSON.parse(refusal.stderr).code,'INVALID_CHECK');
+  assert.equal(refusal.stdout,'');
   assert.equal(initial.kv.length,1);
   assert.equal(initial.tasks.length,3);
   const record=JSON.parse(initial.kv[0].value_json);

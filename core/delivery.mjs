@@ -221,7 +221,7 @@ export function inspectLocal(db, cfg, source) {
   const prior = safeJsonParse(row?.value_json);
   const matches = matchesFile(destination(cfg, key), h.artifact?.sha256);
   if (!row && matches === null) return;
-  if (matches && prior?.version === version && prior.sha256 === h.artifact.sha256 &&
+  if (matches && SHA256_HEX_RE.test(version) && prior?.version === source.version && prior.sha256 === h.artifact.sha256 &&
       prior.seal === digest([version,prior.check]) && parseCheckSpec(prior.check)?.expectedRevision) {
     h.artifact.status = 'checked';
     h.delivery = 'read_back';
@@ -258,7 +258,11 @@ function publishLocal(file, output) {
     try { fs.writeFileSync(fd, output); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     // Unlike rename, link will never replace a user's existing file.
-    fs.linkSync(draft, file);
+    try { fs.linkSync(draft, file); }
+    catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Destination already exists. Nothing replaced.');
+    }
   } finally { fs.unlinkSync(draft); }
 }
 
@@ -290,6 +294,6 @@ export async function receiveLocal(db, cfg, read, check) {
     if (h.delivery !== 'read_back' || h.verified_by !== method) {
       throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
     }
-    return { id: current.task.id, file, sha256: h.artifact.sha256, check: method, replayed, delivery: h.delivery };
+    return { ok: true, id: current.task.id, file, sha256: h.artifact.sha256, check: method, replayed, delivery: h.delivery };
   });
 }

@@ -474,7 +474,8 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
     ...(missing && { optional_missing: true }), accepted: false };
   if (!handoff) return { task: summary };
   const child = checked.delivery;
-  if (state.steps.some(s => !/^(plan|answer)-\d+$/.test(s.stage) || !bound(db, projectDir, key, s.stage, s.task_id)) ||
+  if (!/^[a-f0-9]{64}$/.test(saved.fingerprint) ||
+      state.steps.some(s => !/^(plan|answer)-\d+$/.test(s.stage) || !bound(db, projectDir, key, s.stage, s.task_id)) ||
       (selector && !bound(db, projectDir, key, 'select', selector)) ||
       child?.steps.some((s,i) => i === 0 ? s.stage !== 'supplied' || s.task_id :
         i > 1 || s.stage !== 'repair' || !bound(db, projectDir, checkKey(ctx,state).key, 'repair', s.task_id))) {
