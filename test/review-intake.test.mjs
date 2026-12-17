@@ -388,3 +388,28 @@ test('a team whose first implementation spent both checks keeps the objection wi
   assert.equal(edits,2);
   assert.equal(turns.length,0);
 });
+
+test('a failing check without an in-scope edit keeps its original failure before a second claim', async t => {
+  const { db, cfg, repoDir, git } = fixture(t);
+  fs.writeFileSync(path.join(repoDir, 'broken.js'), 'const =');
+  git('add', 'broken.js');
+  git('commit', '-m', 'pre-existing error');
+  for (const mode of ['untouched', 'outside']) {
+    const job = revisionJob(cfg, repoDir, mode);
+    job.verifyCmd = 'node --check broken.js';
+    const turns = [
+      JSON.stringify({action:'ask',criterion:'preserve',questions:['key?'],next:0,reason:'inspect'}),
+      'use old key', JSON.stringify({action:'finish',candidate:'keep key',reason:'preserve'}), 'done',
+    ];
+    job.testExecutor = async (a,o) => {
+      if (o.intent === 'implement' && mode === 'outside') fs.writeFileSync(path.join(o.cwd,'other.js'),'0');
+      return { ok:true, text:turns.shift() };
+    };
+    const { task } = await delegate(db, job);
+    assert.equal(task.status, 'ci_failed');
+    assert.equal(task.error_code, 'CI_FAILED');
+    assert.equal(task.exec_gen, 1);
+    assert.equal(task.ci_round, 1);
+    assert.equal((await delegate(db, job)).task_id, task.id);
+  }
+});

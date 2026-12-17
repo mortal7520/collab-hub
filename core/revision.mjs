@@ -12,9 +12,19 @@ function localWorker(db, id) {
 // Only take an actionable diagnostic from a completed local check. Never send
 // logs (possibly containing credentials, prompts or instructions) to a model.
 function defect(check) {
-  if (check?.ok !== false || check.round !== 1 || check.code !== 1) return null;
+  if (check?.ok !== false || check.round !== 1 || ![1,2].includes(check.code)) return null;
   if (/denied|forbidden|EACCES|EPERM|429|timeout|timed out|unauthorized/i.test(check.summary)) return null;
-  return /\b(SyntaxError|AssertionError|TypeError|ReferenceError|error TS\d+)\b/.exec(check.summary)?.[1];
+  const reason = /\b(SyntaxError|AssertionError|TypeError|ReferenceError|error TS\d+)\b/.exec(check.summary)?.[1];
+  return check.code === 1 || reason?.startsWith('error TS') ? reason : null;
+}
+
+function eligibleSite(task) {
+  try {
+    return resolveGitSha(task.project_dir, 'HEAD') === task.base_ref &&
+      resolveGitSha(task.worktree_path, 'HEAD') === task.base_ref && correctionSite(task);
+  } catch {
+    return false;
+  }
 }
 
 export function correctionForCheck(db, first) {
@@ -25,14 +35,14 @@ export function correctionForCheck(db, first) {
   if (receipt?.team?.base_sha !== first.base_ref || !first.base_ref) return null;
   const check = first.steps.find(s => s.step_key === 'ci:r1' && s.status === 'completed');
   const reason = defect(check?.output);
-  if (!reason) return null;
+  if (!reason || !eligibleSite(first)) return null;
   return claimed => {
     if (claimed.worktree_path !== first.worktree_path || claimed.member !== first.member ||
         claimed.project_dir !== first.project_dir || claimed.branch_name !== first.branch_name ||
-        claimed.base_ref !== first.base_ref || claimed.prompt !== first.prompt || !correctionSite(claimed) ||
+        claimed.base_ref !== first.base_ref || claimed.prompt !== first.prompt ||
+        claimed.file_set_json !== first.file_set_json ||
         JSON.stringify(claimed.constraints) !== JSON.stringify(first.constraints) ||
-        resolveGitSha(first.project_dir, 'HEAD') !== first.base_ref ||
-        resolveGitSha(first.worktree_path, 'HEAD') !== first.base_ref) {
+        !eligibleSite(claimed)) {
       throw makeError('REVISION_SOURCE_CHANGED', 'Assignment changed before correction.');
     }
     // The fenced copy alone supplies both the engine input hash and the turn.
