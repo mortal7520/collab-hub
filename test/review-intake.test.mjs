@@ -357,3 +357,34 @@ test('a missing implementer stops the plan and leaves an inspectable explanation
   assert.equal(replay.error_code,'AGENT_NOT_FOUND');
   assert.equal(db.prepare('select count(*) n from tasks').get().n,0);
 });
+
+test('a team whose first implementation spent both checks keeps the objection without a third attempt', async t => {
+  const {db,cfg,repoDir}=fixture(t);
+  cfg.workspaceRoot=repoDir;
+  const opts=revisionJob(cfg,undefined,'exhausted');
+  opts.fileSets=[['edit.js']];
+  opts.verifyCmd='node --check edit.js';
+  const turns=[
+    JSON.stringify({action:'ask',criterion:'valid code',questions:['which field?'],next:0,reason:'ambiguity'}),
+    'use the old key',JSON.stringify({action:'finish',candidate:'keep key',reason:'consistency'}),
+    'initial edit','syntax fixed','BLOCK\nkey was lost',
+  ];
+  let edits=0;
+  opts.testExecutor=async(a,o)=>{
+    if(o.intent==='implement' && edits===1)assert.match(o.prompt,/verification failed with SyntaxError/);
+    if(o.intent==='implement')fs.writeFileSync(path.join(o.cwd,'edit.js'),++edits===1?'const =':'const other=1;');
+    return {ok:true,text:turns.shift()};
+  };
+  const result=await delegate(db,opts);
+  assert.equal(result.task.ci_round,2);
+  assert.equal(result.ok,false);
+  assert.equal(result.review.recommendation,'BLOCK');
+  assert.equal(result.revision_error,undefined);
+  assert.equal(result.review.revision_stop,'MAX_CI_ROUNDS_EXCEEDED');
+  const {task}=await runDbCommand(db,'poll',result.task.id,{},cfg);
+  assert.equal(task.delegation.revision_stop,result.review.revision_stop);
+  assert.equal(task.delegation.revision_task_id,undefined);
+  assert.equal((await delegate(db,opts)).task_id,task.id);
+  assert.equal(edits,2);
+  assert.equal(turns.length,0);
+});

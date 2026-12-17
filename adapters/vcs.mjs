@@ -227,6 +227,15 @@ export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 
 }
 
 // Only the immutable fork point and the sealed worktree head form the review range.
+export function correctionSite(task) {
+  const dir = task.worktree_path;
+  const branch = git(dir, ['symbolic-ref', 'HEAD']).stdout.trim();
+  if (branch !== 'refs/heads/' + task.branch_name || !branch.startsWith('refs/heads/collab/')) return false;
+  const allowed = new Set(task.file_set.flat().map(p => p.replaceAll('\\', '/')));
+  const changed = parsePorcelainZ(git(dir, ['status', '--porcelain', '-z', '--untracked-files=all']).stdout);
+  return changed.length > 0 && changed.every(p => allowed.has(p));
+}
+
 export function delegationRange(repoDir, task, snapshot, files = null, previous = null) {
   const base = task.base_ref;
   const head = snapshot?.sha;

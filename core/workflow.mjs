@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { REMOTE_ACTIVE_SQL, kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
-import { prepareRevision } from './revision.mjs';
+import { correctionForCheck, prepareRevision } from './revision.mjs';
 import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
@@ -775,7 +775,7 @@ export async function createOrchestratedRun(db, opts = {}) {
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
   const normFileSets = validateDeclaredFileSets(fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
-  if (opts.prepareTeam) return assignTeam(db, { ...opts, fileSets: normFileSets }, register);
+  if (opts.prepareTeam) return assignTeam(db, { ...opts, projectDir: dir, intent: resolvedIntent, fileSets: normFileSets }, register);
   return assignRun(db, opts, register, { dir, resolvedIntent, normFileSets });
 }
 
@@ -885,7 +885,7 @@ function shouldKeepAttemptLease(db, taskId, state) {
   return Boolean(cur && !cur.pending_release && cur.lease_id === state.leaseId);
 }
 
-async function prepareClaimedAttempt(db, { task, previous, fence, projectDir, paths, claimedFileSetJson = task.file_set_json, wantWorktree, strictLease, cfg, state }) {
+async function prepareClaimedAttempt(db, { task, previous, fence, projectDir, paths, claimedFileSetJson = task.file_set_json, wantWorktree, strictLease, cfg, state, correction }) {
   const existingLease = kvGet(db, `mail_lease:${task.id}`, null);
   // M7-01: Release ANY leftover prior-round lease when task is NOT remote-active; if release fails and record remains, abort cleanly & refund breaker!
   if (existingLease && !isTaskRemoteLeaseActive(task)) {
@@ -988,6 +988,7 @@ async function prepareClaimedAttempt(db, { task, previous, fence, projectDir, pa
       baseRef: worktree.base_sha, expectedExecGen: fence.execGen,
     });
   }
+  correction?.(task);
   return { abort: false, worktree };
 }
 
@@ -1101,7 +1102,7 @@ export async function executeOrchestratedRun(db, created, {
       intent, approvalId, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover, sandboxProfile,
       expectedSnapshot, deferCompletionForSnapshot: true,
       beforeEngine: ({ task: claimed, fence, claimedFiles, claimedFileSetJson }) => prepareClaimedAttempt(db, {
-        task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: false, cfg, state, previous: _meta.previous,
+        task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: false, cfg, state, previous: _meta.previous, correction: _meta.correction,
       }),
     });
     if (done.lease_acquired === false && done.error_code === 'MAIL_LEASE_CONFLICT') {
@@ -1123,7 +1124,13 @@ export async function runOrchestratedTask(db, opts = {}) {
     const { _meta, ...pub } = created;
     return pub;
   }
-  return executeOrchestratedRun(db, created, opts);
+  const run = await executeOrchestratedRun(db, created, opts);
+  if (!opts.prepareTeam) return run;
+  const correction = correctionForCheck(db, run.task);
+  if (!correction) return run;
+  // The same live request owns one remaining check. A replay never reaches here.
+  const follow = { ...created, task: run.task, _meta: { ...created._meta, correction } };
+  return executeOrchestratedRun(db, follow, { ...opts, allowFailover: false });
 }
 
 function assertAgyResumePolicy(db, task, { intent, sandboxProfile }) {
@@ -1339,11 +1346,14 @@ function recommendCrossFamilyEscalation(db, failedTask) {
 }
 
 // Feedback only. A model response never authorizes a merge.
-function classifyReview(result) {
+function classifyReview(result, scope, task) {
   if (result.review_status !== 'executed' || !result.executed) return;
   const first = result.review_text?.trim().split(/\r?\n/, 1)[0];
   result.recommendation = ['PASS', 'BLOCK', 'REJECT'].includes(first) ? first : 'unclassified';
   result.ok = result.ok && result.recommendation === 'PASS';
+  if (scope.team && task.ci_round >= task.max_ci_rounds && ['BLOCK','REJECT'].includes(result.recommendation)) {
+    result.revision_stop = 'MAX_CI_ROUNDS_EXCEEDED';
+  }
 }
 
 async function reviewDelegate(db, task, { dir, spec, reviewerMember, executeReview, cfg, testExecutor }) {
@@ -1376,7 +1386,7 @@ async function reviewDelegate(db, task, { dir, spec, reviewerMember, executeRevi
   }
   if (tracked) {
     // Keep the actual verdict, not the packet, implementation prompt or author transcript.
-    classifyReview(result);
+    classifyReview(result, scope, task);
     const { packet, error, ok, ...receipt } = result;
     kvSetLossless(db, key, { ...scope, ...receipt, merge_ready: false });
   }
@@ -1430,7 +1440,7 @@ export async function runDelegatePipeline(db, {
   const run = await runOrchestratedTask(db, {
     prompt, member, role: 'implementer', intent: 'implement', projectDir: dir,
     fileSets, verifyCmd, sandboxProfile, execute: true, useWorktree: true, cfg, testExecutor,
-    requestId, requiredCapabilities, prepareTeam,
+    requestId, requiredCapabilities, prepareTeam, ...(prepareTeam ? { allowFailover: false } : {}),
     delegation: [reviewerMember, spec, executeReview, ...(prepareTeam ? ['team'] : [])],
   });
   if (run.replayed || run.planning_only) return run;
@@ -1448,7 +1458,7 @@ async function reviewResults(db, run, ctx) {
   for (const t of allTasks) {
     if (t.status === 'completed' && t.branch_name) {
       const rev = await reviewDelegate(db, t, ctx);
-      if (ctx.prepareTeam) {
+      if (ctx.prepareTeam && !rev.revision_stop) {
         const revised = await reviseOnce(db, t, rev, ctx);
         if (revised) return revised;
       }

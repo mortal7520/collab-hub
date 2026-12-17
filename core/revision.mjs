@@ -1,7 +1,45 @@
 import { makeError, safeJsonParse } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents } from './db.mjs';
 import { createTask, getTask } from './runtime.mjs';
-import { delegationRange } from '../adapters/vcs.mjs';
+import { resolveGitSha } from '../adapters/diff.mjs';
+import { correctionSite, delegationRange } from '../adapters/vcs.mjs';
+
+function localWorker(db, id) {
+  const driver = listAgents(db).find(a => a.id === id)?.driver;
+  return ['codex-cli','agy-acp','claude-cli'].includes(driver);
+}
+
+// Only take an actionable diagnostic from a completed local check. Never send
+// logs (possibly containing credentials, prompts or instructions) to a model.
+function defect(check) {
+  if (check?.ok !== false || check.round !== 1 || check.code !== 1) return null;
+  if (/denied|forbidden|EACCES|EPERM|429|timeout|timed out|unauthorized/i.test(check.summary)) return null;
+  return /\b(SyntaxError|AssertionError|TypeError|ReferenceError|error TS\d+)\b/.exec(check.summary)?.[1];
+}
+
+export function correctionForCheck(db, first) {
+  if (first.status !== 'ci_failed' || first.error_code !== 'CI_FAILED' || first.ci_round !== 1 ||
+      first.max_ci_rounds !== 2 || first.remote_active || first.external_id || !first.worktree_path ||
+      !localWorker(db, first.member)) return null;
+  const receipt = kvGet(db, 'delegate:' + first.id);
+  if (receipt?.team?.base_sha !== first.base_ref || !first.base_ref) return null;
+  const check = first.steps.find(s => s.step_key === 'ci:r1' && s.status === 'completed');
+  const reason = defect(check?.output);
+  if (!reason) return null;
+  return claimed => {
+    if (claimed.worktree_path !== first.worktree_path || claimed.member !== first.member ||
+        claimed.project_dir !== first.project_dir || claimed.branch_name !== first.branch_name ||
+        claimed.base_ref !== first.base_ref || claimed.prompt !== first.prompt || !correctionSite(claimed) ||
+        JSON.stringify(claimed.constraints) !== JSON.stringify(first.constraints) ||
+        resolveGitSha(first.project_dir, 'HEAD') !== first.base_ref ||
+        resolveGitSha(first.worktree_path, 'HEAD') !== first.base_ref) {
+      throw makeError('REVISION_SOURCE_CHANGED', 'Assignment changed before correction.');
+    }
+    // The fenced copy alone supplies both the engine input hash and the turn.
+    claimed.prompt += '\nThe first verification failed with ' + reason +
+      '. Correct your current edit within the original files only. This is the final check.';
+  };
+}
 
 // Only a completed first review can supply evidence for a new, bounded edit.
 // This is not a resume path. Never infer work from a failed or pending review.
@@ -33,8 +71,7 @@ function verifyOriginal(db, original, review) {
 export function prepareRevision(db, first, review) {
   const evidence = objection(review);
   if (!evidence) return null;
-  const driver = listAgents(db).find(a => a.id === first.member)?.driver;
-  if (!['codex-cli','agy-acp','claude-cli'].includes(driver)) return null;
+  if (!localWorker(db, first.member)) return null;
   const c = first.constraints;
   const paths = first.file_set.flat();
   const previous = { task_id: first.id, branch_name: first.branch_name, head_sha: review.head_sha, base_sha: review.base_sha };

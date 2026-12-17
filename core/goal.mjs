@@ -84,6 +84,7 @@ function snapshot(db, goal, draft) {
   if (draft !== undefined && (goal.draft || (goal.sealed && goal.check))) {
     work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
   }
+  if (goal.team && !goal.sealed) throw makeError('INVALID_TEAM_RECEIPT', 'Missing team integrity metadata.');
   const graph = goal.sealed ? contributionGraph(goal, work) : null;
   if (goal.team) {
     if (goal.stop) graph.issues.push({ artifact: 'goal', reason: goal.stop });
