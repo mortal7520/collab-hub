@@ -922,11 +922,15 @@ async function batchCase(t, mode) {
       independent:mode==='together'?independent.slice(0,1):independent}),
   ];
   const edits=[], reviews=[];
-  let duplicate;
+  let planning, duplicate;
+  const head=execFileSync('git',['rev-parse','HEAD'],{cwd:repoDir});
   const opts={team:true,repoDir,prompt:'make two exports',requestId:'batch-'+mode,
     member:'codex',reviewerMember:'claude',verifyCmd:mode==='ci'?'node --check index.mjs':'node --version',fileSets,cfg,executeReview:true,
     testExecutor:async(a,o)=>{
-      if(plan.length)return {ok:true,text:plan.shift()};
+      if(plan.length){
+        if(!planning) planning=delegate(db,opts);
+        return {ok:true,text:plan.shift()};
+      }
       if(o.intent==='implement'){
         if(!duplicate) duplicate=delegate(db,opts);
         edits.push({cwd:o.cwd,prompt:o.prompt,member:a.id});
@@ -940,6 +944,11 @@ async function batchCase(t, mode) {
       return {ok:true,text:(mode==='block'||mode==='repair')&&reviews.length===2?(mode==='block'?'BLOCK':'BLOCK\nwrong export'):'PASS\nverified'};
     }};
   const result=await delegate(db,opts);
+  assert.equal((await planning).phase,'planning');
+  assert.equal((await planning).inspection_only,true);
+  assert.equal(result.merge_ready,false);
+  assert.deepEqual(execFileSync('git',['rev-parse','HEAD'],{cwd:repoDir}),head);
+  assert.equal(execFileSync('git',['status','--porcelain'],{cwd:repoDir}).length,0);
   return {result,db,opts,cfg,edits,reviews,duplicate:await duplicate,mail};
 }
 
@@ -1020,7 +1029,8 @@ test('a failed local batch check reclaims its lease for one repair without repea
   assert.equal(r.ok,true);
   assert.deepEqual(r.tasks.map(task=>task.ci_round),[2,1]);
   assert.equal(edits.length,3);
-  assert.match(edits[2].prompt,/SyntaxError/);
-  assert.equal(edits[2].cwd,r.tasks[0].worktree_path);
+  const byTask=r.tasks.map(t=>edits.filter(edit=>edit.cwd===t.worktree_path));
+  assert.deepEqual(byTask.map(group=>group.length),[2,1]);
+  assert.match(byTask[0].at(-1).prompt,/SyntaxError/);
   assert.equal(mail.calls.filter(c=>c.params?.name==='file_reservation_paths').length,3);
 });
