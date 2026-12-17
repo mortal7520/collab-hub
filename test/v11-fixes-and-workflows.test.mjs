@@ -1064,6 +1064,8 @@ test('a substantive objection revises only the affected batch worker and recheck
   assert.equal(r.revisions.length,1);
   const [revision]=r.revisions;
   assert.equal(revision.task.id,r.task_ids[1]);
+  assert.deepEqual(r.integration.exhausted,[revision.revision.id]);
+  assert.equal(revision.task.ci_round+revision.revision.ci_round,2);
   assert.equal(revision.first_review.recommendation,'BLOCK');
   assert.equal(revision.review.recommendation,'PASS');
   assert.equal(revision.revision.parent_id,r.task_ids[1]);
@@ -1082,6 +1084,7 @@ test('a failed local batch check reclaims its lease for one repair without repea
   assert.equal(r.integration.code,'MAX_CI_ROUNDS_EXCEEDED');
   assert.equal(r.ok,true);
   assert.deepEqual(r.tasks.map(task=>task.ci_round),[2,1]);
+  assert.deepEqual(r.integration.exhausted,[r.tasks[0].id]);
   assert.equal(edits.length,3);
   const byTask=r.tasks.map(t=>edits.filter(edit=>edit.cwd===t.worktree_path));
   assert.deepEqual(byTask.map(group=>group.length),[2,1]);
@@ -1150,6 +1153,15 @@ test('a team catches a conflict visible only in the combined files without publi
   const {task}=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir},cfg);
   assert.equal(task.usable,2);
   assert.equal(task.status,'integration_failed');
+  const {checkComposition}=await import('../core/candidates.mjs');
+  const readAgain=()=>checkComposition(db,r.tasks,opts.repoDir,()=>assert.fail('must not repeat'));
+  assert.deepEqual(await readAgain(),r.integration);
+  const key='combined:'+r.batch_id;
+  const saved=db.prepare('SELECT value_json FROM kv WHERE key=?').get(key);
+  const write=db.prepare('UPDATE kv SET value_json=? WHERE key=?');
+  write.run(JSON.stringify({binding:JSON.parse(saved.value_json).binding,status:'checking'}),key);
+  assert.deepEqual(await readAgain(),{status:'checking'});
+  write.run(saved.value_json,key);
   assert.deepEqual(task.integration,r.integration);
   assert.equal((await delegate(db,opts)).inspection_only,true);
   assert.equal(edits.length,2);

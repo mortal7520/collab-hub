@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { makeError, sha256Hex } from './config.mjs';
 import { kvGet, kvSetLossless, runInTx } from './db.mjs';
-import { getTask } from './runtime.mjs';
+import { getTask, MAX_CI_ROUNDS } from './runtime.mjs';
 import { assertCrossFamily } from '../adapters/review.mjs';
 import { composeSnapshots, delegationRange } from '../adapters/vcs.mjs';
 
@@ -74,7 +74,15 @@ export function delegationReport(db, task) {
   return view;
 }
 
+// A repair uses one round in the parent and one in its child (maxCiRounds: 1).
+// Count actual executions across that lineage, never infer a round from a new ID.
+function checkBudget(task, chosen) {
+  const used = task.ci_round + (chosen.parent_id ? chosen.ci_round : 0);
+  return used < MAX_CI_ROUNDS && used < task.max_ci_rounds && chosen.ci_round < chosen.max_ci_rounds;
+}
+
 function loadInputs(db, tasks, dir) {
+  const exhausted = [];
   const base = tasks[0].base_ref;
   const check = tasks[0].constraints.verify_cmd;
   const sandbox = tasks[0].constraints.sandbox_profile;
@@ -87,11 +95,12 @@ function loadInputs(db, tasks, dir) {
         chosen.constraints.sandbox_profile !== sandbox || !check) {
       throw makeError('COMPOSITION_DRIFT','Candidate or check no longer matches.');
     }
+    if (!checkBudget(task,chosen)) exhausted.push(chosen.id);
     delegationRange(dir, chosen, {sha:ref.head_sha}, chosen.file_set.flat(),
       kvGet(db,'delegate:' + chosen.id)?.previous);
     return ref;
   });
-  return { heads, check, sandbox };
+  return { inputs:{heads,check,sandbox}, exhausted };
 }
 
 function signature(inputs) {
@@ -104,29 +113,33 @@ export async function checkComposition(db, tasks, dir, runner) {
   const {verify_cmd:check,sandbox_profile:sandbox} = tasks[0].constraints;
   const binding = signature({heads,check,sandbox});
   const start = {binding, status:'checking'};
-  runInTx(db, () => {
-    if (kvGet(db,key)) throw makeError('COMPOSITION_EXISTS','Inspect the original check.');
+  const existing = runInTx(db, () => {
+    const row = kvGet(db,key);
+    if (row) return row;
     kvSetLossless(db,key,start);
   });
+  // Unknown execution is inspection-only, including after an interrupted process.
+  if (existing) return readComposition(existing,binding);
   let root, result;
   try {
-    const inputs = loadInputs(db,tasks,dir);
+    const {inputs,exhausted} = loadInputs(db,tasks,dir);
     if (binding !== signature(inputs)) throw makeError('COMPOSITION_DRIFT','Inputs changed.');
     root = fs.mkdtempSync(path.join(os.tmpdir(),'ch-compose-'));
     const {tree,verify,dir:cwd} = composeSnapshots(dir, inputs.heads, root);
     // The same verification may run at most twice along any path.
-    if (tasks.some((t,i) => t.ci_round >= t.max_ci_rounds || inputs.heads[i].task_id !== t.id)) {
-      result = {tree,status:'assembled',code:'MAX_CI_ROUNDS_EXCEEDED'};
+    if (exhausted.length) {
+      result = {tree,status:'assembled',code:'MAX_CI_ROUNDS_EXCEEDED',exhausted};
     } else {
       const check = await runner(inputs.check, inputs.sandbox, cwd);
       verify();
       result = {tree,status:check.ok ? 'passed' : 'failed',code:check.code};
     }
-    if (binding !== signature(loadInputs(db,tasks,dir))) throw makeError('COMPOSITION_DRIFT','Inputs changed.');
+    if (binding !== signature(loadInputs(db,tasks,dir).inputs)) throw makeError('COMPOSITION_DRIFT','Inputs changed.');
   } catch (err) {
     result = {status:'failed',code:err.code || 'COMPOSITION_FAILED'};
   } finally {
-    if (root) fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+    try { if (root) fs.rmSync(root,{recursive:true,force:true,maxRetries:3}); }
+    catch { result = {status:'failed',code:'COMPOSITION_CLEANUP_FAILED'}; }
   }
   runInTx(db, () => {
     const row = kvGet(db,key);
@@ -140,11 +153,17 @@ export function compositionReport(db, tasks, branches) {
   if (tasks.length < 2) return;
   const row = kvGet(db,'combined:' + tasks[0].batch_id);
   if (!row) return;
-  const {binding,checksum,...result} = row;
   const {verify_cmd:check,sandbox_profile:sandbox} = tasks[0].constraints;
   const heads = branches.map(b => b.candidate);
-  if (tasks.some(t => t.constraints.verify_cmd !== check || t.constraints.sandbox_profile !== sandbox) ||
-      binding !== signature({heads,check,sandbox}) ||
+  if (tasks.some(t => t.constraints.verify_cmd !== check || t.constraints.sandbox_profile !== sandbox)) {
+    return {status:'failed',code:'COMPOSITION_DRIFT'};
+  }
+  return readComposition(row,signature({heads,check,sandbox}));
+}
+
+function readComposition(row,expected) {
+  const {binding,checksum,...result} = row;
+  if (binding !== expected ||
       (result.status !== 'checking' && checksum !== signature([binding,result]))) {
     return {status:'failed',code:'COMPOSITION_DRIFT'};
   }
