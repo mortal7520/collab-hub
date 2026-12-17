@@ -323,3 +323,47 @@ test('a sealed turn still running under its original ID is observed without any 
   assert.equal((await poll()).handoff.delivery,'read_back');
   assert.deepEqual(calls,['codex','agy','codex']);
 });
+
+test('a withdrawn receipt after a busy retirement leaves one notice, without republishing',async t=>{
+  const {db,dir,calls,checks,enqueue,tick,poll}=lab(t,[JSON.stringify(ask),'source',finish]);
+  await enqueue();
+  await tick();
+  await tick();
+  const confirm=interruptWrite(db,(sql,key)=>sql.startsWith('DELETE FROM kv') && key.startsWith('wake:goal:'));
+  await tick();
+  confirm();
+  const saved=await poll();
+  assert.equal(saved.handoff.delivery,'read_back');
+  const file=readdirSync(dir).find(f=>f.startsWith('received-'));
+  assert.ok(file);
+  rmSync(path.join(dir,file));
+  await tick();
+  const missing=await poll();
+  assert.equal(missing.handoff.delivery,'unconfirmed');
+  assert.equal(missing.continuation.status,'blocked');
+  assert.equal(missing.continuation.notice.reason,'GOAL_NOT_READY');
+  assert.equal(missing.continuation.notice.completed,saved.handoff.evidence.length);
+  await tick();
+  assert.deepEqual(await poll(),missing);
+  assert.deepEqual(calls,['codex','agy','codex']);
+  assert.deepEqual(checks,['verified text']);
+  assert.equal(readdirSync(dir).filter(f=>f.startsWith('received-')).length,0);
+});
+
+test('a live remote step still supports a decision wait until its receipt changes',async t=>{
+  const {db,dir,opts,calls,enqueue,tick}=lab(t,[JSON.stringify(ask)]);
+  await enqueue();
+  await tick();
+  // Foreground records had no wake ticket. Exercise the same active receipt.
+  db.exec("DELETE FROM kv WHERE key GLOB 'wake:goal:*'; UPDATE tasks SET status='dispatched',remote_active=1,external_id='in-flight'");
+  const read=wait_ms=>pollTask(db,'goal:bg-test',{project_dir:dir,handoff:true,wait_ms},opts.cfg);
+  const first=await read(0);
+  assert.equal(first.task.active,1);
+  assert.equal(first.task.handoff.next,'inspect_original');
+  const response=read(800);
+  db.exec("UPDATE tasks SET status='completed',remote_active=0");
+  const end=await response;
+  assert.equal(end.task.active,0);
+  assert.notEqual(end.revision,first.revision);
+  assert.deepEqual(calls,['codex']);
+});

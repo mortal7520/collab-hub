@@ -128,7 +128,7 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir, handof
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.
-    const pending = team ? scheduled || (task.active > 0 && !blocked && !view.pending) : canWaitForDecision(task);
+    const pending = team ? !blocked && (scheduled || task.active > 0) : canWaitForDecision(task);
     if (previous || performance.now() >= deadline || !pending) {
       const revision = sha256Hex(JSON.stringify(task));
       if (revision !== previous) return { task, revision };

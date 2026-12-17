@@ -100,17 +100,18 @@ export async function advanceBackground(db, cfg, {testExecutor,checkProvider} = 
     }
     const current = read();
     const handoff = current.task.handoff;
-    const valid = handoff.evidence.filter(e=>e.valid).length;
-    if (current.pending) return lease.finish({reason:state?.stop || 'INSPECT_ORIGINAL',completed:valid});
+    const previous = completed;
+    completed = handoff.evidence.filter(e=>e.valid).length;
+    if (current.pending || state?.stop) return lease.finish({reason:state?.stop || 'INSPECT_ORIGINAL',completed});
     if (current.receipt || handoff.next === 'collect') {
       await receiveLocal(db,cfg,read);
       return lease.finish({});
     }
-    if (state?.status === 'incomplete' && !state.stop && !state.delivery &&
-        !state.inspection_only && valid > completed) {
+    if (state?.status === 'incomplete' && !state.delivery &&
+        !state.inspection_only && completed > previous) {
       return lease.finish({again:true});
     }
-    return lease.finish({reason:state?.stop || state?.status || 'INSPECT_ORIGINAL',completed:valid});
+    return lease.finish({reason:state?.status || 'INSPECT_ORIGINAL',completed});
   } catch (err) {
     // A competing SQLite writer cannot decide this goal. Leave the ticket
     // intact. The next claim must re-read both the turn and file receipts.
