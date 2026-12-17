@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDb, setCooldown } from '../core/db.mjs';
+import { kvSetLossless, openDb, setCooldown } from '../core/db.mjs';
 import { createTask, executeTask, planExecution } from '../core/runtime.mjs';
 import { createOrchestratedRun } from '../core/workflow.mjs';
 import { selectEngine } from '../drivers/index.mjs';
@@ -293,4 +293,41 @@ test('Muse CLI returns a failed receipt and exit 1 without a configured relay', 
   assert.equal(task.error_code, 'MUSE_UNCONFIGURED');
   assert.equal(task.external_id, null);
   assert.equal(task.remote_active, 0);
+});
+
+test('four team corrections change the next assignment once each, with no credit for a child or a verdict alone', t => {
+  const db = fixture(t);
+  const save = (id, data) => kvSetLossless(db, 'delegate:' + id, data);
+  const reviewed = { executed:true, review_status:'executed', diff_truncated:false, verified_commit_author:true,
+    author:'codex', author_family:'openai', reviewer_family:'anthropic', contains_author_transcript:false };
+  const pairs = [];
+  for (let i=0; i<4; i++) {
+    history(db,'claude',backendPass);
+    history(db,'codex',backendPass);
+    const id = db.prepare('SELECT id FROM tasks ORDER BY rowid DESC LIMIT 1').get().id;
+    history(db,'codex',backendPass);
+    const child = db.prepare('SELECT id FROM tasks ORDER BY rowid DESC LIMIT 1').get().id;
+    db.prepare('UPDATE tasks SET parent_id=? WHERE id=?').run(id,child);
+    const head = 'a'.repeat(40), base = 'b'.repeat(40);
+    save(id,{...reviewed, team:{base_sha:base}, task_id:id, base_sha:base, head_sha:head,
+      recommendation:'BLOCK', revision_task_id:child, review_text:'BLOCK\nPRIVATE_HISTORY'});
+    const previous={task_id:id,head_sha:head,base_sha:base};
+    save(child,{previous,review_status:'in_progress'});
+    pairs.push([child,{...reviewed,previous,task_id:child,head_sha:'c'.repeat(40),base_sha:base,recommendation:'PASS'}]);
+  }
+  assert.equal(selectEngine(db,backend).routing.ci_adjustment,0);
+  for (const [child,receipt] of pairs) {
+    assert.equal(selectEngine(db,backend).agent.id,'codex');
+    save(child,receipt);
+  }
+  const next=selectEngine(db,backend);
+  assert.equal(next.agent.id,'claude');
+  assert.equal(next.routing.domain_override.reworked,4);
+  assert.doesNotMatch(JSON.stringify(next.routing),/PRIVATE_HISTORY|SQLite/);
+  assert.equal(selectEngine(db,{...backend,member:'codex'}).agent.id,'codex');
+  const [id,report]=pairs[0];
+  save(id,{...report,previous:{...report.previous,head_sha:'d'.repeat(40)}});
+  assert.equal(selectEngine(db,backend).agent.id,'codex');
+  db.prepare('DELETE FROM kv WHERE key=?').run('delegate:' + id);
+  assert.equal(selectEngine(db,backend).routing.ci_adjustment,0);
 });

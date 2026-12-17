@@ -141,7 +141,7 @@ export function selectEngine(db, {
     const rank = prefs.indexOf(a.id);
     eligible.push({
       agent: check.agent, rank: rank < 0 ? prefs.length : rank,
-      adjustment: evidence.adjustment, score: a.priority + evidence.adjustment,
+      adjustment: evidence.adjustment, reworked: evidence.reworked, score: a.priority + evidence.adjustment,
     });
   }
   eligible.sort((a, b) => a.rank - b.rank || a.score - b.score || a.agent.priority - b.agent.priority);
@@ -156,7 +156,10 @@ export function selectEngine(db, {
     const routing = { mode: 'auto', domain: effDomain, eligible: eligible.length,
       priority: pick.agent.priority, ci_adjustment: pick.adjustment,
       filtered: [...new Set(skipped.map((s) => s.reason.split(':')[0]))] };
-    if (alternative) routing.domain_override = { reason: 'matched_ci', from: first.agent.id, to: pick.agent.id };
+    if (alternative) {
+      routing.domain_override = { reason: 'matched_ci', from: first.agent.id, to: pick.agent.id };
+      if (first.reworked) routing.domain_override.reworked = first.reworked;
+    }
     return { agent: pick.agent, fallback_used: skipped.some((s) => s.reason === 'recent_access_failure' ||
       agents.some((a) => a.id === s.id && a.priority < pick.agent.priority)), skipped, domain: effDomain, routing };
   }
