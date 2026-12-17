@@ -53,9 +53,32 @@ function readPlan(steps) {
   return { decisions };
 }
 
+// Recompute from sealed decisions. Index by the assigned question, never by
+// successful answers: failure of answer-0 must not change what answer-1 means.
+function linkAnswers(graph, decisions, steps) {
+  const ordered = decisions.flatMap(plan =>
+    (plan.selected ?? []).map(question => ({ plan: plan.task_id, question })));
+  const links = Object.create(null);
+  for (const [index, step] of steps.entries()) {
+    const match = /^answer-(0|[1-9]\d*)$/.exec(step.stage);
+    if (!match || !step.task_id) continue;
+    const artifact = graph.artifacts[index];
+    const source = ordered[Number(match[1])];
+    const known = source && artifact.inputs.length === 1 && artifact.inputs[0] === source.plan;
+    links[step.task_id] = {
+      member: step.member, plan: known ? source.plan : null, question: known ? source.question : null,
+      usable: Boolean(known && artifact.valid),
+      issue: known ? (step.error_code || (artifact.valid ? null : step.status || 'missing')) : 'UNBOUND_QUESTION',
+      input_to: graph.artifacts.filter(a => a.stage.startsWith('plan-') && a.inputs.includes(step.task_id)).map(a => a.id),
+    };
+  }
+  return { ...links };
+}
+
 // Rebuild the decision trail from the same sealed turns used by the main goal.
 export function teamSnapshot(steps, graph) {
   const plan = readPlan(steps);
+  graph.answers = linkAnswers(graph, plan.decisions, steps);
   const last = plan.decisions.at(-1);
   const problem = graph.issues[0]?.reason || plan.stop;
   const status = problem ? 'incomplete' : outcome(last);

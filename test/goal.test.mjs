@@ -260,6 +260,14 @@ test('one brief changes route with evidence, not a caller-written list of work',
     assert.equal(r.output,'option');
     assert.equal(turns.length,dispute?5:3);
     assert.equal(r.graph.branches.length,dispute?2:1);
+    const [one,two] = r.graph.branches;
+    assert.deepEqual(r.graph.answers[one].input_to,r.steps.filter(s=>s.stage.startsWith('plan-')).slice(1).map(s=>s.task_id));
+    if (two) {
+      assert.equal(r.graph.answers[two].question,'算法假设');
+      assert.equal(r.graph.answers[two].plan,r.steps[2].task_id);
+      assert.deepEqual(r.graph.answers[two].input_to,[r.steps[4].task_id]);
+    }
+    assert.doesNotMatch(JSON.stringify(r.graph.answers),/first-reply|new-evidence|counterexample|one objective/);
     assert.deepEqual(r.graph.artifacts.at(-1).inputs,r.graph.branches);
     for(let i=1;i<turns.length;i+=2)assert.notEqual(turns[i],turns[0]);
     const reply=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_run',
@@ -267,6 +275,7 @@ test('one brief changes route with evidence, not a caller-written list of work',
     const replay=JSON.parse(reply.result.content[0].text);
     assert.equal(replay.inspection_only,true);
     assert.deepEqual(replay.decisions,r.decisions);
+    assert.deepEqual(replay.graph.answers,r.graph.answers);
     await assert.rejects(runGoal(db,{...job,team:false}),{code:'REQUEST_ID_CONFLICT'});
     db.prepare("UPDATE tasks SET result_text='tampered' WHERE id=?").run(r.graph.branches[0]);
     assert.equal((await runGoal(db,job)).output,null);
@@ -318,6 +327,16 @@ test('two independently assigned questions share the same plan but not answers o
       assert.doesNotMatch(turns[2].prompt,/first question|private-first/);
       assert.deepEqual(result.graph.artifacts[2].inputs,[result.steps[0].task_id]);
       assert.ok(result.graph.branches.includes(result.steps[2].task_id));
+      const links=result.graph.answers;
+      const [plan,a,b]=result.steps;
+      assert.equal(links[a.task_id].question,'first question');
+      assert.equal(links[a.task_id].usable,mode==='together');
+      assert.equal(links[a.task_id].issue,mode==='together'?null:mode);
+      assert.deepEqual(links[b.task_id],{
+        member:b.member,plan:plan.task_id,question:'second question',usable:true,issue:null,
+        input_to:mode==='together'?[result.steps[3].task_id]:[],
+      });
+      assert.doesNotMatch(JSON.stringify(links),/private-first|independent-second/);
     }
     if(count===4){
       assert.match(turns[3].prompt,/private-first/);
