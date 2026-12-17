@@ -175,10 +175,16 @@ test('Real OSS service: mcp-agent-mail :5291 live advisory file lease acquire & 
   await releaseMailFileLease(cfg, { projectDir: REPO_ROOT, paths: ['README.md'], agentName: 'CollabHubTest' });
 });
 
-test('Local asset gem: WriteHub :5292 /api/fact-lock check (fail-open when offline)', async (t) => {
-  const res = await checkWriteHubFactLock({ draftText: 'Throughput rose 500%.', evidenceText: 'Throughput stayed 100 req/s.' });
-  if (res.skipped) { t.skip(`WriteHub :5292 skipped: ${res.reason}`); return; }
-  assert.equal(res.ok, true);
+test('WriteHub :5292 /api/fact accepts evidence and rejects an unsupported increase', async (t) => {
+  const evidenceText = 'Throughput stayed 100 req/s.';
+  const supported = await checkWriteHubFactLock({ draftText: evidenceText, evidenceText });
+  if (supported.skipped) { t.skip(`WriteHub :5292 skipped: ${supported.reason}`); return; }
+  assert.equal(supported.ok, true);
+  assert.equal(supported.passed, true);
+  const unsupported = await checkWriteHubFactLock({ draftText: 'Throughput rose 500%.', evidenceText });
+  // New hosts mirror passed in ok. Older hosts used ok for availability.
+  assert.equal(unsupported.passed, false);
+  assert.ok(unsupported.counts?.UNVERIFIED > 0 || unsupported.counts?.CONTRADICTED > 0);
 });
 
 test('Task 1: tools manifest rejects Commons-Clause, supports npm_cli/host_plugin optional slots, and probes oss_plugins', () => {
