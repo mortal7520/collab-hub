@@ -141,10 +141,8 @@ async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   return false;
 }
 
-// One complete host assignment, with the same scope and replay semantics as collab_run.
-// Never read a checkout file, inherit an ambient command or accept a truncated pipe.
-async function readAssignment() {
-  const invalid = () => makeError('INVALID_DELEGATE', 'Expected one complete team assignment on stdin.');
+// A whole JSON message, with no checkout file, ambient command or partial pipe.
+async function readMessage(invalid) {
   if (process.stdin.isTTY) throw invalid();
   const chunks = [];
   let size = 0;
@@ -153,21 +151,27 @@ async function readAssignment() {
     if (size > 262144) throw invalid();
     chunks.push(chunk);
   }
-  let args;
-  try { args = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))); }
+  try { return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))); }
   catch { throw invalid(); }
-  if (args?.team !== true || typeof args.delegate !== 'string') throw invalid();
-  return args;
 }
 
 async function main() {
   const { cmd, sub, pos, flags, passthrough } = parseArgs(process.argv.slice(2));
+  if (cmd === 'compare') {
+    const invalid = () => makeError('INVALID_COMPARISON', 'Use compare with one measurement report on stdin.');
+    if (process.argv.length !== 3) throw invalid();
+    const { compareMethods } = await import('../core/experience.mjs');
+    out(compareMethods(await readMessage(invalid)));
+    return;
+  }
   let assignment;
   if (Object.hasOwn(flags,'assignment')) {
     if (cmd !== 'delegate' || process.argv.length !== 4 || process.argv[3] !== '--assignment=-') {
       throw makeError('INVALID_DELEGATE', 'Use delegate --assignment=- without overrides.');
     }
-    assignment = await readAssignment();
+    const invalid = () => makeError('INVALID_DELEGATE', 'Expected one complete team assignment on stdin.');
+    assignment = await readMessage(invalid);
+    if (assignment?.team !== true || typeof assignment.delegate !== 'string') throw invalid();
   }
   const cfg = resolveRuntimeConfig();
   if (await runFastCommand(cmd, sub, pos, flags, passthrough, cfg)) return;
@@ -200,7 +204,7 @@ async function main() {
       out(result);
       if ((['goal','delegate','collect'].includes(cmd) && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
     } else {
-      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | collect | steer | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
+      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | collect | compare | steer | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
     }
   } finally {
     closeBatonPool();

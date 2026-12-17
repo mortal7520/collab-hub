@@ -141,3 +141,25 @@ After a successful repair of a generated first attempt, the next generation for 
 When delegating implementation with team planning, the host defines and restricts `file_sets`. A team planner may suggest grouping interdependent complete groups into one assignment, or keeping independent assignments separate, using only the host's declared groups. It cannot split, omit, or repeat a host group, and it cannot invent paths.
 
 If the proposal does not establish at least two valid independent assignments, the host keeps all declared groups in one task. Before dispatching work, the host still checks file leases and isolates each worker in its own git worktree scoped to its assigned files. Repeating the original request only inspects the recorded outcome and does not dispatch new work.
+
+## Choosing a method for the next job
+
+A local host that already measures its work can pipe a small comparison to `collab-hub compare`. This is optional advice. It starts no member, opens no project or database, and gives no authority to run a tool. Ordinary goals need no extra step. Keep raw measurements and receipt IDs with the original project.
+
+For a new input, send the same context and up to two recent comparisons, oldest first. The context is a lowercase SHA-256 identifier for the matched conditions, including the resource class, task difficulty, both method revisions, verifier and cost unit. Each input is the SHA-256 of a distinct original. The host checks the provenance, uses the same quality floor on both sides and includes failures. A digest alone cannot attest these facts. Set `applicable` from a fresh check of the alternative on the current input.
+
+```json
+{
+  "context": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "applicable": true,
+  "history": [{
+    "context": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "input": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "baseline": {"passed":true,"rework":0,"interventions":0},
+    "alternative": {"passed":true,"rework":0,"interventions":0},
+    "pairs": [[100,73],[108,81],[98,74]]
+  }]
+}
+```
+
+Here `pairs` records the cost of the baseline and alternative on the same input. Use 3 to 31 paired runs, an odd count, in one nonnegative integer unit up to 10¹². Count corrections and routine human interventions separately. A failed run can supply an empty list. The example returns `trial`. This narrow rule requires both sides to pass, no extra burden, at least 10% lower median cost and wins in at least three quarters of pairs. Repeated runs of one input only justify another trial. Two consecutive wins on different inputs in the same context yield `prefer`. A recent loss, a changed context or an inapplicable alternative returns to the baseline. A failed baseline in the current context yields `neither`. Always check the new result. The caller supplies the measurements and retains the decision.
