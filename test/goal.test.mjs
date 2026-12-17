@@ -406,3 +406,63 @@ test('carry unasked questions with their earliest origin without spending anothe
   assert.deepEqual((await runGoal(db,job)).open_questions,expected);
   assert.equal(prompts.length,5);
 });
+
+test('another client can explore a sealed open question without replaying a parent or exposing other turns', async t => {
+  const { db, opts } = fixture(t);
+  const ask = questions => JSON.stringify({action:'ask',criterion:'check origin',reason:'why',questions,next:0});
+  const finish = candidate => JSON.stringify({action:'finish',candidate,reason:'done'});
+  const replies = [ask(['answered','unresolved','sibling']), 'prior answer', finish('prior draft'),
+    ask(['a new angle']), 'fresh answer', finish('new approach')];
+  const turns=[];
+  const testExecutor=async(a,o)=>{turns.push([a.id,o.intent,o.prompt]);return {ok:true,text:replies.shift()};};
+  const parent={...opts,team:true,testExecutor};
+  const r=await runGoal(db,parent);
+  const [ref,other]=r.explorations;
+  assert.equal(ref.plan,r.steps[0].task_id);
+  assert.equal(ref.question,'unresolved');
+  assert.notEqual(ref.request_id,other.request_id);
+  const flags={team:true,'from-team':opts.requestId,'request-id':ref.request_id,cwd:opts.projectDir,
+    member:'codex',reviewer:'agy'};
+  const preview=await runDbCommand(db,'goal','',flags,opts.cfg);
+  assert.equal(preview.status,'preview');
+  assert.deepEqual(preview.source,{from_team:opts.requestId,...ref});
+  const viaMcp=async extra=>{
+    const args={team:true,from_team:opts.requestId,request_id:ref.request_id,project_dir:opts.projectDir,
+      member:'codex',reviewer_member:'agy',...extra};
+    const res=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'collab_run',arguments:args}});
+    return JSON.parse(res.result.content[0].text);
+  };
+  assert.deepEqual(await viaMcp({}),preview);
+  for(const key of ['goal','prompt','intent','delegate','verify_cmd','draft','output_check','approval_id','resume_task_id']){
+    assert.equal((await viaMcp({[key]:'extra',execute:true})).code,'INVALID_GOAL',key);
+    await assert.rejects(runDbCommand(db,'goal','',{...flags,[key]:'extra',execute:true},opts.cfg),{code:'INVALID_GOAL'});
+  }
+  for(const cmd of ['delegate','run']) await assert.rejects(runDbCommand(db,cmd,'',flags,opts.cfg),{code:'INVALID_GOAL'});
+  const branch={...parent,prompt:undefined,fromTeam:opts.requestId,requestId:ref.request_id};
+  for(const change of [{projectDir:opts.projectDir+'/other'},{requestId:'substitute'},{fromTeam:'missing'}]){
+    await assert.rejects(runGoal(db,{...branch,...change}),{code:'INVALID_EXPLORATION'});
+  }
+  assert.equal(turns.length,3);
+  const [child,duplicate]=await Promise.all([runGoal(db,branch),runGoal(db,branch)]);
+  assert.equal(duplicate.inspection_only,true);
+  assert.deepEqual(child.source,preview.source);
+  assert.equal(child.output,'new approach');
+  assert.equal(child.accepted,false);
+  assert.equal(turns.length,6);
+  for(const [,intent,prompt] of turns.slice(3)){
+    assert.equal(intent,'review');
+    assert.match(prompt,/unresolved/);
+    assert.match(prompt,/check origin/);
+    assert.doesNotMatch(prompt,/prior answer|prior draft|sibling|Choose a workflow/);
+  }
+  const read=await viaMcp({execute:true});
+  assert.equal(read.inspection_only,true);
+  assert.deepEqual(read.steps,child.steps);
+  assert.equal((await runGoal(db,parent)).output,'prior draft');
+  await assert.rejects(runGoal(db,{...branch,reviewer:'auto'}),{code:'REQUEST_ID_CONFLICT'});
+  db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('replaced',r.steps[1].task_id);
+  assert.equal((await viaMcp({execute:true})).code,'INVALID_EXPLORATION');
+  assert.deepEqual((await runGoal(db,parent)).explorations,[]);
+  assert.equal(turns.length,6);
+});

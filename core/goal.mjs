@@ -158,8 +158,35 @@ function brief(stage, goal, work) {
   return [rules, job[stage], '目标与材料', goal + sources].join('\n');
 }
 
+const projectScope = dir => process.platform === 'win32' ? dir.toLowerCase() : dir;
+const requestPattern = /^[\w.-][\w.:-]{0,95}$/;
+const goalKey = (scope, id) => 'goal:' + digest([scope, id]);
+
+// A new question gets one project-local identity. Keep the parent immutable.
+// Returning a reference never starts a child. The host decides which to pursue.
+function explorations(key, state) {
+  if (state.status !== 'candidate' && state.status !== 'capability_gap') return [];
+  const version = digest([key, state.graph.source, state.graph.artifacts]);
+  return state.open_questions.map(({ plan, question }) => {
+    const criterion = state.decisions.find(d => d.task_id === plan).criterion;
+    return { plan, question, criterion, request_id: 'explore.' + digest([version, plan, question, criterion]) };
+  });
+}
+
+function branchSource(db, scope, parent, requestId) {
+  if (typeof parent !== 'string' || !requestPattern.test(parent) || parent === requestId) {
+    throw makeError('INVALID_GOAL', 'Provide a distinct team source ID.');
+  }
+  const key = goalKey(scope, parent);
+  const saved = kvGet(db, key);
+  const source = saved?.team && saved.sealed &&
+    explorations(key, snapshot(db, saved)).find(b => b.request_id === requestId);
+  if (!source) throw makeError('INVALID_EXPLORATION', 'No matching open question in the verified source.');
+  return { from_team: parent, ...source };
+}
+
 function identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft }) {
-  if (!prompt?.trim() || typeof requestId !== 'string' || !/^[\w.-][\w.:-]{0,95}$/.test(requestId)) {
+  if (!prompt?.trim() || typeof requestId !== 'string' || !requestPattern.test(requestId)) {
     throw makeError('INVALID_GOAL', 'Provide --prompt and a stable --request-id (1-96 characters).');
   }
   const supplied = draft !== undefined;
@@ -167,8 +194,8 @@ function identify({ prompt, projectDir, requestId, member, reviewer, outputCheck
     throw makeError('INVALID_DRAFT', 'Use draft with a named output check and optional member for a single correction.');
   }
   const dir = path.resolve(projectDir);
-  const scope = process.platform === 'win32' ? dir.toLowerCase() : dir;
-  const key = 'goal:' + digest([scope, requestId]);
+  const scope = projectScope(dir);
+  const key = goalKey(scope, requestId);
   const identity = [prompt, member, reviewer];
   if (outputCheck !== undefined) identity.push(outputCheck);
   if (supplied) identity.push(draft);
@@ -269,13 +296,39 @@ function planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, li
   return { auto, catalog, method, stages };
 }
 
-export async function runGoal(db, { prompt, projectDir, requestId, member = 'auto', reviewer = 'auto',
+function explorationInput(db, options) {
+  const { fromTeam, team, prompt, projectDir, requestId } = options;
+  if (team !== true || prompt !== undefined || typeof projectDir !== 'string' || !projectDir.trim()) {
+    throw makeError('INVALID_GOAL', 'Explore a team question without a replacement prompt.');
+  }
+  return branchSource(db, projectScope(path.resolve(projectDir)), fromTeam, requestId);
+}
+
+export async function runGoal(db, options) {
+  const source = options.fromTeam === undefined ? null : explorationInput(db, options);
+  // Share only the question and criterion, never the parent draft or transcript.
+  const prompt = source ? JSON.stringify({ question: source.question, criterion: source.criterion }) : options.prompt;
+  const result = await startGoal(db, { ...options, prompt });
+  if (source) result.source = source;
+  if (options.team && result.graph) {
+    const key = goalKey(projectScope(path.resolve(options.projectDir)), options.requestId);
+    result.explorations = explorations(key, result);
+  }
+  return result;
+}
+
+function goalFingerprint(identity, team, fromTeam, requestId) {
+  if (fromTeam !== undefined) return digest(['explore', fromTeam, requestId, identity]);
+  return team ? digest(['team', identity]) : identity;
+}
+
+async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
   execute = false, cfg, testExecutor, team = false, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
   const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
   if (typeof team !== 'boolean' || (team && (supplied || outputCheck !== undefined))) {
     throw makeError('INVALID_GOAL', 'Team planning is read-only and takes a goal without draft or output check.');
   }
-  const fingerprint = team ? digest(['team', identity]) : identity;
+  const fingerprint = goalFingerprint(identity, team, fromTeam, requestId);
   const inspect = prior => {
     if (prior.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Goal ID already used for different input.');
     return { ...snapshot(db, prior, draft), replayed: true, inspection_only: true };
@@ -412,7 +465,7 @@ async function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, t
     prompt: brief, projectDir, requestId: planningId, team: true, execute: true, cfg, testExecutor,
   });
   const record = { request_id: planningId, status: plan.status, stop: plan.stop, graph: plan.graph,
-    open_questions: plan.open_questions,
+    open_questions: plan.open_questions, explorations: plan.explorations,
     turns: plan.steps.map(s => ({ task_id: s.task_id, member: s.member, stage: s.stage })),
     decisions: plan.decisions.map(({ candidate, ...decision }) => decision) };
   if (plan.inspection_only || plan.status !== 'candidate' || !plan.output) return { record };

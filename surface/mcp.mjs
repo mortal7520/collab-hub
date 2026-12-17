@@ -37,6 +37,7 @@ const MCP_TOOLS = Object.freeze([
       properties: {
         prompt: { type: 'string' },
         team: { type: 'boolean', description: 'With goal, coordinate read-only. With explicit delegate, plan before isolated implementation within one declared file set. No publishing.' },
+        from_team: { type: 'string', description: 'Explore one saved open question read-only. Set team=true, project_dir, from_team to the parent planning request ID and request_id to its explorations entry. Omit goal and prompt. Preview unless execute=true.' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
         delegate: { type: 'string', description: 'Instead of prompt, explicitly delegate one isolated implementation and blind review. Requires intent=implement, execute=true, project_dir, request_id and verify_cmd. Inspect the same ID without rerunning.' },
         review_spec: { type: 'string', description: 'Independent review criteria for delegate only. Never include the author transcript.' },
@@ -169,7 +170,18 @@ function handleDelegate(db, args, cfg) {
   });
 }
 
+function handleExploration(db, args, cfg) {
+  const { project_dir, from_team, team, request_id, member, reviewer_member, execute, ...extra } = args;
+  if (Object.keys(extra).length || typeof project_dir !== 'string' || !project_dir.trim() ||
+      typeof from_team !== 'string' || (execute !== undefined && typeof execute !== 'boolean')) {
+    throw makeError('INVALID_GOAL', 'An exploration takes only team, source, project, request ID, members and execute.');
+  }
+  return runGoal(db, { team, fromTeam: from_team, requestId: request_id, projectDir: project_dir,
+    member, reviewer: reviewer_member, execute: execute === true, cfg });
+}
+
 async function handleRun(db, args, cfg) {
+  if (Object.hasOwn(args, 'from_team')) return handleExploration(db, args, cfg);
   if (Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
   if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
     const fields = ['goal', 'team', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
