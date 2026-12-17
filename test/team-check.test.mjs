@@ -65,6 +65,35 @@ test('one team ID checks only the final body, preserves exploration and supports
   assert.equal(checked.length,1);
 });
 
+test('losing a side investigation still requires checking, repairing and rechecking the main result',async t=>{
+  const {db,opts,checked}=trial(t,['revise','passed']);
+  let calls=0;
+  const job={...opts,reviewer:'auto',testExecutor:async(a,o)=>{
+    assert.equal(o.intent,'review');
+    switch(++calls){
+      case 1:return {ok:true,text:JSON.stringify({action:'ask',criterion:'check',
+        questions:['backend SQLite','essential'],next:0,also:1,optional:0,reason:'alternative'})};
+      case 2:throw Object.assign(Error("Claude Code can't use your Claude subscription"),{code:'PROVIDER_TURN_FAILED'});
+      case 3:return {ok:true,text:'required finding'};
+      case 4:return {ok:true,text:JSON.stringify({action:'finish',candidate:'draft',reason:'evidence'})};
+      case 5:return {ok:true,text:'fixed'};
+      default:throw Error('unexpected new turn');
+    }
+  }};
+  const result=await runGoal(db,job);
+  assert.equal(result.status,'checks_passed');
+  assert.equal(result.output,'fixed');
+  assert.equal(result.accepted,false);
+  assert.deepEqual(checked.map(([text])=>text),['draft','fixed']);
+  assert.equal(result.graph.issues[0].optional,true);
+  assert.equal((await progress(db,job)).task.status,'checks_passed');
+  db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('different',result.graph.branches[0]);
+  assert.equal((await progress(db,job)).task.status,'incomplete');
+  assert.equal((await runGoal(db,job)).output,null);
+  assert.equal(calls,5);
+  assert.equal(checked.length,2);
+});
+
 test('automatic selection sees no draft, one pinned independent revision retains the original and both checks', async t => {
   const {db,opts,calls,checked,original} = trial(t,['revise','passed']);
   opts.outputCheck = '@auto';

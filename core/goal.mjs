@@ -99,7 +99,7 @@ function snapshot(db, goal, draft) {
   if (draft !== undefined && (goal.draft || (goal.sealed && goal.check))) {
     work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
   }
-  const graph = goal.sealed ? contributionGraph(goal, work) : null;
+  const graph = goal.sealed ? contributionGraph(goal, work, omittedAnswer(db, goal)) : null;
   if (goal.team) return readTeam(db, goal, work, graph);
   const result = goal.auto ? selectedSnapshot(db, goal, work) :
     goal.check ? deliverySnapshot(goal, work) : candidateSnapshot(work);
@@ -264,7 +264,10 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   if (created.replayed) { ctx.inspectionOnly = true; return false; }
   if (!allowed()) return false;
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
-  if (width !== undefined) entry.width = width;
+  if (width !== undefined) {
+    entry.width = width;
+    entry.allowsOptional = true;
+  }
   if (selecting) goal.selection = entry;
   else {
     entry.seal = null;
@@ -532,11 +535,43 @@ async function deliver(db, goal, ctx, method, stages) {
 
 function mayContinue(db, goal, ctx, turn) {
   if (ctx.inspectionOnly || ctx.reviewer !== 'auto' || turn.role !== 'reviewer') return false;
-  const t = getTask(db, goal.steps.at(-1)?.task);
-  if (t?.status !== 'failed' || t.remote_active || t.external_id) return false;
-  if (t.error_code === 'TIMEOUT_STEP') return true;
-  const agent = listAgents(db).find(a => a.id === t.member);
-  return !t.session_id && subscriptionUnavailable(agent?.driver, t.error_code, t.error_message);
+  return Boolean(omissionProof(db, goal.steps.at(-1)));
+}
+
+// Bind a terminal local failure to this exact attempt. Never treat a
+// provider refusal, in-flight job or detached session as missing evidence.
+function omissionProof(db, entry) {
+  const t = entry && getTask(db, entry.task);
+  if (t?.status !== 'failed' || t.member !== entry.member || t.remote_active || t.external_id ||
+      t.file_set_corrupt || t.constraints_corrupt || t.session_id || t.result_text || !t.finished_at) return null;
+  if (t.error_code !== 'TIMEOUT_STEP') {
+    const agent = listAgents(db).find(a => a.id === t.member);
+    if (!subscriptionUnavailable(agent?.driver, t.error_code, t.error_message)) return null;
+  }
+  return digest([entry.task, entry.member, t.exec_gen, t.finished_at, t.error_code, t.error_message]);
+}
+
+// An exploratory question is not a prerequisite. Only the live owner can
+// record its absence, after the other answer to the same plan was sealed.
+function omittedAnswer(db, goal) {
+  if (!goal.team || !goal.omitted?.proof) return;
+  const entry = goal.steps.find(s => s.task === goal.omitted.task);
+  if (entry?.seal === null && omissionProof(db, entry) === goal.omitted.proof) return entry.task;
+}
+
+function keepIndependentAnswer(db, goal, ctx, state) {
+  const last = state.decisions.at(-1);
+  if (!last?.optional || goal.omitted || ctx.inspectionOnly || ctx.reviewer !== 'auto' ||
+      state.graph.issues.length !== 1 || !canProceed(db, goal)) return false;
+  const task = state.graph.issues[0].artifact;
+  const answers = state.graph.answers;
+  if (answers[task]?.plan !== last.task_id || answers[task].question !== last.optional ||
+      !Object.values(answers).some(a => a.plan === last.task_id && a.usable)) return false;
+  const proof = omissionProof(db, goal.steps.find(s => s.task === task));
+  if (!proof) return false;
+  goal.omitted = {task, proof};
+  kvSetLossless(db, ctx.key, goal);
+  return true;
 }
 
 // Use the same eligibility and recent failure evidence as dispatch. No paid probe.
@@ -622,6 +657,11 @@ async function pursueQuestions(db, ctx, goal, lead, criteria) {
       return stopped(db, goal, ctx);
     }
     state = stopped(db, goal, ctx);
+    if (state.stop && keepIndependentAnswer(db, goal, ctx, state)) {
+      state = stopped(db, goal, ctx);
+      independent = false;
+      continue;
+    }
     if (advanced) { independent = false; continue; }
     // A planned sibling may still work after a confirmed local failure. Never
     // reopen the failed question, change a pin, or proceed on ambiguous delivery.

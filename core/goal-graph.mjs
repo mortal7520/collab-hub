@@ -3,7 +3,7 @@ import { sha256Hex } from './config.mjs';
 // Reconstruct from receipts. References never copy drafts into a second store.
 // Challenge is blind to production. Only synthesis consumes both branches.
 function dependencies(stage, artifacts) {
-  if (stage.startsWith('plan-')) return artifacts.filter(a => a.stage.startsWith('answer-'));
+  if (stage.startsWith('plan-')) return artifacts.filter(a => a.stage.startsWith('answer-') && !a.optional);
   if (stage.startsWith('answer-')) return [artifacts.findLast(a => a.stage.startsWith('plan-'))];
   if (stage === 'synthesize') return ['produce', 'challenge'].map(name => artifacts.find(a => a.stage === name));
   if (stage === 'repair') return [artifacts.at(-1)];
@@ -42,7 +42,7 @@ function recordIssue(issues, step, artifact, prior) {
   }
 }
 
-export function contributionGraph(goal, steps) {
+export function contributionGraph(goal, steps, omitted) {
   const graph = { source: goal.fingerprint, artifacts: [], branches: [], issues: [] };
   for (const [index, step] of steps.entries()) {
     const { stage } = step;
@@ -57,6 +57,10 @@ export function contributionGraph(goal, steps) {
     }
     graph.artifacts.push(artifact);
     recordIssue(graph.issues, step, id, inputs[0]);
+    if (id === omitted && !sha256 && stage.startsWith('answer-')) {
+      artifact.optional = true;
+      graph.issues.at(-1).optional = true;
+    }
     if (!goal.check && sha256 && (stage.startsWith('answer-') || ['produce','challenge'].includes(stage))) graph.branches.push(id);
   }
   return graph;

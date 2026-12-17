@@ -441,6 +441,80 @@ test('a confirmed subscription failure preserves independent work and the next p
   assert.equal(turns.length,3);
 });
 
+test('the team can decide again from a surviving answer without hiding an exploratory failure', async t=>{
+  for (const optional of [0,1]) {
+    const {db,opts}=fixture(t);
+    const calls=[];
+    const job={...opts,team:true,reviewer:'auto',testExecutor:async(a,o)=>{
+      calls.push(o.prompt);
+      if(calls.length===1)return {ok:true,text:JSON.stringify({action:'ask',criterion:'cover the requirement',
+        questions:['first','second'],next:0,also:1,optional,reason:'compare an alternative'})};
+      if(calls.length===optional+2)throw Object.assign(Error('sensitive failure detail'),{code:'TIMEOUT_STEP'});
+      if(calls.length<4)return {ok:true,text:'verified finding'};
+      return {ok:true,text:JSON.stringify({action:'finish',reason:'main question settled',candidate:'adjusted answer'})};
+    }};
+    const result=await runGoal(db,job);
+    assert.equal(result.status,'candidate');
+    assert.equal(result.output,'adjusted answer');
+    assert.equal(result.accepted,false);
+    const lost=result.steps[1+optional].task_id,kept=result.steps[2-optional].task_id;
+    assert.deepEqual(result.graph.branches,[kept]);
+    assert.deepEqual(result.graph.artifacts.at(-1).inputs,[kept]);
+    assert.equal(result.graph.answers[lost].usable,false);
+    assert.deepEqual(result.graph.issues,[{artifact:lost,reason:'TIMEOUT_STEP',optional:true}]);
+    assert.match(calls[3],/verified finding/);
+    assert.match(calls[3],/TIMEOUT_STEP/);
+    assert.doesNotMatch(calls[3],/sensitive failure detail/);
+    assert.deepEqual((await runGoal(db,job)).graph,result.graph);
+    db.prepare('UPDATE tasks SET remote_active=1 WHERE id=?').run(lost);
+    const changed=await runGoal(db,job);
+    assert.equal(changed.status,'incomplete');
+    assert.equal(changed.output,null);
+    assert.equal(calls.length,4);
+  }
+});
+
+test('no optional fallback on a required answer, malformed choice, denial, quota or unknown delivery',async t=>{
+  for(const [optional,code] of [[0,'TIMEOUT_STEP'],['1','TIMEOUT_STEP'],[1,'AGY_PERMISSION_DENIED'],
+    [1,'RATE_LIMITED'],[1,'PENDING_REMOTE'],[1,'TIMEOUT_TOTAL']]){
+    const {db,opts}=fixture(t);
+    let calls=0;
+    const job={...opts,team:true,reviewer:'auto',testExecutor:async()=>{
+      if(++calls===1)return {ok:true,text:JSON.stringify({action:'ask',criterion:'verify',
+        questions:['main','other'],next:0,also:1,optional,reason:'independent'})};
+      if(calls===2)return {ok:true,text:'first'};
+      if(code==='PENDING_REMOTE')return {ok:true,pending_remote:true,external_id:'job123'};
+      throw Object.assign(Error(code),{code});
+    }};
+    const state=await runGoal(db,job);
+    assert.equal(state.status,'incomplete');
+    assert.equal(state.output,null);
+    assert.equal(state.graph.issues[0].optional,undefined);
+    assert.equal(calls,3);
+  }
+});
+
+test('one available reviewer always gets the required question first',async t=>{
+  const {db,opts}=fixture(t);
+  const prompts=[];
+  const job={...opts,team:true,testExecutor:async(a,o)=>{
+    prompts.push(o.prompt);
+    return {ok:true,text:[JSON.stringify({action:'ask',reason:'two',questions:['bonus','required'],
+      criterion:'fit',next:0,also:1,optional:0}),'success',JSON.stringify({action:'gap',reason:'need more'})][prompts.length-1]};
+  }};
+  const state=await runGoal(db,job);
+  assert.match(prompts[1],/"question":"required"/);
+  assert.doesNotMatch(prompts[1],/bonus/);
+  assert.deepEqual(state.decisions[0].deferred,['bonus']);
+  assert.equal(state.status,'capability_gap');
+  const row=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%'").get();
+  const legacy=JSON.parse(row.value_json);
+  delete legacy.steps[0].allowsOptional;
+  db.prepare('UPDATE kv SET value_json=? WHERE key=?').run(JSON.stringify(legacy),row.key);
+  assert.equal((await runGoal(db,job)).decisions[0].question,'bonus');
+  assert.equal(prompts.length,3);
+});
+
 test('carry unasked questions with their earliest origin without spending another turn',async t=>{
   const {db,opts}=fixture(t);
   const ask=questions=>JSON.stringify({action:'ask',criterion:'inspect',questions,next:0,reason:'explore'});

@@ -43,16 +43,21 @@ function assignment(p) {
     picks.push(p.also);
   }
   const selected = picks.map(i => p.questions[i].trim());
+  const optional = picks.length === 2 && picks.includes(p.optional) ? p.questions[p.optional].trim() : null;
   return { action: 'ask', reason: p.reason, criterion: p.criterion,
-    questions: p.questions, question: selected[0], selected };
+    questions: p.questions, question: selected[0], selected, ...(optional && {optional}) };
 }
 
-function fitRound(plan, width) {
+function fitRound(plan, {width, allowsOptional}) {
   if (plan?.action !== 'ask') return plan;
+  // Older planners could return unused fields. Keep their original assignments.
+  if (allowsOptional !== true) delete plan.optional;
   if (width === 0) return { stop: 'NO_AVAILABLE_ENGINE' };
   if (width !== 1 || plan.selected.length < 2) return plan;
-  const [first, ...deferred] = plan.selected;
-  return { ...plan, selected: [first], deferred };
+  const [first, second] = plan.selected;
+  const required = plan.optional === first ? second : first;
+  const {optional, ...single} = plan;
+  return { ...single, question: required, selected: [required], deferred: [required === first ? second : first] };
 }
 
 function readPlan(steps, framed) {
@@ -60,7 +65,7 @@ function readPlan(steps, framed) {
   const assigned = new Set();
   let lastFramed = false;
   for (const task of steps.filter(s => s.stage.startsWith('plan-'))) {
-    const plan = task.output && fitRound(decision(task.output, decisions.length, framed), task.width);
+    const plan = task.output && fitRound(decision(task.output, decisions.length, framed), task);
     if (!plan || plan.stop) return { decisions, stop: plan?.stop || task.error_code || 'INCOMPLETE_PLAN' };
     for (const q of plan.selected ?? []) {
       if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
@@ -120,7 +125,7 @@ export function teamSnapshot(steps, graph, framed = false) {
   const plan = readPlan(steps, framed);
   graph.answers = linkAnswers(graph, plan.decisions, steps);
   const last = plan.decisions.at(-1);
-  const problem = graph.issues[0]?.reason || plan.stop;
+  const problem = graph.issues.find(i => !i.optional)?.reason || plan.stop;
   const status = problem ? 'incomplete' : outcome(last);
   const output = status === 'candidate' ? last.candidate : null;
   if (status === 'candidate' && plan.framed) {
@@ -141,7 +146,7 @@ function outcome(last) {
 function planningBrief(prompt, state, width, groupCount) {
   const asked = state.decisions.flatMap(d => d.selected);
   const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
-    question: asked[i], answer: s.output,
+    question: asked[i], answer: s.output, ...(!s.output && {unavailable: s.error_code}),
   }));
   const { open_questions } = state;
   const instruction = [
@@ -153,8 +158,10 @@ function planningBrief(prompt, state, width, groupCount) {
   if (!width) instruction.push('当前没有可用的独立答题成员。根据已收证据决定 finish 或 gap，无答复时只能 gap。');
   if (width === 1) instruction.push('当前每轮只有一位独立答题成员。只选一道最重要的问题，收到回答后再决定是否继续。');
   if (width > 1 && LIMIT - answers.length >= 2) {
-    instruction.push('两题互不依赖且值得分别探究时，可另填整数 also 指向另一个问题。两位成员不会看到彼此的答案。');
+    instruction.push('两题互不依赖且值得分别探究时，可另填整数 also 指向另一个问题。两位成员不会看到彼此的答案。',
+      '默认两题都必需。仅当其中一题是缺失也不影响原要求的额外探索时，可在派发前填 optional 指向那一题的整数序号。不得把必要证据或验收条件设为可选。');
   }
+  if (answers.some(a => a.unavailable)) instruction.push('探索分支未取得回答，不能用作证据或重派。依据已有回答重新判断，明确保留缺口。缺少必要证据时选 gap。');
   instruction.push('还可提问' + (LIMIT - answers.length) + '次。');
   if (open_questions.length) {
     instruction.push('open_questions 是此前提出但从未选去询问的题目及最早规划任务号，仅供参考，不必逐一提问；信息充分时可直接收束（finish）。');
