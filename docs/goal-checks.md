@@ -79,3 +79,9 @@ Read the original decisions, evidence and remaining questions at the top level. 
 Only `checks_passed` includes a verified top-level output. Keep the exact bytes when saving. Inspect quality and sources separately. Repeat the identical request to read the recorded outcome without dispatching or executing a checker again. Use a new ID only for a genuinely new assignment.
 
 After a successful repair of a generated first attempt, the next generation for the same project, checker name and revision receives the failed rule numbers. No previous content is reused as a lesson. A clean first generation retires the reminder. Supplied drafts and unsuccessful runs leave prior reminders intact. Check version changes start with no inherited hints. Measure the effect on later work separately.
+
+## Dividing implementation work
+
+When delegating implementation with team planning, the host defines and restricts `file_sets`. A team planner may suggest grouping interdependent complete groups into one assignment, or keeping independent assignments separate, using only the host's declared groups. It cannot split, omit, or repeat a host group, and it cannot invent paths.
+
+If the proposal does not establish at least two valid independent assignments, the host keeps all declared groups in one task. Before dispatching work, the host still checks file leases and isolates each worker in its own git worktree scoped to its assigned files. Repeating the original request only inspects the recorded outcome and does not dispatch new work.
