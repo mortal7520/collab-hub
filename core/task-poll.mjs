@@ -57,12 +57,12 @@ function workProgress(db, project, id) {
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
 }
 
-function progress(db, project, id) {
+function progress(db, project, id, handoff) {
   // One short read snapshot. Never hold it over an async wait.
   const outer = db.isTransaction;
   if (!outer) db.exec('BEGIN');
   try {
-    const goal = teamProgress(db, project, id);
+    const goal = teamProgress(db, project, id, handoff);
     const work = workProgress(db, project, id);
     if (goal && work) throw makeError('REQUEST_ID_CONFLICT', 'Separate goals and implementations share this ID.');
     return goal ?? work;
@@ -71,7 +71,10 @@ function progress(db, project, id) {
   }
 }
 
-export async function pollTask(db, taskId, { wait_ms, since, project_dir } = {}) {
+export async function pollTask(db, taskId, { wait_ms, since, project_dir, handoff = false } = {}) {
+  if (typeof handoff !== 'boolean' || (handoff && !taskId?.startsWith?.('goal:'))) {
+    throw makeError('INVALID_GOAL', 'Handoff requires goal:<request_id>.');
+  }
   if (wait_ms !== undefined && (!Number.isInteger(wait_ms) || wait_ms < 0 || wait_ms > 25000)) {
     throw makeError('INVALID_WAIT_MS', 'wait_ms must be an integer from 0 to 25000');
   }
@@ -82,7 +85,7 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir } = {})
   const previous = since?.toLowerCase();
   const team = typeof taskId === 'string' && taskId.startsWith('goal:');
   for (;;) {
-    const task = team ? progress(db, project_dir, taskId.slice(5)) : readTask(db, taskId);
+    const task = team ? progress(db, project_dir, taskId.slice(5), handoff) : readTask(db, taskId);
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.

@@ -4,7 +4,7 @@ import { runHostHook, runStatuslineHud } from '../surface/hooks.mjs';
 
 const BOOL_FLAGS = new Set([
   'execute', 'working', 'remove', 'check', 'verify', 'cancel', 'dry-run', 'compress',
-  'fact-lock', 'delete-branch', 'no-worktree', 'worktree', 'allow-failover', 'poll-remote', 'execute-review',
+  'handoff', 'fact-lock', 'delete-branch', 'no-worktree', 'worktree', 'allow-failover', 'poll-remote', 'execute-review',
 ]);
 const NONZERO_WORKER_STATUSES = new Set(['failed', 'needs_human', 'ci_failed', 'cancelled']);
 

@@ -37,7 +37,7 @@ function readTaskOutput(db, taskId, member) {
   // The runtime caps stored turn results. Never certify an ambiguous prefix.
   const output = ready ? completeText(t.result_text) : null;
   const error = ready && !output ? 'INCOMPLETE_GOAL_OUTPUT' : t?.error_code;
-  return { status: t?.status, error_code: error, output };
+  return { status: t?.status, error_code: error, output, ...(t?.remote_active && {pending_remote:true}) };
 }
 
 function parseSelection(text) {
@@ -426,6 +426,11 @@ function inspectGoal(db, prior, ctx) {
 
 const activeCount = steps => steps.filter(s => ['created','running','finalizing','dispatched'].includes(s.status)).length;
 
+function bound(db, project, key, stage, task) {
+  return typeof task === 'string' && /^(?:(?:plan|answer)-\d+|select|repair)$/.test(stage) &&
+    inspectRequest(db, project, turnId(key, stage))?.task_id === task;
+}
+
 // Never infer the planner from titles, prompts or another project's task IDs.
 export function planningProgress(db, project, id) {
   if (!id) return { active: null }; // Historical reservations have no child reference.
@@ -433,17 +438,16 @@ export function planningProgress(db, project, id) {
   const saved = kvGet(db, key);
   if (!saved) return { plan_id: id, active: null };
   if (!/^planning\.[a-f0-9]{64}$/.test(id) || !saved.sealed || !saved.team || !Array.isArray(saved.steps) ||
-      saved.steps.some(({stage, task}) => !/^(plan|answer)-\d+$/.test(stage) ||
-        !task || inspectRequest(db, project, turnId(key, stage))?.task_id !== task)) {
+      saved.steps.some(({stage, task}) => !bound(db, project, key, stage, task))) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Planning receipt changed.');
   }
   const steps = sealedSteps(db, saved).map(({task_id, stage, status}) => ({task_id, stage, status}));
   return { plan_id: id, steps, active: activeCount(steps) };
 }
 
-// Progress is safe to share with a supervisor that has no copy of the brief.
-// Never run the goal, select a method, or include a member's text.
-export function teamProgress(db, projectDir, requestId) {
+// The shared projection deliberately excludes drafts, questions, reasons and paths.
+// Never run a member, select a method or trust an artifact ID without its project binding.
+export function teamProgress(db, projectDir, requestId, handoff = false) {
   if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
     throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
   }
@@ -451,7 +455,8 @@ export function teamProgress(db, projectDir, requestId) {
   const saved = kvGet(db, key);
   if (!saved?.sealed || !(saved.team || saved.emptyCatalog)) return null;
   const state = snapshot(db, saved);
-  const checked = checkedTeam(db, { key, fingerprint: saved.fingerprint }, state);
+  const ctx = { key, fingerprint: saved.fingerprint };
+  const checked = checkedTeam(db, ctx, state);
   // Before preselection, ordinary team records had no auto marker. An
   // associated delivery receipt still takes precedence over a candidate.
   const legacy = saved.auto === undefined && checked.stop === 'MISSING_CHECK_RECEIPT';
@@ -461,8 +466,38 @@ export function teamProgress(db, projectDir, requestId) {
   if (selector) work.push({ status: getTask(db, selector)?.status });
   const active = activeCount(work);
   const missing = state.graph.issues.some(issue => issue.optional);
-  return { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
+  const summary = { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
     ...(missing && { optional_missing: true }), accepted: false };
+  if (handoff) {
+    const child = checked.delivery;
+    if ((selector && !bound(db, projectDir, key, 'select', selector)) ||
+        work.some(s => s.task_id && !bound(db, projectDir, s.stage === 'repair' ? checkKey(ctx,state).key : key, s.stage, s.task_id))) {
+      throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
+    }
+    const output = legacy ? state.output : checked.output;
+    const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
+    const artifact = output && { status: legacy ? 'candidate' : 'checked',
+      sha256: sha256Hex(output), task_id: author.task_id };
+    const method = child?.method;
+    const pending = work.some(s => s.pending_remote);
+    const evidence = state.graph.artifacts;
+    const next = pending ? 'inspect_original' : active ? 'wait' : artifact ?
+      (legacy ? 'verify' : 'collect') : status === 'capability_gap' ? 'supply_input' : 'inspect_original';
+    summary.handoff = {
+      work: pending ? 'uncertain' : active ? 'running' : artifact ? 'complete' : 'incomplete',
+      artifact, evidence, next, delivery: 'no_receipt',
+      ...(method && { check: { name: method.name, revision: method.revision } }),
+      ...(child && { verification: child.graph.artifacts }),
+      ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
+    };
+  }
+  return summary;
+}
+
+function checkKey(ctx,state) {
+  const proof = digest(state.graph.artifacts);
+  const fingerprint = digest([ctx.fingerprint, proof, sha256Hex(state.output)]);
+  return { key: 'goal:' + digest(['team-check', ctx.key, fingerprint]), fingerprint, proof };
 }
 
 // The final check consumes the sealed body, never the planner envelope. Bind
@@ -470,10 +505,8 @@ export function teamProgress(db, projectDir, requestId) {
 function checkedTeam(db, ctx, state, plan) {
   if (state.status !== 'candidate') return state;
   if (!state.decisions) throw makeError('INVALID_TEAM_RECEIPT', 'Missing team source.');
-  const { graph, output: draft } = state;
-  const proof = digest(graph.artifacts);
-  const fingerprint = digest([ctx.fingerprint, proof, sha256Hex(draft)]);
-  const key = 'goal:' + digest(['team-check', ctx.key, fingerprint]);
+  const { output: draft } = state;
+  const { key, fingerprint, proof } = checkKey(ctx,state);
   const valid = () => {
     const saved = kvGet(db, ctx.key);
     if (!saved?.team || saved.fingerprint !== ctx.fingerprint) return false;

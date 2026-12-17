@@ -181,6 +181,19 @@ test('one project-scoped ID follows selection, planning, checks and repair witho
   const rpc=async args=>(await handleMcpJsonRpc(db,{id:1,method:'tools/call',params:{name:'collab_poll',arguments:args}},opts.cfg)).result;
   const args={task_id:id,project_dir:opts.projectDir,wait_ms:0};
   assert.deepEqual((await rpc(args)).structuredContent,{task,revision});
+  const report=await progress(db,opts,{handoff:true});
+  const {handoff}=report.task;
+  assert.notEqual(report.revision,revision);
+  assert.deepEqual((await rpc({...args,handoff:true})).structuredContent,report);
+  assert.deepEqual((await rpc({...args,handoff:true,since:report.revision})).structuredContent,
+    {task_id:id,revision:report.revision,unchanged:true,status:'checks_passed'});
+  assert.equal((await rpc({...args,handoff:'true'})).isError,true);
+  assert.equal((await rpc({handoff:true})).isError,true);
+  assert.equal(handoff.artifact.sha256,sha256Hex('corrected'));
+  assert.equal(handoff.artifact.task_id,handoff.verification.at(-1).id);
+  assert.equal(handoff.next,'collect');
+  assert.equal(handoff.delivery,'no_receipt');
+  assert.doesNotMatch(JSON.stringify(report),/corrected|witness|who\?|evidence\"\s*,|fits|later\?/);
   assert.deepEqual((await rpc({...args,since:revision})).structuredContent,
     {task_id:id,revision,unchanged:true,status:'checks_passed'});
   for(const bad of [{task_id:id},{...args,project_dir:'.'},{...args,project_dir:opts.projectDir+'/elsewhere'},
@@ -192,6 +205,10 @@ test('one project-scoped ID follows selection, planning, checks and repair witho
   db.exec("UPDATE tasks SET result_text='private tampering' WHERE title LIKE '%/answer-0'");
   const changed=await progress(db,opts,{since:revision});
   assert.deepEqual(changed.task,expected(0,0));
+  const corrupt=(await progress(db,opts,{handoff:true})).task.handoff;
+  assert.equal(corrupt.artifact,null);
+  assert.equal(corrupt.next,'inspect_original');
+  assert.equal(corrupt.evidence.at(-1).valid,false);
   assert.notEqual(changed.revision,revision);
   assert.equal(calls.length,5);
   assert.equal(checked.length,2);

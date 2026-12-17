@@ -71,6 +71,7 @@ const MCP_TOOLS = Object.freeze([
       properties: {
         task_id: { type: 'string', description: 'Task ID or goal:<request_id> for team planning, execution and reviewed versions without content.' },
         project_dir: { type: 'string', description: 'Required absolute project path for goal:<request_id>.' },
+        handoff: { type: 'boolean', description: 'Read work, evidence, version and next action for one goal without returning text or dispatching.' },
         wait_ms: { type: 'integer', minimum: 0, maximum: 25000 },
         since: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
         status: { type: 'string' },
@@ -209,7 +210,7 @@ async function handleRun(db, args, cfg) {
 }
 
 async function handlePoll(db, args) {
-  if (args.request_id !== undefined || (args.project_dir !== undefined && !args.task_id?.startsWith?.('goal:'))) {
+  if (args.request_id !== undefined || ((args.handoff !== undefined || args.project_dir !== undefined) && !args.task_id?.startsWith?.('goal:'))) {
     throw makeError('INVALID_GOAL', 'For team progress use task_id=goal:<request_id> and project_dir.');
   }
   if (args.task_id) {

@@ -98,13 +98,13 @@ const DB_COMMANDS = Object.freeze({
     };
   },
   poll: (db, sub, f) => {
-    if (!sub && f.cwd !== undefined) {
+    if (!sub && (f.handoff !== undefined || f.cwd !== undefined)) {
       throw makeError('INVALID_GOAL', 'For team progress use poll goal:<request_id> --cwd <project>.');
     }
     if (!sub) return { tasks: listTasks(db, { limit: Number(f.limit) || 25 }) };
     const raw = f['wait-ms'];
     const wait_ms = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
-    return pollTask(db, sub, { wait_ms, since: f.since, project_dir: f.cwd });
+    return pollTask(db, sub, { wait_ms, since: f.since, project_dir: f.cwd, handoff: f.handoff });
   },
   steer: (db, sub, f, cfg) => (f.cancel ? { task: cancelTask(db, sub, f.reason || 'cancelled_via_cli') } : steerTask(db, sub, String(f.message || ''), cfg)),
   approve: (db, sub, f) => {
@@ -149,6 +149,7 @@ export async function runDbCommand(db, cmd, sub, flags, cfg) {
   if (flags?.['request-id'] !== undefined && (!['run', 'goal', 'delegate'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');
   }
+  if (flags?.handoff !== undefined && cmd !== 'poll') throw makeError('INVALID_GOAL', 'Use --handoff with poll.');
   const fn = DB_COMMANDS[cmd];
   return fn ? fn(db, sub, flags, cfg) : null;
 }

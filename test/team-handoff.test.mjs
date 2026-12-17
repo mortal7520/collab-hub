@@ -53,6 +53,18 @@ function checkHandoff(writerRoot, readerRoot, dir) {
     assert.equal(step.seal,createHash('sha256').update(initial.tasks[i].result_text).digest('hex'));
   }
   const cli='bin/collab-hub.mjs';
+  const query={task_id:'goal:handoff',project_dir:dir,handoff:true,wait_ms:0};
+  const after=invoke(readerRoot,[cli,'poll',query.task_id,'--cwd',dir,'--handoff','--wait-ms','0']);
+  const other=invoke(readerRoot,[cli,'mcp'],JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',
+    params:{name:'collab_poll',arguments:query}})+'\n');
+  assert.deepEqual(other.result.structuredContent,after);
+  assert.doesNotMatch(JSON.stringify(after),/first answer|first candidate|unasked|why/);
+  const {handoff}=after.task;
+  assert.equal(handoff.artifact.sha256,createHash('sha256').update(first.output).digest('hex'));
+  assert.equal(handoff.next,'verify');
+  assert.equal(handoff.open_questions,1);
+  assert.equal(handoff.delivery,'no_receipt');
+  assert.deepEqual(handoff.evidence,first.graph.artifacts);
   const replay=invoke(readerRoot,[cli,'goal','--team','--cwd',dir,'--request-id','handoff',
     '--member','codex','--reviewer','agy','--prompt','question']);
   assert.equal(replay.inspection_only,true);
