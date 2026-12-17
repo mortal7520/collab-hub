@@ -1,8 +1,9 @@
 import { inspectRequest } from './run-request.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { makeError, sha256Hex } from './config.mjs';
+import { makeError, resolveRuntimeConfig, sha256Hex } from './config.mjs';
 import { delegationReport, compositionReport } from './candidates.mjs';
-import { planningProgress, teamProgress } from './goal.mjs';
+import { inspectLocal, receiveLocal } from './delivery.mjs';
+import { planningProgress, readTeamVersion } from './goal.mjs';
 import { getTask } from './runtime.mjs';
 
 function canWaitForDecision(task) {
@@ -57,21 +58,27 @@ function workProgress(db, project, id) {
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
 }
 
-function progress(db, project, id, handoff) {
+function progress(db, project, id, handoff, cfg) {
   // One short read snapshot. Never hold it over an async wait.
   const outer = db.isTransaction;
   if (!outer) db.exec('BEGIN');
   try {
-    const goal = teamProgress(db, project, id, handoff);
+    const goal = readTeamVersion(db, project, id, handoff);
     const work = workProgress(db, project, id);
     if (goal && work) throw makeError('REQUEST_ID_CONFLICT', 'Separate goals and implementations share this ID.');
-    return goal ?? work;
+    if (goal && handoff) inspectLocal(db, cfg ?? resolveRuntimeConfig(), goal);
+    return goal ?? { task: work };
   } finally {
     if (!outer) db.exec('ROLLBACK');
   }
 }
 
-export async function pollTask(db, taskId, { wait_ms, since, project_dir, handoff = false } = {}) {
+export function collectGoal(db, taskId, project, check, cfg) {
+  if (!taskId?.startsWith('goal:')) throw makeError('INVALID_GOAL', 'Collect one team goal by ID.');
+  return receiveLocal(db, cfg, () => progress(db, project, taskId.slice(5), true, cfg), check);
+}
+
+export async function pollTask(db, taskId, { wait_ms, since, project_dir, handoff = false } = {}, cfg) {
   if (typeof handoff !== 'boolean' || (handoff && !taskId?.startsWith?.('goal:'))) {
     throw makeError('INVALID_GOAL', 'Handoff requires goal:<request_id>.');
   }
@@ -85,7 +92,7 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir, handof
   const previous = since?.toLowerCase();
   const team = typeof taskId === 'string' && taskId.startsWith('goal:');
   for (;;) {
-    const task = team ? progress(db, project_dir, taskId.slice(5), handoff) : readTask(db, taskId);
+    const task = team ? progress(db, project_dir, taskId.slice(5), handoff, cfg).task : readTask(db, taskId);
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.

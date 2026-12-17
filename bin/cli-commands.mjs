@@ -8,7 +8,7 @@ import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
-import { pollTask } from '../core/task-poll.mjs';
+import { collectGoal, pollTask } from '../core/task-poll.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
 import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
 import { resumeOrchestratedTask, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
@@ -97,14 +97,20 @@ const DB_COMMANDS = Object.freeze({
       }),
     };
   },
-  poll: (db, sub, f) => {
+  collect: (db, sub, f, cfg) => {
+    if (Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
+      throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>].');
+    }
+    return collectGoal(db, sub, f.cwd, f['output-check'], cfg);
+  },
+  poll: (db, sub, f, cfg) => {
     if (!sub && (f.handoff !== undefined || f.cwd !== undefined)) {
       throw makeError('INVALID_GOAL', 'For team progress use poll goal:<request_id> --cwd <project>.');
     }
     if (!sub) return { tasks: listTasks(db, { limit: Number(f.limit) || 25 }) };
     const raw = f['wait-ms'];
     const wait_ms = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
-    return pollTask(db, sub, { wait_ms, since: f.since, project_dir: f.cwd, handoff: f.handoff });
+    return pollTask(db, sub, { wait_ms, since: f.since, project_dir: f.cwd, handoff: f.handoff }, cfg);
   },
   steer: (db, sub, f, cfg) => (f.cancel ? { task: cancelTask(db, sub, f.reason || 'cancelled_via_cli') } : steerTask(db, sub, String(f.message || ''), cfg)),
   approve: (db, sub, f) => {

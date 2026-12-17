@@ -209,12 +209,12 @@ async function handleRun(db, args, cfg) {
   });
 }
 
-async function handlePoll(db, args) {
+async function handlePoll(db, args, cfg) {
   if (args.request_id !== undefined || ((args.handoff !== undefined || args.project_dir !== undefined) && !args.task_id?.startsWith?.('goal:'))) {
     throw makeError('INVALID_GOAL', 'For team progress use task_id=goal:<request_id> and project_dir.');
   }
   if (args.task_id) {
-    const result = await pollTask(db, args.task_id, args);
+    const result = await pollTask(db, args.task_id, args, cfg);
     if (result.task === null) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
     return result;
   }

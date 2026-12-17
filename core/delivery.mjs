@@ -1,6 +1,9 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { kvSetLossless, runInTx } from './db.mjs';
+import { digest } from './run-request.mjs';
 import path from 'node:path';
-import { sha256Hex, makeError } from './config.mjs';
+import { sha256Hex, makeError, safeJsonParse } from './config.mjs';
 import { validateSandboxPath } from './sandbox.mjs';
 import { runSandboxedCommand } from './workflow.mjs';
 
@@ -198,4 +201,94 @@ export function loadCheck(cfg, name) {
   return header
     ? { name: checkName, revision, ...header, run }
     : { name: checkName, revision, run };
+}
+
+// One immutable local destination per project and goal. No caller-supplied
+// filenames. The receipt only stores provenance; a read-back verifies the bytes.
+function destination(cfg, key) {
+  return path.join(cfg.dataDir, 'received-' + key.slice(5) + '.txt');
+}
+
+function matchesFile(file, expected) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  return stat.isFile() && stat.size <= 128000 && sha256Hex(fs.readFileSync(file)) === expected;
+}
+
+export function inspectLocal(db, cfg, source) {
+  const { task: { handoff: h }, key, version } = source;
+  const row = db.prepare('SELECT value_json FROM kv WHERE key=?').get('received:' + key);
+  const prior = safeJsonParse(row?.value_json);
+  const matches = matchesFile(destination(cfg, key), h.artifact?.sha256);
+  if (!row && matches === null) return;
+  if (matches && prior?.version === version && prior.sha256 === h.artifact.sha256 &&
+      prior.seal === digest([version,prior.check]) && parseCheckSpec(prior.check)?.expectedRevision) {
+    h.artifact.status = 'checked';
+    h.delivery = 'read_back';
+    h.next = 'done';
+    h.verified_by = prior.check;
+  } else {
+    h.delivery = 'unconfirmed';
+    h.next = 'inspect_original';
+  }
+}
+
+async function verifyLocal(cfg, source, check) {
+  const { handoff: h } = source.task;
+  if (h.next === 'collect') {
+    const pinned = h.check?.name + '@' + h.check?.revision;
+    if (!parseCheckSpec(pinned)?.expectedRevision) {
+      throw makeError('CHECK_REVISION_CHANGED', 'Cannot replace the original check.');
+    }
+    return pinned;
+  }
+  const method = loadCheck(cfg, check);
+  if (method.goal_input) throw makeError('INVALID_CHECK_GOAL', 'Cannot recover the original brief from a receipt.');
+  const result = await method.run(source.output);
+  if (result.status !== 'passed' || result.sha256 !== h.artifact.sha256) {
+    throw makeError('CHECK_NOT_PASSED', 'The recovered body did not pass this check.');
+  }
+  return method.name + '@' + method.revision;
+}
+
+function publishLocal(file, output) {
+  const draft = file + '.' + randomUUID();
+  const fd = fs.openSync(draft, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, output); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    // Unlike rename, link will never replace a user's existing file.
+    fs.linkSync(draft, file);
+  } finally { fs.unlinkSync(draft); }
+}
+
+export async function receiveLocal(db, cfg, read, check) {
+  const before = read();
+  if (!before.output || !['verify','collect','done'].includes(before.task.handoff.next)) {
+    throw makeError('GOAL_NOT_READY', 'Inspect the original goal. No new delivery.');
+  }
+  const method = before.task.handoff.verified_by ?? await verifyLocal(cfg, before, check);
+  if (check !== undefined && check !== method && check !== method.split('@')[0]) {
+    throw makeError('CHECK_REVISION_CHANGED', 'Receipt belongs to another check.');
+  }
+  // No validator or external call inside the transaction. Two collectors
+  // can evaluate the same bytes but only one can publish them.
+  return runInTx(db, () => {
+    const current = read();
+    const { version, key, output } = current;
+    if (version !== before.version || output !== before.output) throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
+    const h = current.task.handoff;
+    const file = destination(cfg, key);
+    const replayed = h.delivery === 'read_back';
+    if (h.delivery === 'no_receipt') {
+      publishLocal(file, output);
+      const receipt = { version, sha256: h.artifact.sha256, check: method, seal: digest([version,method]) };
+      kvSetLossless(db, 'received:' + key, receipt);
+      inspectLocal(db, cfg, current);
+    }
+    if (h.delivery !== 'read_back' || h.verified_by !== method) {
+      throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
+    }
+    return { id: current.task.id, file, sha256: h.artifact.sha256, check: method, replayed, delivery: h.delivery };
+  });
 }

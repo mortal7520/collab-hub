@@ -447,7 +447,7 @@ export function planningProgress(db, project, id) {
 
 // The shared projection deliberately excludes drafts, questions, reasons and paths.
 // Never run a member, select a method or trust an artifact ID without its project binding.
-export function teamProgress(db, projectDir, requestId, handoff = false) {
+export function readTeamVersion(db, projectDir, requestId, handoff) {
   if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
     throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
   }
@@ -463,35 +463,40 @@ export function teamProgress(db, projectDir, requestId, handoff = false) {
   const status = legacy ? state.status : checked.status;
   const work = state.steps.concat(checked.delivery?.steps ?? []);
   const selector = saved.selection?.task ?? checked.delivery?.selection?.task_id;
-  if (selector) work.push({ status: getTask(db, selector)?.status });
+  if (selector) {
+    const task = getTask(db, selector);
+    work.push({ stage: 'select', task_id: selector, status: task?.status, pending_remote: task?.remote_active });
+  }
   const active = activeCount(work);
   const missing = state.graph.issues.some(issue => issue.optional);
   const summary = { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
     ...(missing && { optional_missing: true }), accepted: false };
-  if (handoff) {
-    const child = checked.delivery;
-    if ((selector && !bound(db, projectDir, key, 'select', selector)) ||
-        work.some(s => s.task_id && !bound(db, projectDir, s.stage === 'repair' ? checkKey(ctx,state).key : key, s.stage, s.task_id))) {
-      throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
-    }
-    const output = legacy ? state.output : checked.output;
-    const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
-    const artifact = output && { status: legacy ? 'candidate' : 'checked',
-      sha256: sha256Hex(output), task_id: author.task_id };
-    const method = child?.method;
-    const pending = work.some(s => s.pending_remote);
-    const evidence = state.graph.artifacts;
-    const next = pending ? 'inspect_original' : active ? 'wait' : artifact ?
-      (legacy ? 'verify' : 'collect') : status === 'capability_gap' ? 'supply_input' : 'inspect_original';
-    summary.handoff = {
-      work: pending ? 'uncertain' : active ? 'running' : artifact ? 'complete' : 'incomplete',
-      artifact, evidence, next, delivery: 'no_receipt',
-      ...(method && { check: { name: method.name, revision: method.revision } }),
-      ...(child && { verification: child.graph.artifacts }),
-      ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
-    };
+  if (!handoff) return { task: summary };
+  const child = checked.delivery;
+  if (state.steps.some(s => !/^(plan|answer)-\d+$/.test(s.stage) || !bound(db, projectDir, key, s.stage, s.task_id)) ||
+      (selector && !bound(db, projectDir, key, 'select', selector)) ||
+      child?.steps.some((s,i) => i === 0 ? s.stage !== 'supplied' || s.task_id :
+        i > 1 || s.stage !== 'repair' || !bound(db, projectDir, checkKey(ctx,state).key, 'repair', s.task_id))) {
+    throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
   }
-  return summary;
+  const pending = work.some(s => s.pending_remote);
+  const output = pending || active ? null : legacy ? state.output : checked.output;
+  const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
+  const artifact = output && { status: legacy ? 'candidate' : 'checked',
+    sha256: sha256Hex(output), task_id: author.task_id };
+  const method = child?.method;
+  const evidence = state.graph.artifacts;
+  const next = pending ? 'inspect_original' : active ? 'wait' : artifact ?
+    (legacy ? 'verify' : 'collect') : status === 'capability_gap' ? 'supply_input' : 'inspect_original';
+  summary.handoff = {
+    work: pending ? 'uncertain' : active ? 'running' : artifact ? 'complete' : 'incomplete',
+    artifact, evidence, next, delivery: 'no_receipt',
+    ...(method && { check: { name: method.name, revision: method.revision } }),
+    ...(child && { verification: child.graph.artifacts }),
+    ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
+  };
+  // Only task is public. The local receiver consumes the exact body from this snapshot.
+  return { task: summary, key, output, version: digest([key, saved.fingerprint, selector, summary.handoff]) };
 }
 
 function checkKey(ctx,state) {
