@@ -7,6 +7,7 @@ import { openDb, listAgents } from '../core/db.mjs';
 import { runGoal } from '../core/goal.mjs';
 import { resolveRuntimeConfig } from '../core/config.mjs';
 import { resumeOrchestratedTask } from '../core/workflow.mjs';
+import { executeTask } from '../core/runtime.mjs';
 import { runEngineTurn } from '../drivers/index.mjs';
 
 function setup(t) {
@@ -76,6 +77,9 @@ test('the planner alone sees both independent answers and cannot restart a brows
   await assert.rejects(resumeOrchestratedTask(db,task,{cfg:job.cfg}),{code:'WEB_ANSWER_INSPECTION_ONLY'});
   db.prepare("UPDATE tasks SET finished_at=? WHERE id=?").run(new Date(Date.now()-3700000).toISOString(),task);
   assert.equal((await preview()).question_capacity,2);
+  db.prepare("UPDATE tasks SET status='created' WHERE id=?").run(task);
+  const cfg={...job.cfg,teamAnswer:{id:'gemini-ego',task:'another',dir:job.projectDir,prompt:calls[1][1]}};
+  await assert.rejects(executeTask(db,task,{cfg,testExecutor:()=>assert.fail('re-entry')}),{code:'WEB_ANSWER_INSPECTION_ONLY'});
 });
 
 test('generic web transport needs the correct task, site and full reply terminator',async t=>{
@@ -93,19 +97,30 @@ test('generic web transport needs the correct task, site and full reply terminat
     if(mode==='duplicate')result.deduplicated=true;
     if(mode==='limit')result.code=429;
     if(mode==='contradiction')result.code='TIMEOUT';
+    if(mode==='badexit')process.exitCode=2;
+    if(mode==='spaces')result.reply+='  ';
+    if(mode==='inline')result.reply=result.reply.replace('\\n','');
     if(arg('--timeout')!==(mode==='short'?'21':result.site==='muse'?'120':'25'))process.exit(1);
     console.log(JSON.stringify(result));
   `);
   const a=listAgents(db).find(a=>a.id==='gemini-ego');
-  const cfg={...job.cfg,teamAnswer:{id:a.id,driver:a.driver,family:a.family,pool}};
-  const ask=(prompt,extra)=>runEngineTurn(db,a,{cfg,intent:'review',role:'reviewer',trackKey:'t_one',cwd:job.projectDir,prompt,...extra});
+  const binding=(member,task,prompt)=>({...job.cfg,teamAnswer:{
+    id:member.id,driver:member.driver,family:member.family,pool,task,prompt,dir:job.projectDir,
+  }});
+  const ask=(prompt,extra)=>runEngineTurn(db,a,{cfg:binding(a,'t_one',prompt),intent:'review',role:'reviewer',trackKey:'t_one',cwd:job.projectDir,prompt,...extra});
   assert.equal((await ask('ok')).text,'answer');
   assert.equal((await ask('short',{totalMs:56000})).text,'answer');
   const muse=listAgents(db).find(m=>m.id==='muse-ego');
-  const bound={...job.cfg,teamAnswer:{id:muse.id,driver:muse.driver,family:muse.family,pool}};
+  const bound=binding(muse,'t_two','ok');
   const result=await runEngineTurn(db,muse,{cfg:bound,intent:'review',role:'reviewer',trackKey:'t_two',cwd:job.projectDir,prompt:'ok'});
   assert.equal(result.text,'answer');
   await assert.rejects(ask('ok',{stepMs:50000}),{code:'WEB_BUDGET_TOO_SHORT'});
-  for(const mode of ['partial','wrong','site','duplicate','contradiction'])await assert.rejects(ask(mode),{code:'INCOMPLETE_WEB_ANSWER'});
+  assert.equal((await ask('spaces')).text,'answer');
+  await assert.rejects(ask('ok',{trackKey:'t_other'}),{code:'TEAM_ROUTE_CHANGED'});
+  await assert.rejects(ask('ok',{prompt:'other'}),{code:'TEAM_ROUTE_CHANGED'});
+  await assert.rejects(ask('ok',{cwd:os.tmpdir()}),{code:'TEAM_ROUTE_CHANGED'});
+  for(const mode of ['partial','wrong','site','duplicate','inline'])await assert.rejects(ask(mode),{code:'INCOMPLETE_WEB_ANSWER'});
+  await assert.rejects(ask('contradiction'),/Bridge timeout/);
+  await assert.rejects(ask('badexit'),/Bridge exit 2/);
   await assert.rejects(ask('limit'),{code:'RATE_LIMITED'});
 });

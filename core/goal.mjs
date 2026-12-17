@@ -278,7 +278,9 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
     goal.steps.push(entry);
   }
   kvSetLossless(db, key, goal);
-  const bound = pool ? { ...cfg, teamAnswer: { id: agent.id, family: agent.family, driver: agent.driver, pool } } : cfg;
+  const bound = pool ? { ...cfg, teamAnswer: {
+    id: agent.id, family: agent.family, driver: agent.driver, pool, task: entry.task, dir, prompt,
+  } } : cfg;
   await executeOrchestratedRun(db, created, { cfg: bound, testExecutor, allowFailover: false });
   return selecting || sealContribution(db, key, goal, entry);
 }

@@ -198,6 +198,13 @@ function completeBody(reply, end) {
   return text.endsWith('\n' + end) && !body.includes(end) ? body : '';
 }
 
+function receiptError(res, receipt) {
+  const timeout = receipt?.status === 'timeout' || ['TIMEOUT', 'EGO_PROCESS_TIMEOUT'].includes(receipt?.code);
+  const cause = timeout ? 'Bridge timeout.' : Number.isInteger(res.code) && res.code !== 0
+    ? 'Bridge exit ' + res.code + '.' : 'Missing complete bound answer.';
+  return makeError('INCOMPLETE_WEB_ANSWER', cause + ' Inspect the bridge receipt before any further action.');
+}
+
 function browserReply(res, site, task, end) {
   let r;
   try { r = JSON.parse(res.stdout); } catch { /* an ambiguous receipt is not an answer */ }
@@ -207,7 +214,7 @@ function browserReply(res, site, task, end) {
     throw makeError('RATE_LIMITED', 'Browser provider rate limited this turn.');
   }
   if (!matched || !body || res.code !== 0 || r.code || r.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated) {
-    throw makeError('INCOMPLETE_WEB_ANSWER', 'Missing complete bound answer. Inspect the bridge receipt before any further action.');
+    throw receiptError(res, matched ? r : null);
   }
   return { ok: true, text: body };
 }
@@ -287,6 +294,9 @@ export async function runEngineTurn(db, agent, opts = {}) {
     throw makeError('TEAM_ROUTE_CHANGED', 'The selected independent answer route changed.');
   }
   try {
+    if (bind && (bind.task !== fullOpts.trackKey || bind.dir !== fullOpts.cwd || bind.prompt !== fullOpts.prompt)) {
+      throw makeError('TEAM_ROUTE_CHANGED', 'The selected task, directory or question changed.');
+    }
     if (typeof fullOpts.testExecutor === 'function') return await fullOpts.testExecutor(agent, fullOpts);
     const handler = DRIVER_DISPATCH[agent.driver];
     if (!handler) throw makeError('UNKNOWN_DRIVER', `Unsupported driver: ${agent.driver}`);

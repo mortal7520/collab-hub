@@ -726,7 +726,9 @@ export function isTeamWebTurn(task) {
 }
 
 function assertTurnOwner(task, cfg) {
-  if (isTeamWebTurn(task) && (!cfg.teamAnswer || task.status !== 'created' || cfg.teamAnswer.id !== task.member)) {
+  const bound = cfg.teamAnswer;
+  if (isTeamWebTurn(task) && (bound?.task !== task.id || task.status !== 'created' || bound.id !== task.member ||
+      bound.dir !== task.project_dir || bound.prompt !== task.prompt)) {
     throw makeError('WEB_ANSWER_INSPECTION_ONLY', 'A team web turn cannot be restarted.');
   }
 }
@@ -771,6 +773,7 @@ export async function executeTask(db, taskId, {
       return { kind: 'corrupt_file_set' };
     }
     if (fresh.constraints_corrupt) return { kind: 'corrupt_constraints' };
+    assertTurnOwner(fresh, cfg);
     const effClaimIntent = intent || fresh.constraints?.intent || 'implement';
     const fsClaim = inspectDeclaredFileSets(fresh.file_set, {
       projectDir: fresh.project_dir,
