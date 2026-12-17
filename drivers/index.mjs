@@ -166,24 +166,10 @@ export function selectEngine(db, {
   throw makeError('NO_AVAILABLE_ENGINE', `No eligible engine available (skipped: ${skipped.map((s) => `${s.id}:${s.reason}`).join(', ')})`);
 }
 
-async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, heartbeatMs = 60000, onSpawn, cfg }) {
+async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, onSpawn }) {
   const cmd = agent.config?.command;
   if (!cmd) throw makeError('INVALID_AGENT_CONFIG', `generic-cli agent "${agent.id}" missing command`);
   const argv = (agent.config.args || []).map((a) => String(a).replace(/\{\{prompt\}\}/g, String(prompt || '')).replace(/\{\{cwd\}\}/g, String(cwd || '')));
-  if (cfg?.teamAnswer) {
-    // The bridge may flatten partial replies into completed records. Require
-    // the actual end of this answer before admitting it to the team's graph.
-    const end = '[[end-' + trackKey + ']]';
-    const stdinText = prompt + '\n答复完成后，最后单独一行原样写 ' + end;
-    // The bridge adds 30 s to its own timeout. Leave time to persist the receipt.
-    // Gemini buffers output. Only Muse emits real polling heartbeats.
-    const silent = agent.config.site === 'gemini' ? heartbeatMs : Infinity;
-    const seconds = Math.min(120, Math.floor((Math.min(stepMs, totalMs, silent) - 35000) / 1000));
-    if (!Number.isFinite(seconds) || seconds < 20) throw makeError('WEB_BUDGET_TOO_SHORT', 'Not enough time for a web turn.');
-    const res = await runProcess(cmd, [...argv, '--task-id', trackKey, '--timeout', String(seconds), '--json'],
-      { cwd, stdinText, trackKey, stepMs, totalMs, heartbeatMs, onSpawn });
-    return browserReply(res, agent.config.site, trackKey, end);
-  }
   const res = await runProcess(cmd, argv, { cwd, stdinText: argv.some((a) => a === String(prompt || '')) ? null : String(prompt || ''), trackKey, stepMs, totalMs, onSpawn });
   if (res.code !== 0) {
     const detail = extractCliErrorTail(res, agent.id);
@@ -193,16 +179,34 @@ async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, he
   return { ok: true, text: res.stdout.trim() };
 }
 
+async function runWebAnswer({ config }, { cwd, prompt, trackKey, stepMs, totalMs, heartbeatMs = 60000, onSpawn }) {
+  // The bridge adds 30 s to its timeout. Gemini buffers output. Only Muse sends poll heartbeats.
+  const silent = config.site === 'gemini' ? heartbeatMs : Infinity;
+  const seconds = Math.min(120, Math.floor((Math.min(stepMs, totalMs, silent) - 35000) / 1000));
+  if (!Number.isFinite(seconds) || seconds < 20) throw makeError('WEB_BUDGET_TOO_SHORT', 'Not enough time for a web turn.');
+  const end = '[[end-' + trackKey + ']]';
+  const stdinText = prompt + '\n答复完成后，最后单独一行原样写 ' + end;
+  const argv = [...config.args.slice(0, -1), cwd, '--task-id', trackKey, '--timeout', String(seconds), '--json'];
+  const res = await runProcess(config.command, argv, { cwd, stdinText, trackKey, stepMs, totalMs, heartbeatMs, onSpawn });
+  return browserReply(res, config.site, trackKey, end);
+}
+
+// The bridge may flatten partial replies into completed records.
+function completeBody(reply, end) {
+  const text = typeof reply === 'string' ? reply.trim() : '';
+  const body = text.slice(0, -end.length).trimEnd();
+  return text.endsWith('\n' + end) && !body.includes(end) ? body : '';
+}
+
 function browserReply(res, site, task, end) {
   let r;
   try { r = JSON.parse(res.stdout); } catch { /* an ambiguous receipt is not an answer */ }
-  const text = typeof r?.reply === 'string' ? r.reply.trim() : '';
-  const body = text.slice(0, -end.length).trimEnd();
-  if (r?.task_id === task && r.site === site && ['RATE_LIMITED','429','QUOTA_EXCEEDED'].includes(String(r.code))) {
+  const matched = r?.task_id === task && r.site === site;
+  const body = completeBody(r?.reply, end);
+  if (matched && ['RATE_LIMITED','429','QUOTA_EXCEEDED'].includes(String(r.code))) {
     throw makeError('RATE_LIMITED', 'Browser provider rate limited this turn.');
   }
-  if (res.code !== 0 || r?.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated ||
-      r.site !== site || r.task_id !== task || !text.endsWith('\n' + end) || !body || body.includes(end)) {
+  if (!matched || !body || res.code !== 0 || r.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated) {
     throw makeError('INCOMPLETE_WEB_ANSWER', 'Missing complete bound answer. Inspect the bridge receipt before any further action.');
   }
   return { ok: true, text: body };
@@ -220,7 +224,7 @@ const DRIVER_DISPATCH = Object.freeze({
   'dots-github': (db, a, o) => runDotsGithubTurn(db, { ...o, approvalId: o.approvalId ?? a.config?.approval_id ?? null, dryRun: Boolean(o.dryRun || a.config?.dry_run), repoName: a.config?.repo_name }),
   'codync-acp': (_db, a, o) => runCodyncTurn({ ...o, botName: o.botName || null, defaultBot: a.config?.bot || null, roleBots: a.config?.role_bots || null }),
   'magpie-api': (_db, a, o) => runMagpieTurn(a, o),
-  'generic-cli': (_db, a, o) => runGenericCli(a, o),
+  'generic-cli': (_db, a, o) => o.cfg?.teamAnswer ? runWebAnswer(a, o) : runGenericCli(a, o),
 });
 
 const DEFAULT_TURN_MS = Object.freeze({ stepMs: 180000, totalMs: 300000 });

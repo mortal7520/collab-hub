@@ -383,6 +383,15 @@ function goalFingerprint(identity, team, fromTeam, requestId) {
   return team ? digest(['team', identity]) : identity;
 }
 
+function answerPool({ cfg, scope, groupCount }, team, fromTeam) {
+  if (!team || groupCount || fromTeam !== undefined) return;
+  const pool = cfg?.integrations?.publicTeam;
+  if (typeof pool?.projectDir !== 'string' || !path.isAbsolute(pool.projectDir) ||
+      projectScope(path.resolve(pool.projectDir)) !== scope) return;
+  if (!Array.isArray(pool.reviewers)) throw makeError('INVALID_TEAM_POOL', 'Expected a reviewer list.');
+  return pool;
+}
+
 async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
   execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
   const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
@@ -391,14 +400,7 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   }
   const fingerprint = goalFingerprint(identity, team, fromTeam, requestId);
   const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider, draft, fingerprint, groupCount };
-  // Only a direct, standalone goal can use a host-designated public project.
-  // No inherited evidence, implementation plans, repair or synthesis go to the web.
-  const pool = cfg?.integrations?.publicTeam;
-  if (team && !groupCount && fromTeam === undefined && typeof pool?.projectDir === 'string' &&
-      path.isAbsolute(pool.projectDir) && projectScope(path.resolve(pool.projectDir)) === scope) {
-    if (!Array.isArray(pool.reviewers)) throw makeError('INVALID_TEAM_POOL', 'Expected a reviewer list.');
-    ctx.pool = pool;
-  }
+  ctx.pool = answerPool(ctx, team, fromTeam);
   const inspect = saved => inspectGoal(db, saved, ctx);
   const prior = kvGet(db, key);
   if (prior) {
