@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { nowIso, PKG_VERSION, REPO_ROOT } from '../core/config.mjs';
 import { kvGet, listAgents, verifyAuditChain } from '../core/db.mjs';
-import { decideApproval, listApprovals, requireApproval } from '../core/gates.mjs';
+import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeSandboxCached } from '../core/sandbox.mjs';
@@ -27,8 +27,7 @@ const START_BODY_KEYS = new Set(['plan_handle', 'form']);
 const httpErr = (status, code, msg) => Object.assign(new Error(msg), { status_code: status, code });
 const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const plannedTasks = (created) => created.tasks || [created.task];
-const planContext = (req, isPaired) => ({
-  paired: Boolean(isPaired(req)),
+const planContext = (req) => ({
   origin: String(req.headers.origin || '').toLowerCase(),
   host: String(req.headers.host || '').toLowerCase(),
 });
@@ -44,11 +43,11 @@ function dispatchOrchestratedRun({ db, cfg, broadcast, testExecutor }, created, 
     });
 }
 
-function savePendingPlan(pendingPlans, req, isPaired, created, body) {
+function savePendingPlan(pendingPlans, req, created, body) {
   if (pendingPlans.size >= 32) pendingPlans.delete(pendingPlans.keys().next().value);
   const { execute: _e, issue_plan_handle: _i, ...form } = body;
   const handle = randomUUID();
-  pendingPlans.set(handle, { created, form, context: planContext(req, isPaired) });
+  pendingPlans.set(handle, { created, form, context: planContext(req) });
   return handle;
 }
 
@@ -120,7 +119,7 @@ async function buildUsageLive(db, cfg) {
 }
 
 async function handleGetRoutes(ctx, req, res, p, url) {
-  const { db, cfg, sendJson, isPaired, sseClients, startedAt, boundPort } = ctx;
+  const { db, cfg, sendJson, sseClients, startedAt, boundPort } = ctx;
   if (p === '/' || p === '/index.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(fs.readFileSync(UI_HTML_PATH, 'utf8'));
@@ -139,7 +138,7 @@ async function handleGetRoutes(ctx, req, res, p, url) {
     const [mail, ultraBurn] = await Promise.all([checkMailHubAvailable(cfg), probeUltraBurnAsync(cfg)]);
     const verify = url.searchParams.get('verify_tools') === '1' ? verifyTools({ cfg, writeStatus: false }) : null;
     sendJson(res, 200, {
-      ok: true, version: PKG_VERSION, ts: nowIso(), paired: isPaired(req),
+      ok: true, version: PKG_VERSION, ts: nowIso(),
       agents: listAgents(db), local_surfaces: probeLocalSurfaces(cfg),
       sandbox: probeSandboxCached(cfg, process.env, { skipWsl: true }),
       ...(ultraBurn.available ? { ultra_burn: ultraBurn } : {}),
@@ -192,14 +191,14 @@ async function handleRunControlPost(ctx, req, res, p) {
 }
 
 async function handleRunStartPost(ctx, req, res, p, url) {
-  const { db, readJsonBody, sendJson, broadcast, isPaired, pendingPlans } = ctx;
+  const { db, readJsonBody, sendJson, broadcast, pendingPlans } = ctx;
   const taskId = decodeURIComponent(p.split('/')[3]);
   const body = await readJsonBody(req);
   assertStartBody(body, url);
   const entry = pendingPlans.get(body.plan_handle);
   if (!entry) throw httpErr(409, 'PLAN_NOT_AVAILABLE', 'Planned run handle is invalid, expired, or already consumed');
   if (entry.created.task.id !== taskId) throw httpErr(403, 'PLAN_TASK_MISMATCH', 'Planned run handle does not match the requested task');
-  if (!isDeepStrictEqual(entry.context, planContext(req, isPaired))) {
+  if (!isDeepStrictEqual(entry.context, planContext(req))) {
     throw httpErr(403, 'PLAN_CONTEXT_MISMATCH', 'Planned run handle is bound to a different origin or session context');
   }
   if (!isDeepStrictEqual(body, { plan_handle: body.plan_handle, form: entry.form })) {
@@ -236,7 +235,7 @@ async function handleGatePost(ctx, req, res) {
 }
 
 async function handlePostRoutes(ctx, req, res, p, url) {
-  const { db, cfg, readJsonBody, sendJson, broadcast, guards, isPaired, pendingPlans, pairSession, verifyHumanPresence } = ctx;
+  const { db, cfg, readJsonBody, sendJson, broadcast, guards, pendingPlans } = ctx;
   if (p === '/api/runs') {
     guards.assertPostGuard(req);
     const body = await readJsonBody(req);
@@ -265,7 +264,7 @@ async function handlePostRoutes(ctx, req, res, p, url) {
     if (body.execute) {
       dispatchOrchestratedRun(ctx, created, execution);
     } else if (body.issue_plan_handle === true && pendingPlans) {
-      planHandle = savePendingPlan(pendingPlans, req, isPaired, created, body);
+      planHandle = savePendingPlan(pendingPlans, req, created, body);
     }
     const { _meta, ...pub } = created;
     broadcast('task', { id: created.task.id, status: created.task.status });
@@ -280,27 +279,6 @@ async function handlePostRoutes(ctx, req, res, p, url) {
   if (/^\/api\/runs\/[^/]+\/(steer|cancel|resume)$/.test(p)) {
     guards.assertPostGuard(req);
     await handleRunControlPost(ctx, req, res, p);
-    return true;
-  }
-  if (p === '/api/pair') {
-    guards.assertStrictBrowserPost(req);
-    const body = await readJsonBody(req);
-    const cookieHeader = await pairSession(body);
-    sendJson(res, 200, { ok: true, paired: true }, { 'Set-Cookie': cookieHeader });
-    return true;
-  }
-  if (p === '/api/approvals') {
-    guards.assertStrictBrowserPost(req);
-    guards.assertHumanSessionCookie(req);
-    const body = await readJsonBody(req);
-    const presence = await verifyHumanPresence(`CollabHub Tier-2 ${body.decision || 'decision'} for ${body.approval_id || ''}`);
-    if (presence.available && !presence.verified) {
-      throw Object.assign(new Error(`Human presence verification failed (${presence.reason || 'denied'})`), { status_code: 403, code: 'HUMAN_PRESENCE_FAILED' });
-    }
-    const verifiedActor = (presence.available && presence.verified) ? 'human:winhello' : 'human:ui';
-    const approval = decideApproval(db, body.approval_id, { decision: body.decision, verifiedActor, note: body.note || '' });
-    broadcast('approval', { id: approval.id, status: approval.status });
-    sendJson(res, 200, { ok: true, approval });
     return true;
   }
   if (p === '/api/gate') { guards.assertStrictBrowserPost(req); await handleGatePost(ctx, req, res); return true; }

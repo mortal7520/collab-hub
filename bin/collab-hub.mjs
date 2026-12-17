@@ -153,12 +153,9 @@ async function main() {
   if (cmd === 'serve') {
     const port = Number(flags.port || cfg.port);
     const runCfg = { ...cfg, port };
-    const { server, getPairingCode } = createHttpServer(db, runCfg);
+    const { server } = createHttpServer(db, runCfg);
     server.listen(port, runCfg.host, () => {
       process.stdout.write(`CollabHub v${PKG_VERSION} listening on http://${runCfg.host}:${port} (db=${runCfg.dbPath})\n`);
-      process.stdout.write(process.stdout.isTTY
-        ? `One-time browser pairing code (console only): ${getPairingCode()}\n`
-        : 'Browser pairing: unlock via Windows Hello in Web UI (pairing code hidden from log files)\n');
     });
     const stop = () => { server.close(() => { db.close(); process.exit(0); }); };
     process.on('SIGINT', stop);
@@ -172,7 +169,7 @@ async function main() {
       out(result);
       if ((cmd === 'goal' && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
     } else {
-      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | steer | approve | merge | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
+      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | steer | approve list | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
     }
   } finally {
     closeBatonPool();

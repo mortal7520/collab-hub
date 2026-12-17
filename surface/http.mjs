@@ -1,7 +1,5 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
-import { verifyWindowsHelloConsent } from '../core/gates.mjs';
 import { startReconciler } from '../core/reconcile.mjs';
 import { routeHttpRequest } from './http-routes.mjs';
 
@@ -38,48 +36,13 @@ function readJsonBody(req) {
   });
 }
 
-function parseCookies(header) {
-  const out = {};
-  for (const part of String(header || '').split(';')) {
-    const eq = part.indexOf('=');
-    if (eq > 0) {
-      const rawVal = part.slice(eq + 1).trim();
-      try { out[part.slice(0, eq).trim()] = decodeURIComponent(rawVal); }
-      catch { out[part.slice(0, eq).trim()] = rawVal; }
-    }
-  }
-  return out;
-}
-
-function safeTokenMatch(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
-  const ba = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
-}
-
-function makePairingCode() {
-  const hex = randomBytes(4).toString('hex').toUpperCase();
-  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
-}
-
-/**
- * Hardened loopback HTTP server:
- * - Zero token leakage on GET / or disk (one-time console code or Windows Hello -> HttpOnly cookie)
- * - Strict Host + exact-port Origin + Sec-Fetch-Site: same-origin + X-CollabHub-CSRF: 1 + application/json
- */
 export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
   startLoop = true,
   reconcileIntervalMs = 15000,
-  verifyHumanPresence = (msg) => verifyWindowsHelloConsent(msg),
   testExecutor = null,
 } = {}) {
   const sseClients = new Set();
   const pendingPlans = new Map();
-  const humanSessionToken = randomBytes(32).toString('hex');
-  let pairingCode = makePairingCode();
-  let pairingCodeUsed = false;
-  let pairFailures = 0;
   let boundPort = cfg.port;
 
   const broadcast = (event, data) => {
@@ -89,8 +52,6 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
 
   const allowedHosts = () => new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`]);
   const allowedOrigins = () => new Set([`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`, `http://[::1]:${boundPort}`]);
-  const isPaired = (req) => safeTokenMatch(parseCookies(req.headers.cookie).ch_human_session, humanSessionToken);
-
   const guards = {
     assertHost(req) {
       const host = String(req.headers.host || '').toLowerCase();
@@ -116,30 +77,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
         throw Object.assign(new Error('Missing X-CollabHub-CSRF: 1 header'), { status_code: 403, code: 'CSRF_REQUIRED' });
       }
     },
-    assertHumanSessionCookie(req) {
-      if (!isPaired(req)) {
-        throw Object.assign(new Error('Paired human browser session cookie required (pair via /api/pair first)'), { status_code: 403, code: 'HUMAN_AUTH_REQUIRED' });
-      }
-    },
   };
-
-  async function pairSession(body) {
-    if (body.mode === 'winhello') {
-      const presence = await verifyHumanPresence('CollabHub: Pair browser session for Tier-2 approvals');
-      if (!presence.available) throw Object.assign(new Error(`Windows Hello unavailable (${presence.reason || 'n/a'})`), { status_code: 400, code: 'WINHELLO_UNAVAILABLE' });
-      if (!presence.verified) throw Object.assign(new Error(`Windows Hello verification failed (${presence.reason || 'denied'})`), { status_code: 403, code: 'HUMAN_PRESENCE_FAILED' });
-    } else {
-      if (pairFailures >= 5) throw Object.assign(new Error('Pairing locked after too many failed attempts'), { status_code: 429, code: 'PAIRING_LOCKED' });
-      const supplied = String(body.code || '').trim().toUpperCase();
-      if (pairingCodeUsed || !safeTokenMatch(supplied, pairingCode)) {
-        pairFailures += 1;
-        if (pairFailures >= 5) pairingCode = makePairingCode();
-        throw Object.assign(new Error('Invalid or already-consumed one-time pairing code'), { status_code: 403, code: 'INVALID_PAIRING_CODE' });
-      }
-      pairingCodeUsed = true;
-    }
-    return `ch_human_session=${humanSessionToken}; HttpOnly; SameSite=Strict; Path=/`;
-  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -148,10 +86,10 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
       guards.assertHost(req);
       await routeHttpRequest({
         db, cfg, boundPort, startedAt: STARTED_AT, sseClients, pendingPlans, testExecutor,
-        sendJson, readJsonBody, broadcast, isPaired, guards, pairSession, verifyHumanPresence,
+        sendJson, readJsonBody, broadcast, guards,
       }, req, res);
     } catch (err) {
-      const status = err.status_code || (err.code === 'APPROVAL_REQUIRED' ? 403 : 400);
+      const status = err.status_code || (err.code === 'DELIVERY_NOT_AUTHORIZED' ? 403 : 400);
       sendJson(res, status, { ok: false, code: err.code || 'ERROR', error: err.message, ...(err.approval_id ? { approval_id: err.approval_id } : {}) });
     }
   });
@@ -164,5 +102,5 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
     sseClients.clear();
   });
 
-  return { server, reconciler, broadcast, getPairingCode: () => (pairingCodeUsed ? null : pairingCode) };
+  return { server, reconciler, broadcast };
 }

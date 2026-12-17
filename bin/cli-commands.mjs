@@ -100,7 +100,7 @@ const DB_COMMANDS = Object.freeze({
   steer: (db, sub, f, cfg) => (f.cancel ? { task: cancelTask(db, sub, f.reason || 'cancelled_via_cli') } : steerTask(db, sub, String(f.message || ''), cfg)),
   approve: (db, sub, f) => {
     if ((sub === 'list' || !sub) && !f.decision) return { approvals: listApprovals(db, { limit: 50 }) };
-    throw makeError('CLI_APPROVAL_REMOVED', 'CLI approval decisions are disabled to prevent PTY agent self-approval; decide approvals in the paired Web UI with Windows Hello.', { status_code: 403 });
+    throw makeError('CLI_APPROVAL_REMOVED', 'CLI callers cannot issue grants. Inspect the local delivery record.', { status_code: 403 });
   },
   merge: (db, sub, f, cfg) => mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub, baseRef: f.base || 'main', approvalId: f.approval || null, actor: 'cli', surface: 'cli', cfg }),
   preview: (_db, sub, f, cfg) => previewMergeWithWeave(f.repo || cfg.workspaceRoot, f.branch || sub, cfg),

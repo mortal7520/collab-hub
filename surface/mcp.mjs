@@ -17,7 +17,7 @@ import { runBlindReview } from '../adapters/review.mjs';
 const MCP_TOOLS = Object.freeze([
   {
     name: 'collab_status',
-    description: 'Inspect fleet engines (3-state honest health), local surfaces, cooldowns, pending Tier-2 approvals, recent runs, and verified OSS tools.',
+    description: 'Inspect fleet engines (3-state honest health), local surfaces, cooldowns, legacy request history, recent runs, and verified OSS tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -54,7 +54,7 @@ const MCP_TOOLS = Object.freeze([
         sandbox_profile: { type: 'string', enum: ['review', 'implement', 'strict'], description: 'Optional OS sandbox profile from sandbox.json.' },
         allow_failover: { type: 'boolean', description: 'Allow 429 failover even when member is explicitly pinned.' },
         execute: { type: 'boolean', description: 'When false (default), returns plan/task without spawning.' },
-        approval_id: { type: 'string', description: 'Optional human-granted Tier-2 external_send approval_id for cloud/Dots dispatch.' },
+        approval_id: { type: 'string', description: 'Existing scoped external_send reference for cloud/Dots dispatch. No authority is granted by this field.' },
         dry_run: { type: 'boolean', description: 'When true, generates cloud/Dots handoff packet without publishing externally.' },
         max_ci_rounds: { type: 'integer', minimum: 1, maximum: 2 },
       },
@@ -89,7 +89,7 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'collab_approve',
-    description: 'List pending Tier-2 approvals or invoke a Tier-2 gated action using an approval_id granted by a human via Web UI (agents cannot self-approve).',
+    description: 'Inspect protected action records or check a scoped operation. Requests cannot issue grants.',
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -211,7 +211,7 @@ async function handleSteer(db, args, cfg) {
 
 function handleApprove(db, args, cfg) {
   if (args.action === 'decide') {
-    throw makeError('MCP_SELF_APPROVAL_FORBIDDEN', 'Agents cannot decide approvals via MCP; human must approve in Web UI');
+    throw makeError('MCP_SELF_APPROVAL_FORBIDDEN', 'MCP callers cannot issue grants');
   }
   if (args.action === 'list') return { approvals: listApprovals(db, { limit: 50 }) };
   if (args.action === 'merge_worktree') {
