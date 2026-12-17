@@ -36,6 +36,9 @@ test('checked delivery repairs once across families, learns without copying, ins
   assert.equal(r.output, 'fixed');
   assert.equal(r.accepted, false);
   assert.deepEqual(checks, ['first','fixed']);
+  const [first,fix] = r.steps.map(s => s.task_id);
+  assert.deepEqual(r.graph.issues, [{artifact:first, reason:'revise', rules:[2], resolved_by:fix}]);
+  assert.deepEqual(r.graph.artifacts[1].inputs,[first]);
   assert.deepEqual(inputs.map(i=>[i.member,i.intent]), [['codex','review'],['agy','review']]);
   assert.match(inputs[1].prompt, /first/);
   assert.deepEqual((await runGoal(db,opts)).steps, r.steps);
@@ -398,4 +401,16 @@ test('incompatible goals cannot open a source-aware check or cause work for it',
     assert.deepEqual(preview.stages,[]);
     assert.equal(calls.length,0);
   }
+});
+
+test('a repair cannot outlive the checked source and cannot restart on inspection', async t=>{
+  const {db,opts,inputs,checks} = lab(t);
+  const result = await runGoal(db,opts);
+  db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('changed',result.steps[0].task_id);
+  const replay = await runGoal(db,opts);
+  assert.deepEqual(replay.graph.issues.map(i=>i.reason),['GOAL_OUTPUT_CHANGED','GOAL_INPUT_CHANGED']);
+  assert.equal(replay.output,null);
+  assert.equal(replay.steps[1].output,null);
+  assert.equal(inputs.length,2);
+  assert.equal(checks.length,2);
 });

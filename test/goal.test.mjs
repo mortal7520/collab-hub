@@ -188,8 +188,13 @@ test('legacy goals remain inspectable without retroactively certifying new unsea
   const initial=await runGoal(db,opts);
   const {key,value_json}=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%'").get();
   const data=JSON.parse(value_json);
-  for(const step of data.steps) delete step.seal;
+  data.steps[1].seal = null;
   const save=()=>db.prepare('UPDATE kv SET value_json=? WHERE key=?').run(JSON.stringify(data),key);
+  save();
+  const pending = await runGoal(db,opts);
+  assert.equal(pending.ok,false);
+  assert.equal(pending.steps[1].error_code,'UNSEALED_GOAL_OUTPUT');
+  for(const step of data.steps) delete step.seal;
   save();
   assert.equal((await runGoal(db,opts)).ok,false);
   delete data.sealed;
@@ -198,4 +203,28 @@ test('legacy goals remain inspectable without retroactively certifying new unsea
   assert.deepEqual(legacy.steps,initial.steps);
   assert.equal(legacy.inspection_only,true);
   assert.equal(calls.length,3);
+});
+
+test('preserve an independent alternative even after a sibling and the dependent result become unusable', async t => {
+  const {db, opts} = fixture(t);
+  let turns = 0;
+  const job = {...opts, testExecutor: async () => ({
+    ok:true, text:++turns === 1 ? 'first version' : 'other approach',
+  })};
+  const result = await runGoal(db,job);
+  const [a,b,c] = result.steps.map(s=>s.task_id);
+  assert.deepEqual(result.graph.branches,[a,b]);
+  assert.deepEqual(result.graph.artifacts.map(i=>i.inputs),[['goal'],['goal'],[a,b]]);
+  assert.deepEqual(result.graph.artifacts[2].same_as,[b]);
+  assert.doesNotMatch(JSON.stringify(result.graph), /other approach|first version/);
+  assert.equal(result.accepted,false);
+  db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('edited',a);
+  const replay = await runGoal(db,job);
+  assert.equal(replay.status,'incomplete');
+  assert.deepEqual(replay.steps.map(s=>s.output),[null,'other approach',null]);
+  assert.deepEqual(replay.graph.branches,[b]);
+  assert.deepEqual(replay.graph.issues,[
+    {artifact:a,reason:'GOAL_OUTPUT_CHANGED'},{artifact:c,reason:'GOAL_INPUT_CHANGED'},
+  ]);
+  assert.equal(turns,3);
 });

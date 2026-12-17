@@ -4,6 +4,14 @@ The lead chooses the work and retains final responsibility for its quality. Use 
 
 For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Independent code review and the installed delivery policy still apply.
 
+## Finding the original contribution
+
+For a new executed goal, match each `graph.artifacts[].id` to the task ID in `steps`. A supplied draft has the local ID `supplied`. The graph points to existing text and keeps no second copy. Its source fingerprint identifies the request within this goal. The digest checks the text against the stored receipt, without authenticating the author.
+
+For open questions, both original branches start with the goal. The second contributor does not see the first version. Synthesis reads both and may use either unchanged. Its `same_as` lists exact text matches only. When one original changes, inspection with the same request and ID hides that text and the dependent synthesis. The independent alternative remains in `steps`. An intact branch can still be wrong. A candidate is never automatically accepted.
+
+For checked work, `graph.issues` links a failed rule to the specific draft and records `resolved_by` only after a passing repair. A preview suggests members. An unstarted automatic role may move to an eligible member at dispatch. Explicit choices and already dispatched work stay fixed. Repeating the request only inspects records. Older goals remain readable without a reconstructed graph.
+
 ## Host installation
 
 Only host operators install checks. Put a reviewed, standalone Node ESM file in `<appRoot>/local/goal-checks/<name>.mjs`. Choose a short lowercase name, starting with a letter. Set the host process variable `COLLAB_HUB_CHECK_<NAME>_SHA256` to the expected lowercase hex digest of the reviewed bytes. Capitalize the name and replace hyphens with underscores for this variable. Do not derive the pin from a downloaded file at run time.
