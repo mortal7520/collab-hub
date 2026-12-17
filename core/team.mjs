@@ -55,6 +55,13 @@ function readPlan(steps) {
 
 // Recompute from sealed decisions. Index by the assigned question, never by
 // successful answers: failure of answer-0 must not change what answer-1 means.
+function answerIssue(known, artifact, step) {
+  if (!known) return 'UNBOUND_QUESTION';
+  if (artifact.valid) return null;
+  if (step.error_code) return step.error_code;
+  return step.status === 'completed' ? 'MISSING_GOAL_OUTPUT' : step.status || 'missing';
+}
+
 function linkAnswers(graph, decisions, steps) {
   const ordered = decisions.flatMap(plan =>
     (plan.selected ?? []).map(question => ({ plan: plan.task_id, question })));
@@ -68,7 +75,7 @@ function linkAnswers(graph, decisions, steps) {
     links[step.task_id] = {
       member: step.member, plan: known ? source.plan : null, question: known ? source.question : null,
       usable: Boolean(known && artifact.valid),
-      issue: known ? (step.error_code || (artifact.valid ? null : step.status || 'missing')) : 'UNBOUND_QUESTION',
+      issue: answerIssue(known, artifact, step),
       input_to: graph.artifacts.filter(a => a.stage.startsWith('plan-') && a.inputs.includes(step.task_id)).map(a => a.id),
     };
   }
@@ -76,24 +83,16 @@ function linkAnswers(graph, decisions, steps) {
 }
 
 function openQuestions(decisions) {
-  const proposed = new Map();
-  const asked = new Set();
-  for (const plan of decisions) {
-    if (plan.action !== 'ask') continue;
-    for (const raw of plan.questions ?? []) {
-      const question = typeof raw === 'string' ? raw.trim() : '';
-      if (question && !proposed.has(question)) proposed.set(question, plan.task_id ?? null);
-    }
-    for (const raw of plan.selected ?? []) {
-      const question = typeof raw === 'string' ? raw.trim() : '';
-      if (question) asked.add(question);
+  // readPlan has validated questions and already trimmed the selected ones.
+  const asked = new Set(decisions.flatMap(d => d.selected ?? []));
+  const pending = new Map();
+  for (const { task_id, questions = [] } of decisions) {
+    for (const raw of questions) {
+      const question = raw.trim();
+      if (!asked.has(question) && !pending.has(question)) pending.set(question, task_id);
     }
   }
-  const open = [];
-  for (const [question, plan] of proposed) {
-    if (!asked.has(question)) open.push({ question, plan });
-  }
-  return open;
+  return Array.from(pending, ([question, plan]) => ({ question, plan }));
 }
 
 // Rebuild the decision trail from the same sealed turns used by the main goal.
@@ -120,7 +119,7 @@ function planningBrief(prompt, state, width) {
   const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
     question: asked[i], answer: s.output,
   }));
-  const open_questions = state.open_questions ?? openQuestions(state.decisions);
+  const { open_questions } = state;
   const instruction = [
     guard, '你负责解决原问题。自己定义可核验的成功条件、拆出未知点，优先问会改变决策的那个。让成员挑战前提、尝试不同解法。',
     '每次按新证据更新未解问题，说明上一份回答如何改变判断。不要凑人数或重复已问问题。不能改原目标。只输出一个 JSON 对象。',

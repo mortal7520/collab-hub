@@ -412,6 +412,7 @@ async function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, t
     prompt: brief, projectDir, requestId: planningId, team: true, execute: true, cfg, testExecutor,
   });
   const record = { request_id: planningId, status: plan.status, stop: plan.stop, graph: plan.graph,
+    open_questions: plan.open_questions,
     turns: plan.steps.map(s => ({ task_id: s.task_id, member: s.member, stage: s.stage })),
     decisions: plan.decisions.map(({ candidate, ...decision }) => decision) };
   if (plan.inspection_only || plan.status !== 'candidate' || !plan.output) return { record };

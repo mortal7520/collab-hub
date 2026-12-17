@@ -304,6 +304,19 @@ test('team proposals cannot authorize actions or loop on the same question',asyn
   await assert.rejects(runDbCommand(db,'run',null,{team:true,prompt:'x'},opts.cfg),{code:'INVALID_GOAL'});
 });
 
+function checkQuestionLinks(result,mode) {
+  const links=result.graph.answers;
+  const [plan,a,b]=result.steps;
+  assert.equal(links[a.task_id].question,'first question');
+  assert.equal(links[a.task_id].usable,mode==='together');
+  assert.equal(links[a.task_id].issue,mode==='together'?null:mode);
+  assert.deepEqual(links[b.task_id],{
+    member:b.member,plan:plan.task_id,question:'second question',usable:true,issue:null,
+    input_to:mode==='together'?[result.steps[3].task_id]:[],
+  });
+  assert.doesNotMatch(JSON.stringify(links),/private-first|independent-second/);
+}
+
 test('two independently assigned questions share the same plan but not answers or failure',async t=>{
   const {db,opts}=fixture(t);
   const first=JSON.stringify({action:'ask',criterion:'adequate',reason:'two independent problems',
@@ -327,16 +340,7 @@ test('two independently assigned questions share the same plan but not answers o
       assert.doesNotMatch(turns[2].prompt,/first question|private-first/);
       assert.deepEqual(result.graph.artifacts[2].inputs,[result.steps[0].task_id]);
       assert.ok(result.graph.branches.includes(result.steps[2].task_id));
-      const links=result.graph.answers;
-      const [plan,a,b]=result.steps;
-      assert.equal(links[a.task_id].question,'first question');
-      assert.equal(links[a.task_id].usable,mode==='together');
-      assert.equal(links[a.task_id].issue,mode==='together'?null:mode);
-      assert.deepEqual(links[b.task_id],{
-        member:b.member,plan:plan.task_id,question:'second question',usable:true,issue:null,
-        input_to:mode==='together'?[result.steps[3].task_id]:[],
-      });
-      assert.doesNotMatch(JSON.stringify(links),/private-first|independent-second/);
+      checkQuestionLinks(result,mode);
     }
     if(count===4){
       assert.match(turns[3].prompt,/private-first/);
@@ -379,4 +383,26 @@ test('a confirmed subscription failure preserves independent work and the next p
   assert.deepEqual(ready.decisions[0].selected,['backend SQLite']);
   assert.deepEqual((await runGoal(db,next)).decisions,ready.decisions);
   assert.equal(turns.length,3);
+});
+
+test('carry unasked questions with their earliest origin without spending another turn',async t=>{
+  const {db,opts}=fixture(t);
+  const ask=questions=>JSON.stringify({action:'ask',criterion:'inspect',questions,next:0,reason:'explore'});
+  const replies=[ask(['first','second',' third ','second']),'answer A',
+    ask([' second ','third','fourth','first']),'answer B',
+    JSON.stringify({action:'finish',candidate:'done',reason:'enough'})];
+  const prompts=[];
+  const job={...opts,team:true,testExecutor:async(a,o)=>{
+    prompts.push(o.prompt);
+    return {ok:true,text:replies.shift()};
+  }};
+  const result=await runGoal(db,job);
+  const [first,,second]=result.steps;
+  const expected=[{question:'third',plan:first.task_id},{question:'fourth',plan:second.task_id}];
+  assert.equal(result.status,'candidate');
+  assert.deepEqual(result.open_questions,expected);
+  assert.deepEqual(JSON.parse(prompts[4].split('\n').at(-1)).open_questions,expected);
+  assert.doesNotMatch(prompts[3],/first|third|fourth/);
+  assert.deepEqual((await runGoal(db,job)).open_questions,expected);
+  assert.equal(prompts.length,5);
 });

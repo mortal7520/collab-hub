@@ -241,7 +241,7 @@ test('one team request turns evidence into isolated work and a fresh blind revie
     fileSets:[['data.txt']],verifyCmd:'node --version',member:'codex',reviewerMember:'claude',executeReview:true};
   const actions=[];
   const replies=[
-    JSON.stringify({action:'ask',criterion:'valid data',questions:['identify the constraint'],next:0,reason:'inspect'}),
+    JSON.stringify({action:'ask',criterion:'valid data',questions:['identify the constraint','can this scale?'],next:0,reason:'inspect'}),
     'independent constraint',
     JSON.stringify({action:'finish',candidate:'keep the key',reason:'constraint'}),
     'done',
@@ -276,6 +276,9 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   assert.deepEqual(JSON.parse(rpc.result.content[0].text),{inspection_only:true,replayed:true,task_id:result.task.id});
   const receipt=await runDbCommand(db,'poll',result.task.id,{},cfg);
   assert.deepEqual(receipt.task.delegation.team,result.review.team);
+  const team=receipt.task.delegation.team;
+  assert.deepEqual(team.open_questions,[{question:'can this scale?',plan:team.turns[0].task_id}]);
+  assert.doesNotMatch(prompts[3],/can this scale/);
   const id=result.task.id;
   const key='delegate:'+id;
   const original=kvGet(db,key);
