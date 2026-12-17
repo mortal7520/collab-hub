@@ -1,6 +1,6 @@
 import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
-import { runGoal } from '../core/goal.mjs';
+import { delegate, runGoal } from '../core/goal.mjs';
 import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
@@ -11,7 +11,7 @@ import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
 import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
-import { resumeOrchestratedTask, runDelegatePipeline, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
+import { resumeOrchestratedTask, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
 import { extractMuseToolsEnvelope } from '../drivers/muse.mjs';
 import { retrieveCavemanHandle, selectAffectedTests } from '../adapters/diff.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -66,7 +66,8 @@ const DB_COMMANDS = Object.freeze({
     }
     const prompt = String(f.prompt || sub || '').trim();
     if (!prompt) throw new Error('Usage: collab-hub delegate --prompt "..." [--repo <dir>] [--member auto] [--verify "..."]');
-    return runDelegatePipeline(db, {
+    return delegate(db, {
+      team: f.team,
       repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt, requestId: f['request-id'],
       requiredCapabilities: parseList(f.caps), member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
       verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: typeof f.spec === 'string' ? f.spec : '',

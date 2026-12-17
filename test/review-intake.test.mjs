@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runBlindReview } from '../adapters/review.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
+import { delegate } from '../core/goal.mjs';
 import { openDb } from '../core/db.mjs';
 import { runDelegatePipeline } from '../core/workflow.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
@@ -231,4 +232,69 @@ test('no diff, changed base and failed verification stop before review',async t=
       assert.equal(task.delegation.error_code,id==='empty'?'REVIEW_EMPTY_DIFF':'REVIEW_REF_CHANGED');
     }
   }
+});
+
+test('one team request turns evidence into isolated work and a fresh blind review',async t=>{
+  const {db,cfg,repoDir}=fixture(t);
+  cfg.mailUrl='http://127.0.0.1:1';
+  const opts={cfg,repoDir,team:true,requestId:'team-chain',prompt:'edit data',
+    fileSets:[['data.txt']],verifyCmd:'node --version',member:'codex',reviewerMember:'claude',executeReview:true};
+  const actions=[];
+  const replies=[
+    JSON.stringify({action:'ask',criterion:'valid data',questions:['identify the constraint'],next:0,reason:'inspect'}),
+    'independent constraint',
+    JSON.stringify({action:'finish',candidate:'keep the key',reason:'constraint'}),
+    'done',
+    'PASS\nverified',
+  ];
+  let duplicate;
+  const prompts=[];
+  opts.testExecutor=async (a,o)=>{
+    const idx=actions.length;
+    actions.push(o.intent);
+    prompts.push(o.prompt);
+    if(idx===0)duplicate=await delegate(db,opts);
+    if(o.intent==='implement')fs.writeFileSync(path.join(o.cwd,'data.txt'),'changed\n');
+    return {ok:true,text:replies[idx]};
+  };
+  const result=await delegate(db,opts);
+  assert.deepEqual(actions,['review','review','review','implement','review']);
+  assert.equal(duplicate.phase,'planning');
+  assert.equal(duplicate.inspection_only,true);
+  assert.match(prompts[2],/independent constraint/);
+  assert.match(prompts[3],/keep the key/);
+  assert.doesNotMatch(prompts[4],/keep the key|independent constraint/);
+  assert.equal(result.review.team.turns.length,3);
+  assert.equal(result.review.team.graph.branches.length,1);
+  assert.equal(result.review.recommendation,'PASS');
+  assert.equal(result.merge_ready,false);
+  assert.equal(result.task.ci_round,1);
+  assert.equal(fs.readFileSync(path.join(repoDir,'data.txt'),'utf8'),'base\n');
+  const args={project_dir:repoDir,delegate:opts.prompt,intent:'implement',request_id:opts.requestId,team:true,
+    execute:true,member:opts.member,reviewer_member:opts.reviewerMember,verify_cmd:opts.verifyCmd,file_sets:opts.fileSets};
+  const rpc=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_run',arguments:args}});
+  assert.deepEqual(JSON.parse(rpc.result.content[0].text),{inspection_only:true,replayed:true,task_id:result.task.id});
+  const receipt=await runDbCommand(db,'poll',result.task.id,{},cfg);
+  assert.deepEqual(receipt.task.delegation.team,result.review.team);
+  await assert.rejects(delegate(db,{...opts,team:false}),{code:'REQUEST_ID_CONFLICT'});
+  assert.equal(actions.length,5);
+});
+
+test('team planning gap stops before implementation and survives reconnect',async t=>{
+  const {db,cfg,repoDir}=fixture(t);
+  const actions=[];
+  const opts={cfg,repoDir,team:true,requestId:'missing-brief',prompt:'edit data',fileSets:[['data.txt']],
+    verifyCmd:'node --version',executeReview:true,testExecutor:async(a,o)=>{
+      actions.push(o.intent);
+      return {ok:true,text:JSON.stringify({action:'gap',reason:'missing input'})};
+    }};
+  await assert.rejects(delegate(db,{...opts,fileSets:[]}),{code:'INVALID_DELEGATE'});
+  const result=await delegate(db,opts);
+  assert.equal(result.team.status,'capability_gap');
+  assert.equal(result.phase,'stopped');
+  const replay=await delegate(db,opts);
+  assert.equal(replay.inspection_only,true);
+  assert.equal(replay.team.decisions[0].reason,'missing input');
+  assert.deepEqual(actions,['review']);
+  assert.equal(db.prepare('select count(*) n from tasks').get().n,1);
 });

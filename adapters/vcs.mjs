@@ -227,7 +227,7 @@ export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 
 }
 
 // Only the immutable fork point and the sealed worktree head form the review range.
-export function delegationRange(repoDir, task, snapshot) {
+export function delegationRange(repoDir, task, snapshot, files = null) {
   const base = task.base_ref;
   const head = snapshot?.sha;
   if (![base, head].every(s => /^[0-9a-f]{40,64}$/.test(s))) {
@@ -241,6 +241,13 @@ export function delegationRange(repoDir, task, snapshot) {
   read('merge-base', '--is-ancestor', base, head);
   if (read('rev-parse', base + '^{tree}') === read('rev-parse', head + '^{tree}')) {
     throw makeError('REVIEW_EMPTY_DIFF', 'No committed change to review');
+  }
+  if (files) {
+    const declared = new Set(files.map(f => f.replaceAll('\\', '/')));
+    const changed = git(repoDir, ['--no-replace-objects', 'diff', '--name-only', '-z', '--no-renames', base, head, '--']).stdout;
+    if (!changed || changed.split('\0').some(f => f && !declared.has(f))) {
+      throw makeError('DELEGATE_OUTSIDE_SCOPE', 'Changed paths differ from the delegated file set.');
+    }
   }
   return { base, head };
 }

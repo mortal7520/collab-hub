@@ -778,6 +778,28 @@ export async function createOrchestratedRun(db, opts = {}) {
   const dir = path.resolve(projectDir || cfg.workspaceRoot);
   const normFileSets = validateDeclaredFileSets(fileSets, dir, resolvedIntent);
   parseSafeVerifyCmd(verifyCmd);
+  let instruction = prompt;
+  if (opts.prepareTeam) {
+    const reserved = runInTx(db, () => register.record('planning', {}));
+    if (reserved) return reserved;
+    const base = resolveGitSha(dir, 'HEAD');
+    let team;
+    try {
+      team = await opts.prepareTeam(db, opts);
+    } catch (err) {
+      runInTx(db, () => register.record('stopped', { error_code: err.code || 'TEAM_INTERRUPTED' }));
+      throw err;
+    }
+    if (!base || resolveGitSha(dir, 'HEAD') !== base) {
+      team.record.stop = 'BASE_CHANGED_DURING_PLANNING';
+      team.instruction = null;
+    }
+    team.record.base_sha = base;
+    const phase = team.instruction ? 'assigning' : 'stopped';
+    runInTx(db, () => register.record(phase, { team: team.record }));
+    if (!team.instruction) return { ok: false, phase, team: team.record, planning_only: true };
+    instruction = team.instruction;
+  }
   const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
   const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
   if (resolvedIntent === 'implement' && plan.workers.some(w => isAgyMember(db, w.member))) {
@@ -811,7 +833,7 @@ export async function createOrchestratedRun(db, opts = {}) {
   }
 
   const task = createTask(db, {
-    title, prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement',
+    title, prompt: instruction, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement',
     projectDir: dir, fileSets: normFileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
   }, register);
   if (task.replayed) return task;
@@ -1079,7 +1101,7 @@ export async function executeOrchestratedRun(db, created, {
 
 export async function runOrchestratedTask(db, opts = {}) {
   const created = await createOrchestratedRun(db, opts);
-  if (created.replayed) return created;
+  if (created.replayed || created.planning_only) return created;
   if (!opts.execute) {
     const { _meta, ...pub } = created;
     return pub;
@@ -1299,14 +1321,18 @@ function recommendCrossFamilyEscalation(db, failedTask) {
 async function reviewDelegate(db, task, { dir, spec, reviewerMember, executeReview, cfg, testExecutor }) {
   const task_id = task.id;
   const key = 'delegate:' + task_id;
-  const tracked = Boolean(kvGet(db, key));
-  const scope = { task_id, base_sha: task.base_ref };
+  const tracked = kvGet(db, key);
+  const scope = { task_id, base_sha: task.base_ref, ...(tracked?.team && { team: tracked.team }) };
   let result;
   try {
     const row = db.prepare("SELECT output_json FROM steps WHERE task_id=? AND step_key=? AND status='completed'")
       .get(task_id, 'snapshot:r' + task.ci_round);
     const snapshot = JSON.parse(row?.output_json || 'null');
-    const { base, head } = delegationRange(dir, task, snapshot);
+    if (tracked?.team && tracked.team.base_sha !== task.base_ref) {
+      throw makeError('REVIEW_REF_CHANGED', 'Initial planning base no longer matches the implementation.');
+    }
+    const files = tracked?.team ? task.file_set.flat() : null;
+    const { base, head } = delegationRange(dir, task, snapshot, files);
     scope.head_sha = head;
     if (tracked) kvSetLossless(db, key, { ...scope, review_status: 'in_progress' });
     result = await runBlindReview(db, {
@@ -1334,7 +1360,7 @@ async function reviewDelegate(db, task, { dir, spec, reviewerMember, executeRevi
 
 export async function runDelegatePipeline(db, {
   repoDir, prompt, member = 'auto', fileSets = [], verifyCmd = null, spec = '',
-  requestId, requiredCapabilities = [],
+  requestId, requiredCapabilities = [], prepareTeam,
   reviewerMember = 'auto', sandboxProfile = null, executeReview = false, cfg = resolveRuntimeConfig(), testExecutor = null,
 } = {}) {
   if (requestId !== undefined && (typeof verifyCmd !== 'string' || !verifyCmd.trim() || executeReview !== true)) {
@@ -1342,12 +1368,17 @@ export async function runDelegatePipeline(db, {
   }
   const dir = path.resolve(repoDir || cfg.workspaceRoot);
   if (!isGitRepo(dir)) throw makeError('NOT_A_GIT_REPO', `delegate requires a git repository: "${dir}"`);
+  if (prepareTeam && (!requestId || fileSets.length !== 1)) {
+    throw makeError('INVALID_DELEGATE', 'Team execution needs one exact file set and an ID.');
+  }
+  if (prepareTeam) validateDeclaredFileSets(fileSets, dir, 'implement', { requireNonEmpty: true });
   const run = await runOrchestratedTask(db, {
     prompt, member, role: 'implementer', intent: 'implement', projectDir: dir,
     fileSets, verifyCmd, sandboxProfile, execute: true, useWorktree: true, cfg, testExecutor,
-    requestId, requiredCapabilities, delegation: [reviewerMember, spec, executeReview],
+    requestId, requiredCapabilities, prepareTeam,
+    delegation: [reviewerMember, spec, executeReview, ...(prepareTeam ? ['team'] : [])],
   });
-  if (run.replayed) return run;
+  if (run.replayed || run.planning_only) return run;
   const allTasks = Array.isArray(run.tasks) && run.tasks.length ? run.tasks : [run.task];
   const reviews = [];
   const previews = [];

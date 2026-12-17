@@ -1,7 +1,7 @@
 import readline from 'node:readline';
 import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
-import { runGoal } from '../core/goal.mjs';
+import { delegate, runGoal } from '../core/goal.mjs';
 import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
@@ -9,7 +9,7 @@ import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { resumeOrchestratedTask, runDelegatePipeline, runOrchestratedTask } from '../core/workflow.mjs';
+import { resumeOrchestratedTask, runOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
 import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -36,7 +36,7 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
-        team: { type: 'boolean', description: 'With goal only. A read-only planner selects questions and workers based on the replies. No write or publication authority.' },
+        team: { type: 'boolean', description: 'With goal, coordinate read-only. With explicit delegate, plan before isolated implementation within one declared file set. No publishing.' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
         delegate: { type: 'string', description: 'Instead of prompt, explicitly delegate one isolated implementation and blind review. Requires intent=implement, execute=true, project_dir, request_id and verify_cmd. Inspect the same ID without rerunning.' },
         review_spec: { type: 'string', description: 'Independent review criteria for delegate only. Never include the author transcript.' },
@@ -152,15 +152,16 @@ async function handleStatus(db, args, cfg) {
 }
 
 function handleDelegate(db, args, cfg) {
-  const fields = ['delegate', 'review_spec', 'reviewer_member', 'member', 'intent', 'execute', 'request_id',
+  const fields = ['team', 'delegate', 'review_spec', 'reviewer_member', 'member', 'intent', 'execute', 'request_id',
     'file_sets', 'required_capabilities', 'project_dir', 'verify_cmd', 'sandbox_profile'];
   const strings = ['delegate', 'request_id', 'project_dir', 'verify_cmd'];
   const invalid = Object.keys(args).some(k => !fields.includes(k) ||
-    (!['execute','file_sets','required_capabilities'].includes(k) && typeof args[k] !== 'string'));
+    (!['team','execute','file_sets','required_capabilities'].includes(k) && typeof args[k] !== 'string'));
   if (invalid || strings.some(k => !args[k]?.trim()) || args.execute !== true || args.intent !== 'implement') {
     throw makeError('INVALID_DELEGATE', 'Explicit implementation, project, verification and request ID required.');
   }
-  return runDelegatePipeline(db, {
+  return delegate(db, {
+    team: args.team,
     repoDir: args.project_dir, prompt: args.delegate.trim(), requestId: args.request_id, member: args.member,
     requiredCapabilities: args.required_capabilities, fileSets: args.file_sets, verifyCmd: args.verify_cmd,
     spec: args.review_spec, reviewerMember: args.reviewer_member, sandboxProfile: args.sandbox_profile,

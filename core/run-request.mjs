@@ -31,16 +31,24 @@ export function runReceipt(db, opts) {
     opts.verifyCmd, opts.sandboxProfile, opts.approvalId, opts.allowFailover,
     ...(opts.delegation ? ['delegate', opts.delegation] : []),
   ]);
-  return taskId => {
+  let reservation;
+  const register = taskId => {
     const row = db.prepare('SELECT value_json FROM kv WHERE key = ?').get(key);
-    if (!row) {
+    if (reservation && taskId && row?.value_json !== reservation) {
+      throw makeError('REQUEST_RECEIPT_INVALID', 'Planning record changed before assignment.');
+    }
+    if (!row || (reservation && taskId)) {
       if (taskId) {
         kvSetLossless(db, key, { taskId, fingerprint, check: digest([key, taskId, fingerprint]) });
-        if (opts.delegation) kvSetLossless(db, 'delegate:' + taskId, { review_status: 'not_started' });
+        if (opts.delegation) kvSetLossless(db, 'delegate:' + taskId, { review_status: 'not_started', ...register.source });
       }
       return null;
     }
     const saved = safeJsonParse(row.value_json);
+    if (saved?.phase && saved.check === digest([key, saved.fingerprint, saved.phase, saved.source])) {
+      if (saved.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Different delegation already reserved.');
+      return { replayed: true, inspection_only: true, ok: false, phase: saved.phase, ...saved.source };
+    }
     const task = typeof saved?.taskId === 'string' &&
       db.prepare("SELECT project_dir FROM tasks WHERE id = ? AND project_dir <> ''").get(saved.taskId);
     if (!task || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
@@ -51,4 +59,22 @@ export function runReceipt(db, opts) {
     }
     return { replayed: true, task_id: saved.taskId, inspection_only: true };
   };
+  // Reserve the original ID before any read-only agents run. Only this closure can
+  // replace its unchanged reservation when createTask binds the implementation.
+  register.record = (phase, source) => {
+    const value = { fingerprint, phase, source, check: digest([key, fingerprint, phase, source]) };
+    const raw = JSON.stringify(value);
+    if (reservation) {
+      const row = db.prepare('SELECT value_json FROM kv WHERE key = ?').get(key);
+      if (row?.value_json !== reservation) throw makeError('REQUEST_RECEIPT_INVALID', 'Planning record changed.');
+    } else {
+      const prior = register();
+      if (prior) return prior;
+    }
+    kvSetLossless(db, key, value);
+    reservation = raw;
+    register.source = source;
+    return null;
+  };
+  return register;
 }
