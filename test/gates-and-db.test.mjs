@@ -9,7 +9,7 @@ import { REPO_ROOT, sha256Hex } from '../core/config.mjs';
 import { openDb, verifyAuditChain } from '../core/db.mjs';
 import { deliveryHash, localDelivery, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
-import { createWorktree, mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
+import { createWorktree, mergeScope, mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { createHttpServer } from '../surface/http.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
 
@@ -162,7 +162,8 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
     assert.equal(failed, true, `CLI ${argv[0]} must fail closed`);
   }
 
-  // A changed branch cannot reuse an earlier record.
+  // Isolate Git drift from historical ID rejection. Compute the digest before the change.
+  const initial = mergeScope(repoDir, wt.branch_name, 'main');
   fs.writeFileSync(path.join(wt.worktree_path, 'sneaky.txt'), 'post-approval\n', 'utf8');
   execFileSync('git', ['add', 'sneaky.txt'], { cwd: wt.worktree_path, windowsHide: true });
   execFileSync('git', ['commit', '-m', 'post-approval commit'], { cwd: wt.worktree_path, windowsHide: true });
@@ -173,6 +174,10 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
   );
 
   const fresh = { repoDir, branchName: wt.branch_name, baseRef: 'main', cfg };
+  const changed = mergeScope(repoDir, wt.branch_name, 'main');
+  assert.equal(changed.payload.base_sha, initial.payload.base_sha);
+  assert.notEqual(changed.payload.head_sha, initial.payload.head_sha);
+  assert.throws(() => mergeWorktree(db, { ...fresh, expectedHash: initial.expectedHash }), { code: 'DELIVERY_DRIFT' });
   assert.throws(() => mergeWorktree(db, { ...fresh, expectedHash: 'a'.repeat(64) }), { code: 'DELIVERY_DRIFT' });
   assert.equal(verifyAuditChain(db).ok, true);
 

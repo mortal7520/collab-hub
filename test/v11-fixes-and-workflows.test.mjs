@@ -669,7 +669,7 @@ test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, m
     assert.equal(raceThrow.winner.member, 'claude');
     assert.equal(raceThrow.cleaned_loser_worktrees.length, 1);
 
-    // Minor #17: removeWorktree does NOT burn delete_dirty_worktree approval on missing OR invalid delete_branch approval
+    // Dirty deletion stops first. Exercise the separate branch guard with a clean fixture below.
     const dirtyWt = createWorktree(dir, { taskId: 't_dirty_preval', member: 'codex', cfg: baseCfg });
     fs.writeFileSync(path.join(dirtyWt.worktree_path, 'dirty.txt'), 'uncommitted', 'utf8');
     let dirtyAprId = null;
@@ -685,7 +685,17 @@ test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, m
       { code: 'APPROVAL_NOT_APPROVED' });
     }
     assert.ok(fs.existsSync(path.join(dirtyWt.worktree_path, 'dirty.txt')));
-    assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(dirtyAprId).status, 'blocked');
+    const record = db.prepare('SELECT status,consumed_at FROM approvals WHERE id=?').get(dirtyAprId);
+    assert.equal(record.status, 'blocked');
+    assert.equal(record.consumed_at, null);
+    const clean = createWorktree(dir, { taskId: 't_clean_guard', member: 'codex', cfg: baseCfg });
+    for (const [branchApprovalId, code] of [[null, 'DELIVERY_NOT_AUTHORIZED'], ['apr_nonexistent', 'APPROVAL_NOT_FOUND'],
+      [dirtyAprId, 'APPROVAL_PAYLOAD_MISMATCH']]) {
+      assert.throws(() => removeWorktree(db, { repoDir: dir, worktreePath: clean.worktree_path,
+        branchName: clean.branch_name, deleteBranch: true, branchApprovalId }), { code });
+    }
+    assert.ok(fs.existsSync(clean.worktree_path));
+    assert.equal(db.prepare("SELECT count(*) n FROM approvals WHERE action LIKE 'delete_%' AND consumed_at IS NOT NULL").get().n, 0);
 
     // Minor #18: explicit reviewerMember on cooldown is rejected by runBlindReview
     setCooldown(db, 'claude', 600, 'test review cooldown');

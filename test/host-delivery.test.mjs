@@ -51,6 +51,7 @@ test('withdrawal and write failure never leave usable grants', t => {
   const apply = opts => localDelivery(db, action, { targetId, payload, expectedHash, ...opts });
   db.exec("CREATE TRIGGER fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk'); END");
   assert.throws(() => apply(), /disk/);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit WHERE approval_id=?").get('dlv_' + expectedHash).n, 0);
   db.exec('DROP TRIGGER fail');
   assert.equal(apply({ revoke: true }).allowed, false);
   assert.throws(() => apply(), { code: 'DELIVERY_CLOSED' });
@@ -85,6 +86,9 @@ test('moved main or candidate blocks before reservation, exact fast forward reta
   assert.equal(merge().merged_sha, to);
   assert.equal(git('rev-parse','main'), to);
   assert.throws(merge, { code: 'DELIVERY_DRIFT' });
+  git('update-ref','refs/heads/main',base,to);
+  assert.throws(merge, { code: 'DELIVERY_CLOSED' });
+  assert.equal(git('rev-parse','main'), base);
   assert.equal(verifyAuditChain(db).ok, true);
 });
 
