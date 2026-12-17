@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { openDb } from '../core/db.mjs';
-import { receiveLocal } from '../core/delivery.mjs';
+import { inspectLocal, receiveLocal } from '../core/delivery.mjs';
 import { runGoal } from '../core/goal.mjs';
 import { resolveRuntimeConfig, sha256Hex } from '../core/config.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
@@ -456,4 +456,12 @@ test('a stale unpublished version cannot occupy the next version or expose a cor
   assert.equal(fs.readFileSync(result.file,'utf8'),'current');
   assert.equal(fs.readFileSync(path.join(dataDir,stale),'utf8'),'stale');
   assert.equal((await collect()).replayed,true);
+});
+
+test('missing version or damaged legacy receipt degrades to inspection without accessing a file',()=>{
+  for (const [key,version,raw] of [['goal:'+sha256Hex('k'),undefined,'{"layout":2}'],['goal:?',sha256Hex('v'),'{']]) {
+    const handoff={artifact:null};
+    inspectLocal({}, {task:{handoff},key,version,receipt:{value_json:raw}});
+    assert.deepEqual(handoff,{artifact:null,delivery:'unconfirmed',next:'inspect_original'});
+  }
 });

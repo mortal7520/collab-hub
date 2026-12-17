@@ -206,8 +206,8 @@ export function loadCheck(cfg, name) {
 // The file is a private, immutable local object. Only the committed SQLite
 // reference publishes it to a receiver. No caller supplied output path.
 function destination(cfg, version) {
-  if (!SHA256_HEX_RE.test(version)) throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid object ID.');
-  return path.join(cfg.dataDir, 'received-' + version + '.txt');
+  return typeof version === 'string' && SHA256_HEX_RE.test(version)
+    ? path.join(cfg.dataDir, 'received-' + version + '.txt') : null;
 }
 
 function matchesFile(file, expected) {
@@ -223,8 +223,8 @@ export function inspectLocal(cfg, source) {
   const { task: { handoff: h }, key, version } = source;
   const prior = safeJsonParse(row.value_json);
   // First local receipts used a project/request address. Keep those read-only.
-  const file = destination(cfg, prior?.layout === undefined ? key.slice(5) : version);
-  if (!h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
+  const file = destination(cfg, prior?.layout === undefined ? key?.slice(5) : version);
+  if (!file || !h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
       (prior.layout !== undefined && prior.layout !== 2) || prior.sha256 !== h.artifact.sha256 ||
       !parseCheckSpec(prior.check)?.expectedRevision || prior.seal !== digest([version,prior.check]) ||
       !matchesFile(file, prior.sha256)) {
@@ -260,6 +260,7 @@ async function verifyLocal(cfg, source, check) {
 // Exclusive create. If commit was interrupted, an already verified exact
 // object can be reused. Never change or delete an existing object.
 function storeLocal(file, output, sha256) {
+  if (!file) throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid object ID.');
   if (Buffer.byteLength(output) > 128000) throw makeError('INVALID_GOAL', 'Output too large.');
   if (matchesFile(file, sha256)) return;
   const draft = file + '.' + randomUUID();
