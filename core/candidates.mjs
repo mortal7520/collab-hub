@@ -39,11 +39,13 @@ function candidate(db, task, r, evidence) {
   // Preserve an intact CI snapshot on a failed or missing review, without
   // adding it to reviewed candidates or composition inputs.
   if (evidence) evidence.snapshot = version;
-  if (r.error_code || r.error ||
-      r.pending_remote || r.review_status !== 'executed' || r.executed !== true ||
-      r.recommendation !== 'PASS' || r.verified_commit_author !== true ||
-      r.diff_truncated !== false || r.contains_author_transcript !== false || !independent(db, task, r)) return null;
-  return version;
+  return reviewPassed(r) && independent(db, task, r) ? version : null;
+}
+
+function reviewPassed(r) {
+  return !r.error_code && !r.error && !r.pending_remote &&
+    r.review_status === 'executed' && r.executed === true && r.recommendation === 'PASS' &&
+    r.verified_commit_author === true && r.diff_truncated === false && r.contains_author_transcript === false;
 }
 
 function revisedCandidate(db, parent, original, child, r, evidence) {

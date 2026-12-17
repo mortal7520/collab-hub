@@ -21,70 +21,107 @@ function readTask(db, taskId, evidence) {
   return task;
 }
 
-// Rebuild the work from authoritative receipts, including revisions. Never
-// dispatch, expose prompts, or turn a worker verdict into release authority.
-function workProgress(db, project, id, handoff) {
-  const ref = inspectRequest(db, project, id);
-  if (!ref) return null;
-  const base = { id: 'goal:' + id, accepted: false, merge_ready: false };
-  if (ref.phase && ref.phase !== 'assigned') {
-    const plan = planningProgress(db, project, ref.plan_id ?? ref.team?.request_id);
-    const waiting = plan.active > 0;
-    return { ...base, status: ref.phase, usable: 0, stop: ref.error_code || ref.team?.stop, ...plan,
-      ...(handoff && { handoff: { work: waiting ? 'running' : 'incomplete', artifact: null,
-        next: waiting ? 'wait' : 'inspect_original', delivery: 'no_receipt' } }) };
-  }
-  const ids = ref.task_ids ?? [ref.task_id];
-  const evidence = handoff && ids.map(() => ({}));
-  const tasks = ids.map((key,i) => readTask(db, key, evidence?.[i]));
+function planningView(db, project, ref, handoff) {
+  const plan = planningProgress(db, project, ref.plan_id ?? ref.team?.request_id);
+  const waiting = plan.active > 0;
+  const view = { status: ref.phase, usable: 0, stop: ref.error_code || ref.team?.stop, ...plan };
+  if (handoff) view.handoff = { work: waiting ? 'running' : 'incomplete', artifact: null,
+    next: waiting ? 'wait' : 'inspect_original', delivery: 'no_receipt' };
+  return view;
+}
+
+function matchesPlan(team, tasks) {
+  if (!team?.request_id || !Array.isArray(team.turns)) return false;
+  const serialized = JSON.stringify(team);
+  return tasks.every(t => t && !t.parent_id && t.base_ref === team.base_sha &&
+    JSON.stringify(t.delegation?.team) === serialized);
+}
+
+function boundTeam(ref, tasks) {
   const team = ref.team ?? tasks[0]?.delegation?.team;
   if (!team && !ref.phase) return null;
-  if (!team?.request_id || !Array.isArray(team.turns) ||
-      (!ref.phase && tasks[0]?.batch_id) ||
-      tasks.some(t => !t || t.parent_id || t.base_ref !== team.base_sha ||
-        JSON.stringify(t.delegation?.team) !== JSON.stringify(team))) {
+  if ((!ref.phase && tasks[0]?.batch_id) || !matchesPlan(team, tasks)) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Inconsistent planning and implementation records.');
   }
-  const branches = tasks.map((t,i) => {
-    const r = t.delegation;
-    const current = r.revision ?? t;
-    const review = r.revision ? current.review : r;
-    if (handoff) {
-      const item = evidence[i];
-      if (!item.snapshot) item.task_id = current.id ?? current.task_id;
-      if (t.remote_active || review?.pending_remote) item.remote = true;
-      if (review?.error_code) item.review_error = review.error_code;
-    }
-    return { task_id: t.id, member: t.member, status: current.status,
-      revision: r.revision?.task_id, error: r.revision_error || (r.revision ? current.error : t.error_code),
-      check_round: current.ci_round, review: review?.review_status,
-      verdict: review?.recommendation, candidate: r.reviewed_candidate };
-  });
+  return team;
+}
+
+function describeVersion(item, task, current, review) {
+  if (!item.snapshot) item.task_id = current.id ?? current.task_id;
+  if (task.remote_active || review?.pending_remote) item.remote = true;
+  if (review?.error_code) item.review_error = review.error_code;
+}
+
+function branchView(t, item) {
+  const r = t.delegation;
+  const current = r.revision ?? t;
+  const review = r.revision ? current.review : r;
+  if (item) describeVersion(item, t, current, review);
+  return { task_id: t.id, member: t.member, status: current.status,
+    revision: r.revision?.task_id, error: r.revision_error || (r.revision ? current.error : t.error_code),
+    check_round: current.ci_round, review: review?.review_status,
+    verdict: review?.recommendation, candidate: r.reviewed_candidate };
+}
+
+function progressStatus(integration, live, usable, total) {
+  if (integration?.cleanup_error) return 'cleanup_failed';
+  if (integration?.status === 'failed') return 'integration_failed';
+  if (live) return 'working';
+  if (usable === total) return 'reviewed';
+  return usable ? 'partial' : 'incomplete';
+}
+
+function planningEvidence(db, project, team, steps) {
+  const plan = readTeamVersion(db, project, team.request_id, true)?.task.handoff;
+  if (plan?.work !== 'complete' || !Array.isArray(plan.evidence) ||
+      JSON.stringify(plan.evidence) !== JSON.stringify(team.graph?.artifacts)) return null;
+  const source = plan.evidence.map(a => ({ task_id: a.id, stage: a.stage }));
+  return JSON.stringify(steps) === JSON.stringify(source) ? plan.evidence : null;
+}
+
+function nextAction(work, evidence, artifact, result) {
+  if (!evidence || work === 'uncertain') return 'inspect_original';
+  if (work === 'running') return 'wait';
+  if (work === 'complete') return 'inspect_version';
+  if (artifact.status === 'checked' && !result.integration &&
+      !result.branches.some(b => b.verdict === 'BLOCK')) return 'resolve_review';
+  return 'inspect_original';
+}
+
+function versionHandoff(result, live, versions, evidence) {
+  const reviewed = result.status === 'reviewed';
+  const work = versions.some(v => v.remote) ? 'uncertain' :
+    live ? 'running' : reviewed ? 'complete' : 'incomplete';
+  const status = reviewed ? 'reviewed' : versions.every(v => v.snapshot) ? 'checked' : 'incomplete';
+  const artifact = { status, versions };
+  return { work, evidence, artifact, next: nextAction(work, evidence, artifact, result), delivery: 'no_receipt' };
+}
+
+function implementationView(db, project, ref, handoff) {
+  const ids = ref.task_ids ?? [ref.task_id];
+  const versions = handoff ? ids.map(() => ({})) : [];
+  const tasks = ids.map((key,i) => readTask(db, key, versions[i]));
+  const team = boundTeam(ref, tasks);
+  if (!team) return null;
+  const branches = tasks.map((t,i) => branchView(t, versions[i]));
   const usable = branches.filter(b => b.candidate).length;
   const active = branches.filter(b => ['running','finalizing','dispatched'].includes(b.status) || b.review === 'in_progress').length;
   const integration = compositionReport(db,tasks,branches);
-  const status = integration?.cleanup_error ? 'cleanup_failed' : integration?.status === 'failed' ? 'integration_failed' : active || integration?.status === 'checking' ? 'working' : usable === branches.length ? 'reviewed' : usable ? 'partial' : 'incomplete';
-  const result = { ...base, status, active, usable, ...(integration && {integration}), plan_id: team.request_id,
+  const live = active || integration?.status === 'checking';
+  const status = progressStatus(integration, live, usable, branches.length);
+  const result = { status, active, usable, ...(integration && {integration}), plan_id: team.request_id,
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
-  if (handoff) {
-    const plan = readTeamVersion(db, project, team.request_id, true)?.task.handoff;
-    const linked = plan?.work === 'complete' && Array.isArray(plan.evidence) &&
-      JSON.stringify(plan.evidence) === JSON.stringify(team.graph?.artifacts) &&
-      JSON.stringify(result.steps) === JSON.stringify(plan.evidence.map(a => ({ task_id:a.id, stage:a.stage })));
-    const uncertain = evidence.some(e => e.remote);
-    const live = active || integration?.status === 'checking';
-    const intact = evidence.every(e => e.snapshot);
-    const reviewed = status === 'reviewed';
-    result.handoff = {
-      work: uncertain ? 'uncertain' : live ? 'running' : reviewed ? 'complete' : 'incomplete',
-      evidence: linked ? plan.evidence : null,
-      artifact: { status: reviewed ? 'reviewed' : intact ? 'checked' : 'incomplete', versions: evidence },
-      next: uncertain || !linked ? 'inspect_original' : live ? 'wait' : reviewed ? 'inspect_version' :
-        intact && !integration && !branches.some(b => b.verdict === 'BLOCK') ? 'resolve_review' : 'inspect_original',
-      delivery: 'no_receipt',
-    };
-  }
+  if (handoff) result.handoff = versionHandoff(result, live, versions, planningEvidence(db, project, team, result.steps));
   return result;
+}
+
+// Never dispatch, expose prompts or turn a worker verdict into release authority.
+function workProgress(db, project, id, handoff) {
+  const ref = inspectRequest(db, project, id);
+  if (!ref) return null;
+  const view = ref.phase && ref.phase !== 'assigned'
+    ? planningView(db, project, ref, handoff) : implementationView(db, project, ref, handoff);
+  return view && { id: 'goal:' + id, accepted: false, merge_ready: false, ...view };
 }
 
 export function readProgress(db, project, id, handoff) {
@@ -104,31 +141,55 @@ export function readProgress(db, project, id, handoff) {
   }
 }
 
-export async function pollTask(db, taskId, { wait_ms, since, project_dir, handoff = false } = {}, cfg) {
-  if (typeof handoff !== 'boolean' || (handoff && !taskId?.startsWith?.('goal:'))) {
-    throw makeError('INVALID_GOAL', 'Handoff requires goal:<request_id>.');
-  }
+function validateWait(wait_ms, since) {
   if (wait_ms !== undefined && (!Number.isInteger(wait_ms) || wait_ms < 0 || wait_ms > 25000)) {
     throw makeError('INVALID_WAIT_MS', 'wait_ms must be an integer from 0 to 25000');
   }
   if (since !== undefined && (typeof since !== 'string' || !/^[a-f0-9]{64}$/i.test(since))) {
     throw makeError('INVALID_SINCE', 'since must be a 64-digit hexadecimal SHA-256 revision');
   }
+}
+
+function pendingWork(view) {
+  const task = view.task;
+  if (task.continuation?.status === 'blocked') {
+    if (task.handoff?.next === 'wait') task.handoff.next = 'inspect_original';
+    return false;
+  }
+  if (task.continuation && !view.receipt && !view.pending) {
+    if (task.handoff) task.handoff.next = 'wait';
+    return true;
+  }
+  return task.active > 0;
+}
+
+function decisionReader(db, id, project, handoff, cfg) {
+  const team = typeof id === 'string' && id.startsWith('goal:');
+  if (typeof handoff !== 'boolean' || (handoff && !team)) {
+    throw makeError('INVALID_GOAL', 'Handoff requires goal:<request_id>.');
+  }
+  if (!team) return () => {
+    const task = readTask(db, id);
+    return { task, pending: task && canWaitForDecision(task) };
+  };
+  return () => {
+    const view = readProgress(db, project, id.slice(5), handoff);
+    if (view.receipt) inspectLocal(cfg ?? resolveRuntimeConfig(), view);
+    return { task: view.task, pending: view.task && pendingWork(view) };
+  };
+}
+
+export async function pollTask(db, taskId, { wait_ms, since, project_dir, handoff = false } = {}, cfg) {
+  const read = decisionReader(db, taskId, project_dir, handoff, cfg);
+  validateWait(wait_ms, since);
   const deadline = performance.now() + (wait_ms ?? 0);
   const previous = since?.toLowerCase();
-  const team = typeof taskId === 'string' && taskId.startsWith('goal:');
+  if (wait_ms === undefined && since === undefined) return { task: read().task };
   for (;;) {
-    const view = team ? readProgress(db, project_dir, taskId.slice(5), handoff) : null;
-    if (view?.receipt) inspectLocal(cfg ?? resolveRuntimeConfig(), view);
-    const task = team ? view.task : readTask(db, taskId);
-    const blocked = task?.continuation?.status === 'blocked';
-    const scheduled = task?.continuation && !blocked && !view?.receipt && !view?.pending;
-    if (scheduled && task.handoff) task.handoff.next = 'wait';
-    if (blocked && task.handoff?.next === 'wait') task.handoff.next = 'inspect_original';
-    if (!task || (wait_ms === undefined && since === undefined)) return { task };
+    const { task, pending } = read();
+    if (!task) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.
-    const pending = team ? !blocked && (scheduled || task.active > 0) : canWaitForDecision(task);
     if (previous || performance.now() >= deadline || !pending) {
       const revision = sha256Hex(JSON.stringify(task));
       if (revision !== previous) return { task, revision };
