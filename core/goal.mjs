@@ -203,26 +203,29 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt 
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = selecting ? 'planner' : 'reviewer';
+  const allowed = () => selecting || canProceed(db, goal);
   const agent = choose(db, ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
-  if (!selecting && !canProceed(db, goal)) return false;
+  if (!allowed()) return false;
   const created = await createOrchestratedRun(db, {
     ...review, role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
     requestId: 'goal.' + key.slice(5) + '.' + stage, title: 'goal/' + requestId + '/' + stage,
     prompt,
   });
   if (created.replayed) { ctx.inspectionOnly = true; return false; }
-  if (!selecting && !canProceed(db, goal)) return false;
+  if (!allowed()) return false;
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
   if (selecting) goal.selection = entry;
   else goal.steps.push({ ...entry, seal: null });
   kvSetLossless(db, key, goal);
   await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
-  if (!selecting) {
-    const { output } = readTaskOutput(db, entry.task, entry.member);
-    if (!output) return false;
-    goal.steps.at(-1).seal = sha256Hex(output);
-    kvSetLossless(db, key, goal);
-  }
+  return selecting || sealContribution(db, key, goal, entry);
+}
+
+function sealContribution(db, key, goal, entry) {
+  const { output } = readTaskOutput(db, entry.task, entry.member);
+  if (!output) return false;
+  goal.steps.at(-1).seal = sha256Hex(output);
+  kvSetLossless(db, key, goal);
   return true;
 }
 
@@ -282,8 +285,22 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   return deliver(db, goal, ctx, selected, stages);
 }
 
-function checkOutput(method, text, ctx) {
-  return method.goal_input ? method.run(text, ctx.prompt) : method.run(text);
+async function recordCheck(db, goal, ctx, method, last) {
+  const check = await (method.goal_input ? method.run(last.output, ctx.prompt) : method.run(last.output));
+  if (!check) return false;
+  if (last.stage === 'supplied') goal.draft = check;
+  else goal.steps.at(-1).check = check;
+  kvSetLossless(db, ctx.key, goal);
+  return true;
+}
+
+async function contribute(db, goal, ctx, method, stages, steps, action) {
+  const last = steps.at(-1);
+  if (action === 'check') return recordCheck(db, goal, ctx, method, last);
+  const next = stages.find(s => s.stage === action);
+  if (!next || goal.steps.some(step => step.stage === action)) return false;
+  const prompt = method ? deliveryBrief(goal, ctx.prompt, last, method) : brief(next.stage, ctx.prompt, steps);
+  return dispatchStage(db, goal, ctx, { ...next, prompt });
 }
 
 async function deliver(db, goal, ctx, method, stages) {
@@ -294,27 +311,15 @@ async function deliver(db, goal, ctx, method, stages) {
     kvSetLossless(db, key, goal);
   }
   // Re-read after every contribution and every check. No replay enters this loop.
-  for (;;) {
-    const result = stopped(db, goal, ctx);
-    if (!canProceed(db, goal)) return result;
-    const { steps, graph } = result;
-    const action = nextContribution(graph, steps, Boolean(method));
-    const last = steps.at(-1);
-    if (action === 'check') {
-      const check = await checkOutput(method, last.output, ctx);
-      if (!check) return result;
-      if (last.stage === 'supplied') goal.draft = check;
-      else goal.steps.at(-1).check = check;
-      kvSetLossless(db, key, goal);
-      continue;
-    }
-    if (!action) {
-      if (method && result.ok) learn(db, memoryKey, result);
-      return result;
-    }
-    const next = stages.find(s => s.stage === action);
-    if (!next || goal.steps.some(step => step.stage === action)) return result;
-    const prompt = method ? deliveryBrief(goal, ctx.prompt, last, method) : brief(next.stage, ctx.prompt, steps);
-    if (!await dispatchStage(db, goal, ctx, { ...next, prompt })) return stopped(db, goal, ctx);
+  let result = stopped(db, goal, ctx);
+  while (canProceed(db, goal)) {
+    const action = nextContribution(result.graph, result.steps, Boolean(method));
+    if (!action) break;
+    const advanced = await contribute(db, goal, ctx, method, stages, result.steps, action);
+    // A failed or ambiguous dispatch may itself have produced a receipt.
+    result = stopped(db, goal, ctx);
+    if (!advanced) break;
   }
+  if (method && result.ok) learn(db, memoryKey, result);
+  return result;
 }

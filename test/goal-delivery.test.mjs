@@ -414,3 +414,24 @@ test('a repair cannot outlive the checked source and cannot restart on inspectio
   assert.equal(inputs.length,2);
   assert.equal(checks.length,2);
 });
+
+test('a changed supplied check breaks the repair link while a separate task error stays visible', async t=>{
+  const {db,opts,inputs,checks}=lab(t,'fixed');
+  const job={...opts, draft:'wrong', reviewer:'auto'};
+  const result=await runGoal(db,job);
+  const id=result.steps[1].task_id;
+  assert.deepEqual(result.graph.issues,[{artifact:'supplied',reason:'revise',rules:[2],resolved_by:id}]);
+  const {key,value_json}=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%'").get();
+  const data=JSON.parse(value_json);
+  data.draft.sha256=sha256Hex('different');
+  db.prepare('UPDATE kv SET value_json=? WHERE key=?').run(JSON.stringify(data),key);
+  const stale=await runGoal(db,job);
+  assert.deepEqual(stale.graph.issues.map(i=>i.reason),['CHECK_OUTPUT_CHANGED','GOAL_INPUT_CHANGED']);
+  assert.equal(stale.output,null);
+  db.prepare("UPDATE tasks SET error_code='PERMISSION_DENIED' WHERE id=?").run(id);
+  const denied=await runGoal(db,job);
+  assert.equal(denied.steps[1].error_code,'PERMISSION_DENIED');
+  assert.equal(denied.output,null);
+  assert.equal(inputs.length,1);
+  assert.equal(checks.length,2);
+});
