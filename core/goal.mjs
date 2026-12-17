@@ -14,10 +14,10 @@ const review = { role: 'reviewer', intent: 'review', requiredCapabilities: ['rev
 const DECISION = /^(0|[1-9]\d?)\r?\n([^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,400})(?:\r?\n)?$/u;
 const checkMemoryKey = (scope, method) => 'check-focus:generated:' + digest([scope, method.name, method.revision]);
 
-function choose(db, prompt, member, otherFamily, role = 'reviewer') {
+function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMember = null) {
   const skip = listAgents(db).filter(a => !families.has(a.driver) || families.get(a.driver) !== a.family ||
     a.family === otherFamily || !a.roles.includes(role) || ['offline', 'needs_auth', 'degraded'].includes(a.status));
-  const { agent } = selectEngine(db, { ...review, role, member, prompt, exclude: skip.map(a => a.id) });
+  const { agent } = selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) });
   return agent;
 }
 
@@ -70,9 +70,15 @@ function selectedSnapshot(db, goal, work) {
 }
 
 function snapshot(db, goal, draft) {
-  const work = goal.steps.map(({ task, ...step }) => ({
-    ...step, task_id: task, ...readTaskOutput(db, task, step.member),
-  }));
+  const work = goal.steps.map(({ task, seal, ...step }) => {
+    const result = readTaskOutput(db, task, step.member);
+    // Legacy goals have no seal. New turns start unsealed until the owner sees completion.
+    if (result.output && (goal.sealed || seal !== undefined) && seal !== sha256Hex(result.output)) {
+      result.output = null;
+      result.error_code = seal === null ? 'UNSEALED_GOAL_OUTPUT' : 'GOAL_OUTPUT_CHANGED';
+    }
+    return { ...step, task_id: task, ...result };
+  });
   if (draft !== undefined && goal.draft) work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
   if (goal.auto) return selectedSnapshot(db, goal, work);
   if (goal.check) return deliverySnapshot(goal, work);
@@ -155,20 +161,26 @@ function identify({ prompt, projectDir, requestId, member, reviewer, outputCheck
   return { dir, scope, key, supplied, fingerprint };
 }
 
+// A preview describes possible assignments. Only a user pin commits a role to one member.
 function planContributions(db, prompt, { member, reviewer, checked, auto, supplied }) {
-  const selectStage = [];
-  if (auto) {
-    const planner = choose(db, prompt, member, null, 'planner');
-    selectStage.push({stage: 'select', member: planner.id, family: planner.family});
+  const stages = [];
+  const add = (stage, pin, agent, conditional = false, avoid) => stages.push({
+    stage, pin, avoid, member: agent?.id ?? pin, ...(agent && { family: agent.family }),
+    ...(conditional && { conditional: true }),
+  });
+  if (auto) add('select', member, choose(db, prompt, member, null, 'planner'));
+  if (supplied) add('repair', member, null, true);
+  else {
+    const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer);
+    const author = choose(db, prompt, member, reserved?.family);
+    add('produce', member, author, auto, reserved?.family);
+    if (checked) add('repair', reviewer, reserved, true);
+    else {
+      add('challenge', reviewer, reserved ?? choose(db, prompt, reviewer, author.family));
+      add('synthesize', member, author);
+    }
   }
-  if (supplied) return [...selectStage, { stage: 'repair', member, conditional: true }];
-  const author = choose(db, prompt, member);
-  const produce = { stage: 'produce', member: author.id, family: author.family, ...(auto ? { conditional: true } : {}) };
-  if (checked && reviewer === 'auto') return [...selectStage, produce, { stage: 'repair', member: reviewer, conditional: true }];
-  const peer = choose(db, prompt, reviewer, author.family);
-  const alternate = { member: peer.id, family: peer.family };
-  if (checked) return [...selectStage, produce, { ...alternate, stage: 'repair', conditional: true }];
-  return [produce, { ...alternate, stage: 'challenge' }, { ...produce, stage: 'synthesize' }];
+  return stages;
 }
 
 function claimGoal(db, key, goal) {
@@ -179,11 +191,11 @@ function claimGoal(db, key, goal) {
   });
 }
 
-async function dispatchStage(db, goal, ctx, { stage, member, prompt }) {
+async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt }) {
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = selecting ? 'planner' : 'reviewer';
-  const agent = choose(db, ctx.prompt, member, goal.steps.at(-1)?.family, role);
+  const agent = choose(db, ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
   if (!selecting && !canProceed(db, goal)) return false;
   const created = await createOrchestratedRun(db, {
     ...review, role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
@@ -194,9 +206,15 @@ async function dispatchStage(db, goal, ctx, { stage, member, prompt }) {
   if (!selecting && !canProceed(db, goal)) return false;
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
   if (selecting) goal.selection = entry;
-  else goal.steps.push(entry);
+  else goal.steps.push({ ...entry, seal: null });
   kvSetLossless(db, key, goal);
   await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
+  if (!selecting) {
+    const { output } = readTaskOutput(db, entry.task, entry.member);
+    if (!output) return false;
+    goal.steps.at(-1).seal = sha256Hex(output);
+    kvSetLossless(db, key, goal);
+  }
   return true;
 }
 
@@ -244,8 +262,8 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   const { auto, catalog, method, stages } = planGoal(db, prompt, {
     member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider,
   });
-  const goal = { fingerprint, steps: [], auto };
-  if (!execute) return { status: 'preview', stages };
+  const goal = { fingerprint, steps: [], auto, sealed: true };
+  if (!execute) return { status: 'preview', stages: stages.map(({ pin, avoid, ...step }) => step) };
   if (!stages.length) goal.emptyCatalog = true;
   const saved = claimGoal(db, key, goal);
   if (saved) return inspect(saved);
@@ -261,38 +279,37 @@ function checkOutput(method, text, ctx) {
 }
 
 async function deliver(db, goal, ctx, method, stages) {
-  const { key, scope, draft } = ctx;
+  const { key, scope } = ctx;
   const memoryKey = method && checkMemoryKey(scope, method);
   if (method) {
     goal.check = { name: method.name, revision: method.revision, focus: remembered(db, memoryKey) };
     kvSetLossless(db, key, goal);
   }
-  if (draft !== undefined) {
-    goal.draft = await checkOutput(method, draft, ctx);
-    kvSetLossless(db, key, goal);
-    if (goal.draft.status !== 'revise') return snapshot(db, goal, draft);
+  // A single owner reconciles the current artifacts after every turn or local check.
+  // No event queue or restart path. A repeat request can only inspect the saved receipts.
+  for (;;) {
+    const result = stopped(db, goal, ctx);
+    const { steps } = result;
+    if (!canProceed(db, goal) || steps.some(s => !s.output)) return result;
+    const last = steps.at(-1) ?? (ctx.draft === undefined ? null : {stage: 'supplied', output: ctx.draft});
+    if (method && last) {
+      if (last.check === undefined) {
+        const check = await checkOutput(method, last.output, ctx);
+        if (!check) return result;
+        if (last.stage === 'supplied') goal.draft = check;
+        else goal.steps.at(-1).check = check;
+        kvSetLossless(db, key, goal);
+        continue;
+      }
+      if (last.check.status !== 'revise' || last.check.sha256 !== sha256Hex(last.output) ||
+          last.stage === 'repair') {
+        learn(db, memoryKey, result);
+        return result;
+      }
+    }
+    const next = stages[goal.steps.length];
+    if (!next) return result;
+    const prompt = method ? deliveryBrief(goal, ctx.prompt, last, method) : brief(next.stage, ctx.prompt, steps);
+    if (!await dispatchStage(db, goal, ctx, { ...next, prompt })) return stopped(db, goal, ctx);
   }
-  const result = await executeContributions(db, goal, ctx, method, stages);
-  if (method) learn(db, memoryKey, result);
-  return result;
-}
-
-async function executeContributions(db, goal, ctx, method, stages) {
-  const read = () => snapshot(db, goal, ctx.draft);
-  for (const stage of stages) {
-    const before = read();
-    if (before.steps.some(s => !s.output)) return before;
-    const prompt = method
-      ? deliveryBrief(goal, ctx.prompt, before.steps.at(-1), method)
-      : brief(stage.stage, ctx.prompt, before.steps);
-    if (!await dispatchStage(db, goal, ctx, { ...stage, prompt })) return stopped(db, goal, ctx);
-    if (!method) continue;
-    const output = read().steps.at(-1).output;
-    if (!output || !canProceed(db, goal)) break;
-    const check = await checkOutput(method, output, ctx);
-    goal.steps.at(-1).check = check;
-    kvSetLossless(db, ctx.key, goal);
-    if (check.status !== 'revise') break;
-  }
-  return read();
 }

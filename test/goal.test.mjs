@@ -125,3 +125,77 @@ test('MCP goal-only fields cannot fall through into an implementation or resume'
   }
   assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n, 0);
 });
+
+test('only unstarted auto roles move, while the original objection reaches the final maker intact', async t => {
+  const {db, opts} = fixture(t);
+  const job = {...opts, member:'auto', reviewer:'auto'};
+  for (const loss of ['challenge','synthesize']) {
+    db.exec("UPDATE agents SET status='online'");
+    const requestId = 'reroute-' + loss;
+    const plan = await runGoal(db, {...job, requestId, execute:false});
+    const proposed = plan.stages.find(s => s.stage === loss).member;
+    const calls = [];
+    const result = await runGoal(db, {...job, requestId, testExecutor: async (agent, args) => {
+      calls.push(agent.id);
+      if (calls.length === (loss === 'challenge' ? 1 : 2)) {
+        db.prepare("UPDATE agents SET status='offline' WHERE id=?").run(proposed);
+      }
+      if (calls.length === 2) assert.doesNotMatch(args.prompt, /draft-a/);
+      if (calls.length === 3) {
+        assert.match(args.prompt, /draft-a/);
+        assert.match(args.prompt, /objection-b/);
+      }
+      return {ok:true, text:['draft-a','objection-b','revised-c'][calls.length - 1]};
+    }});
+    assert.equal(result.status,'candidate');
+    assert.equal(result.accepted,false);
+    assert.equal(calls.length,3);
+    assert.notEqual(result.steps.find(s => s.stage === loss).member,proposed);
+    assert.notEqual(result.steps[0].family,result.steps[1].family);
+    assert.notEqual(result.steps[1].family,result.steps[2].family);
+    assert.equal((await runGoal(db,{...job,requestId})).inspection_only,true);
+  }
+});
+
+test('reserve explicit challenger, preserve pins and do not redispatch failed turns', async t => {
+  const {db,opts} = fixture(t);
+  const plan = await runGoal(db,{...opts,member:'auto',reviewer:'codex',execute:false});
+  assert.equal(plan.stages[1].member,'codex');
+  assert.notEqual(plan.stages[0].family,plan.stages[1].family);
+  for(const mode of ['pin','limit','tamper']){
+    db.exec("UPDATE agents SET status='online'");
+    let count = 0;
+    const job = {...opts,requestId:mode,testExecutor:async()=>{
+      count++;
+      if(mode==='pin') db.exec("UPDATE agents SET status='offline' WHERE id='agy'");
+      if(mode==='limit') throw Object.assign(Error('HTTP 429'),{code:'RATE_LIMITED'});
+      if(mode==='tamper' && count===2) db.exec("UPDATE tasks SET result_text='altered' WHERE title='goal/tamper/produce'");
+      return {ok:true,text:'original'};
+    }};
+    if(mode==='pin') await assert.rejects(runGoal(db,job),{code:'ENGINE_UNAVAILABLE'});
+    else assert.equal((await runGoal(db,job)).status,'incomplete');
+    const replay=await runGoal(db,job);
+    assert.equal(replay.inspection_only,true);
+    assert.equal(replay.status,'incomplete');
+    assert.equal(count,mode==='tamper'?2:1);
+    if(mode==='tamper')assert.equal(replay.steps[0].error_code,'GOAL_OUTPUT_CHANGED');
+    db.exec('DELETE FROM cooldowns');
+  }
+});
+
+test('legacy goals remain inspectable without retroactively certifying new unsealed results', async t=>{
+  const {db,opts,calls}=fixture(t);
+  const initial=await runGoal(db,opts);
+  const {key,value_json}=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%'").get();
+  const data=JSON.parse(value_json);
+  for(const step of data.steps) delete step.seal;
+  const save=()=>db.prepare('UPDATE kv SET value_json=? WHERE key=?').run(JSON.stringify(data),key);
+  save();
+  assert.equal((await runGoal(db,opts)).ok,false);
+  delete data.sealed;
+  save();
+  const legacy=await runGoal(db,opts);
+  assert.deepEqual(legacy.steps,initial.steps);
+  assert.equal(legacy.inspection_only,true);
+  assert.equal(calls.length,3);
+});
