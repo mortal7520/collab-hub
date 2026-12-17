@@ -387,7 +387,7 @@ test('a missing author receipt never produces a handoff or a file', async t=>{
     {code:'REQUEST_RECEIPT_INVALID'});
 });
 
-test('an interrupted collector can only finish a committed and verified private copy', async t=>{
+test('a failed commit can reuse exactly verified bytes without publishing a partial receipt', async t=>{
   const {db,opts,checked,calls}=trial(t,['passed']);
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ch-prepared-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -398,14 +398,20 @@ test('an interrupted collector can only finish a committed and verified private 
   await assert.rejects(collect(),/injected failure/);
   assert.deepEqual(fs.readdirSync(dir),[]);
   db.exec('DROP TRIGGER fail_save');
-  const link=fs.linkSync;
-  fs.linkSync=()=>{throw new Error('interrupted after commit');};
-  try { await assert.rejects(collect(),/interrupted after commit/); }
-  finally { fs.linkSync=link; }
-  assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'prepared');
+  const exec=db.exec.bind(db);
+  db.exec=sql=>{
+    if(sql==='COMMIT') throw new Error('interrupted commit');
+    return exec(sql);
+  };
+  try { await assert.rejects(collect(),/interrupted commit/); }
+  finally { db.exec=exec; }
+  assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'no_receipt');
+  const [privateCopy]=fs.readdirSync(dir);
+  const inode=fs.statSync(path.join(dir,privateCopy),{bigint:true}).ino;
   const received=await collect();
   assert.equal(received.delivery,'read_back');
   assert.equal(received.replayed,false);
+  assert.equal(fs.statSync(received.file,{bigint:true}).ino,inode);
   assert.equal(fs.readFileSync(received.file,'utf8'),result.output);
   assert.deepEqual(fs.readdirSync(dir),[path.basename(received.file)]);
   assert.equal(checked.length,1);

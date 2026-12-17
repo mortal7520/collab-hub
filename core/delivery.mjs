@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import { kvSetLossless, runInTx } from './db.mjs';
 import { digest } from './run-request.mjs';
 import path from 'node:path';
@@ -203,43 +202,34 @@ export function loadCheck(cfg, name) {
     : { name: checkName, revision, run };
 }
 
-// One immutable local destination per project and goal. No caller-supplied
-// filenames. The receipt only stores provenance; a read-back verifies the bytes.
+// The file is a private, immutable local object. Only the committed SQLite
+// reference publishes it to a receiver. No caller supplied output path.
 function destination(cfg, key) {
   return path.join(cfg.dataDir, 'received-' + key.slice(5) + '.txt');
 }
 
 function matchesFile(file, expected) {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) return null;
-  return stat.isFile() && stat.size <= 128000 && sha256Hex(fs.readFileSync(file)) === expected;
+  try {
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && stat.size <= 128000 && sha256Hex(fs.readFileSync(file)) === expected;
+  } catch { return false; }
 }
 
 export function inspectLocal(db, cfg, source) {
   const { task: { handoff: h }, key, version } = source;
   const row = db.prepare('SELECT value_json FROM kv WHERE key=?').get('received:' + key);
-  const prior = safeJsonParse(row?.value_json);
-  const matches = matchesFile(destination(cfg, key), h.artifact?.sha256);
-  if (!row && matches === null) return;
-  h.delivery = 'unconfirmed';
-  h.next = 'inspect_original';
+  if (!row) return;
+  const prior = safeJsonParse(row.value_json);
   if (!h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
-      prior.sha256 !== h.artifact.sha256 || !parseCheckSpec(prior.check)?.expectedRevision) return;
-  const prepared = /^[a-f0-9-]{36}$/.test(prior.stage);
-  if (prior.seal !== digest(prepared ? [version,prior.check,prior.stage] : [version,prior.check])) return;
-  if (matches) {
-    h.delivery = 'read_back';
-    h.next = 'done';
-  } else {
-    // A durable, still-present private copy can finish a local publication.
-    // A missing or changed recipient after that copy is gone is never rewritten.
-    if (matches !== null || !prepared) return;
-    source.stage = destination(cfg, key) + '.' + prior.stage;
-    if (!matchesFile(source.stage, prior.sha256)) return;
-    h.delivery = 'prepared';
-    h.next = 'collect';
+      prior.sha256 !== h.artifact.sha256 || !parseCheckSpec(prior.check)?.expectedRevision ||
+      prior.seal !== digest([version,prior.check]) || !matchesFile(destination(cfg,key), prior.sha256)) {
+    h.delivery = 'unconfirmed';
+    h.next = 'inspect_original';
+    return;
   }
+  h.delivery = 'read_back';
   h.artifact.status = 'checked';
+  h.next = 'done';
   h.verified_by = prior.check;
 }
 
@@ -261,39 +251,21 @@ async function verifyLocal(cfg, source, check) {
   return method.name + '@' + method.revision;
 }
 
-function currentSource(read, before, method) {
-  const source = read();
-  if (source.version !== before.version || source.output !== before.output) {
-    throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
-  }
-  const { verified_by, delivery } = source.task.handoff;
-  if (delivery === 'unconfirmed' || (verified_by && verified_by !== method)) {
-    throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect the original local receipt.');
-  }
-  return source;
-}
-
-// Commit the check and staging reference BEFORE exposing a recipient path.
-// A failure to commit leaves no recipient, and a crash after commit needs no model.
-function prepareLocal(db, cfg, read, before, method) {
-  let owned;
+// Exclusive create. If commit was interrupted, an already verified exact
+// object can be reused. Never change or delete an existing object.
+function storeLocal(file, output, sha256) {
+  if (Buffer.byteLength(output) > 128000) throw makeError('INVALID_GOAL', 'Output too large.');
   try {
-    runInTx(db, () => {
-      const { key, version, task, output } = currentSource(read, before, method);
-      if (task.handoff.delivery !== 'no_receipt') return;
-      if (task.handoff.next === 'verify') loadCheck(cfg, method);
-      const stage = randomUUID();
-      const draft = destination(cfg, key) + '.' + stage;
-      const fd = fs.openSync(draft, 'wx', 0o600);
-      owned = draft;
-      try { fs.writeFileSync(fd, output); fs.fsyncSync(fd); }
-      finally { fs.closeSync(fd); }
-      kvSetLossless(db, 'received:' + key, { version, stage, sha256: task.handoff.artifact.sha256,
-        check: method, seal: digest([version,method,stage]) });
-    });
+    fs.writeFileSync(file, output, { flag: 'wx', flush: true, mode: 0o600 });
   } catch (err) {
-    if (owned) fs.rmSync(owned, {force:true});
-    throw err;
+    if (err.code !== 'EEXIST') throw err;
+  }
+  if (!matchesFile(file, sha256)) {
+    throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Local bytes unavailable or changed. No replacement.');
+  }
+  if (process.platform !== 'win32') {
+    const fd = fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   }
 }
 
@@ -306,16 +278,20 @@ export async function receiveLocal(db, cfg, read, check) {
   if (check !== undefined && check !== method && check !== method.split('@')[0]) {
     throw makeError('CHECK_REVISION_CHANGED', 'Receipt belongs to another check.');
   }
-  if (before.task.handoff.delivery === 'no_receipt') prepareLocal(db, cfg, read, before, method);
+  // Rebuild the source under BEGIN IMMEDIATE. Even racing collectors
+  // observe the winner here; no model or validator runs in the transaction.
   return runInTx(db, () => {
-    const current = currentSource(read, before, method);
-    const file = destination(cfg, current.key);
+    const current = read();
+    const { version, key, output } = current;
+    if (version !== before.version || output !== before.output) throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
     const h = current.task.handoff;
+    const file = destination(cfg, key);
     const replayed = h.delivery === 'read_back';
-    if (h.delivery === 'prepared') {
-      // link is exclusive; an existing recipient is never replaced.
-      fs.linkSync(current.stage, file);
-      fs.unlinkSync(current.stage);
+    if (h.delivery === 'no_receipt') {
+      if (h.next === 'verify') loadCheck(cfg, method);
+      const receipt = { version, sha256: h.artifact.sha256, check: method, seal: digest([version,method]) };
+      kvSetLossless(db, 'received:' + key, receipt);
+      storeLocal(file, output, receipt.sha256);
       inspectLocal(db, cfg, current);
     }
     if (h.delivery !== 'read_back' || h.verified_by !== method) {
