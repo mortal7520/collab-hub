@@ -34,6 +34,7 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
+        background: { type: 'boolean', description: 'With a new team goal and a named output_check, queue read-only work and local receipt for the same host service. Preview unless execute=true.' },
         team: { type: 'boolean', description: 'With goal, coordinate read-only. Optional output_check validates the final candidate with at most one correction by another family. Omit draft and from_team. With explicit delegate, plan within declared file sets. Independent groups use isolated workers only with disjoint scopes and live leases. No publishing.' },
         evidence: { type: 'string', description: 'After a read-only exploration reports a gap, supply authorized text (max 12000 units) with the same from_team, same member choices and returned evidence_request_id as request_id. No file access or execution permission.' },
         from_team: { type: 'string', description: 'Explore one saved open question read-only. Set team=true, project_dir, from_team to the parent planning request ID and request_id to its explorations entry. Omit goal and prompt. Preview unless execute=true.' },
@@ -162,16 +163,19 @@ function handleExploration(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
+  if (Object.hasOwn(args,'background') && !Object.hasOwn(args,'goal')) {
+    throw makeError('INVALID_GOAL', 'Background work requires a team goal.');
+  }
   if (Object.hasOwn(args, 'from_team') || Object.hasOwn(args, 'evidence')) return handleExploration(db, args, cfg);
   if (Object.hasOwn(args, 'files') || Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
   if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
-    const fields = ['goal', 'team', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
+    const fields = ['goal', 'team', 'background', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
       throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, member, reviewer_member, output_check, draft and execute.');
     }
     return runGoal(db, {
-      team: args.team, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
+      team: args.team, background: args.background, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
       member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
     });
   }

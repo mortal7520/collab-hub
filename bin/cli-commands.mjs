@@ -31,7 +31,7 @@ const DB_COMMANDS = Object.freeze({
   goal: (db, sub, f, cfg) => runGoal(db, {
     prompt: f['from-team'] === undefined ? String(f.prompt || sub || '').trim() : undefined,
     evidence: f.evidence, fromTeam: f['from-team'], requestId: f['request-id'], outputCheck: f['output-check'],
-    team: f.team, member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
+    team: f.team, background: f.background, member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
     execute: f.execute === true, cfg,
   }),
   status: (db, _sub, f, cfg) => f['checks-only'] === true ? { output_checks: listChecks(cfg) } : ({
@@ -149,6 +149,12 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
+  if (flags?.background !== undefined) {
+    const allowed = ['background','team','request-id','member','reviewer','cwd','output-check','prompt','execute'];
+    if (cmd !== 'goal' || !flags.cwd || Object.keys(flags).some(k => !allowed.includes(k))) {
+      throw makeError('INVALID_GOAL', 'Background work takes only a checked team goal and an explicit project.');
+    }
+  }
   if (flags?.['from-team'] !== undefined || flags?.evidence !== undefined) {
     const fields = ['team', 'from-team', 'evidence', 'request-id', 'member', 'reviewer', 'cwd', 'execute'];
     if (cmd !== 'goal' || sub || !flags.cwd || !flags['from-team'] || Object.keys(flags).some(k => !fields.includes(k))) {

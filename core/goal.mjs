@@ -5,7 +5,7 @@ import { nextTurn, parseTeamReply, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
 import { makeError, sha256Hex } from './config.mjs';
-import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
+import { getActiveCooldown, kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { getTask, isTeamWebTurn } from './runtime.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, runDelegatePipeline } from './workflow.mjs';
 import { subscriptionUnavailable, webAnswerer } from '../drivers/routing.mjs';
@@ -22,8 +22,18 @@ function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMem
   const skip = listAgents(db).filter(a => (pool && !pool.reviewers.includes(a.id)) ||
     (!(families.has(a.driver) && families.get(a.driver) === a.family) && !webAnswerer(a, pool)) ||
     [otherFamily].flat().includes(a.family) || !a.roles.includes(role) || ['offline', 'needs_auth', 'degraded'].includes(a.status));
-  const { agent } = selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) });
-  return agent;
+  try {
+    return selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) }).agent;
+  } catch (err) {
+    // Only selection, before a turn has been created, may defer for cooldown.
+    if (['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) {
+      const until = listAgents(db, { onlyEnabled: true })
+        .filter(a => (member === 'auto' || member === a.id) && !skip.some(s => s.id === a.id))
+        .map(a => getActiveCooldown(db,a.id)?.until_at).filter(Boolean).sort()[0];
+      if (until) err.deferredUntil = until;
+    }
+    throw err;
+  }
 }
 
 function completeText(text) {
@@ -243,9 +253,15 @@ function planContributions(db, prompt, { member, reviewer, checked, auto, suppli
   return stages;
 }
 
-function claimGoal(db, key, goal) {
+function saveProgress(db, ctx, goal) {
+  if (ctx.lease) return ctx.lease.save(ctx.key, goal);
+  kvSetLossless(db, ctx.key, goal);
+}
+
+function claimGoal(db, key, goal, lease) {
   return runInTx(db, () => {
     const saved = kvGet(db, key);
+    lease?.assert();
     if (!saved) kvSetLossless(db, key, goal);
     return saved;
   });
@@ -255,7 +271,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
-  const allowed = () => (!ctx.valid || ctx.valid()) && (selecting || canProceed(db, goal));
+  const allowed = () => (!ctx.lease || ctx.lease.assert()) && (!ctx.valid || ctx.valid()) && (selecting || canProceed(db, goal));
   const pool = stage.startsWith('answer-') ? ctx.pool : null;
   const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member, pool);
   const web = webAnswerer(agent, pool);
@@ -278,19 +294,19 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
     entry.seal = null;
     goal.steps.push(entry);
   }
-  kvSetLossless(db, key, goal);
+  saveProgress(db, ctx, goal);
   const bound = pool ? { ...cfg, teamAnswer: {
     id: agent.id, family: agent.family, driver: agent.driver, pool, task: entry.task, dir, prompt,
   } } : cfg;
   await executeOrchestratedRun(db, created, { cfg: bound, testExecutor, allowFailover: false });
-  return selecting || sealContribution(db, key, goal, entry);
+  return selecting || sealContribution(db, ctx, goal, entry);
 }
 
-function sealContribution(db, key, goal, entry) {
+function sealContribution(db, ctx, goal, entry) {
   const { output } = readTaskOutput(db, entry.task, entry.member);
   if (!output) return false;
   entry.seal = sha256Hex(output);
-  kvSetLossless(db, key, goal);
+  saveProgress(db, ctx, goal);
   return true;
 }
 
@@ -305,7 +321,7 @@ async function selectMethod(db, goal, ctx, catalog, planner) {
   const chosen = catalog[index - 1];
   const method = index ? ctx.checkProvider(ctx.cfg, chosen.name + '@' + chosen.revision) : null;
   goal.selection = { task, member, sha256: sha256Hex(output) };
-  if (!index) kvSetLossless(db, ctx.key, goal);
+  if (!index) saveProgress(db, ctx, goal);
   return method;
 }
 
@@ -396,18 +412,28 @@ function answerPool({ cfg, scope, groupCount }, team, fromTeam) {
 }
 
 async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member = 'auto', reviewer = 'auto',
-  execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
+  execute = false, cfg, testExecutor, team = false, groupCount = 0, outputCheck, draft, checkProvider = loadCheck,
+  listMethods = listChecks, background = false, lease }) {
+  if (typeof background !== 'boolean' || (background && (!team || groupCount || draft !== undefined || fromTeam !== undefined ||
+      typeof outputCheck !== 'string' || !outputCheck.trim() || outputCheck === '@auto' ||
+      typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || typeof prompt !== 'string' || !completeText(prompt)))) {
+    throw makeError('INVALID_GOAL', 'Background work requires a new team goal, absolute project path and named output check.');
+  }
   const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
   if (typeof team !== 'boolean' || (team && (supplied || (fromTeam !== undefined && outputCheck !== undefined)))) {
     throw makeError('INVALID_GOAL', 'Use a new team goal without a draft for a final check.');
   }
-  const fingerprint = goalFingerprint(identity, team, fromTeam, requestId);
-  const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider, draft, fingerprint, groupCount };
+  const fingerprint = background ? digest(['background',identity]) : goalFingerprint(identity, team, fromTeam, requestId);
+  const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider,
+    draft, fingerprint, groupCount, background, outputCheck, lease };
   ctx.pool = answerPool(ctx, team, fromTeam);
   const inspect = saved => inspectGoal(db, saved, ctx);
   const prior = kvGet(db, key);
-  if (prior) {
+  if (prior && !lease) {
     const state = inspect(prior);
+    if (background && kvGet(db, 'wake:' + key)) {
+      return { ok: true, id: 'goal:' + requestId, status: 'queued', accepted: false, replayed: true, inspection_only: true };
+    }
     return team && outputCheck !== undefined ? checkedTeam(db, ctx, state) : state;
   }
   if (team && outputCheck === undefined) return runTeam(db, ctx, inspect);
@@ -416,7 +442,8 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   });
   if (!team || !plan.stages.length) return runDelivery(db, ctx, plan);
   const state = await runTeam(db, ctx, inspect, plan);
-  if (state.status === 'preview') return { ...state, output_check: outputCheck, repair: reviewer };
+  if (state.status === 'queued') return state;
+  if (state.status === 'preview') return { ...state, output_check: outputCheck, repair: reviewer, ...(background && {background}) };
   return checkedTeam(db, ctx, state, plan);
 }
 
@@ -472,6 +499,15 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
   const missing = state.graph.issues.some(issue => issue.optional);
   const summary = { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
     ...(missing && { optional_missing: true }), accepted: false };
+  if (saved.contract) {
+    const ticket = kvGet(db, 'wake:' + key);
+    const notice = kvGet(db, 'notice:' + key);
+    if (ticket) summary.continuation = {
+      status: ticket.owner ? 'running' : ticket.until ? 'cooldown' : 'queued',
+      generation: ticket.generation, ...(ticket.until && { until: ticket.until }),
+    };
+    else if (notice) summary.continuation = { status: 'blocked', notice };
+  }
   if (!handoff) return { task: summary };
   const child = checked.delivery;
   if (!/^[a-f0-9]{64}$/.test(saved.fingerprint) ||
@@ -542,7 +578,7 @@ function checkedTeam(db, ctx, state, plan) {
     try {
       delivery = await runDelivery(db, child, plan);
     } catch (err) {
-      if (!['NO_AVAILABLE_ENGINE', 'ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+      if (ctx.lease || !['NO_AVAILABLE_ENGINE', 'ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
       // The owner can record an outage only on its own still-current input.
       return runInTx(db, () => {
         const saved = kvGet(db, key);
@@ -565,7 +601,7 @@ async function prepareMethod(db, goal, ctx, plan) {
     plan.method = await selectMethod(db, goal, ctx, plan.catalog, plan.stages.shift());
     if (!plan.method) return false;
     plan.selection = goal.selection;
-    kvSetLossless(db, ctx.key, goal);
+    saveProgress(db, ctx, goal);
   }
   return canProceed(db, goal);
 }
@@ -576,8 +612,14 @@ async function runDelivery(db, ctx, plan) {
   const goal = { fingerprint, steps: [], auto, sealed: true, selection };
   if (!execute) return { status: 'preview', stages: stages.map(({ pin, avoid, ...step }) => step) };
   if (!stages.length) goal.emptyCatalog = true;
-  const saved = claimGoal(db, key, goal);
-  if (saved) return inspectGoal(db, saved, ctx);
+  const saved = claimGoal(db, key, goal, ctx.lease);
+  if (saved) {
+    if (ctx.lease && ctx.teamDraft && !saved.stop && saved.fingerprint === fingerprint && saved.sealed &&
+        (!saved.check || (saved.check.name === plan.method.name && saved.check.revision === plan.method.revision))) {
+      return deliver(db, saved, ctx, plan.method, stages);
+    }
+    return inspectGoal(db, saved, ctx);
+  }
   if (!stages.length) return snapshot(db, goal, draft);
   if (!await prepareMethod(db, goal, ctx, plan)) return stopped(db, goal, ctx);
   return deliver(db, goal, ctx, plan.method, stages);
@@ -588,7 +630,7 @@ async function recordCheck(db, goal, ctx, method, last) {
   if (!check) return false;
   if (last.stage === 'supplied') goal.draft = check;
   else goal.steps.at(-1).check = check;
-  kvSetLossless(db, ctx.key, goal);
+  saveProgress(db, ctx, goal);
   return true;
 }
 
@@ -604,9 +646,9 @@ async function contribute(db, goal, ctx, method, stages, steps, action) {
 async function deliver(db, goal, ctx, method, stages) {
   const { key, scope } = ctx;
   const memoryKey = method && checkMemoryKey(scope, method);
-  if (method) {
+  if (method && !goal.check) {
     goal.check = { name: method.name, revision: method.revision, focus: remembered(db, memoryKey) };
-    kvSetLossless(db, key, goal);
+    saveProgress(db, ctx, goal);
   }
   // Re-read after every contribution and every check. No replay enters this loop.
   let result = stopped(db, goal, ctx);
@@ -618,7 +660,10 @@ async function deliver(db, goal, ctx, method, stages) {
     result = stopped(db, goal, ctx);
     if (!advanced) break;
   }
-  if (method && result.ok) learn(db, memoryKey, result, ctx);
+  if (method && result.ok) {
+    ctx.lease?.assert();
+    learn(db, memoryKey, result, ctx);
+  }
   return result;
 }
 
@@ -660,7 +705,7 @@ function keepIndependentAnswer(db, goal, ctx, state) {
   const proof = omissionProof(db, goal.steps.find(s => s.task === task));
   if (!proof) return false;
   goal.omitted = {task, proof};
-  kvSetLossless(db, ctx.key, goal);
+  saveProgress(db, ctx, goal);
   return true;
 }
 
@@ -675,20 +720,42 @@ function questionCapacity(db, ctx, lead) {
     return 2;
   } catch (err) {
     if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+    if (ctx.lease && err.deferredUntil && excluded.length === 1) throw err;
     return excluded.length - 1;
   }
 }
 
 async function runTeam(db, ctx, inspect, plan = {}) {
   const { key, fingerprint, prompt, member, reviewer } = ctx;
-  const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer, null, 'reviewer', null, ctx.pool);
-  const lead = choose(db, prompt, member, reserved?.family, 'planner');
+  const saved = ctx.lease && kvGet(db, key);
+  const goal = saved || { fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
+  if (ctx.background && ctx.execute === true) {
+    const input = { prompt, member, reviewer, projectDir: ctx.dir, requestId: ctx.requestId, outputCheck: ctx.outputCheck };
+    const contract = digest([key, input, plan.method.revision, ctx.pool, projectScope(ctx.cfg.dataDir)]);
+    if (!ctx.lease) {
+      return runInTx(db, () => {
+        if (kvGet(db, key) || inspectRequest(db, ctx.dir, ctx.requestId)) {
+          throw makeError('REQUEST_ID_CONFLICT', 'Inspect the existing project request.');
+        }
+        kvSetLossless(db, key, { ...goal, contract });
+        kvSetLossless(db, 'wake:' + key, { input, generation: 0, store: digest(projectScope(ctx.cfg.dataDir)) });
+        return { ok: true, id: 'goal:' + ctx.requestId, status: 'queued', accepted: false };
+      });
+    }
+    ctx.lease.assert();
+    if (!saved?.team || !saved.sealed || saved.contract !== contract || saved.fingerprint !== fingerprint ||
+        key !== ctx.lease.key) throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
+  }
+  const first = saved?.steps[0];
+  const reserved = first || reviewer === 'auto' ? null : choose(db, prompt, reviewer, null, 'reviewer', null, ctx.pool);
+  const lead = first ?? choose(db, prompt, member, reserved?.family, 'planner');
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }
-  const goal = { fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
-  const prior = claimGoal(db, key, goal);
-  if (prior) return inspect(prior);
+  if (!ctx.background) {
+    const prior = claimGoal(db, key, goal);
+    if (prior) return inspect(prior);
+  }
   if (!await prepareMethod(db, goal, ctx, plan)) return stopped(db, goal, ctx);
   const criteria = plan.method && criteriaFor(plan.method, remembered(db, checkMemoryKey(ctx.scope, plan.method)));
   return pursueQuestions(db, ctx, goal, lead, criteria);
@@ -721,7 +788,7 @@ async function teamTurn(db, goal, ctx, team, state, turn) {
   const pair = turn.role === 'reviewer' && team.worker === 'auto' &&
     state.steps.at(-1)?.stage.startsWith('plan-') && state.decisions.at(-1)?.selected?.length === 2;
   const first = dispatchStage(db, goal, ctx, turn);
-  if (!pair) return first;
+  if (!pair || ctx.lease) return first;
   const both = await Promise.allSettled([first, liveSibling(db, ctx, goal, team, turn)]);
   for (const result of both) if (result.status === 'rejected') throw result.reason;
   return both.every(result => result.value);
@@ -741,9 +808,9 @@ async function pursueQuestions(db, ctx, goal, lead, criteria) {
     try {
       advanced = await teamTurn(db, goal, ctx, team, state, turn);
     } catch (err) {
-      if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+      if (ctx.lease || !['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
       goal.stop = err.code;
-      kvSetLossless(db, key, goal);
+      saveProgress(db, ctx, goal);
       return stopped(db, goal, ctx);
     }
     state = stopped(db, goal, ctx);
@@ -752,6 +819,7 @@ async function pursueQuestions(db, ctx, goal, lead, criteria) {
       independent = false;
       continue;
     }
+    if (advanced && ctx.lease) return state;
     if (advanced) { independent = false; continue; }
     // A planned sibling may still work after a confirmed local failure. Never
     // reopen the failed question, change a pin, or proceed on ambiguous delivery.

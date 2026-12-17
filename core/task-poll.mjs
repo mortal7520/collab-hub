@@ -121,10 +121,14 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir, handof
     const view = team ? readProgress(db, project_dir, taskId.slice(5), handoff) : null;
     if (view?.receipt) inspectLocal(cfg ?? resolveRuntimeConfig(), view);
     const task = team ? view.task : readTask(db, taskId);
+    const scheduled = task?.continuation && task.continuation.status !== 'blocked';
+    if (scheduled && task.handoff && task.handoff.work !== 'uncertain' && task.handoff.delivery === 'no_receipt') {
+      task.handoff.next = 'wait';
+    }
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.
-    const pending = team ? task.active > 0 : canWaitForDecision(task);
+    const pending = team ? task.active > 0 || scheduled : canWaitForDecision(task);
     if (previous || performance.now() >= deadline || !pending) {
       const revision = sha256Hex(JSON.stringify(task));
       if (revision !== previous) return { task, revision };
