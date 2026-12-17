@@ -8,7 +8,7 @@ CollabHub is a zero-dependency Node.js orchestration control plane organized int
 |---|---|---|---|
 | **1. Isolated Bot & OS Sandbox Layer** | Persistent named bots, `@name` group chat, remote/mobile encrypted control, and OS-enforced filesystem/network isolation | `leepokai/Codync`, Windows `@anthropic-ai/sandbox-runtime` (`srt-win.exe` WFP+SID), WSL `bwrap`/`unshare` | No duplicate chatroom inside CollabHub; no fake env-var-only sandboxes |
 | **2. Host Auto-Activation Layer** | Automatic hooks, safety guards, and read-only multi-vendor panels in every CLI/Desktop agent | `cc-safety-net`, `deliberation`, `openai/codex-plugin-cc`, unified `collab-hub` MCP + hooks | No duplicate MCP registrations or split dev/release versions per host |
-| **3. CollabHub Control Plane** | Durable SQLite state machine, owner-PID-safe reconciler, real git worktree + mail-lease parallelism, bounded `<=2` CI loop, cross-family blind review, Tier-2 human approval gates | `core/`, `drivers/`, `adapters/`, `surface/`, `bin/` | No zero-sample Bandit black-box router; no proxy wrappers around native MCP tools |
+| **3. CollabHub Control Plane** | Durable SQLite state machine, owner-PID-safe reconciler, real git worktree + mail-lease parallelism, bounded `<=2` CI loop, cross-family blind review, scoped local delivery | `core/`, `drivers/`, `adapters/`, `surface/`, `bin/` | No zero-sample Bandit black-box router; no proxy wrappers around native MCP tools |
 | **4. Native Local Capability Organs** | GUI automation, logged-in browser, web search/crawl, writing/fact-lock, cloud notebooks | Direct host MCP/CLI: `CuaDriver`, `EgoLite`, `WebSearchCrawl`, `WriteHub`, `UltraToolkit`, plus bounded `muse-tools` | Never wrapped behind redundant CollabHub RPC proxies |
 
 ## 2. Repository Directory Map
@@ -24,7 +24,7 @@ scripts/    Structural quality gate (check-budget.mjs) and single-source host ma
 
 ## 3. Core Invariants (Six Hard Laws)
 
-1. **Tier-2 Human Approvals Only:** `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` require paired Web UI + Windows Hello consent (MCP/CLI self-approval is hard-blocked).
+1. **Scoped local operators** bind exact delivery objects to the installed host and record each attempt once. See [SECURITY.md](../SECURITY.md).
 2. **Single-Agent Default, Real Parallelism on Disjoint `file_sets`:** Parallel execution creates isolated git worktrees and acquires/releases `mcp-agent-mail` file leases in `try/finally`.
 3. **Bounded CI (`MAX_CI_ROUNDS = 2`):** Round 3 always stops in `needs_human`.
 4. **Cross-Family Blind Review:** Author is derived server-side (`task_id` / branch / git metadata) and pinned members never silently fail over across model families.
@@ -74,4 +74,4 @@ means text was returned, including a possible rejection; it is not approval.
 `merge_ready` remains false: `merge_status` is `blocked` without a completed
 review and `unverified` afterwards. Neither text nor a Weave preview grants
 permission. Check findings and CI against the revisions before requesting the
-existing separate Tier-2 merge approval.
+installed local merge policy.

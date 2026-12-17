@@ -2,7 +2,7 @@
 
 The lead chooses the work and retains final responsibility for its quality. Use independent proposals for open questions. Use a check when a specific requirement can be tested with a trusted tool. Use the existing implementation workflow for edits and commands.
 
-For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Critical code review and human approvals remain separate.
+For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Independent code review and the installed delivery policy still apply.
 
 ## Host installation
 

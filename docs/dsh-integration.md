@@ -38,14 +38,14 @@ Reuse reminders only for the same project and check revision. Passing proves onl
    - Run single or parallel disjoint `file_sets` edits (automatically creates isolated `git worktree` branches, acquires/releases `mcp-agent-mail` leases, and runs `verify_cmd` up to `MAX_CI_ROUNDS = 2`).
    - Run one-shot `collab-hub delegate`, multi-engine `collab-hub race`, or configure repo `weave` merge via `collab-hub git-setup --repo <dir>`.
    - Run cross-family blind code review (`collab_review` with `working_tree=true` for uncommitted edits, or bound to `task_id` for tracked worktree branches).
-   - Preview/merge branches via `weave` semantic merge with Tier-2 human approval (paired Web UI + Windows Hello; agents never self-approve).
+   - Preview via `weave`. Use the installed local operator for exact, authorized merges after review.
 
 ## Core Safety Rules
 
 - Single-agent execution is the default; parallelize only with disjoint `file_sets`.
 - Hard cap `MAX_CI_ROUNDS = 2` (round 3 stops in `needs_human`).
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
-- Outbound external writes (including GitHub bus handoffs for OpenAI Dots) and destructive worktree/branch merges require explicit Tier-2 human approval.
+- Use only the installed operator for explicitly authorized delivery. Never infer authority from a task or historical ID. Unknown destinations, deletions and unrequested external actions remain blocked. Respect the active installation during upgrades.
 - Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_STOP_GATE=remind|block|off` configures end-of-turn review reminders; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
 
 ## AGY native editing and local commands

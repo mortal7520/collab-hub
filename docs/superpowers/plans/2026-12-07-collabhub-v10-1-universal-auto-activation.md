@@ -1,10 +1,12 @@
+> Archived design. Current authority and migration requirements are in [SECURITY.md](../../../SECURITY.md).
+
 # CollabHub v10.1 Universal Auto-Activation & Deep OSS Unification Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Turn CollabHub v10 (`D:\workspace\collab-hub`) into a zero-friction, multi-host orchestration spine (`v10.1.0`) that deeply integrates top MIT/Apache-2.0 GitHub OSS projects (`openai/codex-plugin-cc`, `antonbabenko/deliberation`, `kenryu42/cc-safety-net`, optional `leepokai/Codync`) and auto-activates from direct chat across all 9 local and cloud agents (Antigravity, Claude Code, Codex CLI/Desktop, Codex Cloud, Gemini CLI, Google Jules, WSL DSH, Meta Muse, and OpenAI Dots).
 
-**Architecture:** CollabHub remains the single zero-npm-dependency control plane (`<= 5,000` prod LOC, `<= 400` LOC/file, strictly 6 MCP tools, 10 HTTP routes, 7 SQLite tables) with zero capability overlap: `cc-safety-net` owns pre-execution shell/secret safety across all 5 local CLIs; `openai/codex-plugin-cc` owns native Claude↔Codex subagent review/rescue inside Claude Code; `antonbabenko/deliberation` owns read-only multi-vendor `/consensus` and `/ask-all` architectural debates (official CLI/API auth only); and CollabHub owns single-source-of-truth host manifest generation (`scripts/sync-hosts.mjs`), sub-20ms `UserPromptSubmit`/`BeforeAgent` intent routing + non-blocking `Stop`/`AfterAgent` review nudges (`surface/hooks.mjs`), ad-hoc cross-family working-tree blind review (`adapters/review.mjs`), durable execution/worktrees/CI/merges (`weave` + `sem` + `fallow` + `mcp-agent-mail` + Windows Hello Tier-2 gates), and remote cloud engine drivers (`codex-cloud`, `gemini-cli`, `jules-cli`, `dots-github` + existing `dsh-baton` & `muse-tailnet`).
+**Architecture:** CollabHub remains the single zero-npm-dependency control plane (`<= 5,000` prod LOC, `<= 400` LOC/file, strictly 6 MCP tools, 10 HTTP routes, 7 SQLite tables) with zero capability overlap: `cc-safety-net` owns pre-execution shell/secret safety across all 5 local CLIs; `openai/codex-plugin-cc` owns native Claude↔Codex subagent review/rescue inside Claude Code; `antonbabenko/deliberation` owns read-only multi-vendor `/consensus` and `/ask-all` architectural debates (official CLI/API auth only); and CollabHub owns single-source-of-truth host manifest generation (`scripts/sync-hosts.mjs`), sub-20ms `UserPromptSubmit`/`BeforeAgent` intent routing + non-blocking `Stop`/`AfterAgent` review nudges (`surface/hooks.mjs`), ad-hoc cross-family working-tree blind review (`adapters/review.mjs`), durable execution/worktrees/CI/merges (`weave` + `sem` + `fallow` + `mcp-agent-mail` + retired OS prompt Tier-2 gates), and remote cloud engine drivers (`codex-cloud`, `gemini-cli`, `jules-cli`, `dots-github` + existing `dsh-baton` & `muse-tailnet`).
 
 **Architecture Diagram:**
 
@@ -29,7 +31,7 @@ flowchart TD
         REV["adapters/review.mjs<br/>Cross-Family Blind Review (Committed & --working)"]
         CORE["core/runtime.mjs + core/engines.mjs<br/>Worktrees, Mail Leases, CI<=2, Checkpoints"]
         CLOUD["core/cloud-drivers.mjs<br/>codex-cloud | gemini-cli | jules | dots-github"]
-        GATE["core/gates.mjs<br/>Tier-2 Human Approval (Web UI + Windows Hello)"]
+        GATE["core/gates.mjs<br/>Tier-2 Human Approval (Web UI + retired OS prompt)"]
     end
 
     subgraph "Cloud & Always-On Fleet"
@@ -60,7 +62,7 @@ flowchart TD
 - **Budget:** Total production LOC across `bin/`, `core/`, `adapters/`, `surface/`, `scripts/` MUST stay `<= 5,000`, every single file `<= 400` LOC, runtime npm `dependencies` = `0` (`node scripts/check-budget.mjs` exits `0`).
 - **MCP Surface:** Strictly 6 MCP tools (`collab_status`, `collab_run`, `collab_poll`, `collab_steer`, `collab_approve`, `collab_review`). Never add a 7th tool or an MCP/CLI approval decision path.
 - **License Hygiene:** Strictly MIT / Apache-2.0 / BSD / ISC only; denylist includes `GPL`, `AGPL`, `LGPL`, `SSPL`, `BUSL`, `EPL`, and `COMMONS-CLAUSE`.
-- **Six Hard Laws Preserved:** (1) Tier-2 human approvals (`merge_worktree`, `delete_dirty_worktree`, `delete_branch`, `external_send`) require paired Web UI + Windows Hello; (2) Single-agent default unless strictly disjoint `file_sets` + leases; (3) `MAX_CI_ROUNDS = 2`; (4) Strict cross-family blind review with zero author transcript; (5) SQLite step checkpoints + non-duplicating remote reconciler; (6) Zero consumer OAuth proxying and zero ToS-violating wrappers (`deliberation` unofficial `agy` fallback stays disabled).
+- **Six Hard Laws Preserved:** (1) Tier-2 human approvals (`merge_worktree`, `delete_dirty_worktree`, `delete_branch`, `external_send`) require retired UI + retired OS prompt; (2) Single-agent default unless strictly disjoint `file_sets` + leases; (3) `MAX_CI_ROUNDS = 2`; (4) Strict cross-family blind review with zero author transcript; (5) SQLite step checkpoints + non-duplicating remote reconciler; (6) Zero consumer OAuth proxying and zero ToS-violating wrappers (`deliberation` unofficial `agy` fallback stays disabled).
 - **Hygiene & Privacy:** Zero `shell: true`, zero hardcoded personal user paths, zero private tailnet IPs committed to git, zero mutations to legacy `hub.db` or WSL `/home/mortal/.local/state/workbench-tincan`, and never overwrite existing Codex `notify` config or other hosts' existing hooks.
 - **Detachability:** Every OSS slot in `tools.json` supports `COLLAB_HUB_DISABLE_TOOLS=<name>` and every auto-routing hook supports `COLLAB_HUB_AUTO_ROUTE=0` / `COLLAB_HUB_STOP_GATE=off|remind|block` with zero false-positive errors.
 
