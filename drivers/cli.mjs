@@ -230,46 +230,38 @@ function isPlainObject(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
-function isValidAgySessionId(value) {
-  return typeof value === 'string' && value.trim().length > 0;
+function resolveAgySession(result, previous) {
+  // Loading an existing session may return {}, but must never switch sessions.
+  const id = Object.hasOwn(result, 'sessionId') ? result.sessionId : previous;
+  if (typeof id !== 'string' || !id.trim() || (previous && id !== previous)) return null;
+  return id;
 }
 
 function extractAgyChunkText(v) {
-  const params = isPlainObject(v.params) ? v.params : null;
-  const update = params && isPlainObject(params.update) ? params.update : null;
-  if (!update || update.sessionUpdate !== 'agent_message_chunk') return '';
-  const content = isPlainObject(update.content) ? update.content : null;
-  if (!content || content.type !== 'text') return '';
-  return typeof content.text === 'string' ? content.text : '';
+  if (['id', 'error', 'result'].some(key => Object.hasOwn(v, key))) return '';
+  const update = v.params?.update;
+  if (update?.sessionUpdate !== 'agent_message_chunk') return '';
+  const content = update.content;
+  return content?.type === 'text' && typeof content.text === 'string' ? content.text : '';
 }
 
-function handleAgyUpdate(v, state, { refreshAgyProgress = false, refreshStep = null } = {}) {
+function handleAgyUpdate(v, state, { refreshAgyProgress, refreshStep }) {
+  // session/load can replay history before the new prompt has been sent.
   if (state.acpExpected !== 3 || state.err) return;
-  if (Object.hasOwn(v, 'id') || Object.hasOwn(v, 'error') || Object.hasOwn(v, 'result')) return;
-  if (Object.hasOwn(v, 'jsonrpc') && v.jsonrpc !== '2.0') return;
-  const params = isPlainObject(v.params) ? v.params : null;
-  if (!params) return;
-  const hasSessionId = Object.hasOwn(params, 'sessionId');
-  let matchedSession = false;
-  if (hasSessionId) {
-    matchedSession = isValidAgySessionId(params.sessionId)
-      && isValidAgySessionId(state.sessionId)
-      && params.sessionId === state.sessionId;
-    if (!matchedSession) return;
-  }
   const chunk = extractAgyChunkText(v);
   if (!chunk) return;
+  const id = v.params.sessionId;
+  if (id !== undefined && id !== state.sessionId) return;
   state.text += chunk;
-  if (refreshAgyProgress !== true || v.jsonrpc !== '2.0' || !matchedSession) return;
-  const trimmed = chunk.trim();
-  if (!trimmed) return;
-  if (state.agyLastProgressChunk === null) {
-    state.agyLastProgressChunk = trimmed;
-    return;
-  }
-  if (trimmed === state.agyLastProgressChunk) return;
-  state.agyLastProgressChunk = trimmed;
-  if (typeof refreshStep === 'function') refreshStep();
+  // Legacy notifications without a session id are never proof of progress.
+  if (!refreshAgyProgress || v.jsonrpc !== '2.0' || id === undefined) return;
+  noteAgyProgress(state, chunk.trim(), refreshStep);
+}
+
+function noteAgyProgress(state, current, refreshStep) {
+  if (!current || current === state.agyLastProgressChunk) return;
+  if (state.agyLastProgressChunk) refreshStep?.();
+  state.agyLastProgressChunk = current;
 }
 
 function recordAgyPermissionDenied(v, state) {
@@ -284,7 +276,7 @@ function handleAgyMethod(v, state, stdin, ctx) {
   if (v.method === 'session/update') handleAgyUpdate(v, state, ctx);
   const isPerm = v.method === 'session/request_permission';
   if (isPerm) recordAgyPermissionDenied(v, state);
-  if (v.id == null) return;
+  if (v.id == null || stdin.writableEnded) return;
   const reply = isPerm
     ? { jsonrpc: '2.0', id: v.id, result: { outcome: { outcome: 'cancelled' } } }
     : { jsonrpc: '2.0', id: v.id, error: { code: -32601, message: 'Unavailable' } };
@@ -302,43 +294,32 @@ function advanceAgyHandshake(v, state, stdin, { cwd, prompt }) {
   if (v.id === 1) {
     const method = state.sessionId ? 'session/load' : 'session/new';
     const params = state.sessionId ? { cwd, mcpServers: [], sessionId: state.sessionId } : { cwd, mcpServers: [] };
-    state.acpExpected = 2;
     stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method, params })}\n`);
     return;
   }
   if (v.id === 2) {
-    const hasReturnedId = isPlainObject(v.result) && Object.hasOwn(v.result, 'sessionId') && v.result.sessionId !== undefined;
-    const returnedId = hasReturnedId ? v.result.sessionId : undefined;
-    if (state.sessionId) {
-      if (hasReturnedId && (!isValidAgySessionId(returnedId) || returnedId !== state.sessionId)) {
-        if (!state.err) state.err = makeError('ACP_FAILED', 'AGY ACP session/load returned mismatched sessionId');
-        try { stdin.end(); } catch { /* ignore */ }
-        return;
-      }
-    } else {
-      if (!isValidAgySessionId(returnedId)) {
-        if (!state.err) state.err = makeError('ACP_FAILED', 'AGY ACP session/new returned missing or invalid sessionId');
-        try { stdin.end(); } catch { /* ignore */ }
-        return;
-      }
-      state.sessionId = returnedId;
-    }
-    state.acpExpected = 3;
+    const id = resolveAgySession(v.result, state.sessionId);
+    if (!id) return rejectAgyResponse({}, state, stdin);
+    state.sessionId = id;
     const text = prompt == null ? '' : String(prompt);
     stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: state.sessionId, prompt: [{ type: 'text', text }] } })}\n`);
     return;
   }
   if (v.id === 3) {
-    state.acpExpected = 4;
     state.completed = v.result.stopReason === 'end_turn';
     stdin.end();
   }
 }
 
 function handleAgyEvent(v, state, stdin, ctx) {
+  if (!isPlainObject(v) || ![undefined, '2.0'].includes(v.jsonrpc)) return;
   if (v.method) { handleAgyMethod(v, state, stdin, ctx); return; }
-  if (v.id !== state.acpExpected) return;
-  if (v.error || !v.result) { rejectAgyResponse(v, state, stdin); return; }
+  if (stdin.writableEnded || v.id !== state.acpExpected) return;
+  if (state.err || v.error || !isPlainObject(v.result)) {
+    rejectAgyResponse(v, state, stdin);
+    return;
+  }
+  state.acpExpected += 1;
   advanceAgyHandshake(v, state, stdin, ctx);
 }
 
@@ -466,10 +447,10 @@ export async function runOfficialCliTurn(protocol, {
     onStdoutLine: (line, stdin, refreshStep) => {
       if (!line.trim()) return;
       const v = safeJsonParse(line, null);
-      if (!isPlainObject(v)) return;
+      if (!v) return;
       if (protocol === 'codex') handleCodexEvent(v, state);
       else if (protocol === 'claude') handleClaudeEvent(v, state);
-      else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt, refreshAgyProgress: refreshAgyProgress === true, refreshStep });
+      else if (protocol === 'agy') handleAgyEvent(v, state, stdin, { cwd, prompt, refreshAgyProgress, refreshStep });
     },
   });
   // This validates provider errors, process exit and completion before accepting any text.

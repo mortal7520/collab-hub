@@ -20,6 +20,12 @@ CollabHub keeps its fixed **11 engine IDs** (`agy` remains a single registered e
 - **Runtime target**: Official locally installed proprietary Antigravity CLI (`agy.exe` / `agy`) **v1.5.30**.
 - **Zero redistributed binaries**: CollabHub ships no AGY executables or wrappers; it remains a zero-dependency **MIT-licensed** reusable orchestration control plane that invokes the operator's pre-installed official CLI via `shell: false`.
 
+### Waiting for a read-only ACP response
+
+An AGY review dispatched through the engine starts with a 180-second step and a 300-second total limit. The step timer can restart when a second distinct, nonblank message fragment arrives for the current session during its prompt. A caller-supplied step limit stays fixed. The total limit and heartbeat still apply. A stream of log messages or identical fragments never earns a renewal. Text progress is no guarantee of quality.
+
+The driver ignores load history, other sessions and late fragments. Older notifications without a session identifier can contribute text during a prompt but cannot extend a step. Success still requires a complete turn, nonempty text, a clean exit and no denial. A timeout does not authorize resending a task or changing its member.
+
 ## Sample Pinned Invocation (Avoiding Shell Actions)
 
 Keep prompts scoped to native file read/edit operations so the sandboxed headless session does not request shell execution:
