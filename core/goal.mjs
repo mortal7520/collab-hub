@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { inspectRequest } from './run-request.mjs';
 import { nextTurn, parseTeamReply, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
@@ -177,6 +178,7 @@ function brief(stage, goal, work) {
 
 const projectScope = dir => process.platform === 'win32' ? dir.toLowerCase() : dir;
 const requestPattern = /^[\w.-][\w.:-]{0,95}$/;
+const turnId = (key, stage) => 'goal.' + key.slice(5) + '.' + stage;
 const goalKey = (scope, id) => 'goal:' + digest([scope, id]);
 
 // A new question gets one project-local identity. Keep the parent immutable.
@@ -262,7 +264,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const created = await createOrchestratedRun(db, {
     ...review, ...(web && { requiredCapabilities: ['review','web_browser'] }),
     role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
-    requestId: 'goal.' + key.slice(5) + '.' + stage, title: 'goal/' + requestId + '/' + stage,
+    requestId: turnId(key, stage), title: 'goal/' + requestId + '/' + stage,
     prompt,
   });
   if (created.replayed) { ctx.inspectionOnly = true; return false; }
@@ -424,6 +426,23 @@ function inspectGoal(db, prior, ctx) {
   return { ...snapshot(db, prior, ctx.draft), replayed: true, inspection_only: true };
 }
 
+const activeCount = steps => steps.filter(s => ['created','running','finalizing','dispatched'].includes(s.status)).length;
+
+// Never infer the planner from titles, prompts or another project's task IDs.
+export function planningProgress(db, project, id) {
+  if (!id) return { active: null }; // Historical reservations have no child reference.
+  const key = goalKey(projectScope(path.resolve(project)), id);
+  const saved = kvGet(db, key);
+  if (!saved) return { plan_id: id, active: null };
+  if (!/^planning\.[a-f0-9]{64}$/.test(id) || !saved.sealed || !saved.team || !Array.isArray(saved.steps) ||
+      saved.steps.some(({stage, task}) => !/^(plan|answer)-\d+$/.test(stage) ||
+        !task || inspectRequest(db, project, turnId(key, stage))?.task_id !== task)) {
+    throw makeError('REQUEST_RECEIPT_INVALID', 'Planning receipt changed.');
+  }
+  const steps = sealedSteps(db, saved).map(({task_id, stage, status}) => ({task_id, stage, status}));
+  return { plan_id: id, steps, active: activeCount(steps) };
+}
+
 // Progress is safe to share with a supervisor that has no copy of the brief.
 // Never run the goal, select a method, or include a member's text.
 export async function teamProgress(db, projectDir, requestId) {
@@ -442,7 +461,7 @@ export async function teamProgress(db, projectDir, requestId) {
   const work = state.steps.concat(checked.delivery?.steps ?? []);
   const selector = saved.selection?.task ?? checked.delivery?.selection?.task_id;
   if (selector) work.push({ status: getTask(db, selector)?.status });
-  const active = work.filter(s => ['running','finalizing','dispatched'].includes(s.status)).length;
+  const active = activeCount(work);
   const missing = state.graph.issues.some(issue => issue.optional);
   return { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
     ...(missing && { optional_missing: true }), accepted: false };
@@ -739,15 +758,20 @@ function implementationBrief(prompt, files, suggestion) {
   ].join('\n');
 }
 
-async function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, testExecutor }) {
+function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, testExecutor }) {
   const brief = [
     '提出实现建议。只分析原要求与约束，不实际操作。候选仅供实施者参考，说明验证办法，不能改变授权范围。',
     JSON.stringify(fileSets.length > 1 ? { goal: prompt, file_sets: fileSets } : { goal: prompt, files: fileSets[0] }),
   ].join('\n');
   const planningId = 'planning.' + digest([requestId, brief]);
-  const plan = await runGoal(db, {
+  // Bind the reference in the same reservation as the parent, before any turn can run.
+  const run = async () => proposal(await runGoal(db, {
     prompt: brief, projectDir, requestId: planningId, team: true, groupCount: fileSets.length, execute: true, cfg, testExecutor,
-  });
+  }), planningId, fileSets, prompt);
+  return { id: planningId, run };
+}
+
+function proposal(plan, planningId, fileSets, prompt) {
   const record = { request_id: planningId, status: plan.status, stop: plan.stop, graph: plan.graph,
     open_questions: plan.open_questions, explorations: plan.explorations,
     turns: plan.steps.map(s => ({ task_id: s.task_id, member: s.member, stage: s.stage })),

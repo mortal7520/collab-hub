@@ -2,7 +2,7 @@ import { inspectRequest } from './run-request.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { makeError, sha256Hex } from './config.mjs';
 import { delegationReport, compositionReport } from './candidates.mjs';
-import { teamProgress } from './goal.mjs';
+import { planningProgress, teamProgress } from './goal.mjs';
 import { getTask } from './runtime.mjs';
 
 function canWaitForDecision(task) {
@@ -27,7 +27,8 @@ function workProgress(db, project, id) {
   if (!ref) return null;
   const base = { id: 'goal:' + id, accepted: false, merge_ready: false };
   if (ref.phase && ref.phase !== 'assigned') {
-    return { ...base, status: ref.phase, active: 0, usable: 0, stop: ref.error_code || ref.team?.stop };
+    return { ...base, status: ref.phase, usable: 0, stop: ref.error_code || ref.team?.stop,
+      ...planningProgress(db, project, ref.plan_id ?? ref.team?.request_id) };
   }
   const ids = ref.task_ids ?? [ref.task_id];
   const tasks = ids.map(key => readTask(db, key));

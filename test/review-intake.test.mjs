@@ -254,6 +254,18 @@ test('one team request turns evidence into isolated work and a fresh blind revie
     actions.push(o.intent);
     prompts.push(o.prompt);
     if(idx===0)duplicate=await delegate(db,opts);
+    if(idx<3) {
+      const id='goal:'+opts.requestId;
+      const cli=await runDbCommand(db,'poll',id,{cwd:repoDir,'wait-ms':'0'},cfg);
+      const mcp=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:2,method:'tools/call',
+        params:{name:'collab_poll',arguments:{task_id:id,project_dir:repoDir,wait_ms:0}}},cfg);
+      assert.deepEqual(mcp.result.structuredContent.task,cli.task);
+      assert.equal(cli.task.active,1);
+      assert.equal(cli.task.steps.length,idx+1);
+      assert.equal(cli.task.plan_id,duplicate.plan_id);
+      assert.equal(cli.task.steps[idx].status,'running');
+      assert.doesNotMatch(JSON.stringify(cli),/data|identify|independent constraint/);
+    }
     if(o.intent==='implement')fs.writeFileSync(path.join(o.cwd,'data.txt'),'changed\n');
     return {ok:true,text:replies[idx]};
   };
@@ -323,6 +335,18 @@ test('team planning gap stops before implementation and survives reconnect',asyn
   const replay=await delegate(db,opts);
   assert.equal(replay.inspection_only,true);
   assert.equal(replay.team.decisions[0].reason,'missing input');
+  const poll=cwd=>runDbCommand(db,'poll','goal:'+opts.requestId,{cwd},cfg);
+  const stopped=(await poll(repoDir)).task;
+  assert.equal(stopped.active,0);
+  assert.equal(stopped.plan_id,replay.team.request_id);
+  assert.equal(stopped.steps[0].task_id,replay.team.turns[0].task_id);
+  assert.equal((await poll(path.dirname(repoDir))).task,null);
+  assert.doesNotMatch(JSON.stringify(stopped),/edit data|missing input/);
+  const {key}=db.prepare("SELECT key FROM kv WHERE key LIKE 'goal:%'").get();
+  const plan=kvGet(db,key);
+  plan.steps[0].stage='answer-3';
+  kvSetLossless(db,key,plan);
+  await assert.rejects(poll(repoDir),{code:'REQUEST_RECEIPT_INVALID'});
   assert.deepEqual(actions,['review']);
   assert.equal(db.prepare('select count(*) n from tasks').get().n,1);
 });

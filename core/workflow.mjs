@@ -781,7 +781,8 @@ export async function createOrchestratedRun(db, opts = {}) {
 }
 
 async function assignTeam(db, opts, register) {
-  const duplicate = runInTx(db, () => register.record('planning', {}));
+  const plan = opts.prepareTeam(db, opts);
+  const duplicate = runInTx(db, () => register.record('planning', { plan_id: plan.id }));
   if (duplicate) return duplicate;
   const { projectDir: dir, fileSets: normFileSets } = opts;
   const context = { dir, resolvedIntent: 'implement', normFileSets };
@@ -790,7 +791,7 @@ async function assignTeam(db, opts, register) {
     planExecution(db, { ...opts, allowAutoAgy: true });
     const base = resolveGitSha(dir, 'HEAD');
     if (!base) throw makeError('REVIEW_REF_MISSING', 'Missing project head');
-    team = await opts.prepareTeam(db, opts);
+    team = await plan.run();
     team.record.base_sha = base;
     if (resolveGitSha(dir, 'HEAD') !== base) {
       team.record.stop = 'BASE_CHANGED_DURING_PLANNING';
@@ -801,7 +802,7 @@ async function assignTeam(db, opts, register) {
     if (!team.instruction) return { ok: false, phase, team: team.record, planning_only: true };
     return await assignRun(db, opts, register, context, team);
   } catch (err) {
-    const failure = { team: team?.record, error_code: err.code || 'TEAM_INTERRUPTED' };
+    const failure = { plan_id: plan.id, team: team?.record, error_code: err.code || 'TEAM_INTERRUPTED' };
     runInTx(db, () => register.record('stopped', failure));
     throw err;
   }
