@@ -692,7 +692,14 @@ async function pursueQuestions(db, ctx, goal, lead, criteria) {
 
 // Only an explicit implementation request reaches this bridge. The planner's
 // output is advice for the original brief, never a source of execution options.
-export function delegate(db, { team = false, ...opts }) {
+export function delegate(db, { team = false, files, ...opts }) {
+  if (files !== undefined) {
+    if (team !== true || opts.fileSets !== undefined || !Array.isArray(files) ||
+        !files.length || files.some(f => typeof f !== 'string' || !f.trim())) {
+      throw makeError('INVALID_DELEGATE', 'Use either team delegate files or explicit file_sets.');
+    }
+    opts.fileSets = files.map(file => [file]);
+  }
   if (typeof team !== 'boolean') throw makeError('INVALID_DELEGATE', 'Expected a boolean team flag.');
   return runDelegatePipeline(db, { ...opts, prepareTeam: team ? prepareTeam : undefined });
 }

@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRetryAfterSeconds } from '../core/config.mjs';
 import { delegate } from '../core/goal.mjs';
+import { handleMcpJsonRpc } from '../surface/mcp.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
 import { openDb, setCooldown } from '../core/db.mjs';
 import { requireApproval } from '../core/gates.mjs';
@@ -916,9 +917,9 @@ function writeBatchEdit(o,fileSets,mode){
 }
 
 async function batchCase(t, mode) {
-  const db=openDb(':memory:');
   const {dir:repoDir}=makeGitRepo('ch-team-batch-');
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'ch-batch-wt-'));
+  const db=openDb(mode==='join'?path.join(root,'batch.db'):':memory:');
   const mail=await startMockMailServer({conflictPaths:mode==='conflict'?['one.mjs']:[]});
   t.after(async()=>{
     await new Promise(resolve=>mail.server.close(resolve));
@@ -978,6 +979,10 @@ async function batchCase(t, mode) {
       }
       return {ok:true,text:(mode==='block'||mode==='repair')&&reviews.length===2?(mode==='block'?'BLOCK':'BLOCK\nwrong export'):'PASS\nverified'};
     }};
+  if(mode==='join'){
+    opts.files=fileSets.flat();
+    delete opts.fileSets;
+  }
   const result=await delegate(db,opts);
   assert.equal((await planning).phase,'planning');
   assert.equal((await planning).inspection_only,true);
@@ -1176,4 +1181,45 @@ test('an otherwise successful check cannot pass by mutating its inputs',async t=
   assert.equal(r.ok,false);
   assert.equal(r.integration.status,'failed');
   assert.equal(r.integration.code,'COMPOSITION_CHANGED');
+});
+
+function assignmentCli(root,input,extra=[]){
+  return spawnSync(process.execPath,['bin/collab-hub.mjs','delegate','--assignment=-',...extra],{
+    cwd:new URL('../',import.meta.url),encoding:'utf8',windowsHide:true,timeout:8000,input,
+    env:{...process.env,COLLAB_HUB_APP_ROOT:root,COLLAB_HUB_DB_PATH:path.join(root,'batch.db')},
+  });
+}
+
+test('one flat host assignment reads back the same team through CLI and MCP with no repeat',async t=>{
+  const {db,opts,cfg,result,edits,reviews}=await batchCase(t,'join');
+  const args={team:true,delegate:opts.prompt,project_dir:opts.repoDir,request_id:opts.requestId,
+    intent:'implement',execute:true,member:opts.member,reviewer_member:opts.reviewerMember,
+    verify_cmd:opts.verifyCmd,files:opts.files};
+  const rpc=async a=>(await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:8,method:'tools/call',
+    params:{name:'collab_run',arguments:a}},cfg)).result;
+  const before=db.prepare('SELECT count(*) n FROM tasks').get().n;
+  const cli=assignmentCli(cfg.appRoot,JSON.stringify(args));
+  const receipt=JSON.parse(cli.stdout||cli.stderr);
+  assert.equal(receipt.inspection_only,true,cli.stderr);
+  assert.deepEqual(receipt.task_ids,result.task_ids);
+  assert.deepEqual((await rpc(args)).structuredContent,receipt);
+  for(const change of [{file_sets:opts.files.map(f=>[f])},{team:false},{files:[]},{files:[['unsafe']]},
+    {verify_cmd:'node --help'},{project_dir:''},{execute:false},{intent:'review'},{goal:'also read'},
+    {files:['../escape']},{request_id:'new-invalid',verify_cmd:'node --version > bad'}]){
+    assert.equal((await rpc({...args,...change})).isError,true);
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,before);
+  assert.equal(edits.length,2);
+  assert.equal(reviews.length,2);
+});
+
+test('host assignment refuses incomplete, oversized or ambiguous input before opening a project',t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ch-stdin-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  for(const [input,extra] of [['{'],[' '.repeat(262145)],['{}'],['{}',['--prompt','override']]]){
+    const r=assignmentCli(root,input,extra);
+    assert.equal(r.status,1);
+    assert.equal(JSON.parse(r.stderr).code,'INVALID_DELEGATE');
+  }
+  assert.deepEqual(fs.readdirSync(root),[]);
 });

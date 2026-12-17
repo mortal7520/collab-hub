@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { ensureRuntimeDirs, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
+import { makeError, ensureRuntimeDirs, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
 import { runHostHook, runStatuslineHud } from '../surface/hooks.mjs';
 
 const BOOL_FLAGS = new Set([
@@ -136,12 +136,38 @@ async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   return false;
 }
 
+// One complete host assignment, with the same scope and replay semantics as collab_run.
+// Never read a checkout file, inherit an ambient command or accept a truncated pipe.
+async function readAssignment() {
+  const invalid = () => makeError('INVALID_DELEGATE', 'Expected one complete team assignment on stdin.');
+  if (process.stdin.isTTY) throw invalid();
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > 262144) throw invalid();
+    chunks.push(chunk);
+  }
+  let args;
+  try { args = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))); }
+  catch { throw invalid(); }
+  if (args?.team !== true || typeof args.delegate !== 'string') throw invalid();
+  return args;
+}
+
 async function main() {
   const { cmd, sub, pos, flags, passthrough } = parseArgs(process.argv.slice(2));
+  let assignment;
+  if (Object.hasOwn(flags,'assignment')) {
+    if (cmd !== 'delegate' || process.argv.length !== 4 || process.argv[3] !== '--assignment=-') {
+      throw makeError('INVALID_DELEGATE', 'Use delegate --assignment=- without overrides.');
+    }
+    assignment = await readAssignment();
+  }
   const cfg = resolveRuntimeConfig();
   if (await runFastCommand(cmd, sub, pos, flags, passthrough, cfg)) return;
 
-  const [{ openDb }, { createHttpServer }, { startMcpStdio }, { closeBatonPool }, { runDbCommand }] = await Promise.all([
+  const [{ openDb }, { createHttpServer }, { startMcpStdio, handleDelegate }, { closeBatonPool }, { runDbCommand }] = await Promise.all([
     import('../core/db.mjs'),
     import('../surface/http.mjs'),
     import('../surface/mcp.mjs'),
@@ -164,7 +190,7 @@ async function main() {
   }
 
   try {
-    const result = await runDbCommand(db, cmd, sub, flags, cfg);
+    const result = assignment ? await handleDelegate(db, assignment, cfg) : await runDbCommand(db, cmd, sub, flags, cfg);
     if (result !== null) {
       out(result);
       if (((cmd === 'goal' || cmd === 'delegate') && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;

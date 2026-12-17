@@ -50,6 +50,7 @@ const MCP_TOOLS = Object.freeze([
         role: { type: 'string', enum: ['implementer', 'planner', 'reviewer', 'tester', 'researcher', 'synthesizer'] },
         intent: { type: 'string', enum: ['review', 'implement'] },
         project_dir: { type: 'string' },
+        files: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'Flat host-authorized paths for team delegate only. The team may group these paths, never add others. Omit file_sets.' },
         file_sets: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
         required_capabilities: { type: 'array', items: { type: 'string' } },
         use_worktree: { type: 'boolean', description: 'Create isolated git worktree (defaults true for implement in git repos).' },
@@ -131,19 +132,19 @@ async function handleStatus(db, args, cfg) {
   };
 }
 
-function handleDelegate(db, args, cfg) {
+export function handleDelegate(db, args, cfg) {
   const fields = ['team', 'delegate', 'review_spec', 'reviewer_member', 'member', 'intent', 'execute', 'request_id',
-    'file_sets', 'required_capabilities', 'project_dir', 'verify_cmd', 'sandbox_profile'];
+    'files', 'file_sets', 'required_capabilities', 'project_dir', 'verify_cmd', 'sandbox_profile'];
   const strings = ['delegate', 'request_id', 'project_dir', 'verify_cmd'];
   const invalid = Object.keys(args).some(k => !fields.includes(k) ||
-    (!['team','execute','file_sets','required_capabilities'].includes(k) && typeof args[k] !== 'string'));
+    (!['team','execute','files','file_sets','required_capabilities'].includes(k) && typeof args[k] !== 'string'));
   if (invalid || strings.some(k => !args[k]?.trim()) || args.execute !== true || args.intent !== 'implement') {
     throw makeError('INVALID_DELEGATE', 'Explicit implementation, project, verification and request ID required.');
   }
   return delegate(db, {
     team: args.team,
     repoDir: args.project_dir, prompt: args.delegate.trim(), requestId: args.request_id, member: args.member,
-    requiredCapabilities: args.required_capabilities, fileSets: args.file_sets, verifyCmd: args.verify_cmd,
+    requiredCapabilities: args.required_capabilities, files: args.files, fileSets: args.file_sets, verifyCmd: args.verify_cmd,
     spec: args.review_spec, reviewerMember: args.reviewer_member, sandboxProfile: args.sandbox_profile,
     executeReview: true, cfg,
   });
@@ -161,7 +162,7 @@ function handleExploration(db, args, cfg) {
 
 async function handleRun(db, args, cfg) {
   if (Object.hasOwn(args, 'from_team') || Object.hasOwn(args, 'evidence')) return handleExploration(db, args, cfg);
-  if (Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
+  if (Object.hasOwn(args, 'files') || Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
   if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
     const fields = ['goal', 'team', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
