@@ -122,6 +122,9 @@ export function localDelivery(db, action, { targetId, payload, expectedHash, rou
 // Keep old records readable. Neither pre-upgrade approval IDs nor blocked
 // requests carry execution authority under a new installation.
 export function requireApproval(db, action, options = {}) {
+  // Compatibility only. Routine work has no grant, queue or identity prompt.
+  if (['status','poll','review','verify','tools_verify','reconcile','run','worktree_create','steer','import_v7']
+      .includes(String(action).trim().toLowerCase())) return { allowed: true, approval: null };
   const { targetId = '', payload = {}, approvalId, surface } = options;
   const hash = deliveryHash(action, targetId, payload);
   if (approvalId) {

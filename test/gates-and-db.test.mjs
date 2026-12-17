@@ -188,6 +188,20 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
   assert.throws(() => removeWorktree(db, { repoDir, worktreePath: wt.worktree_path, branchName: wt.branch_name, deleteBranch: true }), (e) => e.code === 'DELIVERY_NOT_AUTHORIZED');
   assert.throws(() => requireApproval(db, 'external_send', { targetId: 'p', payload: {} }), (e) => e.code === 'DELIVERY_NOT_AUTHORIZED');
 
+  // The only supported cleanup is a clean checkout without branch deletion.
+  const cleanup = { repoDir, worktreePath: wt.worktree_path, branchName: wt.branch_name };
+  assert.throws(() => removeWorktree(db, cleanup), {code:'DELIVERY_NOT_AUTHORIZED'});
+  assert.equal(fs.readFileSync(path.join(wt.worktree_path,'dirty.tmp'),'utf8'),'uncommitted\n');
+  fs.unlinkSync(path.join(wt.worktree_path,'dirty.tmp'));
+  assert.throws(() => removeWorktree(db, {...cleanup,deleteBranch:true}), {code:'DELIVERY_NOT_AUTHORIZED'});
+  assert.ok(fs.existsSync(wt.worktree_path));
+  assert.equal(removeWorktree(db,cleanup).deleted_branch,false);
+  assert.equal(fs.existsSync(wt.worktree_path),false);
+  execFileSync('git',['show-ref','--verify','refs/heads/'+wt.branch_name],{cwd:repoDir});
+  for (const action of ['status','poll','review','verify','tools_verify','reconcile','run','worktree_create','steer','import_v7']) {
+    assert.equal(requireApproval(db,action).allowed,true);
+  }
+  assert.throws(() => requireApproval(db,'invented'),{code:'DELIVERY_NOT_AUTHORIZED'});
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
