@@ -9,7 +9,7 @@ import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
-import { resumeOrchestratedTask, runOrchestratedTask } from '../core/workflow.mjs';
+import { resumeOrchestratedTask, runDelegatePipeline, runOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
 import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
@@ -38,7 +38,9 @@ const MCP_TOOLS = Object.freeze([
         prompt: { type: 'string' },
         team: { type: 'boolean', description: 'With goal only. A read-only planner selects questions and workers based on the replies. No write or publication authority.' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
-        reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
+        delegate: { type: 'string', description: 'Instead of prompt, explicitly delegate one isolated implementation and blind review. Requires intent=implement, execute=true, project_dir, request_id and verify_cmd. Inspect the same ID without rerunning.' },
+        review_spec: { type: 'string', description: 'Independent review criteria for delegate only. Never include the author transcript.' },
+        reviewer_member: { type: 'string', description: 'Independent contributor for goal or delegate.' },
         output_check: { type: 'string', description: 'For goal, use name@revision from collab_status(checks_only=true) or @auto for one read-only selection turn before checking. No suitable method returns capability_gap.' },
         draft: { type: 'string', description: 'With goal and output_check, check existing work before generation. @auto selects from the goal without the draft. One revision allowed.' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
@@ -149,7 +151,25 @@ async function handleStatus(db, args, cfg) {
   };
 }
 
+function handleDelegate(db, args, cfg) {
+  const fields = ['delegate', 'review_spec', 'reviewer_member', 'member', 'intent', 'execute', 'request_id',
+    'file_sets', 'required_capabilities', 'project_dir', 'verify_cmd', 'sandbox_profile'];
+  const strings = ['delegate', 'request_id', 'project_dir', 'verify_cmd'];
+  const invalid = Object.keys(args).some(k => !fields.includes(k) ||
+    (!['execute','file_sets','required_capabilities'].includes(k) && typeof args[k] !== 'string'));
+  if (invalid || strings.some(k => !args[k]?.trim()) || args.execute !== true || args.intent !== 'implement') {
+    throw makeError('INVALID_DELEGATE', 'Explicit implementation, project, verification and request ID required.');
+  }
+  return runDelegatePipeline(db, {
+    repoDir: args.project_dir, prompt: args.delegate.trim(), requestId: args.request_id, member: args.member,
+    requiredCapabilities: args.required_capabilities, fileSets: args.file_sets, verifyCmd: args.verify_cmd,
+    spec: args.review_spec, reviewerMember: args.reviewer_member, sandboxProfile: args.sandbox_profile,
+    executeReview: true, cfg,
+  });
+}
+
 async function handleRun(db, args, cfg) {
+  if (Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
   if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
     const fields = ['goal', 'team', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { assertSafeGitRev, boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
+import { boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { REMOTE_ACTIVE_SQL, kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
@@ -17,7 +17,7 @@ import { selectEngine } from '../drivers/index.mjs';
 import { acquireMailFileLease, checkMailHubAvailable, normLeasePath, releaseMailFileLease } from '../adapters/mail.mjs';
 import { resolveGitSha } from '../adapters/diff.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
-import { commitWorktreeChanges, createWorktree, isGitRepo, previewMergeWithWeave, removeWorktree } from '../adapters/vcs.mjs';
+import { commitWorktreeChanges, createWorktree, delegationRange, isGitRepo, previewMergeWithWeave, removeWorktree } from '../adapters/vcs.mjs';
 
 const UNSAFE_SHELL_META_RE = /[|&;<>`$\r\n]/;
 const AMBIGUOUS_FAMILIES = new Set(['multi', 'api-pool', 'muse', 'unknown']);
@@ -494,6 +494,8 @@ async function finalizeCompletedTask(db, taskId, { intent = null, expectedExecGe
           const detail = `Worktree snapshot failed (${res.reason || 'unknown'}): ${res.error || 'see snapshot step'}`.slice(0, 400);
           throw makeError('SNAPSHOT_FAILED', detail, { snapshot: res });
         }
+        // An implementer may already have committed and left a clean worktree.
+        if (!res.sha) res.sha = resolveGitSha(task.worktree_path, 'HEAD');
         return res;
       },
       { fence },
@@ -944,7 +946,7 @@ async function prepareClaimedAttempt(db, { task, fence, projectDir, paths, claim
     worktree = createWorktree(projectDir, { taskId: task.id, member: task.member, cfg });
     attachTaskWorktree(db, task.id, {
       worktreePath: worktree.worktree_path, branchName: worktree.branch_name,
-      baseRef: worktree.base_ref, expectedExecGen: fence.execGen,
+      baseRef: worktree.base_sha, expectedExecGen: fence.execGen,
     });
   }
   return { abort: false, worktree };
@@ -1294,16 +1296,58 @@ function recommendCrossFamilyEscalation(db, failedTask) {
   }
 }
 
+async function reviewDelegate(db, task, { dir, spec, reviewerMember, executeReview, cfg, testExecutor }) {
+  const task_id = task.id;
+  const key = 'delegate:' + task_id;
+  const tracked = Boolean(kvGet(db, key));
+  const scope = { task_id, base_sha: task.base_ref };
+  let result;
+  try {
+    const row = db.prepare("SELECT output_json FROM steps WHERE task_id=? AND step_key=? AND status='completed'")
+      .get(task_id, 'snapshot:r' + task.ci_round);
+    const snapshot = JSON.parse(row?.output_json || 'null');
+    const { base, head } = delegationRange(dir, task, snapshot);
+    scope.head_sha = head;
+    if (tracked) kvSetLossless(db, key, { ...scope, review_status: 'in_progress' });
+    result = await runBlindReview(db, {
+      repoDir: dir, baseRef: base, headRef: head,
+      taskId: task_id, reviewerMember, execute: executeReview, testExecutor, cfg,
+      spec: tracked ? spec + '\nStart with a line containing only PASS or BLOCK, then give evidence.' : spec,
+    });
+    delegationRange(dir, task, snapshot);
+  } catch (err) {
+    result = { ...result, ok: false, review_status: 'failed', error_code: err.code || 'REVIEW_ERROR', error: err.message };
+  }
+  if (tracked) {
+    // Keep the actual verdict, not the packet, implementation prompt or author transcript.
+    // Feedback only. A model response never authorizes a merge.
+    const first = result.review_text?.trim().split(/\r?\n/, 1)[0];
+    if (result.executed) {
+      result.recommendation = ['PASS', 'BLOCK', 'REJECT'].includes(first) ? first : 'unclassified';
+      result.ok = result.ok && result.recommendation === 'PASS';
+    }
+    const { packet, error, ok, ...receipt } = result;
+    kvSetLossless(db, key, { ...scope, ...receipt, merge_ready: false });
+  }
+  return { ...scope, ...result, status: result.review_status };
+}
+
 export async function runDelegatePipeline(db, {
   repoDir, prompt, member = 'auto', fileSets = [], verifyCmd = null, spec = '',
+  requestId, requiredCapabilities = [],
   reviewerMember = 'auto', sandboxProfile = null, executeReview = false, cfg = resolveRuntimeConfig(), testExecutor = null,
 } = {}) {
+  if (requestId !== undefined && (typeof verifyCmd !== 'string' || !verifyCmd.trim() || executeReview !== true)) {
+    throw makeError('INVALID_DELEGATE', 'Tracked delegation requires --verify and --execute-review.');
+  }
   const dir = path.resolve(repoDir || cfg.workspaceRoot);
   if (!isGitRepo(dir)) throw makeError('NOT_A_GIT_REPO', `delegate requires a git repository: "${dir}"`);
   const run = await runOrchestratedTask(db, {
     prompt, member, role: 'implementer', intent: 'implement', projectDir: dir,
     fileSets, verifyCmd, sandboxProfile, execute: true, useWorktree: true, cfg, testExecutor,
+    requestId, requiredCapabilities, delegation: [reviewerMember, spec, executeReview],
   });
+  if (run.replayed) return run;
   const allTasks = Array.isArray(run.tasks) && run.tasks.length ? run.tasks : [run.task];
   const reviews = [];
   const previews = [];
@@ -1311,20 +1355,9 @@ export async function runDelegatePipeline(db, {
 
   for (const t of allTasks) {
     if (t.status === 'completed' && t.branch_name) {
-      let rev;
-      try {
-        // Resolve both ends once, then let the existing author check verify the exact head.
-        const base = resolveGitSha(dir, assertSafeGitRev(t.base_ref || 'HEAD'));
-        const head = resolveGitSha(dir, assertSafeGitRev(t.branch_name));
-        if (!base || !head) throw makeError('REVIEW_REF_MISSING', 'Cannot pin delegate review revisions');
-        const result = await runBlindReview(db, {
-          repoDir: dir, baseRef: base, headRef: head,
-          taskId: t.id, spec, reviewerMember, execute: executeReview, testExecutor, cfg,
-        });
-        rev = { ...result, status: result.review_status, task_id: t.id, base_sha: base, head_sha: head };
-      } catch (err) {
-        rev = { ok: false, status: 'failed', task_id: t.id, error_code: err.code || 'REVIEW_ERROR', error: err.message };
-      }
+      const rev = await reviewDelegate(db, t, {
+        dir, spec, reviewerMember, executeReview, cfg, testExecutor,
+      });
       reviews.push(rev);
       previews.push(previewMergeWithWeave(dir, t.branch_name, cfg));
     } else if (t.status === 'needs_human' && t.ci_round >= 2) {
@@ -1339,7 +1372,8 @@ export async function runDelegatePipeline(db, {
   // Review text is not a verdict, and a preview is not Tier-2 merge approval.
   const task = allTasks[0];
   return {
-    ok: allCompleted && reviewStatus === (executeReview ? 'executed' : 'prepared'), task,
+    ok: allCompleted && reviewStatus === (executeReview ? 'executed' : 'prepared') &&
+      (requestId === undefined || reviews[0]?.ok === true), task,
     implementation_completed: allCompleted, review_status: reviewStatus,
     merge_ready: false, merge_status: allCompleted && reviewStatus === 'executed' ? 'unverified' : 'blocked',
     ...(allTasks.length > 1 ? { tasks: allTasks, reviews, weave_previews: previews } : {}),

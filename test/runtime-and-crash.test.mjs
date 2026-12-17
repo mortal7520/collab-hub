@@ -73,7 +73,7 @@ test('Law #4 + P1-8: blind review derives author from DB/branch/git, rejects aut
   execFileSync('git', ['checkout', 'collab/codex/t_rev1'], { cwd: dir, windowsHide: true });
 
   const db = openDb(':memory:');
-  const authored = createTask(db, { id: 't_rev1', prompt: 'update x', member: 'codex', branchName: 'collab/codex/t_rev1' });
+  const authored = createTask(db, { id: 't_rev1', projectDir: dir, prompt: 'update x', member: 'codex', branchName: 'collab/codex/t_rev1' });
   // Untracked main commit cannot bypass server author derivation via caller-declared authorMember!
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, headRef: 'main', authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_UNVERIFIABLE');
   // P1-N1: Borrowing codex's taskId while pointing headRef at claude's branch MUST be rejected!
@@ -81,10 +81,12 @@ test('Law #4 + P1-8: blind review derives author from DB/branch/git, rejects aut
   // Caller spoofing authorMember='claude' against codex-owned task/branch MUST be rejected!
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_MISMATCH');
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, headRef: 'collab/codex/t_rev1', authorMember: 'claude', reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'AUTHOR_MISMATCH');
+  const foreign = createTask(db, { projectDir: process.cwd(), prompt: 'different repo', member: 'codex', branchName: 'collab/codex/t_rev1' });
+  await assert.rejects(runBlindReview(db, { repoDir: dir, taskId: foreign.id, reviewerMember: 'claude' }), { code: 'AUTHOR_MISMATCH' });
   // Same family and ambiguous reviewer/author families MUST be rejected!
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, reviewerMember: 'codex', spec: 'x' }), (e) => e.code === 'SAME_FAMILY_REVIEW_FORBIDDEN');
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: authored.id, reviewerMember: 'dsh', spec: 'x' }), (e) => e.code === 'AMBIGUOUS_REVIEWER_FAMILY');
-  const dshTask = createTask(db, { id: 't_dsh1', prompt: 'dsh edit', member: 'dsh', branchName: 'collab/codex/t_rev1' });
+  const dshTask = createTask(db, { id: 't_dsh1', projectDir: dir, prompt: 'dsh edit', member: 'dsh', branchName: 'collab/codex/t_rev1' });
   await assert.rejects(() => runBlindReview(db, { repoDir: dir, taskId: dshTask.id, reviewerMember: 'claude', spec: 'x' }), (e) => e.code === 'AMBIGUOUS_AUTHOR_FAMILY');
 
   // Server derives author='codex' automatically from taskId/branch with zero caller declaration!

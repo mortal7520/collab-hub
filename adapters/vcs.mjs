@@ -226,6 +226,25 @@ export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 
   }
 }
 
+// Only the immutable fork point and the sealed worktree head form the review range.
+export function delegationRange(repoDir, task, snapshot) {
+  const base = task.base_ref;
+  const head = snapshot?.sha;
+  if (![base, head].every(s => /^[0-9a-f]{40,64}$/.test(s))) {
+    throw makeError('REVIEW_REF_MISSING', 'Missing delegate snapshot');
+  }
+  const read = (...args) => git(repoDir, ['--no-replace-objects', ...args]).stdout.trim();
+  if (read('rev-parse', '--verify', 'refs/heads/' + task.branch_name) !== head ||
+      read('rev-parse', '--verify', 'HEAD') !== base) {
+    throw makeError('REVIEW_REF_CHANGED', 'Base or candidate moved during delegation');
+  }
+  read('merge-base', '--is-ancestor', base, head);
+  if (read('rev-parse', base + '^{tree}') === read('rev-parse', head + '^{tree}')) {
+    throw makeError('REVIEW_EMPTY_DIFF', 'No committed change to review');
+  }
+  return { base, head };
+}
+
 export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = false) {
   assertSafeGitRef(branchName);
   assertSafeGitRef(baseRef);

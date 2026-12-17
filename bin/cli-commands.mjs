@@ -60,14 +60,18 @@ const DB_COMMANDS = Object.freeze({
     });
   },
   delegate: (db, sub, f, cfg) => {
+    if ((f.intent !== undefined && f.intent !== 'implement') || f['dry-run'] !== undefined ||
+        f['no-worktree'] !== undefined || f['execute-review'] !== undefined && f['execute-review'] !== true) {
+      throw makeError('INVALID_DELEGATE', 'Delegate only supports explicit isolated implementation.');
+    }
     const prompt = String(f.prompt || sub || '').trim();
     if (!prompt) throw new Error('Usage: collab-hub delegate --prompt "..." [--repo <dir>] [--member auto] [--verify "..."]');
     return runDelegatePipeline(db, {
-      repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt,
-      member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
+      repoDir: f.repo || f.cwd || cfg.workspaceRoot, prompt, requestId: f['request-id'],
+      requiredCapabilities: parseList(f.caps), member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
       verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: typeof f.spec === 'string' ? f.spec : '',
       reviewerMember: f.reviewer || 'auto', sandboxProfile: f.sandbox || null,
-      executeReview: Boolean(f['execute-review']), cfg,
+      executeReview: f['execute-review'] === true, cfg,
     });
   },
   race: (db, sub, f, cfg) => {
@@ -130,8 +134,8 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
-  if (flags?.team !== undefined && cmd !== 'goal') throw makeError('INVALID_GOAL', 'Team is only available for read-only goals.');
-  if (flags?.['request-id'] !== undefined && (!['run', 'goal'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
+  if (flags?.team !== undefined && !['goal','delegate'].includes(cmd)) throw makeError('INVALID_GOAL', 'Team requires goal or delegate.');
+  if (flags?.['request-id'] !== undefined && (!['run', 'goal', 'delegate'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');
   }
   const fn = DB_COMMANDS[cmd];

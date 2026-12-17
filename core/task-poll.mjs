@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { makeError, sha256Hex } from './config.mjs';
+import { kvGet } from './db.mjs';
 import { getTask } from './runtime.mjs';
 
 function canWaitForDecision(task) {
@@ -20,7 +21,10 @@ export async function pollTask(db, taskId, { wait_ms, since } = {}) {
   const previous = since?.toLowerCase();
   for (;;) {
     const task = getTask(db, taskId);
-    if (!task || (wait_ms === undefined && since === undefined)) return { task };
+    if (!task) return { task };
+    const report = kvGet(db, 'delegate:' + taskId);
+    if (report) task.delegation = report;
+    if (wait_ms === undefined && since === undefined) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.
     if (previous || performance.now() >= deadline || !canWaitForDecision(task)) {

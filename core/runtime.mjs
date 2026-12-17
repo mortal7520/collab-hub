@@ -854,7 +854,7 @@ export async function executeTask(db, taskId, {
       if (prep?.worktree) {
         task.worktree_path = prep.worktree.worktree_path;
         task.branch_name = prep.worktree.branch_name;
-        task.base_ref = prep.worktree.base_ref;
+        task.base_ref = prep.worktree.base_sha ?? prep.worktree.base_ref;
       }
       if (prep?.abort) {
         if (prep.restorePrior) {

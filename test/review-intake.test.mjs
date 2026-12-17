@@ -151,3 +151,84 @@ test('delegate keeps implementation prompts private and passes only explicit rev
     assert.ok(review.includes(spec || '(no spec provided)'));
   }
 });
+
+test('one implementation crosses CLI and MCP, including disconnect during independent review',async t=>{
+  const {db,cfg,repoDir,git}=fixture(t);
+  const base=git('rev-parse','HEAD').toString().trim();
+  const args={delegate:'author private',project_dir:repoDir,request_id:'once',intent:'implement',
+    member:'codex',reviewer_member:'claude',execute:true,verify_cmd:'node --check validate.js'};
+  const rpc=async (name,values)=>{
+    const res=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:values}});
+    return JSON.parse(res.result.content[0].text);
+  };
+  for(const bad of [{prompt:'mix'},{intent:'review'},{execute:false},{goal:'read'},{resume_task_id:'old'},{dry_run:true}]){
+    assert.equal((await rpc('collab_run',{...args,...bad})).code,'INVALID_DELEGATE');
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM tasks").get().n,0);
+  const turns=[];
+  let first,duplicate;
+  const result=await runDelegatePipeline(db,{
+    cfg,repoDir,prompt:args.delegate,member:'codex',reviewerMember:'claude',requestId:'once',
+    verifyCmd:args.verify_cmd,executeReview:true,testExecutor:async(a,o)=>{
+      turns.push([a.id,o.intent]);
+      if(o.intent==='implement'){
+        fs.writeFileSync(path.join(o.cwd,'validate.js'),'const n = 1;\n');
+        return {ok:true,text:'worker reply'};
+      }
+      assert.doesNotMatch(o.prompt,/author private|worker reply/);
+      duplicate=await rpc('collab_run',args);
+      first=await rpc('collab_poll',{task_id:duplicate.task_id,wait_ms:0});
+      return {ok:true,text:'BLOCK\nmissing constraint'};
+    },
+  });
+  assert.deepEqual(turns,[['codex','implement'],['claude','review']]);
+  assert.equal(result.ok,false);
+  assert.equal(result.task.ci_round,1);
+  assert.equal(result.task.base_ref,base);
+  assert.equal(duplicate.inspection_only,true);
+  assert.equal(first.task.delegation.review_status,'in_progress');
+  const read=await runDbCommand(db,'poll',result.task.id,{'wait-ms':'0',since:first.revision},cfg);
+  assert.notEqual(read.revision,first.revision);
+  const receipt=read.task.delegation;
+  assert.equal(receipt.review_text,'BLOCK\nmissing constraint');
+  assert.equal(receipt.merge_ready,false);
+  assert.equal(receipt.recommendation,'BLOCK');
+  assert.equal(receipt.base_sha,base);
+  assert.equal(receipt.head_sha,result.worktree_commit.sha);
+  assert.equal(receipt.contains_author_transcript,false);
+  assert.equal(receipt.diff_truncated,false);
+  assert.equal(receipt.packet,undefined);
+  const flags={repo:repoDir,prompt:args.delegate,member:'codex',reviewer:'claude',verify:args.verify_cmd,
+    'execute-review':true,'request-id':'once'};
+  assert.deepEqual(await runDbCommand(db,'delegate',null,flags,cfg),duplicate);
+  for(const change of [{spec:'other'},{reviewer:'agy'},{verify:'node --version'}]){
+    await assert.rejects(runDbCommand(db,'delegate',null,{...flags,...change},cfg),{code:'REQUEST_ID_CONFLICT'});
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,1);
+  assert.equal(git('rev-parse','HEAD').toString().trim(),base);
+});
+
+test('no diff, changed base and failed verification stop before review',async t=>{
+  const {db,cfg,repoDir,git}=fixture(t);
+  for(const id of ['empty','drift','broken']){
+    const result=await runDelegatePipeline(db,{cfg,repoDir,prompt:'edit',requestId:id,member:'codex',
+      reviewerMember:'claude',verifyCmd:id==='broken'?'node --check missing.js':'node --version',
+      executeReview:true,testExecutor:async (_a,o)=>{
+        assert.equal(o.intent,'implement');
+        if(id==='drift'){
+          fs.writeFileSync(path.join(o.cwd,'data.txt'),'revision\n');
+          git('commit','--allow-empty','-m','base moved');
+        }
+        return {ok:true,text:'ok'};
+      }});
+    const {task}=await runDbCommand(db,'poll',result.task.id,{},cfg);
+    assert.equal(result.ok,false);
+    if(id==='broken'){
+      assert.equal(task.status,'ci_failed');
+      assert.equal(task.delegation.review_status,'not_started');
+    }else{
+      assert.equal(task.delegation.review_status,'failed');
+      assert.equal(task.delegation.error_code,id==='empty'?'REVIEW_EMPTY_DIFF':'REVIEW_REF_CHANGED');
+    }
+  }
+});

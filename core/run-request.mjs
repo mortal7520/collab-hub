@@ -29,11 +29,15 @@ export function runReceipt(db, opts) {
     opts.prompt, opts.title ?? '', opts.member ?? 'auto', opts.role ?? 'implementer', opts.intent,
     fileSets, opts.requiredCapabilities ?? [], opts.maxCiRounds ?? 2, opts.useWorktree,
     opts.verifyCmd, opts.sandboxProfile, opts.approvalId, opts.allowFailover,
+    ...(opts.delegation ? ['delegate', opts.delegation] : []),
   ]);
   return taskId => {
     const row = db.prepare('SELECT value_json FROM kv WHERE key = ?').get(key);
     if (!row) {
-      if (taskId) kvSetLossless(db, key, { taskId, fingerprint, check: digest([key, taskId, fingerprint]) });
+      if (taskId) {
+        kvSetLossless(db, key, { taskId, fingerprint, check: digest([key, taskId, fingerprint]) });
+        if (opts.delegation) kvSetLossless(db, 'delegate:' + taskId, { review_status: 'not_started' });
+      }
       return null;
     }
     const saved = safeJsonParse(row.value_json);

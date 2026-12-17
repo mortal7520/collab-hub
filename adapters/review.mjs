@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { assertSafeGitRev, makeError, resolveRuntimeConfig } from '../core/config.mjs';
 import { listAgents } from '../core/db.mjs';
@@ -38,8 +39,11 @@ function resolveServerAuthor(db, repoDir, { taskId = null, headRef = 'HEAD', aut
   let source = null;
 
   if (taskId) {
-    const row = db.prepare('SELECT id, member, branch_name FROM tasks WHERE id = ?').get(String(taskId));
+    const row = db.prepare('SELECT id, member, branch_name, project_dir FROM tasks WHERE id = ?').get(String(taskId));
     if (!row) throw makeError('TASK_NOT_FOUND', `Review task_id not found: ${taskId}`);
+    if (realpathSync.native(row.project_dir) !== realpathSync.native(repoDir)) {
+      throw makeError('AUTHOR_MISMATCH', 'Task belongs to another project');
+    }
     if (!row.branch_name) {
       throw makeError('TASK_BRANCH_UNBOUND', `Task "${taskId}" has no recorded branch_name and cannot authorize head_ref "${headRef}"`, { status_code: 403 });
     }
