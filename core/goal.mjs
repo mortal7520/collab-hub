@@ -431,8 +431,14 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   const prior = kvGet(db, key);
   if (prior && !lease) {
     const state = inspect(prior);
-    if (background && kvGet(db, 'wake:' + key)) {
-      return { ok: true, id: 'goal:' + requestId, status: 'queued', accepted: false, replayed: true, inspection_only: true };
+    const ticket = background && kvGet(db, 'wake:' + key);
+    if (ticket) {
+      const { input, contract } = assignmentFor(ctx, checkProvider(cfg,outputCheck));
+      if (prior.contract !== contract || digest(input) !== digest(ticket.input)) {
+        throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
+      }
+      return { ...readTeamVersion(db, dir, requestId, false).task, replayed: true,
+        inspection_only: true, ...(state.stop && { stop: state.stop }) };
     }
     return team && outputCheck !== undefined ? checkedTeam(db, ctx, state) : state;
   }
@@ -517,7 +523,7 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
         i > 1 || s.stage !== 'repair' || !bound(db, projectDir, checkKey(ctx,state).key, 'repair', s.task_id))) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
   }
-  const pending = work.some(s => s.pending_remote);
+  const pending = work.some(s => s.pending_remote || s.error_code === 'INCOMPLETE_WEB_ANSWER');
   const output = pending || active ? null : legacy ? state.output : checked.output;
   const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
   const artifact = output && { status: legacy ? 'candidate' : 'checked',
@@ -615,6 +621,7 @@ async function runDelivery(db, ctx, plan) {
   const saved = claimGoal(db, key, goal, ctx.lease);
   if (saved) {
     if (ctx.lease && ctx.teamDraft && !saved.stop && saved.fingerprint === fingerprint && saved.sealed &&
+        saved.draft?.status !== 'passed' && !saved.steps.some(s => s.check?.status === 'passed') &&
         (!saved.check || (saved.check.name === plan.method.name && saved.check.revision === plan.method.revision))) {
       return deliver(db, saved, ctx, plan.method, stages);
     }
@@ -626,6 +633,7 @@ async function runDelivery(db, ctx, plan) {
 }
 
 async function recordCheck(db, goal, ctx, method, last) {
+  ctx.lease?.assert();
   const check = await (method.goal_input ? method.run(last.output, ctx.prompt) : method.run(last.output));
   if (!check) return false;
   if (last.stage === 'supplied') goal.draft = check;
@@ -725,13 +733,19 @@ function questionCapacity(db, ctx, lead) {
   }
 }
 
+function assignmentFor(ctx, method) {
+  const {key, prompt, member, reviewer, dir: projectDir, requestId, outputCheck} = ctx;
+  const input = {prompt, member, reviewer, projectDir, requestId, outputCheck};
+  const contract = digest([key, input, method.revision, ctx.pool, projectScope(ctx.cfg.dataDir)]);
+  return { input, contract };
+}
+
 async function runTeam(db, ctx, inspect, plan = {}) {
   const { key, fingerprint, prompt, member, reviewer } = ctx;
   const saved = ctx.lease && kvGet(db, key);
   const goal = saved || { fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
   if (ctx.background && ctx.execute === true) {
-    const input = { prompt, member, reviewer, projectDir: ctx.dir, requestId: ctx.requestId, outputCheck: ctx.outputCheck };
-    const contract = digest([key, input, plan.method.revision, ctx.pool, projectScope(ctx.cfg.dataDir)]);
+    const {input, contract} = assignmentFor(ctx, plan.method);
     if (!ctx.lease) {
       return runInTx(db, () => {
         if (kvGet(db, key) || inspectRequest(db, ctx.dir, ctx.requestId)) {
@@ -748,7 +762,7 @@ async function runTeam(db, ctx, inspect, plan = {}) {
   }
   const first = saved?.steps[0];
   const reserved = first || reviewer === 'auto' ? null : choose(db, prompt, reviewer, null, 'reviewer', null, ctx.pool);
-  const lead = first ?? choose(db, prompt, member, reserved?.family, 'planner');
+  const lead = first ? {id:first.member, family:first.family} : choose(db, prompt, member, reserved?.family, 'planner');
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }

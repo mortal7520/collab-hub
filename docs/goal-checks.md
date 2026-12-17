@@ -42,6 +42,22 @@ collab-hub collect goal:case-42 --cwd /absolute/project
 
 The local CLI returns a file path and SHA-256 digest after reading the bytes back and committing the receipt. The private file lives in the configured data directory on a filesystem supporting hard links. A failed commit can leave an unpublished file. A retry can reuse matching bytes. A missing or altered file after publication yields `unconfirmed` and no replacement. A local receipt leaves `accepted=false`. Publication, independent review and implementation handoffs remain separate.
 
+## Letting the local service finish a checked team goal
+
+Use this for a new read-only team assignment when the submitting session may close. Pick an installed check by name. Run the following once without `--execute` to preview the current options, then include `--execute` to queue it.
+
+```sh
+collab-hub goal --team --background --cwd /absolute/project --request-id proof-42 --output-check trace --prompt "Check the supplied evidence" --execute
+collab-hub poll goal:proof-42 --cwd /absolute/project --handoff
+```
+
+In MCP, use `collab_run` with `goal`, `project_dir`, `request_id`, `team=true`, `background=true`, `output_check` and `execute=true`. Keep drafts, delegated edits and `@auto` checks out of this mode.
+
+- `queued` means the service can pick up the assignment. It needs the same local database, receiving directory, project settings and check revision. When the service is offline the assignment waits. Polling never starts work.
+- `task.continuation` shows the current claim or cooldown. Each turn takes the last sealed contributions as input. Background questions run one at a time. The planner can ask up to three questions. A check can trigger one correction. A pinned member stays pinned.
+- A blocked goal keeps one local notice with progress, the reason, options and the missing decision. Inspect the original receipt for an uncertain result. Resubmitting the ID cannot restart work.
+- On success the service reads the local file back and removes the queue entry. Look for `task.handoff.delivery=read_back`. Use `collect` on the original ID to locate that file. External sending and acceptance remain separate.
+
 ## Host installation
 
 Only host operators install checks. Put a reviewed, standalone Node ESM file in `<appRoot>/local/goal-checks/<name>.mjs`. Choose a short lowercase name, starting with a letter. Set the host process variable `COLLAB_HUB_CHECK_<NAME>_SHA256` to the expected lowercase hex digest of the reviewed bytes. Capitalize the name and replace hyphens with underscores for this variable. Do not derive the pin from a downloaded file at run time.

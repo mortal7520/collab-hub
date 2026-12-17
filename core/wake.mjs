@@ -1,4 +1,4 @@
-import { nowIso, makeError, safeJsonParse } from './config.mjs';
+import { makeError, safeJsonParse } from './config.mjs';
 import { kvSetLossless, runInTx } from './db.mjs';
 import { getSelfIdentityAsync, isProcessIdentityAliveAsync } from './proc.mjs';
 import { receiveLocal } from './delivery.mjs';
@@ -16,7 +16,7 @@ async function claim(db) {
   const rows = db.prepare("SELECT key,value_json FROM kv WHERE key GLOB 'wake:goal:*' ORDER BY updated_at, key").all();
   for (const row of rows) {
     const job = safeJsonParse(row.value_json);
-    if (!job?.input || job.until > nowIso()) continue;
+    if (!job?.input || (typeof job.until === 'string' && Date.parse(job.until) > Date.now())) continue;
     const old = job.owner;
     if (old && (old.pid === process.pid ? running.has(row.value_json) :
       await isProcessIdentityAliveAsync(old.pid, old.start_time, {failSafeOnProbeError:true}))) continue;
@@ -89,7 +89,7 @@ export async function advanceBackground(db, cfg, {testExecutor,checkProvider} = 
       return lease.finish({reason:'INSPECT_ORIGINAL',completed});
     }
     let state;
-    if (!prior.receipt && before.next !== 'collect') {
+    if (!prior.receipt) {
       state = await runGoal(db, {projectDir,requestId,prompt,member,reviewer,outputCheck,
         cfg,testExecutor,checkProvider,lease,team:true,background:true,execute:true});
     }
@@ -106,6 +106,9 @@ export async function advanceBackground(db, cfg, {testExecutor,checkProvider} = 
     }
     return lease.finish({reason:state?.stop || state?.status || 'INSPECT_ORIGINAL',completed:valid});
   } catch (err) {
+    // A competing SQLite writer cannot decide this goal. Leave the ticket
+    // intact. The next claim must re-read both the turn and file receipts.
+    if (err.code === 'ERR_SQLITE_ERROR' && [5,6].includes(err.errcode & 255)) return;
     if (err.deferredUntil) return lease.finish({until:err.deferredUntil});
     return lease.finish({reason:err.code || 'INSPECT_ORIGINAL',completed});
   } finally {

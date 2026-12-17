@@ -138,6 +138,46 @@ test('unknown delivery and altered inputs do not schedule any further work',asyn
   }
 });
 
+test('a pinned planner waits for its own capacity after independent evidence arrived',async t=>{
+  const {db,enqueue,tick,calls,expire,poll} = lab(t,[JSON.stringify(ask),'evidence',finish]);
+  await enqueue();
+  await tick();
+  await tick();
+  setCooldown(db,'codex',300);
+  await tick();
+  assert.equal((await poll()).continuation.status,'cooldown');
+  assert.deepEqual(calls,['codex','agy']);
+  expire();
+  await tick();
+  assert.deepEqual(calls,['codex','agy','codex']);
+  assert.equal((await poll()).handoff.delivery,'read_back');
+});
+
+test('a duplicate submission reports a changed assignment or sealed output immediately',async t=>{
+  for (const fault of ['assignment','seal','timeout']) {
+    const {db,enqueue,tick,calls,poll} = lab(t,[JSON.stringify(ask)]);
+    await enqueue();
+    await tick();
+    if(fault==='assignment'){
+      db.exec("UPDATE kv SET value_json=json_set(value_json,'$.contract','invalid') WHERE key GLOB 'goal:*'");
+      await assert.rejects(enqueue(),{code:'GOAL_INPUT_CHANGED'});
+    } else if(fault==='timeout'){
+      db.exec("UPDATE tasks SET status='failed',error_code='INCOMPLETE_WEB_ANSWER',result_text=NULL");
+      assert.equal((await poll()).handoff.work,'uncertain');
+      assert.equal((await poll()).handoff.next,'inspect_original');
+    } else {
+      db.exec("UPDATE tasks SET result_text='changed'");
+      const replay = await enqueue();
+      assert.equal(replay.inspection_only,true);
+      assert.equal(replay.stop,'GOAL_OUTPUT_CHANGED');
+      assert.equal(replay.status,'incomplete');
+    }
+    await tick();
+    assert.equal((await poll()).continuation.status,'blocked');
+    assert.deepEqual(calls,['codex']);
+  }
+});
+
 test('only explicitly checked local team goals can enter the reconciler',async t=>{
   const {db,opts,calls,tick} = lab(t,[]);
   for (const change of [{team:false},{outputCheck:'@auto'},{outputCheck:undefined},{projectDir:'.'},{draft:'draft'}]) {
@@ -152,4 +192,72 @@ test('only explicitly checked local team goals can enter the reconciler',async t
   await tick();
   assert.deepEqual(calls,[]);
   assert.equal(db.prepare("SELECT count(*) n FROM kv WHERE key GLOB 'wake:*'").get().n,0);
+});
+
+function interruptWrite(db, predicate) {
+  const prepare = db.prepare.bind(db);
+  db.prepare = sql => {
+    const entry=prepare(sql);
+    if(!sql.includes('kv')) return entry;
+    const run=entry.run.bind(entry);
+    entry.run=(...args)=>{
+      if (predicate(sql,...args)) {
+        db.prepare=prepare;
+        throw Object.assign(new Error('database is locked'),{code:'ERR_SQLITE_ERROR',errcode:5});
+      }
+      return run(...args);
+    };
+    return entry;
+  };
+}
+
+test('a failed parent write after task reservation never dispatches that unbound turn',async t=>{
+  const {db,enqueue,tick,calls,poll}=lab(t,[]);
+  await enqueue();
+  interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('goal:'));
+  await tick();
+  await tick();
+  assert.equal((await poll()).continuation.status,'blocked');
+  assert.deepEqual(calls,[]);
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n,0);
+});
+
+test('a busy local receipt commit reopens matching bytes and never reissues a contribution',async t=>{
+  const {db,dir,enqueue,tick,calls,checks,poll}=lab(t,[JSON.stringify(ask),'source',finish]);
+  await enqueue();
+  await tick();
+  await tick();
+  interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('received:'));
+  await tick();
+  const files=readdirSync(dir);
+  assert.equal(files.filter(f=>f.startsWith('received-')).length,1);
+  await tick();
+  assert.equal((await poll()).handoff.delivery,'read_back');
+  assert.deepEqual(calls,['codex','agy','codex']);
+  assert.deepEqual(checks,['verified text']);
+  assert.deepEqual(readdirSync(dir),files);
+});
+
+test('a correction can wait for a pinned reviewer and complete with just one repair',async t=>{
+  const {db,enqueue,tick,calls,method,poll,expire}=lab(t,[JSON.stringify(ask),'source',finish,'corrected']);
+  const checks=[];
+  method.run=async text=>{
+    checks.push(text);
+    if (checks.length===1){
+      setCooldown(db,'agy',120);
+      return {sha256:sha256Hex(text),status:'revise',failed:[1]};
+    }
+    return {sha256:sha256Hex(text),status:'passed',failed:[]};
+  };
+  await enqueue();
+  for(let i=0;i<3;i++)await tick();
+  assert.equal((await poll()).continuation.status,'cooldown');
+  expire();
+  await tick();
+  const result=await poll();
+  assert.equal(result.handoff.delivery,'read_back');
+  assert.equal(result.handoff.artifact.sha256,sha256Hex('corrected'));
+  assert.deepEqual(checks,['verified text','corrected']);
+  assert.deepEqual(calls,['codex','agy','codex','agy']);
 });
