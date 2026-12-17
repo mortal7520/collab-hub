@@ -24,6 +24,12 @@ Use 1 to 16 rules in order, starting at 1. Keep the entire line within 1024 UTF-
 
 Use `collab_status(checks_only=true)` or `collab-hub status --checks-only`. Only consume the `output_checks` array. An older host can ignore the option and return unrelated private status. Discovery shows up to 16 pinned descriptions without running code. It cannot establish that a dependency is operational. Select only a method that fits the goal, or identify the missing capability. Pass the returned name and revision joined by `@` as the check name to prevent a changed method from being used. The team receives the numbered criteria when working on that goal. Verify facts, meaning and quality separately.
 
+## Let a member choose
+
+If the right check is already known, pass its pinned name and revision directly. For unfamiliar work, use `output_check="@auto"` in a goal request or quote `--output-check '@auto'` in PowerShell. Preview first to see the planned stages. Execution can spend one additional read-only turn. The planner and producer have separate read-only turns and may share an engine. A member pin applies to both. The planner sees the goal and the published criteria, so keep the goal safe for that account. A separately supplied draft stays out of the selection prompt. Always use an isolated directory with authorized material.
+
+The selector may recommend a numbered method or explain why none fits. The host resolves only the exact published revision, never a command or a path from a response. An eligible choice continues through the usual checks and bounded correction. Read `selection` separately from the work steps. A `capability_gap` identifies missing coverage. Treat suggested next steps as advice. Missing, invalid or uncertain responses must not trigger a second dispatch. After adding a verified capability, start a new assignment with a fresh ID. Repeating an identical request only inspects its receipt.
+
 ## Running a goal
 
 On a host advertising `output_check`, use `collab_run` with `goal`, `project_dir`, `request_id`, `output_check`, and optionally `draft`. Equivalently, supply `--output-check NAME` and optionally `--draft TEXT` to `collab-hub goal`. Preview first when useful. Execution requires `execute=true` or `--execute`. Use only material permitted for the selected accounts. Keep drafts under 32,000 UTF-16 code units. For a check without public rules, number the requirements consistently with the check.
