@@ -205,3 +205,151 @@ test('carry the selected rule meanings into both generation and correction, neve
   assert.equal(stored.inspection_only,true);
   assert.equal(inputs.length,2);
 });
+
+function automatic(t, choice='1\nThe ledger supports these checks.') {
+  const {db,opts,inputs,checks}=lab(t);
+  const catalog=[{name:'ledger',revision:'b'.repeat(64),description:'Work report',rules:['Keep IDs','Check totals']}];
+  const calls=[],loaded=[];
+  const task={...opts,outputCheck:'@auto',listMethods:()=>catalog,
+    testExecutor:async(agent,args)=>{
+      calls.push({member:agent.id,prompt:args.prompt});
+      return calls.length===1?{ok:true,text:choice}:opts.testExecutor(agent,args);
+    },
+    checkProvider:(cfg,name)=>{
+      loaded.push(name);
+      return {...opts.checkProvider(cfg,name),...catalog[0]};
+    }};
+  return {db,task,calls,inputs,checks,loaded};
+}
+
+test('automatic goals bind a published revision and keep the selector out of repair and replay',async t=>{
+  const {db,task,calls,checks,loaded}=automatic(t,'1\nUNTRUSTED-REASON');
+  const preview=await runGoal(db,{...task,execute:false});
+  assert.equal(preview.stages[0].stage,'select');
+  assert.equal(calls.length,0);
+  const r=await runGoal(db,task);
+  assert.equal(r.status,'checks_passed');
+  assert.equal(r.accepted,false);
+  assert.equal(r.output,'fixed');
+  assert.ok(r.selection.task_id);
+  assert.equal(r.selection.member,'codex');
+  assert.deepEqual(loaded,['ledger@'+'b'.repeat(64)]);
+  assert.deepEqual(calls.map(s=>s.member),['codex','codex','agy']);
+  assert.deepEqual(checks,['first','fixed']);
+  assert.ok(calls.slice(1).every(c=>!c.prompt.includes('UNTRUSTED-REASON')));
+  assert.deepEqual(r.steps.map(s=>s.stage),['produce','repair']);
+  const inspect={...task,listMethods:()=>assert.fail('unexpected discovery'),checkProvider:()=>assert.fail('unexpected recheck')};
+  const replay=await runGoal(db,inspect);
+  assert.equal(replay.inspection_only,true);
+  assert.equal(replay.output,'fixed');
+  assert.equal(replay.selection.task_id,r.selection.task_id);
+  await assert.rejects(runGoal(db,{...task,outputCheck:'ledger'}),{code:'REQUEST_ID_CONFLICT'});
+  db.prepare("UPDATE tasks SET result_text='0' WHERE id=?").run(r.selection.task_id);
+  assert.equal((await runGoal(db,inspect)).ok,false);
+  assert.equal(calls.length,3);
+});
+
+test('automatic method selection keeps the supplied draft out of routing and skips unnecessary creation',async t=>{
+  const {db,task,calls,checks}=automatic(t);
+  const result=await runGoal(db,{...task,draft:'fixed',reviewer:'auto'});
+  assert.equal(result.output,'fixed');
+  assert.equal(result.accepted,false);
+  assert.equal(calls.length,1);
+  assert.doesNotMatch(calls[0].prompt,/fixed/);
+  assert.deepEqual(checks,['fixed']);
+});
+
+test('absence of a suitable method returns a gap, never a fabricated verification',async t=>{
+  const {db,task,calls,checks,loaded}=automatic(t,'0\nNeed audience evidence.');
+  const empty=await runGoal(db,{...task,listMethods:()=>[]});
+  assert.equal(empty.status,'capability_gap');
+  assert.equal((await runGoal(db,task)).inspection_only,true);
+  assert.equal(calls.length,0);
+  const reply=await runGoal(db,{...task,requestId:'other'});
+  assert.equal(reply.status,'capability_gap');
+  assert.match(reply.selection.reason,/audience/);
+  assert.equal(reply.accepted,false);
+  assert.equal(reply.output,null);
+  assert.equal(calls.length,1);
+  assert.deepEqual(checks,[]);
+  assert.deepEqual(loaded,[]);
+});
+
+test('malformed, clipped or out of range routing cannot invoke a checker or another member',async t=>{
+  for (const text of ['unknown','1','2\nother','01\nambiguous','1\na\n2\nb','1\n'+'x'.repeat(32000)]){
+    const {db,task,calls,loaded}=automatic(t,text);
+    assert.equal((await runGoal(db,task)).status,'incomplete');
+    assert.equal((await runGoal(db,task)).inspection_only,true);
+    assert.deepEqual(loaded,[]);
+    assert.equal(calls.length,1);
+  }
+});
+
+test('selector in flight and stale method receipts are inspection-only, not dispatch triggers',async t=>{
+  const {db,task,calls,checks}=automatic(t);
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  const opts={...task,testExecutor:async (...args)=>{
+    entered.resolve();
+    await release.promise;
+    return task.testExecutor(...args);
+  },checkProvider:()=>{throw Object.assign(new Error('changed'),{code:'CHECK_REVISION_CHANGED'});}};
+  const first=runGoal(db,opts);
+  await entered.promise;
+  try{
+    const pending=await runGoal(db,opts);
+    assert.equal(pending.inspection_only,true);
+    assert.notEqual(pending.ok,true);
+    assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,1);
+  } finally { release.resolve(); }
+  await assert.rejects(first,{code:'CHECK_REVISION_CHANGED'});
+  const stale=await runGoal(db,task);
+  assert.equal(stale.inspection_only,true);
+  assert.equal(stale.ok,false);
+  assert.deepEqual(checks,[]);
+  assert.equal(calls.length,1);
+});
+
+test('automatic planning and production use independent eligibility and respect delivery integrity',async t=>{
+  const {db,task,calls}=automatic(t);
+  db.exec(`UPDATE agents SET enabled=id IN ('agy','codex'),
+    roles_json=CASE id WHEN 'codex' THEN '["planner"]' ELSE '["reviewer"]' END`);
+  const job={...task,member:'auto',reviewer:'auto',testExecutor:async (a,o)=>{
+    if(a.id==='codex')return task.testExecutor(a,o);
+    assert.equal(a.id,'agy');
+    assert.doesNotMatch(o.prompt,/The ledger supports/);
+    return {ok:true,text:'fixed'};
+  }};
+  const r=await runGoal(db,job);
+  assert.equal(r.selection.member,'codex');
+  assert.equal(r.steps[0].member,'agy');
+  assert.equal(r.output,'fixed');
+  assert.equal(calls.length,1);
+});
+
+test('losing the selection after draft evaluation prevents dispatch of the repair',async t=>{
+  const {db,task,calls}=automatic(t);
+  const checkProvider=(cfg,name)=>({...task.checkProvider(cfg,name),run:async text=>{
+    db.exec("UPDATE tasks SET result_text='changed' WHERE status='completed'");
+    return {status:'revise',sha256:sha256Hex(text),failed:[1]};
+  }});
+  const r=await runGoal(db,{...task,reviewer:'auto',draft:'wrong',checkProvider});
+  assert.equal(r.ok,false);
+  assert.equal(r.status,'incomplete');
+  assert.equal(calls.length,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,1);
+});
+
+test('a selected check without a selector task cannot certify a replay',async t=>{
+  const {db,task,calls}=automatic(t);
+  const result=await runGoal(db,task);
+  assert.equal(result.ok,true);
+  const row=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%'").get();
+  const prior=JSON.parse(row.value_json);
+  prior.selection.task=null;
+  db.prepare('UPDATE kv SET value_json=? WHERE key=?').run(JSON.stringify(prior),row.key);
+  const replay=await runGoal(db,task);
+  assert.equal(replay.status,'incomplete');
+  assert.equal(replay.output,null);
+  assert.equal(replay.inspection_only,true);
+  assert.equal(calls.length,3);
+});

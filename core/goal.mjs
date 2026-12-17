@@ -34,28 +34,36 @@ function readTaskOutput(db, taskId, member, complete = true) {
   return { status: t?.status, error_code: t?.error_code, output: output || null };
 }
 
-function parseSelection(text, count) {
+function parseSelection(text) {
   const match = DECISION.exec(text || '');
-  if (!match || !match[2].trim() || Number(match[1]) > count) return null;
+  if (!match || !match[2].trim()) return null;
   return { index: Number(match[1]), reason: match[2] };
 }
 
-function selectionValid(db, goal) {
-  if (!goal.auto) return true;
+// Rebuild the recommendation from the original read-only receipt each time.
+// A missing task cannot stand in for a successful selection.
+function readDecision(db, goal) {
   const sel = goal.selection;
-  if (!sel?.sha256) return false;
+  if (!sel?.task || !sel.sha256) return null;
   const { output } = readTaskOutput(db, sel.task, sel.member);
-  return Boolean(output && sha256Hex(output) === sel.sha256);
+  if (!output || sha256Hex(output) !== sel.sha256) return null;
+  return parseSelection(output);
+}
+
+function canProceed(db, goal) {
+  return !goal.auto || Boolean(readDecision(db, goal)?.index);
 }
 
 function selectedSnapshot(db, goal, work) {
-  const sel = goal.selection;
-  const receipt = { task_id: sel?.task ?? null, member: sel?.member ?? null };
   const stopped = { ok: false, accepted: false, output: null, steps: work };
-  if (sel?.task === null || selectionValid(db, goal)) {
-    const selection = { ...receipt, reason: sel.reason };
-    if (sel.status === 'capability_gap') return { ...stopped, status: sel.status, selection };
-    if (sel.status === 'selected' && goal.check) return { ...deliverySnapshot(goal, work), selection };
+  const receipt = { task_id: goal.selection?.task ?? null, member: goal.selection?.member ?? null };
+  if (goal.emptyCatalog) return { ...stopped, status: 'capability_gap',
+    selection: { ...receipt, reason: 'No published output checks are available.' } };
+  const decision = readDecision(db, goal);
+  if (decision) {
+    const selection = { ...receipt, reason: decision.reason };
+    if (!decision.index) return { ...stopped, status: 'capability_gap', selection };
+    if (goal.check) return { ...deliverySnapshot(goal, work), selection };
   }
   return { ...stopped, status: 'incomplete', selection: receipt };
 }
@@ -175,17 +183,18 @@ async function dispatchStage(db, goal, ctx, { stage, member, prompt }) {
   const selecting = stage === 'select';
   const role = selecting ? 'planner' : 'reviewer';
   const agent = choose(db, ctx.prompt, member, goal.steps.at(-1)?.family, role);
+  if (!selecting && !canProceed(db, goal)) return false;
   const created = await createOrchestratedRun(db, {
     ...review, role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
     requestId: 'goal.' + key.slice(5) + '.' + stage, title: 'goal/' + requestId + '/' + stage,
     prompt,
   });
-  if (created.replayed) return false;
+  if (created.replayed) { ctx.inspectionOnly = true; return false; }
+  if (!selecting && !canProceed(db, goal)) return false;
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
   if (selecting) goal.selection = entry;
   else goal.steps.push(entry);
   kvSetLossless(db, key, goal);
-  if (!selecting && !selectionValid(db, goal)) return false;
   await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
   return true;
 }
@@ -195,15 +204,19 @@ async function selectMethod(db, goal, ctx, catalog, planner) {
   if (!started) return null;
   const { task, member } = goal.selection;
   const { output } = readTaskOutput(db, task, member);
-  const decision = parseSelection(output, catalog.length);
-  if (!decision) return null;
-  const { index, reason } = decision;
-  const status = index === 0 ? 'capability_gap' : 'selected';
-  goal.selection = { task, member, status, reason, sha256: sha256Hex(output) };
-  kvSetLossless(db, ctx.key, goal);
-  if (!index) return null;
+  const decision = parseSelection(output);
+  if (!decision || decision.index > catalog.length) return null;
+  const { index } = decision;
   const chosen = catalog[index - 1];
-  return ctx.checkProvider(ctx.cfg, chosen.name + '@' + chosen.revision);
+  const method = index ? ctx.checkProvider(ctx.cfg, chosen.name + '@' + chosen.revision) : null;
+  goal.selection = { task, member, sha256: sha256Hex(output) };
+  if (!index) kvSetLossless(db, ctx.key, goal);
+  return method;
+}
+
+function stopped(db, goal, ctx) {
+  const result = snapshot(db, goal, ctx.draft);
+  return ctx.inspectionOnly ? { ...result, inspection_only: true } : result;
 }
 
 function planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider }) {
@@ -229,13 +242,13 @@ export async function runGoal(db, { prompt, projectDir, requestId, member = 'aut
   });
   const goal = { fingerprint, steps: [], auto };
   if (!execute) return { status: 'preview', stages };
-  if (!stages.length) goal.selection = { task: null, member: null, status: 'capability_gap', reason: 'No published output checks are available.' };
+  if (!stages.length) goal.emptyCatalog = true;
   const saved = claimGoal(db, key, goal);
   if (saved) return inspect(saved);
   if (!stages.length) return snapshot(db, goal, draft);
   const ctx = { cfg, key, scope, dir, prompt, requestId, testExecutor, checkProvider, draft };
   const selected = auto ? await selectMethod(db, goal, ctx, catalog, stages.shift()) : method;
-  if (auto && (!selected || !selectionValid(db, goal))) return snapshot(db, goal, draft);
+  if (auto && (!selected || !canProceed(db, goal))) return stopped(db, goal, ctx);
   return deliver(db, goal, ctx, selected, stages);
 }
 
@@ -260,14 +273,14 @@ async function executeContributions(db, goal, ctx, method, stages) {
   const read = () => snapshot(db, goal, ctx.draft);
   for (const stage of stages) {
     const before = read();
-    if (!selectionValid(db, goal) || before.steps.some(s => !s.output)) return before;
+    if (before.steps.some(s => !s.output)) return before;
     const prompt = method
       ? deliveryBrief(goal, ctx.prompt, before.steps.at(-1), method)
       : brief(stage.stage, ctx.prompt, before.steps);
-    if (!await dispatchStage(db, goal, ctx, { ...stage, prompt })) return { ...read(), inspection_only: true };
+    if (!await dispatchStage(db, goal, ctx, { ...stage, prompt })) return stopped(db, goal, ctx);
     if (!method) continue;
     const output = read().steps.at(-1).output;
-    if (!output || !selectionValid(db, goal)) break;
+    if (!output || !canProceed(db, goal)) break;
     const check = await method.run(output);
     goal.steps.at(-1).check = check;
     kvSetLossless(db, ctx.key, goal);
