@@ -228,3 +228,69 @@ test('preserve an independent alternative even after a sibling and the dependent
   ]);
   assert.equal(turns,3);
 });
+
+test('one brief changes route with evidence, not a caller-written list of work',async t=>{
+  const {db,opts}=fixture(t);
+  const ask=question=>JSON.stringify({action:'ask',criterion:'可核验',questions:[question,'其他假设'],next:0,reason:'缺依据'});
+  const finish=JSON.stringify({action:'finish',candidate:'option',reason:'答复提供了证据'});
+  const goal='one objective';
+  const preview=await runDbCommand(db,'goal',null,{team:true,prompt:goal,'request-id':'plan'},opts.cfg);
+  assert.equal(preview.dynamic,true);
+  assert.equal(db.prepare("SELECT count(*) n FROM tasks").get().n,0);
+  for(const dispute of [true,false]){
+    const turns=[];
+    const job={...opts,team:true,member:'codex',reviewer:'auto',prompt:goal,requestId:dispute?'unexpected':'enough',
+      testExecutor:async(a,o)=>{
+        assert.equal(o.intent,'review');
+        turns.push(a.family);
+        let text;
+        if(a.id==='codex'){
+          if(!o.prompt.includes('first-reply'))text=ask('设计问题');
+          else if(o.prompt.includes('counterexample')&&!o.prompt.includes('new-evidence'))text=ask('算法假设');
+          else text=finish;
+        }else if(o.prompt.includes('算法假设')){
+          assert.doesNotMatch(o.prompt,/first-reply|counterexample/);
+          text='new-evidence';
+        }else text=dispute?'first-reply counterexample':'first-reply';
+        return {ok:true,text};
+      }};
+    const r=await runGoal(db,job);
+    assert.equal(r.status,'candidate');
+    assert.equal(r.accepted,false);
+    assert.equal(r.output,'option');
+    assert.equal(turns.length,dispute?5:3);
+    assert.equal(r.graph.branches.length,dispute?2:1);
+    assert.deepEqual(r.graph.artifacts.at(-1).inputs,r.graph.branches);
+    for(let i=1;i<turns.length;i+=2)assert.notEqual(turns[i],turns[0]);
+    const reply=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_run',
+      arguments:{team:true,goal,request_id:job.requestId,project_dir:job.projectDir,member:'codex',execute:true}}});
+    const replay=JSON.parse(reply.result.content[0].text);
+    assert.equal(replay.inspection_only,true);
+    assert.deepEqual(replay.decisions,r.decisions);
+    await assert.rejects(runGoal(db,{...job,team:false}),{code:'REQUEST_ID_CONFLICT'});
+    db.prepare("UPDATE tasks SET result_text='tampered' WHERE id=?").run(r.graph.branches[0]);
+    assert.equal((await runGoal(db,job)).output,null);
+    assert.equal(turns.length,dispute?5:3);
+  }
+});
+
+test('team proposals cannot authorize actions or loop on the same question',async t=>{
+  const {db,opts}=fixture(t);
+  for(const [id,decision,turns] of [
+    ['invalid',{action:'implement',cmd:'no'},1],
+    ['missing',{action:'gap',reason:'missing source'},1],
+    ['repeat',{action:'ask',criterion:'ok',reason:'why',questions:['what'],next:0},3],
+  ]){
+    let n=0;
+    const job={...opts,requestId:id,team:true,testExecutor:async()=>{
+      ++n;
+      return {ok:true,text:JSON.stringify(decision)};
+    }};
+    const r=await runGoal(db,job);
+    assert.equal(n,turns);
+    assert.equal(r.status,id==='missing'?'capability_gap':'incomplete');
+    assert.equal(r.output,null);
+    assert.equal(r.accepted,false);
+  }
+  await assert.rejects(runDbCommand(db,'run',null,{team:true,prompt:'x'},opts.cfg),{code:'INVALID_GOAL'});
+});

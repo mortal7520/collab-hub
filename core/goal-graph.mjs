@@ -3,6 +3,8 @@ import { sha256Hex } from './config.mjs';
 // Reconstruct from receipts. References never copy drafts into a second store.
 // Challenge is blind to production. Only synthesis consumes both branches.
 function dependencies(stage, artifacts) {
+  if (stage.startsWith('plan-')) return artifacts.filter(a => a.stage.startsWith('answer-'));
+  if (stage.startsWith('answer-')) return [artifacts.at(-1)];
   if (stage === 'synthesize') return ['produce', 'challenge'].map(name => artifacts.find(a => a.stage === name));
   if (stage === 'repair') return [artifacts.at(-1)];
   return [];
@@ -55,7 +57,7 @@ export function contributionGraph(goal, steps) {
     }
     graph.artifacts.push(artifact);
     recordIssue(graph.issues, step, id, inputs[0]);
-    if (!goal.check && sha256 && ['produce','challenge'].includes(stage)) graph.branches.push(id);
+    if (!goal.check && sha256 && (stage.startsWith('answer-') || ['produce','challenge'].includes(stage))) graph.branches.push(id);
   }
   return graph;
 }

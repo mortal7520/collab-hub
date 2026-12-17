@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { nextTurn, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
 import { makeError, sha256Hex } from './config.mjs';
@@ -84,6 +85,7 @@ function snapshot(db, goal, draft) {
     work.unshift({ stage: 'supplied', output: draft, check: goal.draft });
   }
   const graph = goal.sealed ? contributionGraph(goal, work) : null;
+  if (goal.team) return teamSnapshot(work, graph);
   const result = goal.auto ? selectedSnapshot(db, goal, work) :
     goal.check ? deliverySnapshot(goal, work) : candidateSnapshot(work);
   return graph ? { ...result, graph } : result;
@@ -199,12 +201,12 @@ function claimGoal(db, key, goal) {
   });
 }
 
-async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt }) {
+async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt, role: assignedRole, routeBy }) {
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
-  const role = selecting ? 'planner' : 'reviewer';
+  const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
   const allowed = () => selecting || canProceed(db, goal);
-  const agent = choose(db, ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
+  const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
   if (!allowed()) return false;
   const created = await createOrchestratedRun(db, {
     ...review, role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
@@ -262,14 +264,19 @@ function planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, li
 }
 
 export async function runGoal(db, { prompt, projectDir, requestId, member = 'auto', reviewer = 'auto',
-  execute = false, cfg, testExecutor, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
-  const { scope, key, fingerprint, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
+  execute = false, cfg, testExecutor, team = false, outputCheck, draft, checkProvider = loadCheck, listMethods = listChecks }) {
+  const { scope, key, fingerprint: identity, dir, supplied } = identify({ prompt, projectDir, requestId, member, reviewer, outputCheck, draft });
+  if (typeof team !== 'boolean' || (team && (supplied || outputCheck !== undefined))) {
+    throw makeError('INVALID_GOAL', 'Team planning is read-only and takes a goal without draft or output check.');
+  }
+  const fingerprint = team ? digest(['team', identity]) : identity;
   const inspect = prior => {
     if (prior.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Goal ID already used for different input.');
     return { ...snapshot(db, prior, draft), replayed: true, inspection_only: true };
   };
   const prior = kvGet(db, key);
   if (prior) return inspect(prior);
+  if (team) return runTeam(db, { key, fingerprint, prompt, member, reviewer, dir, cfg, execute, requestId, testExecutor }, inspect);
   const { auto, catalog, method, stages } = planGoal(db, prompt, {
     member, reviewer, outputCheck, supplied, cfg, listMethods, checkProvider,
   });
@@ -322,4 +329,24 @@ async function deliver(db, goal, ctx, method, stages) {
   }
   if (method && result.ok) learn(db, memoryKey, result);
   return result;
+}
+
+async function runTeam(db, ctx, inspect) {
+  const { key, fingerprint, prompt, member, reviewer } = ctx;
+  const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer);
+  const lead = choose(db, prompt, member, reserved?.family, 'planner');
+  if (ctx.execute !== true) {
+    return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true };
+  }
+  const goal = { fingerprint, team: true, steps: [], sealed: true };
+  const prior = claimGoal(db, key, goal);
+  if (prior) return inspect(prior);
+  let state = stopped(db, goal, ctx);
+  for (;;) {
+    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer }, state);
+    if (!turn) return state;
+    const advanced = await dispatchStage(db, goal, ctx, turn);
+    state = stopped(db, goal, ctx);
+    if (!advanced) return state;
+  }
 }

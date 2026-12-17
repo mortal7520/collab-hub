@@ -30,7 +30,7 @@ function parseList(raw) {
 const DB_COMMANDS = Object.freeze({
   goal: (db, sub, f, cfg) => runGoal(db, {
     prompt: String(f.prompt || sub || '').trim(), requestId: f['request-id'], outputCheck: f['output-check'],
-    member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
+    team: f.team, member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
     execute: f.execute === true, cfg,
   }),
   status: (db, _sub, f, cfg) => f['checks-only'] === true ? { output_checks: listChecks(cfg) } : ({
@@ -130,6 +130,7 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
+  if (flags?.team !== undefined && cmd !== 'goal') throw makeError('INVALID_GOAL', 'Team is only available for read-only goals.');
   if (flags?.['request-id'] !== undefined && (!['run', 'goal'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');
   }

@@ -36,6 +36,7 @@ const MCP_TOOLS = Object.freeze([
       type: 'object',
       properties: {
         prompt: { type: 'string' },
+        team: { type: 'boolean', description: 'With goal only. A read-only planner selects questions and workers based on the replies. No write or publication authority.' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
         reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
         output_check: { type: 'string', description: 'For goal, use name@revision from collab_status(checks_only=true) or @auto for one read-only selection turn before checking. No suitable method returns capability_gap.' },
@@ -149,14 +150,14 @@ async function handleStatus(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
-  if (['goal', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
-    const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
+  if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
+    const fields = ['goal', 'team', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
-      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are member, reviewer_member, output_check, draft and execute.');
+      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, member, reviewer_member, output_check, draft and execute.');
     }
     return runGoal(db, {
-      prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
+      team: args.team, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
       member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
     });
   }
