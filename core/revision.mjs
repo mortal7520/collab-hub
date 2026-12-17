@@ -107,5 +107,5 @@ export function prepareRevision(db, first, review) {
   });
   return { task, plan: { mode: 'single_agent' },
     _meta: { dir: first.project_dir, intent: 'implement', flatFiles: paths,
-      wantWorktree: true, sandboxProfile: c.sandbox_profile, previous } };
+      wantWorktree: true, strictLease: Boolean(first.batch_id), sandboxProfile: c.sandbox_profile, previous } };
 }

@@ -8,7 +8,7 @@ import { correctionForCheck, prepareRevision } from './revision.mjs';
 import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
-  advanceCiRound, assertTaskResumableLive, attachTaskWorktree, createTask,
+  advanceCiRound, assertTaskResumableLive, attachTaskWorktree, createTask, createTaskBatch,
   executeTask, getTask, inspectDeclaredFileSets, isCiCapReached, isDisjointBatchId, isSnapshotRetryEligible, NON_SHARED_REMOTE_DRIVERS,
   pauseUnappliedNonSharedRemote, planExecution, quarantineCorruptFileSet, resolveBoundRemoteIntent, runDurableStep, SERVER_BOOT_ID, validateTaskConstraintsPayload,
 } from './runtime.mjs';
@@ -798,7 +798,7 @@ async function assignTeam(db, opts, register) {
     const phase = team.instruction ? 'assigning' : 'stopped';
     runInTx(db, () => register.record(phase, { team: team.record }));
     if (!team.instruction) return { ok: false, phase, team: team.record, planning_only: true };
-    return await assignRun(db, opts, register, context, team.instruction);
+    return await assignRun(db, opts, register, context, team);
   } catch (err) {
     const failure = { team: team?.record, error_code: err.code || 'TEAM_INTERRUPTED' };
     runInTx(db, () => register.record('stopped', failure));
@@ -806,14 +806,12 @@ async function assignTeam(db, opts, register) {
   }
 }
 
-async function assignRun(db, opts, register, { dir, resolvedIntent, normFileSets }, instruction = opts.prompt || '') {
-  const {
-    prompt = '', title = '', member = 'auto', role = 'implementer', intent,
-    requiredCapabilities = [], maxCiRounds = 2, useWorktree = null, verifyCmd = null,
-    sandboxProfile = null, cfg = resolveRuntimeConfig(),
-  } = opts;
-  const mail = normFileSets.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
-  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', fileSets: normFileSets, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+async function assignmentPlan(db, { prompt, member, role, intent, requiredCapabilities }, { dir, resolvedIntent, normFileSets }, team, cfg) {
+  const together = team && normFileSets.length > 1 && !team.assignments;
+  const groups = together ? [normFileSets.flat()] : normFileSets;
+  const mail = groups.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
+  const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', fileSets: groups, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
+  if (together) plan.reason = 'independence_not_established';
   if (resolvedIntent === 'implement' && plan.workers.some(w => isAgyMember(db, w.member))) {
     plan.capability_note = {
       file_edits: 'supported',
@@ -821,31 +819,38 @@ async function assignRun(db, opts, register, { dir, resolvedIntent, normFileSets
       summary: 'Declare local_command if required. Prepare files with AGY and verify tool availability and permissions in a separately authorized host step. Stop on AGY_PERMISSION_DENIED.',
     };
   }
+  return plan;
+}
+
+async function assignRun(db, opts, register, { dir, resolvedIntent, normFileSets }, team) {
+  const {
+    prompt = '', title = '', member = 'auto', role = 'implementer', intent,
+    requiredCapabilities = [], maxCiRounds = 2, useWorktree = null, verifyCmd = null,
+    sandboxProfile = null, cfg = resolveRuntimeConfig(),
+  } = opts;
+  const plan = await assignmentPlan(db, opts, { dir, resolvedIntent, normFileSets }, team, cfg);
   const wantWorktree = useWorktree !== null ? Boolean(useWorktree) : (resolvedIntent === 'implement' && isGitRepo(dir));
   const isPinned = Boolean(member && member !== 'auto');
 
   if (plan.mode === 'parallel_disjoint') {
     const batchId = `b_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
-    // P4-01 + P4-03: Persist ONLY minimal scheduling metadata (execution_enabled stays false until executeOrchestratedRun; never duplicate verify_cmd!)
-    kvSetLossless(db, `batch:${batchId}`, {
-      max_concurrency: plan.max_concurrency || 4,
-      execution_enabled: false,
-    }, { maxBytes: 4096 });
-    const tasks = plan.workers.map((w) => {
+    const entries = plan.workers.map((w) => {
+      const brief = team?.assignments[w.index] ?? prompt;
       const scopedPrompt = w.files?.length
-        ? `${String(prompt || '').trim()}\n\n[Assigned File Scope (${w.index + 1}/${plan.workers.length})]: Only modify files within: ${w.files.join(', ')}`
-        : String(prompt || '');
-      return createTask(db, {
+        ? `${String(brief || '').trim()}\n\n[Assigned File Scope (${w.index + 1}/${plan.workers.length})]: Only modify files within: ${w.files.join(', ')}`
+        : String(brief || '');
+      return {
         title: title ? `${title} [${w.index + 1}/${plan.workers.length}]` : '',
         prompt: scopedPrompt, member: w.member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', projectDir: dir,
         fileSets: [w.files], requiredCapabilities, batchId, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
-      });
+      };
     });
+    const tasks = createTaskBatch(db, entries, register, plan.max_concurrency);
     return { plan, batch_id: batchId, tasks, task: tasks[0], _meta: { dir, wantWorktree, verifyCmd, sandboxProfile, intent: resolvedIntent } };
   }
 
   const task = createTask(db, {
-    title, prompt: instruction, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement',
+    title, prompt: team?.instruction ?? prompt, member: isPinned ? member : plan.workers[0].member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement',
     projectDir: dir, fileSets: normFileSets, requiredCapabilities, maxCiRounds, pinned: isPinned, verifyCmd, sandboxProfile, wantWorktree,
   }, register);
   if (task.replayed) return task;
@@ -1102,7 +1107,7 @@ export async function executeOrchestratedRun(db, created, {
       intent, approvalId, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover, sandboxProfile,
       expectedSnapshot, deferCompletionForSnapshot: true,
       beforeEngine: ({ task: claimed, fence, claimedFiles, claimedFileSetJson }) => prepareClaimedAttempt(db, {
-        task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: false, cfg, state, previous: _meta.previous, correction: _meta.correction,
+        task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: Boolean(_meta.strictLease), cfg, state, previous: _meta.previous, correction: _meta.correction,
       }),
     });
     if (done.lease_acquired === false && done.error_code === 'MAIL_LEASE_CONFLICT') {
@@ -1117,6 +1122,20 @@ export async function executeOrchestratedRun(db, created, {
   }
 }
 
+// A retry owns only its original worker, never the whole group. It must
+// reacquire the lease and pass the same generation and scope checks.
+async function correctBatchChecks(db, run, created, opts) {
+  for (const [index, task] of run.tasks.entries()) {
+    const correction = correctionForCheck(db, task);
+    if (!correction) continue;
+    const single = { plan: { mode: 'single_agent' }, task,
+      _meta: { ...created._meta, flatFiles: task.file_set.flat(), strictLease: true, correction } };
+    const next = await executeOrchestratedRun(db, single, { ...opts, allowFailover: false });
+    run.tasks[index] = { ...next.task, lease_acquired: next.lease_acquired, worktree_commit: next.worktree_commit };
+  }
+  return { ...run, task: run.tasks[0] };
+}
+
 export async function runOrchestratedTask(db, opts = {}) {
   const created = await createOrchestratedRun(db, opts);
   if (created.replayed || created.planning_only) return created;
@@ -1126,6 +1145,7 @@ export async function runOrchestratedTask(db, opts = {}) {
   }
   const run = await executeOrchestratedRun(db, created, opts);
   if (!opts.prepareTeam) return run;
+  if (run.batch_id) return correctBatchChecks(db, run, created, opts);
   const correction = correctionForCheck(db, run.task);
   if (!correction) return run;
   // The same live request owns one remaining check. A replay never reaches here.
@@ -1424,8 +1444,8 @@ function delegationDirectory({ requestId, repoDir, cfg, prepareTeam, fileSets, v
   }
   const dir = path.resolve(repoDir || cfg.workspaceRoot);
   if (!isGitRepo(dir)) throw makeError('NOT_A_GIT_REPO', `delegate requires a git repository: "${dir}"`);
-  if (prepareTeam && (!requestId || fileSets.length !== 1)) {
-    throw makeError('INVALID_DELEGATE', 'Team execution needs one exact file set and an ID.');
+  if (prepareTeam && (!requestId || !fileSets?.length)) {
+    throw makeError('INVALID_DELEGATE', 'Team execution needs declared file sets and an ID.');
   }
   if (prepareTeam) validateDeclaredFileSets(fileSets, dir, 'implement', { requireNonEmpty: true });
   return dir;
@@ -1449,42 +1469,57 @@ export async function runDelegatePipeline(db, {
   });
 }
 
+async function reviewWorker(db, task, ctx) {
+  const review = await reviewDelegate(db, task, ctx);
+  if (ctx.prepareTeam && !review.revision_stop) {
+    const revision = await reviseOnce(db, task, review, ctx);
+    if (revision) return { revision, review: revision.review, preview: revision.weave_preview ?? null };
+  }
+  return { review, preview: previewMergeWithWeave(ctx.dir, task.branch_name, ctx.cfg) };
+}
+
 async function reviewResults(db, run, ctx) {
   const allTasks = run.tasks?.length ? run.tasks : [run.task];
   const reviews = [];
   const previews = [];
   const escalations = [];
+  const revisions = [];
 
   for (const t of allTasks) {
-    if (t.status === 'completed' && t.branch_name) {
-      const rev = await reviewDelegate(db, t, ctx);
-      if (ctx.prepareTeam && !rev.revision_stop) {
-        const revised = await reviseOnce(db, t, rev, ctx);
-        if (revised) return revised;
-      }
-      reviews.push(rev);
-      previews.push(previewMergeWithWeave(ctx.dir, t.branch_name, ctx.cfg));
-    } else if (t.status === 'needs_human' && t.ci_round >= 2) {
+    if (t.status === 'needs_human' && t.ci_round >= 2) {
       escalations.push({ task_id: t.id, ...recommendCrossFamilyEscalation(db, t) });
     }
+    if (t.status !== 'completed' || !t.branch_name) continue;
+    const { revision, review, preview } = await reviewWorker(db, t, ctx);
+    if (revision && !run.batch_id) return revision;
+    if (revision) revisions.push(revision);
+    if (review) reviews.push(review);
+    previews.push(preview);
   }
 
-  return delegateResult(run, ctx, { allTasks, reviews, previews, escalations });
+  return delegateResult(run, ctx, { allTasks, reviews, previews, escalations, revisions });
 }
 
-function delegateResult(run, { requestId, executeReview }, { allTasks, reviews, previews, escalations }) {
-  const allCompleted = allTasks.length > 0 && allTasks.every((t) => t.status === 'completed');
+function batchOutput(run, allTasks, reviews, previews, revisions) {
+  return {
+    batch_id: run.batch_id, task_ids: allTasks.map(t => t.id),
+    tasks: allTasks, reviews, weave_previews: previews, revisions,
+  };
+}
+
+function delegateResult(run, { requestId, executeReview }, { allTasks, reviews, previews, escalations, revisions }) {
+  const allCompleted = allTasks.every((t) => t.status === 'completed') && revisions.every(r => r.implementation_completed);
   const statuses = new Set(reviews.map((r) => r.status));
   if (reviews.length < allTasks.length) statuses.add('not_started');
   const reviewStatus = statuses.size === 1 ? [...statuses][0] : 'partial';
   // Review text is not a verdict, and a preview is not Tier-2 merge approval.
-  const task = allTasks[0];
+  const verified = requestId === undefined || reviews.every(r => r.ok === true);
+  const ok = allCompleted && verified && reviewStatus === (executeReview ? 'executed' : 'prepared');
   return {
-    ok: allCompleted && reviewStatus === (executeReview ? 'executed' : 'prepared') &&
-      (requestId === undefined || reviews[0]?.ok === true), task,
+    ok, task: allTasks[0],
     implementation_completed: allCompleted, review_status: reviewStatus,
-    merge_ready: false, merge_status: allCompleted && reviewStatus === 'executed' ? 'unverified' : 'blocked',
-    ...(allTasks.length > 1 ? { tasks: allTasks, reviews, weave_previews: previews } : {}),
+    merge_ready: false, merge_status: ok && executeReview ? 'unverified' : 'blocked',
+    ...(allTasks.length > 1 ? batchOutput(run, allTasks, reviews, previews, revisions) : {}),
     ...(run.worktree_commit ? { worktree_commit: run.worktree_commit } : {}),
     review: reviews[0] || null, weave_preview: previews[0] || null,
     ...(escalations.length ? { escalation: escalations[0], ...(escalations.length > 1 ? { escalations } : {}) } : {}),
