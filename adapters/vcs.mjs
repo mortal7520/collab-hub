@@ -396,3 +396,30 @@ export function previewMergeWithWeave(repoDir, branchName, cfg = resolveRuntimeC
     output: String(r.stdout || r.stderr || '').trim().slice(0, 8000),
   };
 }
+
+// Use the common base and each reviewed snapshot. No synthetic commit, shared
+// index, branch move or checkout of the user's files.
+export function composeSnapshots(repo, heads, root) {
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(root, 'index') };
+  const read = (...args) => git(repo, ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {env}).stdout.trim();
+  const [first, ...others] = heads;
+  read('read-tree','--no-sparse-checkout', first.head_sha);
+  let tree = read('write-tree');
+  for (const next of others) {
+    read('read-tree','--no-sparse-checkout','-i','-m', first.base_sha, tree, next.head_sha);
+    tree = read('write-tree');
+  }
+  // Never materialize external links or incomplete submodules.
+  if (read('ls-files','--stage','-z').split('\0').some(line => line && !/^100(?:644|755) /.test(line))) {
+    throw makeError('UNSUPPORTED_COMPOSITION', 'Only regular file snapshots can be verified together.');
+  }
+  const dir = path.join(root,'files');
+  fs.mkdirSync(dir);
+  read('checkout-index','-a','--prefix=' + dir.split(path.sep).join('/') + '/');
+  const verify = () => {
+    try { read('--work-tree=' + dir,'diff','--no-ext-diff','--quiet',tree,'--'); }
+    catch { throw makeError('COMPOSITION_CHANGED','Combined files differ from the checked tree.'); }
+  };
+  verify();
+  return { dir, tree, verify };
+}

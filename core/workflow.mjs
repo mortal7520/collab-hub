@@ -5,6 +5,7 @@ import path from 'node:path';
 import { boundedJson, findOnPath, makeError, nowIso, resolveRuntimeConfig } from './config.mjs';
 import { REMOTE_ACTIVE_SQL, kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { correctionForCheck, prepareRevision } from './revision.mjs';
+import { checkComposition } from './candidates.mjs';
 import { runReceipt } from './run-request.mjs';
 import { getSelfIdentityAsync, runProcess } from './proc.mjs';
 import {
@@ -1498,7 +1499,12 @@ async function reviewResults(db, run, ctx) {
     previews.push(preview);
   }
 
-  return delegateResult(run, ctx, { allTasks, reviews, previews, escalations, revisions });
+  const result = delegateResult(run, ctx, { allTasks, reviews, previews, escalations, revisions });
+  if (!result.ok || !ctx.prepareTeam || allTasks.length < 2) return result;
+  const integration = await checkComposition(db, allTasks, ctx.dir, (cmd, sandboxProfile, cwd) =>
+    buildVerifyCiRunner(cmd, { sandboxProfile, cfg:ctx.cfg })({worktree_path:cwd}, 2));
+  if (integration.status === 'failed') return { ...result, ok:false, merge_status:'blocked', integration };
+  return { ...result, integration };
 }
 
 function batchOutput(run, allTasks, reviews, previews, revisions) {

@@ -926,6 +926,14 @@ async function batchCase(t, mode) {
     for(const d of [root,repoDir]) fs.rmSync(d,{recursive:true,force:true,maxRetries:3});
   });
   const cfg={appRoot:root,dataDir:root,worktreeDir:path.join(root,'wt'),mailUrl:mail.url};
+  const pairCheck=mode==='interaction'||mode==='mutate';
+  if(pairCheck){
+    fs.writeFileSync(path.join(repoDir,'check.cjs'),
+      "const fs=require('node:fs');if(['one.mjs','two.mjs'].every(f=>fs.existsSync(f)))"+
+      (mode==='mutate'?"fs.writeFileSync('one.mjs','different');":"process.exit(23);"));
+    execFileSync('git',['add','check.cjs'],{cwd:repoDir});
+    execFileSync('git',['commit','-qm','check combination'],{cwd:repoDir});
+  }
   const fileSets=[[mode==='ci'?'index.mjs':'one.mjs'],['two.mjs']];
   const independent=['left','right'].map(work=>({work,check:'inspect '+work}));
   const grouping = mode==='join'||mode==='repeat';
@@ -946,7 +954,7 @@ async function batchCase(t, mode) {
   let planning, duplicate;
   const head=execFileSync('git',['rev-parse','HEAD'],{cwd:repoDir});
   const opts={team:true,repoDir,prompt:'make two exports',requestId:'batch-'+mode,
-    member:'codex',reviewerMember:'claude',verifyCmd:mode==='ci'?'node --check index.mjs':'node --version',fileSets,cfg,executeReview:true,
+    member:'codex',reviewerMember:'claude',verifyCmd:pairCheck?'node check.cjs':mode==='ci'?'node --check index.mjs':'node --version',fileSets,cfg,executeReview:true,
     testExecutor:async(a,o)=>{
       if(plan.length){
         if(!planning) {
@@ -1041,6 +1049,8 @@ test('partial independence advice keeps one combined implementation',async t=>{
 
 test('a substantive objection revises only the affected batch worker and rechecks the full change',async t=>{
   const {result:r,db,cfg,edits,reviews,mail,opts}=await batchCase(t,'repair');
+  assert.equal(r.integration.status,'assembled');
+  assert.equal(r.integration.code,'MAX_CI_ROUNDS_EXCEEDED');
   const receipt=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir,'wait-ms':'0'},cfg);
   assert.equal(receipt.task.status,'reviewed');
   assert.equal(receipt.task.accepted,false);
@@ -1068,6 +1078,8 @@ test('a substantive objection revises only the affected batch worker and recheck
 
 test('a failed local batch check reclaims its lease for one repair without repeating its sibling',async t=>{
   const {result:r,edits,mail}=await batchCase(t,'ci');
+  assert.equal(r.integration.status,'assembled');
+  assert.equal(r.integration.code,'MAX_CI_ROUNDS_EXCEEDED');
   assert.equal(r.ok,true);
   assert.deepEqual(r.tasks.map(task=>task.ci_round),[2,1]);
   assert.equal(edits.length,3);
@@ -1097,7 +1109,18 @@ test('a denied first revision keeps only the sibling review paired with its prev
 });
 
 test('evidence joins dependent host groups without also serializing the independent sibling',async t=>{
-  const {result:r,edits,duplicate}=await batchCase(t,'join');
+  const {result:r,edits,duplicate,db,opts,cfg}=await batchCase(t,'join');
+  assert.equal(r.integration.status,'passed');
+  const poll=async()=> (await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir},cfg)).task;
+  const task=await poll();
+  assert.deepEqual(task.integration,r.integration);
+  assert.equal(task.accepted,false);
+  for(const file of ['one.mjs','shared.mjs','two.mjs']){
+    const content=execFileSync('git',['show',r.integration.tree+':'+file],{cwd:opts.repoDir,encoding:'utf8'});
+    assert.equal(content.trim(),'export const ok = true;');
+  }
+  db.prepare("UPDATE kv SET value_json=? WHERE key=?").run(JSON.stringify({...r.tasks[1].constraints,verify_cmd:'node --help'}),'constraints:'+r.task_ids[1]);
+  assert.equal((await poll()).integration.code,'COMPOSITION_DRIFT');
   assert.equal(r.ok,true);
   assert.equal(edits.length,2);
   assert.deepEqual(r.tasks.map(x=>x.file_set),[[['one.mjs','shared.mjs']],[['two.mjs']]]);
@@ -1113,4 +1136,32 @@ test('repeated indices are not two assignments even when the count looks right',
   assert.equal(edits.length,1);
   assert.match(edits[0].prompt,/one.mjs.*two.mjs/);
   assert.doesNotMatch(edits[0].prompt,/outside/);
+});
+
+test('a team catches a conflict visible only in the combined files without publishing or rerunning',async t=>{
+  const {result:r,db,opts,cfg,edits,reviews}=await batchCase(t,'interaction');
+  assert.equal(r.implementation_completed,true);
+  assert.deepEqual(r.reviews.map(x=>x.recommendation),['PASS','PASS']);
+  assert.equal(r.ok,false);
+  assert.equal(r.integration.status,'failed');
+  assert.equal(r.integration.code,23);
+  assert.match(r.integration.tree,/^[a-f0-9]{40,64}$/);
+  assert.equal(r.merge_ready,false);
+  const {task}=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir},cfg);
+  assert.equal(task.usable,2);
+  assert.equal(task.status,'integration_failed');
+  assert.deepEqual(task.integration,r.integration);
+  assert.equal((await delegate(db,opts)).inspection_only,true);
+  assert.equal(edits.length,2);
+  assert.equal(reviews.length,2);
+  assert.equal(fs.existsSync(path.join(opts.repoDir,'one.mjs')),false);
+  assert.equal(fs.existsSync(path.join(opts.repoDir,'two.mjs')),false);
+  assert.equal(execFileSync('git',['status','--porcelain'],{cwd:opts.repoDir,encoding:'utf8'}),'');
+});
+
+test('an otherwise successful check cannot pass by mutating its inputs',async t=>{
+  const {result:r}=await batchCase(t,'mutate');
+  assert.equal(r.ok,false);
+  assert.equal(r.integration.status,'failed');
+  assert.equal(r.integration.code,'COMPOSITION_CHANGED');
 });
