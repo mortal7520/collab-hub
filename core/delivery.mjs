@@ -281,6 +281,7 @@ export async function receiveLocal(db, cfg, read, check) {
     const file = destination(cfg, key);
     const replayed = h.delivery === 'read_back';
     if (h.delivery === 'no_receipt') {
+      if (h.next === 'verify') loadCheck(cfg, method); // The local method may have changed during evaluation.
       publishLocal(file, output);
       const receipt = { version, sha256: h.artifact.sha256, check: method, seal: digest([version,method]) };
       kvSetLossless(db, 'received:' + key, receipt);

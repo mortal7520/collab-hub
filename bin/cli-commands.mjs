@@ -1,14 +1,14 @@
 import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
 import { delegate, runGoal } from '../core/goal.mjs';
-import { listChecks } from '../core/delivery.mjs';
+import { listChecks, receiveLocal } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
-import { collectGoal, pollTask } from '../core/task-poll.mjs';
+import { readProgress, pollTask } from '../core/task-poll.mjs';
 import { probeSandbox } from '../core/sandbox.mjs';
 import { getToolPath, probeLocalSurfaces } from '../core/tools.mjs';
 import { resumeOrchestratedTask, runEngineRace, runOrchestratedTask } from '../core/workflow.mjs';
@@ -97,11 +97,12 @@ const DB_COMMANDS = Object.freeze({
       }),
     };
   },
-  collect: (db, sub, f, cfg) => {
-    if (Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
+  collect: async (db, sub, f, cfg) => {
+    if (!sub?.startsWith('goal:') || !f.cwd || Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
       throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>].');
     }
-    return collectGoal(db, sub, f.cwd, f['output-check'], cfg);
+    const read = () => readProgress(db, f.cwd, sub.slice(5), true, cfg);
+    return await receiveLocal(db, cfg, read, f['output-check']);
   },
   poll: (db, sub, f, cfg) => {
     if (!sub && (f.handoff !== undefined || f.cwd !== undefined)) {

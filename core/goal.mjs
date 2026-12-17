@@ -76,6 +76,7 @@ function selectedSnapshot(db, goal, work) {
 
 function sealedSteps(db, goal) {
   return goal.steps.map(({ task, seal, ...step }) => {
+    if (typeof task !== 'string' || !task) throw makeError('REQUEST_RECEIPT_INVALID', 'Missing task reference.');
     const result = readTaskOutput(db, task, step.member);
     // Legacy goals have no seal. New turns start unsealed until the owner sees completion.
     if (result.output && (goal.sealed || seal !== undefined) && seal !== sha256Hex(result.output)) {

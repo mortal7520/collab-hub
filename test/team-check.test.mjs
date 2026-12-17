@@ -1,4 +1,6 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { openDb } from '../core/db.mjs';
@@ -317,4 +319,58 @@ test('empty catalog, missing receipt and a changed reviewer cannot silently gene
   assert.equal((await runGoal(db,opts)).stop,'MISSING_CHECK_RECEIPT');
   assert.equal(calls.length,3);
   assert.equal(checked.length,1);
+});
+
+test('local collection is exclusive, checks the receiving bytes, and never exports the prompt', async t=>{
+  const {db,opts,calls,checked}=trial(t,['revise','passed']);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ch-receive-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  opts.cfg.dataDir=dir;
+  const result=await runGoal(db,opts);
+  const id='goal:'+opts.requestId;
+  const collect=(extra={})=>runDbCommand(db,'collect',id,{cwd:opts.projectDir,...extra},opts.cfg);
+  const detail=async()=>(await progress(db,opts,{handoff:true})).task.handoff;
+  await assert.rejects(collect({cwd:dir}),{code:'GOAL_NOT_READY'});
+  await assert.rejects(collect({cwd:undefined}),{code:'INVALID_GOAL'});
+  await assert.rejects(collect({file:'unsafe'}),{code:'INVALID_GOAL'});
+  await assert.rejects(collect({'output-check':'other'}),{code:'CHECK_REVISION_CHANGED'});
+  const setRemote=x=>db.prepare('UPDATE tasks SET remote_active=? WHERE id=?').run(x,result.steps[1].task_id);
+  setRemote(1);
+  assert.equal((await detail()).artifact,null);
+  assert.equal((await detail()).next,'inspect_original');
+  await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
+  setRemote(0);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  const copies=await Promise.all([collect(),collect()]);
+  assert.deepEqual(copies.map(c=>c.replayed).sort(),[false,true]);
+  const [{file,sha256}]=copies;
+  assert.equal(path.dirname(file),dir);
+  assert.equal(fs.readFileSync(file,'utf8'),result.output);
+  assert.equal(sha256,sha256Hex(result.output));
+  const read=await detail();
+  assert.equal(read.delivery,'read_back');
+  assert.equal(read.next,'done');
+  assert.equal(read.verified_by,opts.outputCheck);
+  const rpc=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',
+    params:{name:'collab_poll',arguments:{task_id:id,project_dir:opts.projectDir,handoff:true}}},opts.cfg);
+  assert.deepEqual(rpc.result.structuredContent.task.handoff,read);
+  for(const key of ['draft','text','output','file','prompt'])assert.equal(Object.hasOwn(read,key),false);
+  fs.writeFileSync(file,'keep this local change');
+  assert.equal((await detail()).delivery,'unconfirmed');
+  await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
+  assert.equal(fs.readFileSync(file,'utf8'),'keep this local change');
+  fs.unlinkSync(file);
+  await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
+  assert.equal(fs.existsSync(file),false);
+  assert.equal(checked.length,2);
+  assert.equal(calls.length,4);
+});
+
+test('a missing author receipt never produces a handoff or a file', async t=>{
+  const {db,opts}=trial(t,['passed']);
+  await runGoal(db,opts);
+  db.exec("UPDATE kv SET value_json=json_remove(value_json,'$.steps[2].task') WHERE json_extract(value_json,'$.team')=1");
+  await assert.rejects(progress(db,opts,{handoff:true}),{code:'REQUEST_RECEIPT_INVALID'});
+  await assert.rejects(runDbCommand(db,'collect','goal:'+opts.requestId,{cwd:opts.projectDir},opts.cfg),
+    {code:'REQUEST_RECEIPT_INVALID'});
 });
