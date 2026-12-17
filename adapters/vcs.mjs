@@ -245,7 +245,7 @@ export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = 
 
 export function mergeWorktree(db, {
   repoDir, branchName, baseRef = 'main', approvalId = null, actor = 'system', surface = 'cli',
-  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(), expectedHash, fastForward = false,
+  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(), expectedHash, routeName, fastForward = false,
 } = {}) {
   const { targetId, payload } = mergeScope(repoDir, branchName, baseRef, fastForward);
   const headSha = payload.head_sha;
@@ -259,7 +259,7 @@ export function mergeWorktree(db, {
     }
   };
   assertBase();
-  const gate = localDelivery(db, 'merge_worktree', { targetId, payload, expectedHash });
+  const gate = localDelivery(db, 'merge_worktree', { targetId, payload, expectedHash, routeName });
 
   const driverBin = useWeave ? (weaveDriverOverride || getToolPath('weave-driver', cfg)) : null;
   let result;

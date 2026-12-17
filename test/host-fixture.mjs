@@ -11,7 +11,9 @@ export function hostFixture(t, actions = ['merge_worktree']) {
   const db = openDb(path.join(dir, 'data', 'v10.db'));
   const { username, uid } = os.userInfo();
   const entry = process.argv[1];
-  const hosts = actions.map(action => ({ action, entry, nodeArgs: process.execArgv, sha256: sha256Hex(fs.readFileSync(entry)), files: [] }));
+  const config = path.join(REPO_ROOT, 'core', 'gates.mjs');
+  const files = [{ path: config, sha256: sha256Hex(fs.readFileSync(config)) }];
+  const hosts = actions.map(action => ({ action, entry, nodeArgs: process.execArgv, sha256: sha256Hex(fs.readFileSync(entry)), files }));
   const policy = { username, uid, database: db.prepare('PRAGMA database_list').get().file, node: process.execPath, release: REPO_ROOT, hosts };
   const file = path.join(dir, 'local', 'delivery-hosts.json');
   fs.mkdirSync(path.dirname(file));
@@ -22,5 +24,10 @@ export function hostFixture(t, actions = ['merge_worktree']) {
     if (db.isOpen) db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { db, policy, install, dir };
+  function route(repoDir, branchName, fastForward = false) {
+    hosts[0].routes = [{name: 'fixture', repoDir: fs.realpathSync.native(repoDir), branchName, baseRef: 'main', fastForward}];
+    install();
+    return { routeName: 'fixture' };
+  }
+  return { db, policy, install, dir, route };
 }

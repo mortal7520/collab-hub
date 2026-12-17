@@ -4,7 +4,7 @@ import { getCallSites } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { REPO_ROOT, boundedJson, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
+import { REPO_ROOT, assertSafeGitRef, boundedJson, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
 import { appendAuditRow, runInTx } from './db.mjs';
 
 const TIER_0_ACTIONS = new Set(['status', 'poll', 'review', 'verify', 'tools_verify', 'reconcile']);
@@ -98,6 +98,7 @@ function matchingHost(hosts, action) {
   if (!host || host.sha256 !== sha256Hex(regular(host.entry))) return null;
   if (JSON.stringify(host.nodeArgs ?? []) !== JSON.stringify(process.execArgv)) return null;
   if (!getCallSites(64).some(site => site.scriptName === pathToFileURL(host.entry).href)) return null;
+  if (!Array.isArray(host.files) || !host.files.length) return null;
   if (!host.files.every(f => sha256Hex(regular(f.path)) === f.sha256)) return null;
   return host;
 }
@@ -117,9 +118,43 @@ export function localDelivery(db, action, options) {
 
 const local = Symbol('direct native delivery');
 
-function reserve(db, action, { targetId, payload, expectedHash, validateOnly = false, revoke = false }) {
+function validMergeRoute(route) {
+  if (typeof route?.name !== 'string' || !/^[a-z0-9-]{1,64}$/.test(route.name)) return false;
+  if (typeof route.repoDir !== 'string' || !path.isAbsolute(route.repoDir) ||
+      typeof route.fastForward !== 'boolean' || route.baseRef === route.branchName) return false;
+  try {
+    assertSafeGitRef(route.branchName);
+    assertSafeGitRef(route.baseRef);
+    return true;
+  } catch { return false; }
+}
+
+export function installedMergeRoute(routes, name) {
+  if (!Array.isArray(routes) || !routes.length || !routes.every(validMergeRoute) ||
+      new Set(routes.map(r => r.name)).size !== routes.length) {
+    throw makeError('DELIVERY_SCOPE', 'Incomplete or ambiguous merge routes');
+  }
+  const route = routes.find(r => r.name === name);
+  if (!route) throw makeError('DELIVERY_SCOPE', 'Unknown merge route');
+  return route;
+}
+
+function checkMerge(routes, name, targetId, payload) {
+  const route = installedMergeRoute(routes, name);
+  if (route.repoDir !== payload.repo_dir || route.baseRef !== payload.base_ref ||
+      route.branchName !== targetId || targetId !== payload.branch_name ||
+      route.fastForward !== payload.fast_forward) throw makeError('DELIVERY_SCOPE', 'Merge route changed');
+  for (const key of ['base_sha', 'head_sha', 'head_tree']) {
+    const oid = payload[key];
+    if (typeof oid !== 'string' || !/^[a-f0-9]{40}$/.test(oid) || /^0+$/.test(oid)) {
+      throw makeError('DELIVERY_SCOPE', 'Expected exact Git objects');
+    }
+  }
+}
+
+function reserve(db, action, { targetId, payload, expectedHash, routeName, validateOnly = false, revoke = false }) {
   if (!['merge_worktree', 'external_send', 'modify_production'].includes(action) ||
-      typeof targetId !== 'string' || !targetId || !payload || typeof payload !== 'object') {
+      typeof targetId !== 'string' || !targetId.trim() || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw makeError('DELIVERY_SCOPE', 'Unsupported local operation');
   }
   const hash = deliveryHash(action, targetId, payload);
@@ -127,10 +162,7 @@ function reserve(db, action, { targetId, payload, expectedHash, validateOnly = f
   const id = 'dlv_' + hash;
   return runInTx(db, () => {
     const host = trustedOperator(db, action);
-    if (host.routes && !host.routes.some(route => route.repoDir === payload.repo_dir &&
-        route.baseRef === payload.base_ref && route.branchName === targetId && route.fastForward === payload.fast_forward)) {
-      throw makeError('DELIVERY_SCOPE', 'Route changed');
-    }
+    if (action === 'merge_worktree') checkMerge(host.routes, routeName, targetId, payload);
     if (db.prepare('SELECT 1 FROM audit WHERE approval_id = ?').get(id)) {
       throw makeError('DELIVERY_CLOSED', 'Existing record. Inspect the original outcome.');
     }

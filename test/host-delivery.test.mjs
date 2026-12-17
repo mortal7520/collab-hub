@@ -58,7 +58,7 @@ test('withdrawal and write failure never leave usable grants', t => {
 });
 
 test('moved main or candidate blocks before reservation, exact fast forward retains the original object', t => {
-  const { dir, db } = hostFixture(t);
+  const { dir, db, route } = hostFixture(t);
   const repoDir = path.join(dir, 'repo');
   fs.mkdirSync(repoDir);
   const git = (...args) => execFileSync('git', args, { cwd: repoDir, windowsHide: true, encoding: 'utf8' }).trim();
@@ -75,7 +75,7 @@ test('moved main or candidate blocks before reservation, exact fast forward reta
   git('branch','-f','main',base);
   git('switch','-q','main');
   const scope = mergeScope(repoDir,'next','main',true);
-  const merge = () => mergeWorktree(db, {repoDir, branchName:'next', fastForward:true, expectedHash:scope.expectedHash});
+  const merge = () => mergeWorktree(db, {repoDir, branchName:'next', fastForward:true, ...route(repoDir,'next',true), expectedHash:scope.expectedHash});
   git('update-ref','refs/heads/main',from,base);
   assert.throws(merge, { code: 'DELIVERY_DRIFT' });
   git('update-ref','refs/heads/main',base,from);
@@ -86,4 +86,36 @@ test('moved main or candidate blocks before reservation, exact fast forward reta
   assert.equal(git('rev-parse','main'), to);
   assert.throws(merge, { code: 'DELIVERY_DRIFT' });
   assert.equal(verifyAuditChain(db).ok, true);
+});
+
+test('missing, duplicate and incomplete routes deny even matching omissions in the request', t => {
+  const {db, dir, route, policy, install} = hostFixture(t);
+  const action = 'merge_worktree';
+  const routeName = 'fixture';
+  const targetId = 'reviewed';
+  const payload = { repo_dir: dir, branch_name: targetId, base_ref: 'main', fast_forward: true,
+    base_sha:'a'.repeat(40), head_sha:'b'.repeat(40), head_tree:'c'.repeat(40) };
+  const invoke = data => localDelivery(db, action, { targetId, payload:data, routeName,
+    expectedHash:deliveryHash(action,targetId,data) });
+  const deny = data => assert.throws(() => invoke(data), {code:'DELIVERY_SCOPE'});
+  deny(payload);
+  route(dir, targetId, true);
+  const host = policy.hosts[0];
+  const r = host.routes[0];
+  for (const routes of [[], [r,r], [{...r,branchName:'other'}], [{...r,fastForward:1}], [{}]]) {
+    host.routes = routes;
+    install();
+    deny(payload);
+  }
+  host.routes = [{name:routeName,branchName:targetId}];
+  install();
+  deny({branch_name:targetId});
+  host.routes = [r];
+  install();
+  for (const field of Object.keys(payload)) {
+    const copy = {...payload};
+    delete copy[field];
+    deny(copy);
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM audit').get().n,0);
 });

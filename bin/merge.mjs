@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { REPO_ROOT } from '../core/config.mjs';
-import { localDelivery } from '../core/gates.mjs';
+import { installedMergeRoute, localDelivery } from '../core/gates.mjs';
 import { mergeScope, mergeWorktree } from '../adapters/vcs.mjs';
 
 function main([mode, name, expected, ...extra]) {
@@ -18,20 +18,19 @@ function main([mode, name, expected, ...extra]) {
   if (!path.isAbsolute(appRoot)) throw Error('Missing installation');
   const policy = read(path.join(appRoot, 'local', 'delivery-hosts.json'));
   const host = policy.hosts.find(h => h.entry === process.argv[1] && h.action === 'merge_worktree');
-  const route = host?.routes?.find(r => r.name === name);
-  if (!route || !path.isAbsolute(route.repoDir) || typeof route.fastForward !== 'boolean') throw Error('Unknown merge route');
+  const route = installedMergeRoute(host?.routes, name);
   const { repoDir, branchName, baseRef, fastForward } = route;
   const scope = mergeScope(repoDir, branchName, baseRef, fastForward);
   const db = new DatabaseSync(path.join(appRoot, 'data', 'v10.db'), { readOnly: mode === '--check' });
   try {
     if (!isDeepStrictEqual(policy, read(path.join(appRoot, 'local', 'delivery-hosts.json')))) throw Error('Operator changed');
     if (mode === '--check') {
-      localDelivery(db, 'merge_worktree', { ...scope, validateOnly: true });
+      localDelivery(db, 'merge_worktree', { ...scope, routeName: name, validateOnly: true });
       return scope;
     }
     if (scope.expectedHash !== expected) throw Error('Merge target changed');
-    if (mode === '--withdraw') return localDelivery(db, 'merge_worktree', { ...scope, revoke: true });
-    return mergeWorktree(db, { repoDir, branchName, baseRef, fastForward, expectedHash: expected, actor: 'local-merge' });
+    if (mode === '--withdraw') return localDelivery(db, 'merge_worktree', { ...scope, routeName: name, revoke: true });
+    return mergeWorktree(db, { repoDir, branchName, baseRef, fastForward, routeName: name, expectedHash: expected, actor: 'local-merge' });
   } finally { db.close(); }
 }
 
