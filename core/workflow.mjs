@@ -1493,7 +1493,8 @@ async function reviewResults(db, run, ctx) {
     const { revision, review, preview } = await reviewWorker(db, t, ctx);
     if (revision && !run.batch_id) return revision;
     if (revision) revisions.push(revision);
-    if (review) reviews.push(review);
+    if (!review) continue;
+    reviews.push(review);
     previews.push(preview);
   }
 

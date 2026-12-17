@@ -941,6 +941,10 @@ async function batchCase(t, mode) {
         return {ok:true,text:'done'};
       }
       reviews.push(o.prompt);
+      if(mode==='deny-revision'&&reviews.length===1){
+        mail.setConflictPaths(fileSets[0]);
+        return {ok:true,text:'BLOCK\nwrong export'};
+      }
       return {ok:true,text:(mode==='block'||mode==='repair')&&reviews.length===2?(mode==='block'?'BLOCK':'BLOCK\nwrong export'):'PASS\nverified'};
     }};
   const result=await delegate(db,opts);
@@ -1033,4 +1037,23 @@ test('a failed local batch check reclaims its lease for one repair without repea
   assert.deepEqual(byTask.map(group=>group.length),[2,1]);
   assert.match(byTask[0].at(-1).prompt,/SyntaxError/);
   assert.equal(mail.calls.filter(c=>c.params?.name==='file_reservation_paths').length,3);
+});
+
+test('a denied first revision keeps only the sibling review paired with its preview',async t=>{
+  const {result:r,db,opts,edits}=await batchCase(t,'deny-revision');
+  assert.equal(r.ok,false);
+  assert.equal(r.implementation_completed,false);
+  assert.equal(r.revisions[0].revision.error_code,'MAIL_LEASE_CONFLICT');
+  assert.equal(r.revisions[0].task.id,r.task_ids[0]);
+  assert.equal(edits.length,2);
+  assert.deepEqual(r.reviews.map(x=>x.task_id),[r.task_ids[1]]);
+  assert.equal(r.weave_previews.length,r.reviews.length);
+  assert.ok(r.weave_previews[0]);
+  // Recovering from the project's own directory must not give an empty binding authority.
+  db.prepare("UPDATE tasks SET project_dir='' WHERE id=?").run(r.task_ids[0]);
+  const cwd=process.cwd();
+  try {
+    process.chdir(opts.repoDir);
+    await assert.rejects(delegate(db,opts),{code:'REQUEST_RECEIPT_INVALID'});
+  } finally { process.chdir(cwd); }
 });

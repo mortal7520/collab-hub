@@ -14,7 +14,7 @@ function digest(value) {
 function verifyBatch(db, root, { batch_id, task_ids }) {
   const rows = db.prepare('SELECT id, project_dir FROM tasks WHERE batch_id = ? ORDER BY rowid').all(batch_id);
   if (!Array.isArray(task_ids) || rows.length < 2 || rows.length !== task_ids.length ||
-      rows.some((row, i) => row.id !== task_ids[i] || scope(row.project_dir) !== root)) {
+      rows.some((row, i) => row.id !== task_ids[i] || !row.project_dir?.trim() || scope(row.project_dir) !== root)) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Batch membership changed. Inspect original tasks.');
   }
 }
