@@ -1,3 +1,5 @@
+import { safeJsonParse } from './config.mjs';
+
 // The planner can ask a question, hand back a candidate, or identify a gap.
 // It cannot select a transport, change permissions or issue executable instructions.
 const LIMIT = 3;
@@ -6,9 +8,19 @@ const guard = '只读。仅处理给定材料，不调用工具，不派单，�
 
 const questionList = items => Array.isArray(items) && items.length > 0 && items.length <= 6 && items.every(line);
 
-function decision(text, round) {
-  let p;
-  try { p = JSON.parse(text); } catch { return null; }
+// The delimiter is valid only after one complete control line. The body is
+// opaque, even if it contains another delimiter or resembles a command.
+export function parseTeamReply(text, framed) {
+  if (typeof text !== 'string') return null;
+  const header = framed && /^([^\r\n]+)\r?\n---\r?\n/.exec(text);
+  if (!header) return safeJsonParse(text);
+  const plan = safeJsonParse(header[1]);
+  if (plan?.action !== 'finish' || plan.body !== 'text' || Object.hasOwn(plan, 'candidate')) return null;
+  return { ...plan, candidate: text.slice(header[0].length) };
+}
+
+function decision(text, round, framed) {
+  const p = parseTeamReply(text, framed);
   if (!p || !line(p.reason)) return null;
   if (p.action === 'gap') return { action: p.action, reason: p.reason };
   if (p.action === 'finish' && round > 0 && typeof p.candidate === 'string' && p.candidate.trim()) {
@@ -42,11 +54,11 @@ function fitRound(plan, width) {
   return { ...plan, selected: [first], deferred };
 }
 
-function readPlan(steps) {
+function readPlan(steps, framed) {
   const decisions = [];
   const assigned = new Set();
   for (const task of steps.filter(s => s.stage.startsWith('plan-'))) {
-    const plan = task.output && fitRound(decision(task.output, decisions.length), task.width);
+    const plan = task.output && fitRound(decision(task.output, decisions.length, framed), task.width);
     if (!plan || plan.stop) return { decisions, stop: plan?.stop || task.error_code || 'INCOMPLETE_PLAN' };
     for (const q of plan.selected ?? []) {
       if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
@@ -101,8 +113,8 @@ function openQuestions(decisions) {
 }
 
 // Rebuild the decision trail from the same sealed turns used by the main goal.
-export function teamSnapshot(steps, graph) {
-  const plan = readPlan(steps);
+export function teamSnapshot(steps, graph, framed = false) {
+  const plan = readPlan(steps, framed);
   graph.answers = linkAnswers(graph, plan.decisions, steps);
   const last = plan.decisions.at(-1);
   const problem = graph.issues[0]?.reason || plan.stop;
@@ -127,7 +139,7 @@ function planningBrief(prompt, state, width, groupCount) {
   const { open_questions } = state;
   const instruction = [
     guard, '你负责解决原问题。自己定义可核验的成功条件、拆出未知点，优先问会改变决策的那个。让成员挑战前提、尝试不同解法。',
-    '每次按新证据更新未解问题，说明上一份回答如何改变判断。不要凑人数或重复已问问题。不能改原目标。只输出一个 JSON 对象。',
+    '每次按新证据更新未解问题，说明上一份回答如何改变判断。不要凑人数或重复已问问题。不能改原目标。ask 和 gap 只输出单个 JSON 对象。',
     '需要专业判断时返回 {"action":"ask","criterion":"成功条件","questions":["未解问题"],"next":0,"reason":"先解决它的理由"}。next 是从零开始的序号。每项不超过600字。问题要能独立理解。',
     '缺必要材料、授权或工具时返回 {"action":"gap","reason":"缺什么，为什么无法继续"}。',
   ];
@@ -140,7 +152,7 @@ function planningBrief(prompt, state, width, groupCount) {
   if (open_questions.length) {
     instruction.push('open_questions 是此前提出但从未选去询问的题目及最早规划任务号，仅供参考，不必逐一提问；信息充分时可直接收束（finish）。');
   }
-  if (answers.length) instruction.push('已有充分依据时返回 {"action":"finish","candidate":"完整候选","reason":"依据和未决取舍"}。');
+  if (answers.length) instruction.push('已有充分依据时按以下格式交付。第一行只写一行 JSON，第二行独占三个连字符，第三行起直接写原文。正文不做 JSON 转义，不加外层代码围栏，控制行只写简短信息。\n{"action":"finish","reason":"依据和未决取舍","body":"text"}\n---\n完整候选正文');
   if (answers.length) instruction.push('如果收束时发现值得另行探索、又不影响当前结论的新方向，在 finish 对象中另附 criterion（怎么判断）和 questions（独立完整的问题数组）。不重复已问内容，不为留题而凑数。这不会自动派单。');
   if (answers.length && groupCount > 1) {
     instruction.push('仅当各组能独立制作和验收、无需未定的共享契约时，在 finish 顶层另附 independent 数组。按 file_sets 原顺序写 ' + groupCount + ' 项，每项 {"work":"该组工作","check":"独立验收条件"}。不要提供命令。不能分开时省略。');

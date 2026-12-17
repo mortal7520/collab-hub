@@ -543,3 +543,41 @@ test('supply a missing fact on a fresh branch once without resuming, replacing o
   await assert.rejects(runGoal(db,supply),{code:'INVALID_EVIDENCE'});
   assert.equal(calls.length,7);
 });
+
+test('a sealed team decision keeps a literal body out of the control fields', async t => {
+  const { db, opts } = fixture(t);
+  const header = { action: 'finish', reason: 'verified', body: 'text' };
+  const body = 'C:\\work\\file \u0060note\u0060\r\n---\n{"action":"ask","next":0}\n中文';
+  const frame = JSON.stringify(header) + '\r\n---\r\n' + body;
+  const replies = [JSON.stringify({ action:'ask', questions:['risk?'], next:0, criterion:'scope', reason:'check' }),
+    'confirmed', frame];
+  const job = { ...opts, team: true, testExecutor: async () => ({ ok: true, text: replies.shift() }) };
+  const r = await runGoal(db, job);
+  assert.equal(r.output, body);
+  assert.equal(r.accepted, false);
+  assert.equal(r.steps.length, 3);
+  assert.equal((await runGoal(db, job)).output, body);
+  db.exec("UPDATE kv SET value_json=json_remove(value_json,'$.framed') WHERE key LIKE 'goal:%'");
+  const legacy = await runGoal(db, job);
+  assert.equal(legacy.inspection_only, true);
+  assert.equal(legacy.stop, 'INCOMPLETE_PLAN');
+  assert.equal(legacy.output, null);
+});
+
+test('malformed headers and mixed candidates cannot produce team candidates', async t => {
+  const { opts, db } = fixture(t);
+  const finish = { action:'finish', reason:'resolved', body:'text' };
+  const invalid = [
+    '{"action":"finish","reason":"enough","candidate":"bad\\q"}',
+    JSON.stringify({ ...finish, candidate:'second' }) + '\n---\nfirst',
+    JSON.stringify({ ...finish, action:'ask' }) + '\n---\nanswer',
+    JSON.stringify(finish) + '\n---\n   ',
+  ];
+  for (const [i, value] of invalid.entries()) {
+    const replies = [JSON.stringify({action:'ask', criterion:'scope', questions:['risk?'], next:0, reason:'check'}), 'answer', value];
+    const r = await runGoal(db, { ...opts, requestId:'bad-'+i, team:true,
+      testExecutor: async () => ({ ok:true, text:replies.shift() }) });
+    assert.equal(r.stop, 'INCOMPLETE_PLAN');
+    assert.equal(r.output, null);
+  }
+});

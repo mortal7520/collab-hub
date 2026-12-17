@@ -1,8 +1,8 @@
 import path from 'node:path';
-import { nextTurn, teamSnapshot } from './team.mjs';
+import { nextTurn, parseTeamReply, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
-import { makeError, safeJsonParse, sha256Hex } from './config.mjs';
+import { makeError, sha256Hex } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { getTask } from './runtime.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, runDelegatePipeline } from './workflow.mjs';
@@ -89,7 +89,7 @@ function snapshot(db, goal, draft) {
   const graph = goal.sealed ? contributionGraph(goal, work) : null;
   if (goal.team) {
     if (goal.stop) graph.issues.push({ artifact: 'goal', reason: goal.stop });
-    return teamSnapshot(work, graph);
+    return teamSnapshot(work, graph, goal.framed === true);
   }
   const result = goal.auto ? selectedSnapshot(db, goal, work) :
     goal.check ? deliverySnapshot(goal, work) : candidateSnapshot(work);
@@ -455,7 +455,7 @@ async function runTeam(db, ctx, inspect) {
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }
-  const goal = { fingerprint, team: true, steps: [], sealed: true };
+  const goal = { fingerprint, team: true, steps: [], sealed: true, framed: true };
   const prior = claimGoal(db, key, goal);
   if (prior) return inspect(prior);
   let state = stopped(db, goal, ctx);
@@ -493,7 +493,7 @@ export function delegate(db, { team = false, ...opts }) {
 // defines a path, member, command or permission. The host owns each group.
 function independentJobs(plan, fileSets) {
   if (fileSets.length < 2) return null;
-  const jobs = safeJsonParse(plan.steps.at(-1)?.output)?.independent;
+  const jobs = parseTeamReply(plan.steps.at(-1)?.output, true)?.independent;
   const valid = text => typeof text === 'string' && text.trim() && text.length <= 1200;
   if (!Array.isArray(jobs) || jobs.length !== fileSets.length ||
       jobs.some(j => !valid(j?.work) || !valid(j?.check))) return null;
