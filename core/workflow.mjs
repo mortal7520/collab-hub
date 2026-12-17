@@ -808,7 +808,7 @@ async function assignTeam(db, opts, register) {
 
 async function assignmentPlan(db, { prompt, member, role, intent, requiredCapabilities }, { dir, resolvedIntent, normFileSets }, team, cfg) {
   const together = team && normFileSets.length > 1 && !team.assignments;
-  const groups = together ? [normFileSets.flat()] : normFileSets;
+  const groups = team?.assignments?.map(job => job.files) ?? (together ? [normFileSets.flat()] : normFileSets);
   const mail = groups.length >= 2 ? await checkMailHubAvailable(cfg) : { ok: true };
   const plan = planExecution(db, { prompt, member, role, intent: resolvedIntent, allowAutoAgy: intent === 'implement', fileSets: groups, requiredCapabilities, leasesAvailable: mail.ok, projectDir: dir });
   if (together) plan.reason = 'independence_not_established';
@@ -835,7 +835,7 @@ async function assignRun(db, opts, register, { dir, resolvedIntent, normFileSets
   if (plan.mode === 'parallel_disjoint') {
     const batchId = `b_${randomUUID().replace(/-/g, '').slice(0, 10)}`;
     const entries = plan.workers.map((w) => {
-      const brief = team?.assignments[w.index] ?? prompt;
+      const brief = team?.assignments[w.index].prompt ?? prompt;
       const scopedPrompt = w.files?.length
         ? `${String(brief || '').trim()}\n\n[Assigned File Scope (${w.index + 1}/${plan.workers.length})]: Only modify files within: ${w.files.join(', ')}`
         : String(brief || '');

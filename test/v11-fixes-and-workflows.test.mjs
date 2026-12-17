@@ -902,6 +902,14 @@ test('Dogfood gap fixes: Muse delivered/answered, DSH interrupted, Win trailing-
   }
 });
 
+function writeBatchEdit(o,fileSets,mode){
+  const name=fileSets[o.prompt.includes('left')?0:1][0];
+  const value=name==='index.mjs'&&!o.prompt.includes('SyntaxError')?'broken = ;':'true';
+  const body=o.prompt.includes('wrong export')?'export const fixed = true;':'export const ok = '+value+';';
+  fs.writeFileSync(path.join(o.cwd,name),body+'\n');
+  if(mode==='join'&&name==='one.mjs') fs.writeFileSync(path.join(o.cwd,'shared.mjs'),body);
+}
+
 async function batchCase(t, mode) {
   const db=openDb(':memory:');
   const {dir:repoDir}=makeGitRepo('ch-team-batch-');
@@ -915,9 +923,17 @@ async function batchCase(t, mode) {
   const cfg={appRoot:root,dataDir:root,worktreeDir:path.join(root,'wt'),mailUrl:mail.url};
   const fileSets=[[mode==='ci'?'index.mjs':'one.mjs'],['two.mjs']];
   const independent=['left','right'].map(work=>({work,check:'inspect '+work}));
+  const grouping = mode==='join'||mode==='repeat';
+  if(grouping){
+    if(mode==='join') fileSets.push(['shared.mjs']);
+    independent[0].groups=mode==='join'?[0,2]:[0];
+    independent[1].groups=mode==='join'?[1]:[0];
+    independent[0].files=['outside.mjs'];
+  }
   const plan=[
     JSON.stringify({action:'ask',questions:['What shares state?'],criterion:'independent',next:0,reason:'scope'}),
-    'unrelated work',
+    grouping?'the first and last share state':'unrelated work',
+    grouping?JSON.stringify({action:'finish',reason:'shared contract',body:'text',independent})+'\n---\ncombined proposal':
     JSON.stringify({action:'finish',candidate:'combined proposal',reason:'known constraints',
       independent:mode==='together'?independent.slice(0,1):independent}),
   ];
@@ -939,10 +955,7 @@ async function batchCase(t, mode) {
       if(o.intent==='implement'){
         if(!duplicate) duplicate=delegate(db,opts);
         edits.push({cwd:o.cwd,prompt:o.prompt,member:a.id});
-        const name=fileSets[o.prompt.includes('left')?0:1][0];
-        const value=name==='index.mjs'&&!o.prompt.includes('SyntaxError')?'broken = ;':'true';
-        const body=o.prompt.includes('wrong export')?'export const fixed = true;':'export const ok = '+value+';';
-        fs.writeFileSync(path.join(o.cwd,name),body+'\n');
+        writeBatchEdit(o,fileSets,mode);
         return {ok:true,text:'done'};
       }
       reviews.push(o.prompt);
@@ -1061,4 +1074,23 @@ test('a denied first revision keeps only the sibling review paired with its prev
     process.chdir(opts.repoDir);
     await assert.rejects(delegate(db,opts),{code:'REQUEST_RECEIPT_INVALID'});
   } finally { process.chdir(cwd); }
+});
+
+test('evidence joins dependent host groups without also serializing the independent sibling',async t=>{
+  const {result:r,edits,duplicate}=await batchCase(t,'join');
+  assert.equal(r.ok,true);
+  assert.equal(edits.length,2);
+  assert.deepEqual(r.tasks.map(x=>x.file_set),[[['one.mjs','shared.mjs']],[['two.mjs']]]);
+  assert.deepEqual(duplicate.task_ids,r.task_ids);
+  for(const edit of edits) assert.doesNotMatch(edit.prompt,/outside/);
+  assert.match(edits.find(x=>x.cwd===r.tasks[0].worktree_path).prompt,/shared.mjs/);
+  assert.doesNotMatch(edits.find(x=>x.cwd===r.tasks[1].worktree_path).prompt,/shared.mjs/);
+});
+
+test('repeated indices are not two assignments even when the count looks right',async t=>{
+  const {result:r,edits}=await batchCase(t,'repeat');
+  assert.equal(r.task.batch_id,null);
+  assert.equal(edits.length,1);
+  assert.match(edits[0].prompt,/one.mjs.*two.mjs/);
+  assert.doesNotMatch(edits[0].prompt,/outside/);
 });

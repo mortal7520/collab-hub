@@ -155,7 +155,7 @@ function planningBrief(prompt, state, width, groupCount) {
   if (answers.length) instruction.push('已有充分依据时按以下格式交付。第一行只写一行 JSON，第二行独占三个连字符，第三行起直接写原文。正文不做 JSON 转义，不加外层代码围栏，控制行只写简短信息。\n{"action":"finish","reason":"依据和未决取舍","body":"text"}\n---\n完整候选正文');
   if (answers.length) instruction.push('如果收束时发现值得另行探索、又不影响当前结论的新方向，在 finish 对象中另附 criterion（怎么判断）和 questions（独立完整的问题数组）。不重复已问内容，不为留题而凑数。这不会自动派单。');
   if (answers.length && groupCount > 1) {
-    instruction.push('仅当各组能独立制作和验收、无需未定的共享契约时，在 finish 顶层另附 independent 数组。按 file_sets 原顺序写 ' + groupCount + ' 项，每项 {"work":"该组工作","check":"独立验收条件"}。不要提供命令。不能分开时省略。');
+    instruction.push('根据证据把相互依赖的文件组交给同一人。若能形成至少两份可独立制作和验收的工作，在 finish 控制行附 independent 数组。每项 {"groups":[0],"work":"工作","check":"独立验收条件"}。groups 只用 file_sets 的零起始序号，0 至 ' + (groupCount - 1) + ' 必须各用一次。不能分开则省略。不要提供命令。');
   }
   if (answers.length >= LIMIT) instruction.push('本轮必须 finish 或 gap。');
   const deferred = state.decisions.at(-1)?.deferred;

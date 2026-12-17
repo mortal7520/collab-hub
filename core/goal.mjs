@@ -489,15 +489,31 @@ export function delegate(db, { team = false, ...opts }) {
   return runDelegatePipeline(db, { ...opts, prepareTeam: team ? prepareTeam : undefined });
 }
 
-// A model may advise against splitting work. Neither its text nor its order
-// defines a path, member, command or permission. The host owns each group.
-function independentJobs(plan, fileSets) {
+// A proposal can join host groups, never split, omit, repeat or invent one.
+function partition(jobs, count) {
+  if (!jobs.some(j => Object.hasOwn(j, 'groups'))) {
+    return jobs.length === count ? jobs.map((_, i) => [i]) : null;
+  }
+  const sets = jobs.map(j => j.groups);
+  if (!sets.every(s => Array.isArray(s) && s.length)) return null;
+  const all = sets.flat();
+  if (all.length !== count || new Set(all).size !== count ||
+      !all.every(i => Number.isInteger(i) && i >= 0 && i < count)) return null;
+  return sets;
+}
+
+function independentJobs(plan, fileSets, prompt) {
   if (fileSets.length < 2) return null;
   const jobs = parseTeamReply(plan.steps.at(-1)?.output, true)?.independent;
   const valid = text => typeof text === 'string' && text.trim() && text.length <= 1200;
-  if (!Array.isArray(jobs) || jobs.length !== fileSets.length ||
+  if (!Array.isArray(jobs) || jobs.length < 2 || jobs.length > fileSets.length ||
       jobs.some(j => !valid(j?.work) || !valid(j?.check))) return null;
-  return jobs.map(({ work, check }) => ({ work, check }));
+  const groups = partition(jobs, fileSets.length);
+  return groups?.map((ids, i) => {
+    const { work, check } = jobs[i];
+    const files = ids.flatMap(id => fileSets[id]);
+    return { files, prompt: implementationBrief(prompt, files, { work, check }) };
+  });
 }
 
 function implementationBrief(prompt, files, suggestion) {
@@ -522,8 +538,7 @@ async function prepareTeam(db, { projectDir, requestId, prompt, fileSets, cfg, t
     turns: plan.steps.map(s => ({ task_id: s.task_id, member: s.member, stage: s.stage })),
     decisions: plan.decisions.map(({ candidate, ...decision }) => decision) };
   if (plan.inspection_only || plan.status !== 'candidate' || !plan.output) return { record };
-  const jobs = independentJobs(plan, fileSets);
+  const assignments = independentJobs(plan, fileSets, prompt);
   const instruction = implementationBrief(prompt, fileSets.flat(), plan.output);
-  const assignments = jobs?.map((job, i) => implementationBrief(prompt, fileSets[i], job));
   return { record, instruction, assignments };
 }
