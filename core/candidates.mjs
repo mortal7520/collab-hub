@@ -33,15 +33,20 @@ function independent(db, task, r) {
   try { return assertCrossFamily(r.author_family, r.reviewer_family); } catch { return false; }
 }
 
-function candidate(db, task, r) {
-  if (!matchesTask(task, r) || Object.hasOwn(r, 'revision_task_id') || r.error_code || r.error ||
+function candidate(db, task, r, evidence) {
+  if (!matchesTask(task, r) || Object.hasOwn(r, 'revision_task_id')) return null;
+  const version = { task_id: task.id, base_sha: task.base_ref, head_sha: r.head_sha };
+  // Preserve an intact CI snapshot on a failed or missing review, without
+  // adding it to reviewed candidates or composition inputs.
+  if (evidence) evidence.snapshot = version;
+  if (r.error_code || r.error ||
       r.pending_remote || r.review_status !== 'executed' || r.executed !== true ||
       r.recommendation !== 'PASS' || r.verified_commit_author !== true ||
       r.diff_truncated !== false || r.contains_author_transcript !== false || !independent(db, task, r)) return null;
-  return { task_id: task.id, base_sha: task.base_ref, head_sha: r.head_sha };
+  return version;
 }
 
-function revisedCandidate(db, parent, original, child, r) {
+function revisedCandidate(db, parent, original, child, r, evidence) {
   if (!matchesTask(parent, original) || parent.parent_id || original.previous !== undefined ||
       original.revision_task_id !== child.id || child.parent_id !== parent.id ||
       parent.project_dir !== child.project_dir || parent.member !== child.member ||
@@ -49,10 +54,10 @@ function revisedCandidate(db, parent, original, child, r) {
       r?.previous?.task_id !== parent.id || r.previous.branch_name !== parent.branch_name ||
       r.previous.base_sha !== parent.base_ref || r.previous.head_sha !== original.head_sha ||
       r.head_sha === original.head_sha) return null;
-  return candidate(db, child, r);
+  return candidate(db, child, r, evidence);
 }
 
-export function delegationReport(db, task) {
+export function delegationReport(db, task, evidence) {
   const report = kvGet(db, 'delegate:' + task.id);
   if (!report || typeof report !== 'object') return report;
   const view = { ...report, reviewed_candidate: null };
@@ -61,7 +66,7 @@ export function delegationReport(db, task) {
     const original = kvGet(db, 'delegate:' + task.parent_id);
     view.reviewed_candidate = revisedCandidate(db, parent, original, task, report);
   } else if (!Object.hasOwn(report, 'revision_task_id')) {
-    if (report.previous === undefined) view.reviewed_candidate = candidate(db, task, report);
+    if (report.previous === undefined) view.reviewed_candidate = candidate(db, task, report, evidence);
   } else {
     const child = typeof report.revision_task_id === 'string' && getTask(db, report.revision_task_id);
     const r = child && kvGet(db, 'delegate:' + child.id);
@@ -69,7 +74,8 @@ export function delegationReport(db, task) {
       return { ...view, revision_error: 'REVISION_UNBOUND' };
     }
     view.revision = { task_id: child.id, status: child.status, ci_round: child.ci_round, error: child.error_code, review: r };
-    view.reviewed_candidate = revisedCandidate(db, task, report, child, r);
+    if (evidence && child.remote_active) evidence.remote = true;
+    view.reviewed_candidate = revisedCandidate(db, task, report, child, r, evidence);
   }
   return view;
 }

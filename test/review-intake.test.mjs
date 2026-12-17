@@ -302,7 +302,23 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   const id=result.task.id;
   const key='delegate:'+id;
   const original=kvGet(db,key);
-  await pollCandidate(db,cfg,id,{task_id:id,base_sha:original.base_sha,head_sha:original.head_sha});
+  const version={task_id:id,base_sha:original.base_sha,head_sha:original.head_sha};
+  await pollCandidate(db,cfg,id,version);
+  const handoff=async()=>(await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:repoDir,handoff:true},cfg)).task;
+  assert.equal((await handoff()).handoff.artifact.status,'reviewed');
+  kvSetLossless(db,key,{...original,review_status:'failed',error_code:'AGY_PERMISSION_DENIED',recommendation:undefined});
+  const unreviewed=await handoff();
+  assert.equal(unreviewed.usable,0);
+  assert.equal(unreviewed.merge_ready,false);
+  assert.equal(unreviewed.branches[0].candidate,null);
+  assert.equal(unreviewed.handoff.next,'resolve_review');
+  assert.equal(unreviewed.handoff.artifact.status,'checked');
+  assert.deepEqual(unreviewed.handoff.artifact.versions,[{snapshot:version,review_error:'AGY_PERMISSION_DENIED'}]);
+  assert.equal(unreviewed.handoff.evidence.length,3);
+  kvSetLossless(db,key,{...original,pending_remote:true});
+  assert.equal((await handoff()).handoff.work,'uncertain');
+  assert.equal((await handoff()).handoff.next,'inspect_original');
+  await assert.rejects(runDbCommand(db,'collect','goal:'+opts.requestId,{cwd:repoDir},cfg),{code:'GOAL_NOT_READY'});
   for(const change of [
     {reviewer_family:'invented'}, {author_family:'fake'}, {reviewer:undefined}, {reviewer:original.author},
     {diff_truncated:true}, {verified_commit_author:false}, {contains_author_transcript:true},
@@ -315,6 +331,7 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   for (const status of ['failed','running']) {
     db.prepare("UPDATE steps SET status=? WHERE task_id=? AND step_key='snapshot:r1'").run(status,id);
     await pollCandidate(db,cfg,id,null);
+    assert.equal((await handoff()).handoff.artifact.status,'incomplete');
   }
   await assert.rejects(delegate(db,{...opts,team:false}),{code:'REQUEST_ID_CONFLICT'});
   assert.equal(actions.length,5);
