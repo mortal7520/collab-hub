@@ -426,6 +426,13 @@ test('ACP isolates a single response and only its bound incremental text can ren
   assert.equal((await turn({ sessionId:'acp-sess-1' })).text, 'AB');
   assert.deepEqual(renewals, [180000]);
   assert.equal(h.readCapture().received.filter(m => m.method === 'session/prompt').length, 1);
+
+  const notice = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 167h13m16s.';
+  h.setScenario({ updates: [own('PASS\n' + notice)] });
+  assert.equal((await turn()).text, 'PASS\n' + notice);
+  h.setScenario({ updates: [own(notice.slice(0, 12)), own(notice.slice(12))] });
+  await assert.rejects(turn(), { code: 'RATE_LIMITED', is429: true });
+  assert.equal(h.readCapture().received.filter(m => m.method === 'session/prompt').length, 1);
 });
 
 test('AGY ACP review route stays sandboxed plan-only, rejects writes, and enforces cross-family review policy', async () => {

@@ -399,6 +399,11 @@ function assertOfficialTurnCompleted(protocol, intent, state, res) {
   if (requiresStrictReceipt(protocol, intent)) {
     if (!state.completed) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
     if (!text) throw makeError('EMPTY_RESPONSE', `${protocol} exited with empty response`);
+    // Some ACP turns end normally with only a provider notice. Match the
+    // entire response and never set a long cooldown from generated text.
+    if (protocol === 'agy' && /^⚠\uFE0F? Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (?:\d{1,3}h)?(?:\d{1,2}m)?\d{1,2}s\.$/u.test(text)) {
+      throw makeCliError('AGY ACP quota exhausted');
+    }
     return text;
   }
   if (!state.completed && !text) throw makeError('INCOMPLETE_TURN', `${protocol} exited without completion receipt`);
