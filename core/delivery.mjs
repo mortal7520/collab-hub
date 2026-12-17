@@ -9,10 +9,12 @@ const CHECK_SPEC_RE = /^([a-z][a-z0-9-]{0,47})(?:@([0-9a-f]{64}))?$/;
 const PIN_ENV_RE = /^COLLAB_HUB_CHECK_([A-Z][A-Z0-9_]{0,47})_SHA256$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const HEADER_PREFIX = '// @collab-check ';
+const GOAL_HEADER_PREFIX = '// @collab-check-with-goal ';
 const MAX_FAILED_IDS = 16;
 const MAX_CATALOG_ENTRIES = 16;
 const MAX_HEADER_BYTES = 1024;
 const MAX_DISCOVERY_BYTES = 256 * 1024;
+const MAX_GOAL_CHARS = 32000;
 const MIN_RULE_ID = 1;
 const MAX_RULE_ID = 99;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
@@ -33,6 +35,10 @@ function isValidHeaderText(value) {
   return typeof value === 'string' && value.trim() && value.isWellFormed() && !CONTROL_CHAR_RE.test(value);
 }
 
+function isValidCheckGoal(value) {
+  return typeof value === 'string' && value.length < MAX_GOAL_CHARS && Boolean(value.trim()) && value.isWellFormed();
+}
+
 function parsePublicHeader(bytes) {
   const first = bytes.subarray(0, MAX_HEADER_BYTES + 2);
   const lf = first.indexOf(10);
@@ -40,12 +46,18 @@ function parsePublicHeader(bytes) {
   if (end > MAX_HEADER_BYTES) return null;
   try {
     const line = UTF8_DECODER.decode(first.subarray(0, end));
-    if (!line.startsWith(HEADER_PREFIX) || CONTROL_CHAR_RE.test(line)) return null;
-    const value = JSON.parse(line.slice(HEADER_PREFIX.length));
+    const goalInput = line.startsWith(GOAL_HEADER_PREFIX);
+    const prefix = goalInput ? GOAL_HEADER_PREFIX : (line.startsWith(HEADER_PREFIX) ? HEADER_PREFIX : null);
+    if (!prefix || CONTROL_CHAR_RE.test(line)) return null;
+    const value = JSON.parse(line.slice(prefix.length));
     if (value && Object.hasOwn(value, 'description') && Object.hasOwn(value, 'rules') &&
         Object.keys(value).length === 2 && isValidHeaderText(value.description) &&
         Array.isArray(value.rules) && value.rules.length && value.rules.length <= MAX_FAILED_IDS &&
-        value.rules.every(isValidHeaderText)) return { description: value.description, rules: value.rules };
+        value.rules.every(isValidHeaderText)) {
+      return goalInput
+        ? { description: value.description, rules: value.rules, goal_input: true }
+        : { description: value.description, rules: value.rules };
+    }
   } catch { /* No readable public declaration. Named checks still work. */ }
   return null;
 }
@@ -168,18 +180,25 @@ export function loadCheck(cfg, name) {
   if (expectedRevision && revision !== expectedRevision) {
     throw makeError('CHECK_REVISION_CHANGED', 'Requested host check revision does not match installed revision.');
   }
-  const run = async text => {
+  const goalInput = Boolean(header?.goal_input);
+  const run = async (text, goal) => {
+    if (goalInput && !isValidCheckGoal(goal)) {
+      throw makeError('INVALID_CHECK_GOAL', 'Expected a non-empty UTF-8 check goal under 32000 UTF-16 units.');
+    }
     const room = fs.mkdtempSync(path.join(cfg.dataDir, 'evaluate-'));
     try {
       fs.writeFileSync(path.join(room, 'check.mjs'), bytes, { flag: 'wx' });
       // srt-win does not forward stdin. Keep untrusted data off argv and separate from source.
       fs.writeFileSync(path.join(room, 'candidate.txt'), text, { flag: 'wx' });
+      if (goalInput) {
+        fs.writeFileSync(path.join(room, 'goal.txt'), goal, { encoding: 'utf8', flag: 'wx' });
+      }
       return await checkDelivery({ cfg, projectDir: room, text });
     } finally {
       fs.rmSync(room, { recursive: true, force: true, maxRetries: 1 });
     }
   };
   return header
-    ? { name: checkName, revision, description: header.description, rules: header.rules, run }
+    ? { name: checkName, revision, ...header, run }
     : { name: checkName, revision, run };
 }
