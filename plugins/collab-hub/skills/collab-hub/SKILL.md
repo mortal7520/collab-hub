@@ -38,7 +38,9 @@ Reuse reminders only for the same project and check revision. Passing proves onl
 
 ## Core Safety Rules
 
-- Single-agent execution is the default; parallelize only with disjoint `file_sets`.
+- For authorized team edits, derive the smallest allowed paths from the project and choose an existing trusted check. The host supplies one stable ID. Never ask the user to group files or run checks. Never infer permission from a plan or reuse a prior job as authority.
+- Send one `collab_run` with `team=true`, `delegate` (the goal), `intent=implement`, `execute=true`, `project_dir`, `request_id`, `verify_cmd` and flat `files`. Use `file_sets` instead for indivisible groups. A local host may pipe those same arguments once as UTF-8 JSON to `collab-hub delegate --assignment=-`. Use one transport only.
+- Inspect `goal:<request_id>` with the same project. Keep partial results. For multiple branches, check `integration` separately. Only `passed` verified the combination. `assembled` used up the available rounds. Neither means delivered.
 - The team owns independent review, fixes and acceptance. Use `delegate --execute-review` for authorized implementation with review. A preview is not a verdict. At `MAX_CI_ROUNDS = 2`, stop and diagnose the failure. The legacy `needs_human` status never assigns review to the user.
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
 - Use only the installed operator for explicitly authorized delivery. Never infer authority from a task or historical ID. Unknown destinations, deletions and unrequested external actions remain blocked. Respect the active installation during upgrades.

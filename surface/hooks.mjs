@@ -60,7 +60,7 @@ export function classifyPromptIntent(promptText, client = 'claude') {
   }
   if (PARALLEL_RE.test(text)) {
     return advisory(text, 'delegate',
-      `For authorized parallel work, collab_run supports strictly disjoint file_sets with isolated git worktrees and mcp-agent-mail leases. ${DELEGATE_GUIDANCE}`, 'auto');
+      `For authorized team edits, collab_run can group flat files or keep disjoint file_sets with isolated worktrees and leases. The host supplies the project, stable request ID and trusted verification command. ${DELEGATE_GUIDANCE}`, 'auto');
   }
   if (REVIEW_RE.test(text)) {
     const option = client === 'claude'
