@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { nextTurn, parseTeamReply, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
@@ -265,7 +266,10 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
   if (width !== undefined) entry.width = width;
   if (selecting) goal.selection = entry;
-  else goal.steps.push({ ...entry, seal: null });
+  else {
+    entry.seal = null;
+    goal.steps.push(entry);
+  }
   kvSetLossless(db, key, goal);
   await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
   return selecting || sealContribution(db, key, goal, entry);
@@ -274,7 +278,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
 function sealContribution(db, key, goal, entry) {
   const { output } = readTaskOutput(db, entry.task, entry.member);
   if (!output) return false;
-  goal.steps.at(-1).seal = sha256Hex(output);
+  entry.seal = sha256Hex(output);
   kvSetLossless(db, key, goal);
   return true;
 }
@@ -543,18 +547,52 @@ async function runTeam(db, ctx, inspect, plan = {}) {
   return pursueQuestions(db, ctx, goal, lead, criteria);
 }
 
+function runningAnswer(db, current) {
+  const task = getTask(db, current.task);
+  if (task?.status !== 'running' || task.member !== current.member || task.remote_active || task.external_id ||
+      task.error_code || task.file_set_corrupt || task.constraints_corrupt) return false;
+  return db.prepare("SELECT 1 FROM steps WHERE task_id=? AND kind='engine_turn' AND exec_gen=? AND status='running'")
+    .get(current.task, task.exec_gen);
+}
+
+// Only overlap two questions already assigned by one sealed plan. Let
+// immediate failures reach the normal stop rules before starting a sibling.
+async function liveSibling(db, ctx, goal, team, first) {
+  await yieldTurn();
+  const current = goal.steps.at(-1);
+  if (ctx.inspectionOnly || current?.stage !== first.stage || current.seal !== null) return true;
+  if (!runningAnswer(db, current)) return true;
+  const state = stopped(db, goal, ctx);
+  if (state.graph.issues.length !== 1 || state.graph.issues[0].artifact !== current.task ||
+      state.stop !== 'running') return true;
+  const sibling = nextTurn({ ...team, independent: true }, state);
+  if (sibling?.role !== 'reviewer') return true;
+  return dispatchStage(db, goal, ctx, sibling);
+}
+
+async function teamTurn(db, goal, ctx, team, state, turn) {
+  const pair = turn.role === 'reviewer' && team.worker === 'auto' &&
+    state.steps.at(-1)?.stage.startsWith('plan-') && state.decisions.at(-1)?.selected?.length === 2;
+  const first = dispatchStage(db, goal, ctx, turn);
+  if (!pair) return first;
+  const both = await Promise.allSettled([first, liveSibling(db, ctx, goal, team, turn)]);
+  for (const result of both) if (result.status === 'rejected') throw result.reason;
+  return both.every(result => result.value);
+}
+
 async function pursueQuestions(db, ctx, goal, lead, criteria) {
   const { key, prompt, reviewer } = ctx;
   let state = stopped(db, goal, ctx);
   let independent = false;
   for (;;) {
-    const turn = nextTurn({ prompt, groupCount: ctx.groupCount, lead: lead.id, worker: reviewer, independent,
-      capacity: () => questionCapacity(db, ctx, lead) }, state);
+    const team = { prompt, groupCount: ctx.groupCount, lead: lead.id, worker: reviewer, independent,
+      capacity: () => questionCapacity(db, ctx, lead) };
+    const turn = nextTurn(team, state);
     if (!turn) return state;
     if (criteria && turn.role === 'planner') turn.prompt = [...criteria, turn.prompt].join('\n');
     let advanced;
     try {
-      advanced = await dispatchStage(db, goal, ctx, turn);
+      advanced = await teamTurn(db, goal, ctx, team, state, turn);
     } catch (err) {
       if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
       goal.stop = err.code;

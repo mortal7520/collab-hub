@@ -354,6 +354,62 @@ test('two independently assigned questions share the same plan but not answers o
   }
 });
 
+for(const order of ['first','second','late denial']){
+  test('overlap independent questions without swapping receipts or restarting work: '+order,async t=>{
+    const {db,opts}=fixture(t);
+    const a=Promise.withResolvers(), b=Promise.withResolvers(), ready=Promise.withResolvers();
+    const calls=[];
+    const job={...opts,team:true,reviewer:'auto',testExecutor:async(agent,o)=>{
+      calls.push([agent.family,o.prompt]);
+      if(calls.length===1) return {ok:true,text:JSON.stringify({action:'ask',reason:'independent',criterion:'both',
+        questions:['first question','second question'],next:0,also:1})};
+      if(calls.length===2){
+        await a.promise;
+        if(order==='late denial')throw Object.assign(Error('denied'),{code:'AGY_PERMISSION_DENIED'});
+        return {ok:true,text:'first answer'};
+      }
+      if(calls.length===3){
+        ready.resolve();
+        await b.promise;
+        return {ok:true,text:'second answer'};
+      }
+      return {ok:true,text:JSON.stringify({action:'finish',candidate:'combined',reason:'enough'})};
+    }};
+    const pending=runGoal(db,job);
+    let timer;
+    try {
+      await Promise.race([ready.promise,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('No concurrent dispatch')),5000);
+      })]);
+      const during=await runGoal(db,job);
+      assert.ok(during.inspection_only);
+      assert.deepEqual(during.steps.slice(1).map(s=>s.status),['running','running']);
+      assert.equal(new Set(calls.map(c=>c[0])).size,3);
+      assert.doesNotMatch(calls[2][1],/first question|first answer/);
+      assert.doesNotMatch(calls[1][1],/second question|second answer/);
+      const first=order==='first';
+      (first?a:b).resolve();
+      await new Promise(resolve=>setImmediate(resolve));
+      const partial=await runGoal(db,job);
+      assert.equal(partial.output,null);
+      assert.equal(partial.steps[first?1:2].output,first?'first answer':'second answer');
+      assert.equal(partial.steps[first?2:1].status,'running');
+      assert.equal(calls.length,3);
+    }finally{
+      clearTimeout(timer);
+      a.resolve(); b.resolve();
+    }
+    const result=await pending;
+    const failed=order==='late denial';
+    assert.equal(result.status,failed?'incomplete':'candidate');
+    assert.equal(result.output,failed?null:'combined');
+    assert.deepEqual(result.steps.slice(1,3).map(s=>s.output),[failed?null:'first answer','second answer']);
+    checkQuestionLinks(result,failed?'AGY_PERMISSION_DENIED':'together');
+    assert.deepEqual((await runGoal(db,job)).graph,result.graph);
+    assert.equal(calls.length,failed?3:4);
+  });
+}
+
 test('a confirmed subscription failure preserves independent work and the next plan sees actual capacity', async t => {
   const { db, opts } = fixture(t);
   const plan = JSON.stringify({action:'ask',criterion:'evidence',reason:'separate issues',
