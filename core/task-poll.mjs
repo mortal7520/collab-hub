@@ -68,7 +68,8 @@ function workProgress(db, project, id, handoff) {
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
   if (handoff) {
     const plan = readTeamVersion(db, project, team.request_id, true)?.task.handoff;
-    const linked = plan?.work === 'complete' && JSON.stringify(plan.evidence) === JSON.stringify(team.graph?.artifacts) &&
+    const linked = plan?.work === 'complete' && Array.isArray(plan.evidence) &&
+      JSON.stringify(plan.evidence) === JSON.stringify(team.graph?.artifacts) &&
       JSON.stringify(result.steps) === JSON.stringify(plan.evidence.map(a => ({ task_id:a.id, stage:a.stage })));
     const uncertain = evidence.some(e => e.remote);
     const live = active || integration?.status === 'checking';
@@ -86,7 +87,7 @@ function workProgress(db, project, id, handoff) {
   return result;
 }
 
-export function readProgress(db, project, id, handoff, cfg) {
+export function readProgress(db, project, id, handoff) {
   // One short read snapshot. Never hold it over an async wait.
   const outer = db.isTransaction;
   if (!outer) db.exec('BEGIN');
@@ -94,7 +95,9 @@ export function readProgress(db, project, id, handoff, cfg) {
     const goal = readTeamVersion(db, project, id, handoff);
     const work = workProgress(db, project, id, handoff);
     if (goal && work) throw makeError('REQUEST_ID_CONFLICT', 'Separate goals and implementations share this ID.');
-    if (goal && handoff) inspectLocal(db, cfg ?? resolveRuntimeConfig(), goal);
+    if (goal && handoff) {
+      goal.receipt = db.prepare('SELECT value_json FROM kv WHERE key=?').get('received:' + goal.key);
+    }
     return goal ?? { task: work };
   } finally {
     if (!outer) db.exec('ROLLBACK');
@@ -115,7 +118,9 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir, handof
   const previous = since?.toLowerCase();
   const team = typeof taskId === 'string' && taskId.startsWith('goal:');
   for (;;) {
-    const task = team ? readProgress(db, project_dir, taskId.slice(5), handoff, cfg).task : readTask(db, taskId);
+    const view = team ? readProgress(db, project_dir, taskId.slice(5), handoff) : null;
+    if (view?.receipt) inspectLocal(cfg ?? resolveRuntimeConfig(), view);
+    const task = team ? view.task : readTask(db, taskId);
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.

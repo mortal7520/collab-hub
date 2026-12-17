@@ -341,6 +341,11 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   setRemote(0);
   assert.deepEqual(fs.readdirSync(dir),[]);
+  const changed=collect();
+  setRemote(1);
+  await assert.rejects(changed,{code:'GOAL_INPUT_CHANGED'});
+  setRemote(0);
+  assert.deepEqual(fs.readdirSync(dir),[]);
   const copies=await Promise.all([collect(),collect()]);
   assert.deepEqual(copies.map(c=>c.replayed).sort(),[false,true]);
   const [{file,sha256}]=copies;
@@ -396,7 +401,9 @@ test('a failed commit can reuse exactly verified bytes without publishing a part
   const collect=()=>runDbCommand(db,'collect','goal:'+opts.requestId,{cwd:opts.projectDir},opts.cfg);
   db.exec("CREATE TEMP TRIGGER fail_save BEFORE INSERT ON kv WHEN new.key LIKE 'received:%' BEGIN SELECT RAISE(ABORT,'injected failure'); END");
   await assert.rejects(collect(),/injected failure/);
-  assert.deepEqual(fs.readdirSync(dir),[]);
+  assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'no_receipt');
+  assert.equal(fs.readdirSync(dir).length,1); // Private bytes, no committed pointer.
+  const initial=fs.statSync(path.join(dir,fs.readdirSync(dir)[0]),{bigint:true}).ino;
   db.exec('DROP TRIGGER fail_save');
   const exec=db.exec.bind(db);
   db.exec=sql=>{
@@ -408,6 +415,7 @@ test('a failed commit can reuse exactly verified bytes without publishing a part
   assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'no_receipt');
   const [privateCopy]=fs.readdirSync(dir);
   const inode=fs.statSync(path.join(dir,privateCopy),{bigint:true}).ino;
+  assert.equal(inode,initial);
   const received=await collect();
   assert.equal(received.delivery,'read_back');
   assert.equal(received.replayed,false);

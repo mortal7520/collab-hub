@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { kvSetLossless, runInTx } from './db.mjs';
 import { digest } from './run-request.mjs';
 import path from 'node:path';
@@ -215,10 +216,10 @@ function matchesFile(file, expected) {
   } catch { return false; }
 }
 
-export function inspectLocal(db, cfg, source) {
-  const { task: { handoff: h }, key, version } = source;
-  const row = db.prepare('SELECT value_json FROM kv WHERE key=?').get('received:' + key);
+export function inspectLocal(cfg, source) {
+  const row = source.receipt;
   if (!row) return;
+  const { task: { handoff: h }, key, version } = source;
   const prior = safeJsonParse(row.value_json);
   if (!h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
       prior.sha256 !== h.artifact.sha256 || !parseCheckSpec(prior.check)?.expectedRevision ||
@@ -255,11 +256,15 @@ async function verifyLocal(cfg, source, check) {
 // object can be reused. Never change or delete an existing object.
 function storeLocal(file, output, sha256) {
   if (Buffer.byteLength(output) > 128000) throw makeError('INVALID_GOAL', 'Output too large.');
+  if (matchesFile(file, sha256)) return;
+  const draft = file + '.' + randomUUID();
+  const fd = fs.openSync(draft, 'wx', 0o600);
   try {
-    fs.writeFileSync(file, output, { flag: 'wx', flush: true, mode: 0o600 });
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-  }
+    try { fs.writeFileSync(fd, output); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    try { fs.linkSync(draft, file); }
+    catch (err) { if (err.code !== 'EEXIST') throw err; }
+  } finally { fs.unlinkSync(draft); }
   if (!matchesFile(file, sha256)) {
     throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Local bytes unavailable or changed. No replacement.');
   }
@@ -271,6 +276,7 @@ function storeLocal(file, output, sha256) {
 
 export async function receiveLocal(db, cfg, read, check) {
   const before = read();
+  if (before.receipt) inspectLocal(cfg, before);
   if (!before.output || !['verify','collect','done'].includes(before.task.handoff.next)) {
     throw makeError('GOAL_NOT_READY', 'Inspect the original goal. No new delivery.');
   }
@@ -278,25 +284,32 @@ export async function receiveLocal(db, cfg, read, check) {
   if (check !== undefined && check !== method && check !== method.split('@')[0]) {
     throw makeError('CHECK_REVISION_CHANGED', 'Receipt belongs to another check.');
   }
-  // Rebuild the source under BEGIN IMMEDIATE. Even racing collectors
-  // observe the winner here; no model or validator runs in the transaction.
-  return runInTx(db, () => {
-    const current = read();
-    const { version, key, output } = current;
-    if (version !== before.version || output !== before.output) throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
-    const h = current.task.handoff;
-    const file = destination(cfg, key);
-    const replayed = h.delivery === 'read_back';
-    if (h.delivery === 'no_receipt') {
-      if (h.next === 'verify') loadCheck(cfg, method);
-      const receipt = { version, sha256: h.artifact.sha256, check: method, seal: digest([version,method]) };
-      kvSetLossless(db, 'received:' + key, receipt);
-      storeLocal(file, output, receipt.sha256);
-      inspectLocal(db, cfg, current);
-    }
-    if (h.delivery !== 'read_back' || h.verified_by !== method) {
-      throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
-    }
-    return { ok: true, id: current.task.id, file, sha256: h.artifact.sha256, check: method, replayed, delivery: h.delivery };
-  });
+  const { key, version, output } = before;
+  const file = destination(cfg, key);
+  const sha256 = before.task.handoff.artifact.sha256;
+  let replayed = true;
+  if (!before.receipt) {
+    if (before.task.handoff.next === 'verify') loadCheck(cfg, method);
+    const existing = () => {
+      const current = read();
+      if (version !== current.version || output !== current.output) {
+        throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
+      }
+      return current.receipt;
+    };
+    if (!existing()) storeLocal(file, output, sha256);
+    // Publish only after read-back. Never hold a SQLite lock across file I/O.
+    replayed = runInTx(db, () => {
+      if (existing()) return true;
+      kvSetLossless(db, 'received:' + key, { version, sha256, check: method, seal: digest([version,method]) });
+      return false;
+    });
+  }
+  const current = read();
+  inspectLocal(cfg, current);
+  const h = current.task?.handoff;
+  if (version !== current.version || h?.delivery !== 'read_back' || h.verified_by !== method) {
+    throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
+  }
+  return { ok: true, id: current.task.id, file, sha256, check: method, replayed, delivery: h.delivery };
 }
