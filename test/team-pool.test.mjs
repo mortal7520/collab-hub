@@ -98,6 +98,7 @@ test('generic web transport needs the correct task, site and full reply terminat
     if(mode==='limit')result.code=429;
     if(mode==='contradiction')result.code='TIMEOUT';
     if(mode==='badexit')process.exitCode=2;
+    if(mode==='foreign'){result.status='timeout';result.task_id='other';}
     if(mode==='spaces')result.reply+='  ';
     if(mode==='inline')result.reply=result.reply.replace('\\n','');
     if(arg('--timeout')!==(mode==='short'?'21':result.site==='muse'?'120':'25'))process.exit(1);
@@ -122,5 +123,6 @@ test('generic web transport needs the correct task, site and full reply terminat
   for(const mode of ['partial','wrong','site','duplicate','inline'])await assert.rejects(ask(mode),{code:'INCOMPLETE_WEB_ANSWER'});
   await assert.rejects(ask('contradiction'),/Bridge timeout/);
   await assert.rejects(ask('badexit'),/Bridge exit 2/);
+  await assert.rejects(ask('foreign'),/mismatched task or site.*Unattributed timeout/);
   await assert.rejects(ask('limit'),{code:'RATE_LIMITED'});
 });

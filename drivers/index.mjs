@@ -198,11 +198,13 @@ function completeBody(reply, end) {
   return text.endsWith('\n' + end) && !body.includes(end) ? body : '';
 }
 
-function receiptError(res, receipt) {
+function receiptError(res, receipt, matched) {
   const timeout = receipt?.status === 'timeout' || ['TIMEOUT', 'EGO_PROCESS_TIMEOUT'].includes(receipt?.code);
-  const cause = timeout ? 'Bridge timeout.' : Number.isInteger(res.code) && res.code !== 0
-    ? 'Bridge exit ' + res.code + '.' : 'Missing complete bound answer.';
-  return makeError('INCOMPLETE_WEB_ANSWER', cause + ' Inspect the bridge receipt before any further action.');
+  const causes = [];
+  if (Number.isInteger(res.code) && res.code !== 0) causes.push('Bridge exit ' + res.code + '.');
+  if (!matched) causes.push('Missing or mismatched task or site.');
+  if (timeout) causes.push(matched ? 'Bridge timeout.' : 'Unattributed timeout reported.');
+  return makeError('INCOMPLETE_WEB_ANSWER', [...causes, 'Inspect the incomplete bridge receipt before any further action.'].join(' '));
 }
 
 function browserReply(res, site, task, end) {
@@ -214,7 +216,7 @@ function browserReply(res, site, task, end) {
     throw makeError('RATE_LIMITED', 'Browser provider rate limited this turn.');
   }
   if (!matched || !body || res.code !== 0 || r.code || r.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated) {
-    throw receiptError(res, matched ? r : null);
+    throw receiptError(res, r, matched);
   }
   return { ok: true, text: body };
 }
