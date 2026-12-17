@@ -248,7 +248,46 @@ function parsePersistedConstraints(db, taskId) {
   return { constraints: parsed, constraints_corrupt: false, has_constraints_row: true };
 }
 
-export function createTask(db, {
+// Resolve routing before the transaction. Bind every row, its constraints and
+// the request together, before enabling any work in a parallel assignment.
+export function createTaskBatch(db, entries, register, maxConcurrency) {
+  const batchId = entries[0]?.batchId;
+  if (entries.length < 2 || !isDisjointBatchId(batchId) || entries.some(e => e.batchId !== batchId)) {
+    throw makeError('INVALID_BATCH', 'Expected at least two assignments in one batch.');
+  }
+  const writes = entries.map(entry => prepareTaskInsert(db, entry));
+  return runInTx(db, () => {
+    // Do not enable work, or duplicate verify_cmd, until the owner starts this batch.
+    kvSetLossless(db, 'batch:' + batchId, {
+      max_concurrency: maxConcurrency || 4, execution_enabled: false,
+    }, { maxBytes: 4096 });
+    const tasks = writes.map(insert => insert());
+    register?.bindBatch(tasks);
+    return tasks;
+  });
+}
+
+export function createTask(db, options, registerRequest = null) {
+  return runInTx(db, prepareTaskInsert(db, options, registerRequest));
+}
+
+function taskFiles(fileSets, resolvedProjectDir, intent, batchId) {
+  const fsCheck = inspectDeclaredFileSets(fileSets === undefined ? [] : fileSets, {
+    projectDir: resolvedProjectDir,
+    mode: intent === 'implement' ? 'write' : 'read',
+    requireNonEmpty: isDisjointBatchId(batchId),
+  });
+  if (!fsCheck.ok) {
+    throw makeError(fsCheck.code || 'INVALID_FILE_SET', fsCheck.reason, { status_code: 400 });
+  }
+  const fileSetJson = JSON.stringify(fsCheck.groups);
+  if (Buffer.byteLength(fileSetJson, 'utf8') > MAX_FILE_SET_JSON_BYTES) {
+    throw makeError('FILE_SET_TOO_LARGE', `file_sets payload (${Buffer.byteLength(fileSetJson, 'utf8')} bytes) exceeds maximum ${MAX_FILE_SET_JSON_BYTES} bytes`, { status_code: 400 });
+  }
+  return fileSetJson;
+}
+
+function prepareTaskInsert(db, {
   id = null, title = '', prompt = '', member = 'auto', role = 'implementer', intent = 'implement', allowAutoAgy = false,
   projectDir = process.cwd(), fileSets = [], requiredCapabilities = [], worktreePath = null,
   branchName = null, baseRef = null, batchId = null, parentId = null, maxCiRounds = MAX_CI_ROUNDS,
@@ -262,19 +301,7 @@ export function createTask(db, {
   const now = nowIso();
   const cappedCi = Math.max(1, Math.min(MAX_CI_ROUNDS, Number(maxCiRounds) || MAX_CI_ROUNDS));
   const resolvedProjectDir = path.resolve(projectDir);
-  const fsCheck = inspectDeclaredFileSets(fileSets === undefined ? [] : fileSets, {
-    projectDir: resolvedProjectDir,
-    mode: intent === 'implement' ? 'write' : 'read',
-    requireNonEmpty: isDisjointBatchId(batchId),
-  });
-  if (!fsCheck.ok) {
-    throw makeError(fsCheck.code || 'INVALID_FILE_SET', fsCheck.reason, { status_code: 400 });
-  }
-  const fileSetJson = JSON.stringify(fsCheck.groups);
-  if (Buffer.byteLength(fileSetJson, 'utf8') > MAX_FILE_SET_JSON_BYTES) {
-    throw makeError('FILE_SET_TOO_LARGE', `file_sets payload (${Buffer.byteLength(fileSetJson, 'utf8')} bytes) exceeds maximum ${MAX_FILE_SET_JSON_BYTES} bytes`, { status_code: 400 });
-  }
-
+  const fileSetJson = taskFiles(fileSets, resolvedProjectDir, intent, batchId);
   const constraintsObj = {
     intent, role, required_capabilities: requiredCapabilities,
     allowAutoAgy, original_member: chosen.agent.id, pinned: isPinned, engine_input_version: 2,
@@ -288,7 +315,7 @@ export function createTask(db, {
     throw makeError('CONSTRAINTS_TOO_LARGE', `Execution constraints (${constraintsBytes} bytes) exceed maximum ${MAX_CONSTRAINTS_JSON_BYTES} bytes`, { status_code: 400 });
   }
 
-  const replay = runInTx(db, () => {
+  return () => {
     const prior = registerRequest?.(taskId);
     if (prior) return prior;
     db.prepare(`INSERT INTO tasks
@@ -296,8 +323,8 @@ export function createTask(db, {
       VALUES (?, ?, ?, ?, ?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
       .run(taskId, String(title || prompt.slice(0, 80)), String(prompt || ''), chosen.agent.id, role, path.resolve(projectDir), parentId, batchId, worktreePath, branchName, baseRef, fileSetJson, SERVER_BOOT_ID, process.pid, cappedCi, now, now);
     writeTaskConstraints(db, taskId, constraintsObj);
-  });
-  return replay || getTask(db, taskId);
+    return getTask(db, taskId);
+  };
 }
 
 export function attachTaskWorktree(db, taskId, { worktreePath, branchName, baseRef, expectedExecGen = null }) {

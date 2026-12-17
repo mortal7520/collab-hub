@@ -11,18 +11,34 @@ function digest(value) {
   return sha256Hex(JSON.stringify(value));
 }
 
-// A caller-supplied ID, never a prompt, identifies a retry in one project.
-// Read before planning, then recheck and bind inside createTask's BEGIN IMMEDIATE.
-export function runReceipt(db, opts) {
+function verifyBatch(db, root, { batch_id, task_ids }) {
+  const rows = db.prepare('SELECT id, project_dir FROM tasks WHERE batch_id = ? ORDER BY rowid').all(batch_id);
+  if (!Array.isArray(task_ids) || rows.length < 2 || rows.length !== task_ids.length ||
+      rows.some((row, i) => row.id !== task_ids[i] || scope(row.project_dir) !== root)) {
+    throw makeError('REQUEST_RECEIPT_INVALID', 'Batch membership changed. Inspect original tasks.');
+  }
+}
+
+function requestInputs(opts) {
   const { requestId, execute, fileSets = [], projectDir, cfg } = opts;
   if (requestId === undefined) return null;
   if (typeof requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId)) {
     throw makeError('INVALID_REQUEST_ID', 'Expected a stable 1-128 character request ID.', { status_code: 400 });
   }
-  if (execute !== true || opts.dryRun || !Array.isArray(fileSets) || fileSets.length > 1 ||
+  const team = typeof opts.prepareTeam === 'function' && opts.delegation?.[3] === 'team';
+  if (execute !== true || opts.dryRun || !Array.isArray(fileSets) || (fileSets.length > 1 && !team) ||
       typeof opts.prompt !== 'string' || !opts.prompt.trim()) {
-    throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id requires one new executable task.', { status_code: 400 });
+    throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id requires one new executable task or a team delegation.', { status_code: 400 });
   }
+  return { requestId, fileSets, projectDir, cfg, team };
+}
+
+// A caller-supplied ID, never a prompt, identifies a retry in one project.
+// Read before planning, then recheck and bind inside createTask's BEGIN IMMEDIATE.
+export function runReceipt(db, opts) {
+  const input = requestInputs(opts);
+  if (!input) return null;
+  const { requestId, fileSets, projectDir, cfg, team } = input;
   const root = scope(projectDir || (cfg || resolveRuntimeConfig()).workspaceRoot);
   const key = 'run-request:' + digest([root, requestId]);
   const fingerprint = digest([
@@ -50,6 +66,7 @@ export function runReceipt(db, opts) {
     const saved = safeJsonParse(raw);
     if (saved?.phase && saved.check === digest([key, saved.fingerprint, saved.phase, saved.source])) {
       if (saved.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Different delegation already reserved.');
+      if (saved.phase === 'assigned') verifyBatch(db, root, saved.source);
       return { replayed: true, inspection_only: true, ok: false, phase: saved.phase, ...saved.source };
     }
     const task = typeof saved?.taskId === 'string' &&
@@ -78,6 +95,17 @@ export function runReceipt(db, opts) {
     reservation = raw;
     register.source = source;
     return null;
+  };
+  register.bindBatch = tasks => {
+    if (!team || !reservation || !register.source?.team) {
+      throw makeError('REQUEST_RECEIPT_INVALID', 'Batch needs its original team reservation.');
+    }
+    const batch_id = tasks[0].batch_id;
+    const task_ids = tasks.map(t => t.id);
+    for (const task of tasks) {
+      kvSetLossless(db, 'delegate:' + task.id, { review_status: 'not_started', ...register.source });
+    }
+    register.record('assigned', { ...register.source, batch_id, task_ids });
   };
   return register;
 }

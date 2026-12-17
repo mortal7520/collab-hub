@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { openDb } from '../core/db.mjs';
+import { createTaskBatch } from '../core/runtime.mjs';
 import { createOrchestratedRun } from '../core/workflow.mjs';
 import { createHttpServer } from '../surface/http.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
@@ -101,4 +102,16 @@ test('concurrent HTTP retries start one turn and return inspection receipts only
   assert.equal((await post({ ...form, issue_plan_handle: true })).status, 400);
   assert.equal((await post({ ...form, request_id: undefined, execute: false })).status, 201);
   assert.equal(count(), 2);
+});
+
+test('a failed batch transaction cannot leave a partial assignment, constraints, or enabled scheduling',t=>{
+  const db=openDb(':memory:');
+  t.after(()=>db.close());
+  const entries=['a','b'].map(name=>({batchId:'b_1234567890',member:'codex',prompt:'bounded',
+    fileSets:[[name+'.mjs']],wantWorktree:true,verifyCmd:'node --version'}));
+  const original=db.prepare('SELECT * FROM kv ORDER BY key').all();
+  const register={bindBatch(){throw new Error('binding interrupted')}};
+  assert.throws(()=>createTaskBatch(db,entries,register,2),/binding interrupted/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n,0);
+  assert.deepEqual(db.prepare('SELECT * FROM kv ORDER BY key').all(),original);
 });
