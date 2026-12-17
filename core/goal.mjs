@@ -503,10 +503,14 @@ function checkedTeam(db, ctx, state, plan) {
       delivery = await runDelivery(db, child, plan);
     } catch (err) {
       if (!['NO_AVAILABLE_ENGINE', 'ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
-      const saved = kvGet(db, key);
-      saved.stop = err.code;
-      kvSetLossless(db, key, saved);
-      delivery = snapshot(db, saved, draft);
+      // The owner can record an outage only on its own still-current input.
+      return runInTx(db, () => {
+        const saved = kvGet(db, key);
+        if (!saved?.sealed || saved.fingerprint !== fingerprint || !valid()) return finish(null, false);
+        saved.stop = err.code;
+        kvSetLossless(db, key, saved);
+        return finish(snapshot(db, saved, draft), true);
+      });
     }
     // Never rely on a pre-dispatch snapshot after an external call.
     return finish(delivery, valid());

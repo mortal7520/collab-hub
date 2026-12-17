@@ -1,4 +1,5 @@
 import test from 'node:test';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import { openDb } from '../core/db.mjs';
 import { runGoal } from '../core/goal.mjs';
@@ -235,6 +236,38 @@ for (const status of ['unavailable','revise']) {
     assert.equal(calls.length,2+checked.length);
   });
 }
+
+test('historical paths keep the same key and a broken read leaves no transaction', async t=>{
+  const {db,opts,calls}=trial(t,['passed']);
+  const relative='./sub/..';
+  await runGoal(db,{...opts,projectDir:relative});
+  const dir=path.resolve(relative);
+  const oldScope=process.platform==='win32'?dir.toLowerCase():dir;
+  const key='goal:'+sha256Hex(JSON.stringify([oldScope,opts.requestId]));
+  assert.ok(db.prepare('SELECT 1 FROM kv WHERE key=?').get(key));
+  assert.equal((await progress(db,opts)).task.status,'checks_passed');
+  db.prepare("UPDATE kv SET value_json=json_set(value_json,'$.fingerprint','changed') WHERE key<>? AND key LIKE 'goal:%'").run(key);
+  await assert.rejects(progress(db,opts),{code:'REQUEST_ID_CONFLICT'});
+  assert.equal(db.isTransaction,false);
+  assert.equal(calls.length,3);
+});
+
+test('a lost engine must not annotate an invalidated source or an unrelated check', async t=>{
+  for(const change of ['source','child']){
+    const {db,opts,method,calls}=trial(t,[]);
+    method.run=()=>{
+      if(change==='source') db.exec("UPDATE tasks SET result_text='replaced' WHERE title LIKE '%/answer-%'");
+      else db.exec("UPDATE kv SET value_json=json_set(value_json,'$.fingerprint','changed') WHERE json_extract(value_json,'$.check.name')='trace'");
+      throw Object.assign(new Error('offline'),{code:'ENGINE_UNAVAILABLE'});
+    };
+    const result=await runGoal(db,opts);
+    assert.equal(result.stop,'GOAL_INPUT_CHANGED');
+    assert.equal(result.output,null);
+    assert.equal(db.prepare("SELECT count(*) n FROM kv WHERE json_extract(value_json,'$.stop') IS NOT NULL").get().n,0);
+    assert.equal(calls.length,3);
+    assert.equal(db.isTransaction,false);
+  }
+});
 
 test('a changed source during evaluation blocks repair and invalidates inspection', async t => {
   const {db,opts,method,calls} = trial(t,['revise']);
