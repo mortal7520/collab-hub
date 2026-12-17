@@ -334,6 +334,12 @@ async function deliver(db, goal, ctx, method, stages) {
   return result;
 }
 
+function mayContinue(db, goal, ctx, turn) {
+  if (ctx.inspectionOnly || ctx.reviewer !== 'auto' || turn.role !== 'reviewer') return false;
+  const t = getTask(db, goal.steps.at(-1)?.task);
+  return t?.status === 'failed' && t.error_code === 'TIMEOUT_STEP' && !t.remote_active && !t.external_id;
+}
+
 async function runTeam(db, ctx, inspect) {
   const { key, fingerprint, prompt, member, reviewer } = ctx;
   const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer);
@@ -362,9 +368,7 @@ async function runTeam(db, ctx, inspect) {
     if (advanced) { independent = false; continue; }
     // A planned sibling may still work after a confirmed local timeout. Never
     // reopen the failed question, change a pin, or proceed on ambiguous delivery.
-    const t = getTask(db, goal.steps.at(-1)?.task);
-    independent = !ctx.inspectionOnly && reviewer === 'auto' && t?.status === 'failed' &&
-      t.error_code === 'TIMEOUT_STEP' && !t.remote_active && !t.external_id && turn.role === 'reviewer';
+    independent = mayContinue(db, goal, ctx, turn);
     if (!independent) return state;
   }
 }

@@ -12,6 +12,10 @@ function decision(text, round) {
   if (p.action === 'finish' && round > 0 && typeof p.candidate === 'string' && p.candidate.trim()) {
     return { action: p.action, reason: p.reason, candidate: p.candidate };
   }
+  return assignment(p);
+}
+
+function assignment(p) {
   if (p.action !== 'ask' || !line(p.criterion) || !Array.isArray(p.questions) ||
       !p.questions.length || p.questions.length > 6 || !p.questions.every(line) ||
       !Number.isInteger(p.next) || !p.questions[p.next]) return null;
@@ -31,12 +35,10 @@ function readPlan(steps) {
   for (const task of steps.filter(s => s.stage.startsWith('plan-'))) {
     const plan = task.output && decision(task.output, decisions.length);
     if (!plan) return { decisions, stop: task.error_code || 'INCOMPLETE_PLAN' };
-    if (plan.action === 'ask') {
-      for (const q of plan.selected) {
-        if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
-        if (assigned.has(q)) return { decisions, stop: 'REPEATED_QUESTION' };
-        assigned.add(q);
-      }
+    for (const q of plan.selected ?? []) {
+      if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
+      if (assigned.has(q)) return { decisions, stop: 'REPEATED_QUESTION' };
+      assigned.add(q);
     }
     decisions.push({ ...plan, task_id: task.task_id });
   }

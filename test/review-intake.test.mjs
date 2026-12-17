@@ -298,3 +298,62 @@ test('team planning gap stops before implementation and survives reconnect',asyn
   assert.deepEqual(actions,['review']);
   assert.equal(db.prepare('select count(*) n from tasks').get().n,1);
 });
+
+function revisionJob(cfg,repoDir,id) {
+  cfg.mailUrl='http://127.0.0.1:1';
+  return {cfg,repoDir,team:true,requestId:id,prompt:'change data',fileSets:[['data.txt']],verifyCmd:'node --version',
+    member:'codex',reviewerMember:'claude',executeReview:true};
+}
+
+test('team takes a concrete objection into a separate revision, reviews the entire result, and stops after two checks',async t=>{
+  const {db,cfg,repoDir,git}=fixture(t);
+  const base=git('rev-parse','HEAD').toString().trim();
+  const opts=revisionJob(cfg,repoDir,'revise-once');
+  const calls=[];
+  opts.testExecutor=async(a,o)=>{
+    calls.push({member:a.id,...o});
+    const n=calls.length;
+    if(o.intent==='implement')fs.writeFileSync(path.join(o.cwd,'data.txt'),n===4?'first-only\n':'corrected\n');
+    return {ok:true,text:[
+      JSON.stringify({action:'ask',criterion:'consistency',questions:['which field?'],next:0,reason:'ambiguity'}),
+      'use the old key',JSON.stringify({action:'finish',candidate:'keep key',reason:'consistency'}),
+      'initial edit','BLOCK\nkey was lost','revised edit','PASS\nkey restored',
+    ][n-1]};
+  };
+  const result=await delegate(db,opts);
+  assert.equal(result.revision_error,undefined);
+  assert.equal(result.ok,true,JSON.stringify(result.review));
+  assert.equal(result.merge_ready,false);
+  const {task,revision,review,first_review:first}=result;
+  assert.equal(task.ci_round+revision.ci_round,2);
+  assert.equal(revision.max_ci_rounds,1);
+  assert.equal(revision.parent_id,task.id);
+  assert.equal(revision.member,task.member);
+  assert.equal(revision.constraints.pinned,true);
+  assert.notEqual(task.worktree_path,revision.worktree_path);
+  assert.equal(git('rev-parse',review.head_sha+'^').toString().trim(),first.head_sha);
+  assert.equal(review.base_sha,base);
+  assert.equal(git('rev-parse','HEAD').toString().trim(),base);
+  assert.match(calls[5].prompt,/key was lost/);
+  assert.doesNotMatch(calls[6].prompt,/key was lost|first-only/);
+  assert.match(calls[6].prompt,/-base/);
+  assert.match(calls[6].prompt,/\+corrected/);
+  const {task:{delegation:r}}=await runDbCommand(db,'poll',task.id,{},cfg);
+  assert.equal(r.recommendation,'BLOCK');
+  assert.equal(r.revision.review.recommendation,'PASS');
+  assert.equal(r.revision.review.head_sha,review.head_sha);
+  assert.equal((await delegate(db,opts)).task_id,task.id);
+  assert.equal(calls.length,7);
+  await assert.rejects(runDbCommand(db,'resume',revision.id,{},cfg),{code:'REVISION_INSPECTION_ONLY'});
+});
+
+test('a missing implementer stops the plan and leaves an inspectable explanation',async t=>{
+  const {db,cfg,repoDir}=fixture(t);
+  const job=revisionJob(cfg,repoDir,'no-worker');
+  job.member='disabled-worker';
+  await assert.rejects(delegate(db,job),{code:'AGENT_NOT_FOUND'});
+  const replay=await delegate(db,job);
+  assert.equal(replay.phase,'stopped');
+  assert.equal(replay.error_code,'AGENT_NOT_FOUND');
+  assert.equal(db.prepare('select count(*) n from tasks').get().n,0);
+});
