@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRetryAfterSeconds } from '../core/config.mjs';
+import { delegate } from '../core/goal.mjs';
+import { runDbCommand } from '../bin/cli-commands.mjs';
 import { openDb, setCooldown } from '../core/db.mjs';
 import { requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
@@ -898,4 +900,127 @@ test('Dogfood gap fixes: Muse delivered/answered, DSH interrupted, Win trailing-
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+async function batchCase(t, mode) {
+  const db=openDb(':memory:');
+  const {dir:repoDir}=makeGitRepo('ch-team-batch-');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'ch-batch-wt-'));
+  const mail=await startMockMailServer({conflictPaths:mode==='conflict'?['one.mjs']:[]});
+  t.after(async()=>{
+    await new Promise(resolve=>mail.server.close(resolve));
+    db.close();
+    for(const d of [root,repoDir]) fs.rmSync(d,{recursive:true,force:true,maxRetries:3});
+  });
+  const cfg={appRoot:root,dataDir:root,worktreeDir:path.join(root,'wt'),mailUrl:mail.url};
+  const fileSets=[[mode==='ci'?'index.mjs':'one.mjs'],['two.mjs']];
+  const independent=['left','right'].map(work=>({work,check:'inspect '+work}));
+  const plan=[
+    JSON.stringify({action:'ask',questions:['What shares state?'],criterion:'independent',next:0,reason:'scope'}),
+    'unrelated work',
+    JSON.stringify({action:'finish',candidate:'combined proposal',reason:'known constraints',
+      independent:mode==='together'?independent.slice(0,1):independent}),
+  ];
+  const edits=[], reviews=[];
+  let duplicate;
+  const opts={team:true,repoDir,prompt:'make two exports',requestId:'batch-'+mode,
+    member:'codex',reviewerMember:'claude',verifyCmd:mode==='ci'?'node --check index.mjs':'node --version',fileSets,cfg,executeReview:true,
+    testExecutor:async(a,o)=>{
+      if(plan.length)return {ok:true,text:plan.shift()};
+      if(o.intent==='implement'){
+        if(!duplicate) duplicate=delegate(db,opts);
+        edits.push({cwd:o.cwd,prompt:o.prompt,member:a.id});
+        const name=fileSets[o.prompt.includes('left')?0:1][0];
+        const value=name==='index.mjs'&&!o.prompt.includes('SyntaxError')?'broken = ;':'true';
+        const body=o.prompt.includes('wrong export')?'export const fixed = true;':'export const ok = '+value+';';
+        fs.writeFileSync(path.join(o.cwd,name),body+'\n');
+        return {ok:true,text:'done'};
+      }
+      reviews.push(o.prompt);
+      return {ok:true,text:(mode==='block'||mode==='repair')&&reviews.length===2?(mode==='block'?'BLOCK':'BLOCK\nwrong export'):'PASS\nverified'};
+    }};
+  const result=await delegate(db,opts);
+  return {result,db,opts,cfg,edits,reviews,duplicate:await duplicate,mail};
+}
+
+test('one team request binds every independent worktree, scopes advice, and requires all verdicts',async t=>{
+  const {result:r,db,opts,cfg,edits,reviews,duplicate,mail}=await batchCase(t,'block');
+  assert.equal(r.ok,false);
+  assert.equal(r.merge_ready,false);
+  assert.deepEqual(r.reviews.map(x=>x.recommendation),['PASS','BLOCK']);
+  assert.deepEqual(r.reviews.map(x=>x.task_id),r.task_ids);
+  assert.equal(r.tasks.length,2);
+  assert.notEqual(r.tasks[0].worktree_path,r.tasks[1].worktree_path);
+  assert.equal(edits.length,2);
+  for(const [i,task] of r.tasks.entries()){
+    const edit=edits.find(e=>e.cwd===task.worktree_path);
+    assert.equal(edit.member,'codex');
+    assert.equal(task.lease_acquired,true);
+    assert.equal(task.constraints.verify_cmd,opts.verifyCmd);
+    assert.equal(task.ci_round,1);
+    assert.match(edit.prompt,i===0?/left/:/right/);
+    assert.doesNotMatch(edit.prompt,i===0?/right|two\.mjs/:/left|one\.mjs/);
+    assert.doesNotMatch(reviews[i],/combined proposal|inspect left|inspect right/);
+    const {task:polled}=await runDbCommand(db,'poll',task.id,{},cfg);
+    assert.equal(polled.delegation.reviewed_candidate?.task_id,i===0?task.id:undefined);
+  }
+  assert.ok(mail.calls.filter(c=>c.params?.name==='release_file_reservations').length>=2);
+  assert.deepEqual(duplicate.task_ids,r.task_ids);
+  assert.equal(duplicate.inspection_only,true);
+  const replay=await delegate(db,opts);
+  assert.equal(replay.inspection_only,true);
+  assert.deepEqual(replay.task_ids,r.task_ids);
+  await assert.rejects(delegate(db,{...opts,fileSets:[...opts.fileSets].reverse()}),{code:'REQUEST_ID_CONFLICT'});
+  db.prepare('UPDATE tasks SET batch_id=NULL WHERE id=?').run(r.task_ids[0]);
+  await assert.rejects(delegate(db,opts),{code:'REQUEST_RECEIPT_INVALID'});
+  assert.equal(edits.length,2);
+});
+
+test('one denied team lease preserves the sibling worktree and its independent review',async t=>{
+  const {result:r,db,cfg,edits}=await batchCase(t,'conflict');
+  assert.equal(r.ok,false);
+  assert.equal(r.tasks[0].error_code,'MAIL_LEASE_CONFLICT');
+  assert.equal(edits.length,1);
+  assert.equal(r.reviews.length,1);
+  assert.equal(r.reviews[0].task_id,r.task_ids[1]);
+  const {task}=await runDbCommand(db,'poll',r.task_ids[1],{},cfg);
+  assert.equal(task.delegation.reviewed_candidate.task_id,r.task_ids[1]);
+});
+
+test('partial independence advice keeps one combined implementation',async t=>{
+  const {result:r,edits,reviews}=await batchCase(t,'together');
+  assert.equal(r.ok,true);
+  assert.equal(r.task.batch_id,null);
+  assert.equal(edits.length,1);
+  assert.match(edits[0].prompt,/one\.mjs.*two\.mjs/);
+  assert.match(edits[0].prompt,/combined proposal/);
+  assert.equal(reviews.length,1);
+});
+
+test('a substantive objection revises only the affected batch worker and rechecks the full change',async t=>{
+  const {result:r,db,cfg,edits,reviews,mail}=await batchCase(t,'repair');
+  assert.equal(r.ok,true);
+  assert.equal(r.revisions.length,1);
+  const [revision]=r.revisions;
+  assert.equal(revision.task.id,r.task_ids[1]);
+  assert.equal(revision.first_review.recommendation,'BLOCK');
+  assert.equal(revision.review.recommendation,'PASS');
+  assert.equal(revision.revision.parent_id,r.task_ids[1]);
+  assert.equal(revision.revision.max_ci_rounds,1);
+  assert.equal(reviews.length,3);
+  assert.match(reviews[2],/fixed = true/);
+  assert.equal(edits.filter(e=>e.prompt.includes('left')).length,1);
+  assert.equal(mail.calls.filter(c=>c.params?.name==='file_reservation_paths').length,3);
+  const {task}=await runDbCommand(db,'poll',r.task_ids[1],{},cfg);
+  assert.equal(task.delegation.reviewed_candidate.task_id,revision.revision.id);
+});
+
+test('a failed local batch check reclaims its lease for one repair without repeating its sibling',async t=>{
+  const {result:r,edits,mail}=await batchCase(t,'ci');
+  assert.equal(r.ok,true);
+  assert.deepEqual(r.tasks.map(task=>task.ci_round),[2,1]);
+  assert.equal(edits.length,3);
+  assert.match(edits[2].prompt,/SyntaxError/);
+  assert.equal(edits[2].cwd,r.tasks[0].worktree_path);
+  assert.equal(mail.calls.filter(c=>c.params?.name==='file_reservation_paths').length,3);
 });
