@@ -12,7 +12,7 @@ import { acquireMailFileLease, releaseMailFileLease } from '../adapters/mail.mjs
 import { runDbCommand } from '../bin/cli-commands.mjs';
 import { commitWorktreeChanges } from '../adapters/vcs.mjs';
 import { DEFAULT_CODYNC_ROLE_BOTS, kvGet, listAgents, openDb, setCooldown } from '../core/db.mjs';
-import { decideApproval, expireStaleApprovals, requireApproval } from '../core/gates.mjs';
+import { expireStaleApprovals, requireApproval } from '../core/gates.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { attachTaskWorktree, cancelTask, createTask, executeTask, getTask, listTasks, planExecution, steerTask } from '../core/runtime.mjs';
@@ -4294,33 +4294,16 @@ test('M-08 + M-10 + M-11 + M-13 + M-14 + L-02: Lexer layer gate, Magpie Retry-Af
     magpieSrv.close();
   }
 
-  // M-11: Expired approval persists status='expired' even when throwing APPROVAL_EXPIRED; expireStaleApprovals covers approved
-  const db = openDb(':memory:');
-  try {
-    let aprId;
-    try { requireApproval(db, 'external_send', { targetId: 't1', payload: { x: 1 } }); }
-    catch (e) { aprId = e.approval_id; }
-    db.prepare("UPDATE approvals SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(aprId);
-    assert.throws(() => decideApproval(db, aprId, { decision: 'approve', verifiedActor: 'human:ui' }), (e) => e.code === 'APPROVAL_EXPIRED');
-    assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(aprId).status, 'expired');
-
-    let apr2;
-    try { requireApproval(db, 'external_send', { targetId: 't2', payload: { x: 2 } }); }
-    catch (e) { apr2 = e.approval_id; }
-    decideApproval(db, apr2, { decision: 'approve', verifiedActor: 'human:ui' });
-    db.prepare("UPDATE approvals SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(apr2);
-    assert.throws(() => requireApproval(db, 'external_send', { targetId: 't2', payload: { x: 2 }, approvalId: apr2 }), (e) => e.code === 'APPROVAL_EXPIRED');
-    assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(apr2).status, 'expired');
-
-    let apr3;
-    try { requireApproval(db, 'external_send', { targetId: 't3', payload: { x: 3 } }); }
-    catch (e) { apr3 = e.approval_id; }
-    decideApproval(db, apr3, { decision: 'approve', verifiedActor: 'human:ui' });
-    db.prepare("UPDATE approvals SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(apr3);
-    assert.equal(expireStaleApprovals(db), 1);
-    assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(apr3).status, 'expired');
-  } finally {
-    db.close();
+  // Imported pre-upgrade records expire but cannot confer authority.
+  {
+    const db = openDb(':memory:');
+    try {
+      for (const status of ['pending', 'approved']) {
+        db.prepare("INSERT INTO approvals (id,action,payload_sha256,status,expires_at,created_at) VALUES (?, 'external_send', 'old', ?, '2020-01-01', '2019-01-01')").run(status, status);
+      }
+      assert.equal(expireStaleApprovals(db), 2);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM approvals WHERE status='expired'").get().n, 2);
+    } finally { db.close(); }
   }
 
   // M-13: Multi-byte UTF-8 split across Buffer chunks in runProcess & HTTP body

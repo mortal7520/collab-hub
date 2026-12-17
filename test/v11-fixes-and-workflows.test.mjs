@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRetryAfterSeconds } from '../core/config.mjs';
 import { openDb, setCooldown } from '../core/db.mjs';
-import { decideApproval, requireApproval } from '../core/gates.mjs';
+import { requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { getProcessStartTimeAsync, killProcessTree } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
@@ -679,17 +679,13 @@ test('Review fixes #3, #7, #8, #10, #11, #12, #17, #18, #20: sandbox bypasses, m
         payload: { repo_dir: path.resolve(dir), worktree_path: path.resolve(dirtyWt.worktree_path) },
       });
     } catch (e) { dirtyAprId = e.approval_id; }
-    decideApproval(db, dirtyAprId, { decision: 'approved', verifiedActor: 'human:winhello' });
-    assert.throws(
-      () => removeWorktree(db, { repoDir: dir, worktreePath: dirtyWt.worktree_path, branchName: dirtyWt.branch_name, deleteBranch: true, approvalId: dirtyAprId }),
-      (e) => e.code === 'APPROVAL_REQUIRED',
-    );
-    assert.throws(
-      () => removeWorktree(db, { repoDir: dir, worktreePath: dirtyWt.worktree_path, branchName: dirtyWt.branch_name, deleteBranch: true, approvalId: dirtyAprId, branchApprovalId: 'apr_nonexistent' }),
-      (e) => e.code === 'APPROVAL_NOT_FOUND',
-    );
-    const aprRow = db.prepare('SELECT status FROM approvals WHERE id = ?').get(dirtyAprId);
-    assert.equal(aprRow.status, 'approved', 'delete_dirty_worktree approval MUST remain unconsumed when delete_branch approval fails');
+    for (const branchApprovalId of [null, 'apr_nonexistent']) {
+      assert.throws(() => removeWorktree(db, { repoDir: dir, worktreePath: dirtyWt.worktree_path,
+        branchName: dirtyWt.branch_name, deleteBranch: true, approvalId: dirtyAprId, branchApprovalId }),
+      { code: 'APPROVAL_NOT_APPROVED' });
+    }
+    assert.ok(fs.existsSync(path.join(dirtyWt.worktree_path, 'dirty.txt')));
+    assert.equal(db.prepare('SELECT status FROM approvals WHERE id = ?').get(dirtyAprId).status, 'blocked');
 
     // Minor #18: explicit reviewerMember on cooldown is rejected by runBlindReview
     setCooldown(db, 'claude', 600, 'test review cooldown');
