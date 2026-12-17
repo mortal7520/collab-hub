@@ -119,6 +119,20 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
     assert.equal(rootRes.headers.get('set-cookie'), null, 'GET / must never mint auth cookies');
     assert.equal(fs.existsSync(path.join(dir, 'human-ui.token')), false, 'human-ui.token file must never be written');
 
+    const page = await rootRes.text();
+    assert.doesNotMatch(page, /id="history"|\/api\/(?:gate|pair|approvals)/);
+    const state = await (await fetch(baseUrl + '/api/status')).json();
+    assert.ok(Array.isArray(state.tasks));
+    assert.equal(Object.hasOwn(state,'approvals'),false);
+    const check = await fetch(baseUrl + '/api/review', {
+      method:'POST', headers:browserHdrs,
+      body:JSON.stringify({repo_dir:repoDir,task_id:'unknown_task',execute:false}),
+    });
+    assert.equal((await check.json()).code,'TASK_NOT_FOUND');
+    const retiredGate = await fetch(baseUrl + '/api/gate', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:'{}',
+    });
+    assert.equal(retiredGate.status,404);
     // /api/review without Origin or Sec-Fetch-Site MUST be 403
     const noOriginReview = await fetch(`${baseUrl}/api/review`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' },

@@ -108,7 +108,7 @@ test('P0-2: HTTP rejects DNS-rebinding Host, text/plain POST /mcp, wrong-port Or
   }
 });
 
-test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilingual prompts, dedup, block opt-in, and malformed stdin', async () => {
+test('Task 4: bilingual prompt routing and silent Stop even with legacy block settings', async () => {
   // Bilingual intent classification
   const revClaude = classifyPromptIntent('帮我 review 一下刚才改的代码找 bug', 'claude');
   assert.equal(revClaude.matched, true);
