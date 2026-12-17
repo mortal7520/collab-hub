@@ -12,6 +12,36 @@ For open questions, both original branches start with the goal. The second contr
 
 For checked work, `graph.issues` links a failed rule to the specific draft and records `resolved_by` only after a passing repair. A preview suggests members. An unstarted automatic role may move to an eligible member at dispatch. Explicit choices and already dispatched work stay fixed. Repeating the request only inspects records. Older goals remain readable without a reconstructed graph.
 
+## Handing off a team goal
+
+After the submitting process exits, give the next client the project directory and the original request ID. Use the same local CollabHub data store.
+
+```sh
+collab-hub poll goal:case-42 --cwd ./project --handoff
+```
+
+The equivalent MCP call is `collab_poll` with `task_id="goal:case-42"`, `project_dir` and `handoff=true`. Both calls are read-only. The summary separates work in progress, available versions and local receipt status. It includes task references and digests. Inspect individual tasks under their original access rules for the source text. An implementation snapshot can survive a failed review without becoming a reviewed candidate.
+
+For a team text goal, follow `task.handoff.next`.
+
+| Next | Local action |
+| --- | --- |
+| `wait` | Watch the same ID. Use `since` and `wait_ms` to avoid unchanged output. |
+| `verify` | Supply an installed check that can evaluate the candidate alone. The original brief is unavailable at collection time. |
+| `collect` | Collect the previously checked version. |
+| `done` | Read the same receipt and file again if needed. |
+| `supply_input` | Resolve a specific capability gap before starting new work. |
+| `inspect_original` | Inspect the original records. Never repeat an uncertain delivery. |
+
+```sh
+# For verify, replace example with an installed check name.
+collab-hub collect goal:case-42 --cwd ./project --output-check example
+# For collect or done.
+collab-hub collect goal:case-42 --cwd ./project
+```
+
+The local CLI returns a file path and SHA-256 digest after reading the bytes back and committing the receipt. The private file lives in the configured data directory on a filesystem supporting hard links. A failed commit can leave an unpublished file. A retry can reuse matching bytes. A missing or altered file after publication yields `unconfirmed` and no replacement. A local receipt leaves `accepted=false`. Publication, independent review and implementation handoffs remain separate.
+
 ## Host installation
 
 Only host operators install checks. Put a reviewed, standalone Node ESM file in `<appRoot>/local/goal-checks/<name>.mjs`. Choose a short lowercase name, starting with a letter. Set the host process variable `COLLAB_HUB_CHECK_<NAME>_SHA256` to the expected lowercase hex digest of the reviewed bytes. Capitalize the name and replace hyphens with underscores for this variable. Do not derive the pin from a downloaded file at run time.
