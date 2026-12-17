@@ -371,20 +371,14 @@ export function removeWorktree(db, {
     payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
     approvalId: dirty ? branchApprovalId : (branchApprovalId || approvalId), actor, surface,
   };
-  // Pre-validate BOTH approvals before consuming either (prevents burning approvalId on any invalid/missing/expired branchApprovalId)
-  if (dirty && deleteBranch && branchName) {
-    requireApproval(db, 'delete_dirty_worktree', { ...dirtyOpts, validateOnly: true });
-    requireApproval(db, 'delete_branch', { ...branchOpts, validateOnly: true });
-  }
-  if (dirty) requireApproval(db, 'delete_dirty_worktree', dirtyOpts);
-  if (deleteBranch && branchName) requireApproval(db, 'delete_branch', branchOpts);
+  if (dirty) return requireApproval(db, 'delete_dirty_worktree', dirtyOpts);
+  if (deleteBranch && branchName) return requireApproval(db, 'delete_branch', branchOpts);
   if (worktreePath && fs.existsSync(worktreePath)) {
-    git(repoDir, ['worktree', 'remove', ...(dirty ? ['--force'] : []), worktreePath]);
+    git(repoDir, ['worktree', 'remove', worktreePath]);
     const srtWinPath = process.platform === 'win32' ? getToolPath('srt-win') : null;
     if (srtWinPath) releaseWindowsSrtWriteRoots({ srtWinPath, forgetRoots: [worktreePath] });
   }
-  if (deleteBranch && branchName) git(repoDir, ['branch', '-D', branchName]);
-  return { ok: true, removed_worktree: worktreePath, deleted_branch: Boolean(deleteBranch && branchName), was_dirty: dirty };
+  return { ok: true, removed_worktree: worktreePath, deleted_branch: false, was_dirty: false };
 }
 
 export function previewMergeWithWeave(repoDir, branchName, cfg = resolveRuntimeConfig()) {

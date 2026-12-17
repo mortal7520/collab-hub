@@ -164,11 +164,11 @@ export async function runDotsGithubTurn(db, {
   const title = `[CollabHub -> Dots] ${String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 72)}`;
   const body = `## Delegated Cloud Task (OpenAI Dots via GitHub Bus)\n\n${String(prompt || '').trim()}\n\n_Created by CollabHub v11 (Tier-2 external_send gated). Reply on this issue or open a PR referencing it._`;
   if (dryRun) {
-    return { ok: true, external_id: null, reattached: false, pending_remote: false, dry_run: true, text: JSON.stringify({ repo: slug, title, body, note: 'Dry-run handoff packet; pass Tier-2 external_send approval to publish via gh issue create' }, null, 2) };
+    return { ok: true, external_id: null, reattached: false, pending_remote: false, dry_run: true, text: JSON.stringify({ repo: slug, title, body, note: 'Dry-run only. No GitHub issue was created.' }, null, 2) };
   }
 
   const exe = execRunner ? 'gh' : findOnPath(['gh'], process.env);
-  if (approvalId && !exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH (approval preserved)');
+  if (approvalId && !exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
   requireApproval(db, 'external_send', { targetId: `github:${slug}`, summary: title, payload: { repo: slug, title, body }, approvalId, actor: 'engine:dots', surface: 'runtime' });
   if (!exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
   const res = await runner(exe, ['issue', 'create', '--repo', slug, '--title', title, '--body', body], { cwd, stepMs, totalMs: stepMs });

@@ -1,3 +1,4 @@
+import { REPO_ROOT, sha256Hex } from '../core/config.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -122,4 +123,54 @@ test('missing, duplicate and incomplete routes deny even matching omissions in t
     deny(copy);
   }
   assert.equal(db.prepare('SELECT count(*) n FROM audit').get().n,0);
+});
+
+test('one maintenance CLI delivers two versions across a selector change with no new registration', t => {
+  const {db, dir, policy, route} = hostFixture(t);
+  const root = path.join(dir, 'maintenance', 'collab-hub');
+  const repo = path.join(dir, 'project');
+  fs.mkdirSync(repo);
+  for (const folder of ['core','adapters','drivers','bin']) {
+    fs.cpSync(path.join(REPO_ROOT, folder), path.join(root, folder), { recursive: true });
+  }
+  for (const name of ['package.json','tools.json','sandbox.json']) fs.copyFileSync(path.join(REPO_ROOT,name),path.join(root,name));
+  fs.writeFileSync(path.join(root,'.collab-hub.local.json'), JSON.stringify({ appRoot:dir }));
+  const entry = path.join(root,'bin','merge.mjs');
+  const file = path.join(dir,'local','delivery-hosts.json');
+  const selector = path.join(dir,'local','dashboard-release.txt');
+  const digest = p => sha256Hex(fs.readFileSync(p));
+  policy.release = root;
+  const files = ['core/gates.mjs','adapters/vcs.mjs','core/config.mjs','core/db.mjs'].map(name => {
+    const p = path.join(root,name);
+    return {path:p,sha256:digest(p)};
+  });
+  Object.assign(policy.hosts[0], {entry,files,sha256:digest(entry),nodeArgs:[]});
+  route(repo, 'next', true);
+  const initial = digest(file);
+  const git = (...args) => execFileSync('git', ['-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+    ...args], {cwd:repo,encoding:'utf8',windowsHide:true}).trim();
+  const run = (mode,...args) => execFileSync(process.execPath,[entry,mode,'fixture',...args],
+    {cwd:dir,encoding:'utf8',windowsHide:true,stdio:'pipe'});
+  git('init','-q','-b','main');
+  git('commit','-qm','start','--allow-empty','--no-gpg-sign');
+  git('branch','next');
+  for (const version of ['one','two']) {
+    fs.writeFileSync(selector,version);
+    git('switch','-q','next');
+    fs.writeFileSync(path.join(repo,'result.txt'),version);
+    git('add','result.txt');
+    git('commit','-qm',version,'--no-gpg-sign');
+    const head = git('rev-parse','HEAD');
+    git('switch','-q','main');
+    const { expectedHash } = JSON.parse(run('--check'));
+    assert.throws(() => run('--deliver','0'.repeat(64)),/Merge target changed/);
+    assert.equal(JSON.parse(run('--deliver',expectedHash)).merged_sha,head);
+    assert.throws(() => run('--deliver',expectedHash));
+    assert.equal(git('rev-parse','HEAD'),head);
+    assert.equal(fs.readFileSync(path.join(repo,'result.txt'),'utf8'),version);
+    assert.equal(digest(file),initial);
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM audit WHERE action='delivery.consumed'").get().n,2);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM approvals').get().n,0);
+  assert.equal(verifyAuditChain(db).ok,true);
 });

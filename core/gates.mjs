@@ -6,24 +6,6 @@ import path from 'node:path';
 import { REPO_ROOT, assertSafeGitRef, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
 import { appendAuditRow, recordAudit, runInTx } from './db.mjs';
 
-const TIER_0_ACTIONS = new Set(['status', 'poll', 'review', 'verify', 'tools_verify', 'reconcile']);
-const TIER_1_ACTIONS = new Set(['run', 'worktree_create', 'steer', 'import_v7']);
-const TIER_2_ACTIONS = new Set([
-  'merge_worktree',
-  'delete_dirty_worktree',
-  'delete_branch',
-  'external_send',
-  'modify_production',
-]);
-
-function classifyActionTier(action) {
-  const key = String(action || '').trim().toLowerCase();
-  if (TIER_0_ACTIONS.has(key)) return 0;
-  if (TIER_1_ACTIONS.has(key)) return 1;
-  if (TIER_2_ACTIONS.has(key)) return 2;
-  return 2;
-}
-
 export function deliveryHash(action, targetId, payload = {}) {
   const sortDeep = (v) => (Array.isArray(v) ? v.map(sortDeep)
     : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortDeep(v[k])])) : v));
@@ -46,16 +28,18 @@ function operator(db, action) {
   if (!database || process.env.NODE_OPTIONS) return null;
   const home = path.dirname(path.dirname(database));
   const policy = JSON.parse(regular(path.join(home, 'local', 'delivery-hosts.json')));
-  const selected = regular(path.join(home, 'local', 'dashboard-release.txt')).toString().trim();
-  if (!selected || selected !== path.basename(path.dirname(REPO_ROOT))) return null;
-  return installedHost(policy, database, action);
-}
-
-function installedHost(policy, database, action) {
-  const { username, uid } = os.userInfo();
   if (database !== policy.database || fs.realpathSync.native(database) !== database || fs.statSync(database).nlink !== 1 ||
-      policy.release !== REPO_ROOT || username !== policy.username || uid !== policy.uid ||
-      policy.node !== process.execPath) return null;
+      policy.release !== REPO_ROOT || policy.node !== process.execPath) return null;
+  const { username, uid } = os.userInfo();
+  // Fixed maintenance installation. The application selector never selects
+  // executable code for this process. Legacy release-bound installs stay exact.
+  if (REPO_ROOT === path.join(home, 'maintenance', 'collab-hub')) {
+    if (process.platform === 'win32' ? username !== policy.username : uid !== policy.uid) return null;
+  } else {
+    const selected = regular(path.join(home, 'local', 'dashboard-release.txt')).toString().trim();
+    if (selected !== path.basename(path.dirname(REPO_ROOT)) ||
+        username !== policy.username || uid !== policy.uid) return null;
+  }
   return matchingHost(policy.hosts, action);
 }
 
@@ -75,14 +59,6 @@ function trustedOperator(db, action) {
   if (!host) throw makeError('UNTRUSTED_OPERATOR', 'No matching installed local operator', { status_code: 403 });
   return host;
 }
-
-// No grant is minted. Reservation precedes the effect and survives an interrupted
-// transport. The adapter owns remote readback and must never retry on ambiguity.
-export function localDelivery(db, action, options) {
-  return requireApproval(db, action, { ...options, [local]: true });
-}
-
-const local = Symbol('direct native delivery');
 
 function validMergeRoute(route) {
   if (typeof route?.name !== 'string' || !/^[a-z0-9-]{1,64}$/.test(route.name)) return false;
@@ -118,7 +94,7 @@ function checkMerge(routes, name, targetId, payload) {
   }
 }
 
-function reserve(db, action, { targetId, payload, expectedHash, routeName, validateOnly = false, revoke = false }) {
+export function localDelivery(db, action, { targetId, payload, expectedHash, routeName, validateOnly = false, revoke = false }) {
   if (!['merge_worktree', 'external_send', 'modify_production'].includes(action) ||
       typeof targetId !== 'string' || !targetId.trim() || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw makeError('DELIVERY_SCOPE', 'Unsupported local operation');
@@ -146,9 +122,6 @@ function reserve(db, action, { targetId, payload, expectedHash, routeName, valid
 // Keep old records readable. Neither pre-upgrade approval IDs nor blocked
 // requests carry execution authority under a new installation.
 export function requireApproval(db, action, options = {}) {
-  if (options[local]) return reserve(db, action, options);
-  const tier = classifyActionTier(action);
-  if (tier < 2) return { allowed: true, tier, approval: null };
   const { targetId = '', payload = {}, approvalId, surface } = options;
   const hash = deliveryHash(action, targetId, payload);
   if (approvalId) {
@@ -157,7 +130,7 @@ export function requireApproval(db, action, options = {}) {
     if (row.payload_sha256 !== hash) throw makeError('APPROVAL_PAYLOAD_MISMATCH', 'Scope changed', { status_code: 403 });
     throw makeError('APPROVAL_NOT_APPROVED', 'Historical records are read-only', { status_code: 403 });
   }
-  const audit = recordAudit(db, { action: 'delivery.blocked', tier, actor: 'gate',
+  const audit = recordAudit(db, { action: 'delivery.blocked', tier: 2, actor: 'gate',
     targetId: String(targetId), detail: { requested_action: action, payload_sha256: hash } });
   throw makeError('DELIVERY_NOT_AUTHORIZED', 'Protected action requires an authorized local operator', {
     status_code: 403, tier: 2, audit_id: audit.id, action, target_id: String(targetId), surface,
