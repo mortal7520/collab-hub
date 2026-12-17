@@ -205,8 +205,9 @@ export function loadCheck(cfg, name) {
 
 // The file is a private, immutable local object. Only the committed SQLite
 // reference publishes it to a receiver. No caller supplied output path.
-function destination(cfg, key) {
-  return path.join(cfg.dataDir, 'received-' + key.slice(5) + '.txt');
+function destination(cfg, version) {
+  if (!SHA256_HEX_RE.test(version)) throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid object ID.');
+  return path.join(cfg.dataDir, 'received-' + version + '.txt');
 }
 
 function matchesFile(file, expected) {
@@ -221,9 +222,12 @@ export function inspectLocal(cfg, source) {
   if (!row) return;
   const { task: { handoff: h }, key, version } = source;
   const prior = safeJsonParse(row.value_json);
+  // First local receipts used a project/request address. Keep those read-only.
+  const file = destination(cfg, prior?.layout === undefined ? key.slice(5) : version);
   if (!h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
-      prior.sha256 !== h.artifact.sha256 || !parseCheckSpec(prior.check)?.expectedRevision ||
-      prior.seal !== digest([version,prior.check]) || !matchesFile(destination(cfg,key), prior.sha256)) {
+      (prior.layout !== undefined && prior.layout !== 2) || prior.sha256 !== h.artifact.sha256 ||
+      !parseCheckSpec(prior.check)?.expectedRevision || prior.seal !== digest([version,prior.check]) ||
+      !matchesFile(file, prior.sha256)) {
     h.delivery = 'unconfirmed';
     h.next = 'inspect_original';
     return;
@@ -232,6 +236,7 @@ export function inspectLocal(cfg, source) {
   h.artifact.status = 'checked';
   h.next = 'done';
   h.verified_by = prior.check;
+  return file;
 }
 
 async function verifyLocal(cfg, source, check) {
@@ -262,6 +267,7 @@ function storeLocal(file, output, sha256) {
   try {
     try { fs.writeFileSync(fd, output); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
+    if (!matchesFile(draft, sha256)) throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Draft digest mismatch.');
     try { fs.linkSync(draft, file); }
     catch (err) { if (err.code !== 'EEXIST') throw err; }
   } finally { fs.unlinkSync(draft); }
@@ -277,7 +283,8 @@ function storeLocal(file, output, sha256) {
 export async function receiveLocal(db, cfg, read, check) {
   const before = read();
   if (before.receipt) inspectLocal(cfg, before);
-  if (!before.output || !['verify','collect','done'].includes(before.task.handoff.next)) {
+  const next = before.task?.handoff?.next;
+  if (!before.output || !(before.receipt ? next === 'done' : ['verify','collect'].includes(next))) {
     throw makeError('GOAL_NOT_READY', 'Inspect the original goal. No new delivery.');
   }
   const method = before.task.handoff.verified_by ?? await verifyLocal(cfg, before, check);
@@ -285,11 +292,10 @@ export async function receiveLocal(db, cfg, read, check) {
     throw makeError('CHECK_REVISION_CHANGED', 'Receipt belongs to another check.');
   }
   const { key, version, output } = before;
-  const file = destination(cfg, key);
   const sha256 = before.task.handoff.artifact.sha256;
   let replayed = true;
   if (!before.receipt) {
-    if (before.task.handoff.next === 'verify') loadCheck(cfg, method);
+    if (next === 'verify') loadCheck(cfg, method);
     const existing = () => {
       const current = read();
       if (version !== current.version || output !== current.output) {
@@ -297,18 +303,18 @@ export async function receiveLocal(db, cfg, read, check) {
       }
       return current.receipt;
     };
-    if (!existing()) storeLocal(file, output, sha256);
+    if (!existing()) storeLocal(destination(cfg, version), output, sha256);
     // Publish only after read-back. Never hold a SQLite lock across file I/O.
     replayed = runInTx(db, () => {
       if (existing()) return true;
-      kvSetLossless(db, 'received:' + key, { version, sha256, check: method, seal: digest([version,method]) });
+      kvSetLossless(db, 'received:' + key, { layout: 2, version, sha256, check: method, seal: digest([version,method]) });
       return false;
     });
   }
   const current = read();
-  inspectLocal(cfg, current);
+  const file = inspectLocal(cfg, current);
   const h = current.task?.handoff;
-  if (version !== current.version || h?.delivery !== 'read_back' || h.verified_by !== method) {
+  if (!file || version !== current.version || h?.delivery !== 'read_back' || h.verified_by !== method) {
     throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
   }
   return { ok: true, id: current.task.id, file, sha256, check: method, replayed, delivery: h.delivery };

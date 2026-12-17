@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { openDb } from '../core/db.mjs';
+import { receiveLocal } from '../core/delivery.mjs';
 import { runGoal } from '../core/goal.mjs';
 import { resolveRuntimeConfig, sha256Hex } from '../core/config.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
@@ -331,7 +332,10 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   const collect=(extra={})=>runDbCommand(db,'collect',id,{cwd:opts.projectDir,...extra},opts.cfg);
   const detail=async()=>(await progress(db,opts,{handoff:true})).task.handoff;
   await assert.rejects(collect({cwd:dir}),{code:'GOAL_NOT_READY'});
-  await assert.rejects(collect({cwd:undefined}),{code:'INVALID_GOAL'});
+  for (const bad of [{cwd:undefined},{cwd:true},{'output-check':true},{'output-check':''}]) {
+    await assert.rejects(collect(bad),{code:'INVALID_GOAL'});
+  }
+  await assert.rejects(runDbCommand(db,'collect','goal:',{cwd:opts.projectDir},opts.cfg),{code:'INVALID_GOAL'});
   await assert.rejects(collect({file:'unsafe'}),{code:'INVALID_GOAL'});
   await assert.rejects(collect({'output-check':'other'}),{code:'CHECK_REVISION_CHANGED'});
   const setRemote=x=>db.prepare('UPDATE tasks SET remote_active=? WHERE id=?').run(x,result.steps[1].task_id);
@@ -424,4 +428,32 @@ test('a failed commit can reuse exactly verified bytes without publishing a part
   assert.deepEqual(fs.readdirSync(dir),[path.basename(received.file)]);
   assert.equal(checked.length,1);
   assert.equal(calls.length,3);
+});
+
+test('a stale unpublished version cannot occupy the next version or expose a corrupt draft', async t=>{
+  const db=openDb(':memory:');
+  t.after(()=>db.close());
+  const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'ch-version-'));
+  t.after(()=>fs.rmSync(dataDir,{recursive:true,force:true}));
+  const key='goal:'+sha256Hex('same-project-and-request');
+  let body='stale', invalid=true;
+  const read=()=>{
+    if (db.isTransaction) body='current';
+    const receipt=db.prepare('SELECT value_json FROM kv WHERE key=?').get('received:'+key);
+    const handoff={next:'collect',check:{name:'trace',revision:'1'.repeat(64)},
+      artifact:{sha256:sha256Hex(invalid?'other':body)}};
+    return {task:{id:'goal:versions',handoff},key,output:body,version:sha256Hex(key+body),receipt};
+  };
+  const collect=()=>receiveLocal(db,{dataDir},read);
+  await assert.rejects(collect(),{code:'LOCAL_RECEIPT_UNCONFIRMED'});
+  assert.deepEqual(fs.readdirSync(dataDir),[]);
+  invalid=false;
+  await assert.rejects(collect(),{code:'GOAL_INPUT_CHANGED'});
+  assert.equal(read().receipt,undefined);
+  const [stale]=fs.readdirSync(dataDir);
+  const result=await collect();
+  assert.equal(result.replayed,false);
+  assert.equal(fs.readFileSync(result.file,'utf8'),'current');
+  assert.equal(fs.readFileSync(path.join(dataDir,stale),'utf8'),'stale');
+  assert.equal((await collect()).replayed,true);
 });

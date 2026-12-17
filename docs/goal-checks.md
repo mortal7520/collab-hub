@@ -17,10 +17,10 @@ For checked work, `graph.issues` links a failed rule to the specific draft and r
 After the submitting process exits, give the next client the project directory and the original request ID. Use the same local CollabHub data store.
 
 ```sh
-collab-hub poll goal:case-42 --cwd ./project --handoff
+collab-hub poll goal:case-42 --cwd /absolute/project --handoff
 ```
 
-The equivalent MCP call is `collab_poll` with `task_id="goal:case-42"`, `project_dir` and `handoff=true`. Both calls are read-only. The summary separates work in progress, available versions and local receipt status. It includes task references and digests. Inspect individual tasks under their original access rules for the source text. An implementation snapshot can survive a failed review without becoming a reviewed candidate.
+Use an absolute project path on this host. The equivalent MCP call is `collab_poll` with `task_id="goal:case-42"`, `project_dir` and `handoff=true`. Both calls are read-only. The summary separates work in progress, available versions and local receipt status. It includes task references and digests. Inspect individual tasks under their original access rules for the source text. An implementation snapshot can survive a failed review without becoming a reviewed candidate.
 
 For a team text goal, follow `task.handoff.next`.
 
@@ -35,9 +35,9 @@ For a team text goal, follow `task.handoff.next`.
 
 ```sh
 # For verify, replace example with an installed check name.
-collab-hub collect goal:case-42 --cwd ./project --output-check example
+collab-hub collect goal:case-42 --cwd /absolute/project --output-check example
 # For collect or done.
-collab-hub collect goal:case-42 --cwd ./project
+collab-hub collect goal:case-42 --cwd /absolute/project
 ```
 
 The local CLI returns a file path and SHA-256 digest after reading the bytes back and committing the receipt. The private file lives in the configured data directory on a filesystem supporting hard links. A failed commit can leave an unpublished file. A retry can reuse matching bytes. A missing or altered file after publication yields `unconfirmed` and no replacement. A local receipt leaves `accepted=false`. Publication, independent review and implementation handoffs remain separate.

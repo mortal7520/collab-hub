@@ -98,11 +98,14 @@ const DB_COMMANDS = Object.freeze({
     };
   },
   collect: async (db, sub, f, cfg) => {
-    if (!sub?.startsWith('goal:') || !f.cwd || Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
+    const check = f['output-check'];
+    if (!sub?.startsWith('goal:') || !f.cwd ||
+        (check !== undefined && (typeof check !== 'string' || !check.trim())) ||
+        Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
       throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>].');
     }
     const read = () => readProgress(db, f.cwd, sub.slice(5), true);
-    return await receiveLocal(db, cfg, read, f['output-check']);
+    return await receiveLocal(db, cfg, read, check);
   },
   poll: (db, sub, f, cfg) => {
     if (!sub && (f.handoff !== undefined || f.cwd !== undefined)) {
