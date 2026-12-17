@@ -6,6 +6,7 @@ import { makeError, sha256Hex } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { getTask } from './runtime.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, runDelegatePipeline } from './workflow.mjs';
+import { subscriptionUnavailable } from '../drivers/routing.mjs';
 import { selectEngine } from '../drivers/index.mjs';
 
 // Only the existing official read-only transports. No tool name or execution
@@ -205,7 +206,7 @@ function claimGoal(db, key, goal) {
   });
 }
 
-async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt, role: assignedRole, routeBy }) {
+async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt, role: assignedRole, routeBy, width }) {
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
@@ -220,6 +221,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   if (created.replayed) { ctx.inspectionOnly = true; return false; }
   if (!allowed()) return false;
   const entry = { stage, member: agent.id, family: agent.family, task: created.task.id };
+  if (width !== undefined) entry.width = width;
   if (selecting) goal.selection = entry;
   else goal.steps.push({ ...entry, seal: null });
   kvSetLossless(db, key, goal);
@@ -338,7 +340,25 @@ async function deliver(db, goal, ctx, method, stages) {
 function mayContinue(db, goal, ctx, turn) {
   if (ctx.inspectionOnly || ctx.reviewer !== 'auto' || turn.role !== 'reviewer') return false;
   const t = getTask(db, goal.steps.at(-1)?.task);
-  return t?.status === 'failed' && t.error_code === 'TIMEOUT_STEP' && !t.remote_active && !t.external_id;
+  if (t?.status !== 'failed' || t.remote_active || t.external_id) return false;
+  if (t.error_code === 'TIMEOUT_STEP') return true;
+  const agent = listAgents(db).find(a => a.id === t.member);
+  return !t.session_id && subscriptionUnavailable(agent?.driver, t.error_code, t.error_message);
+}
+
+// Use the same eligibility and recent failure evidence as dispatch. No paid probe.
+function questionCapacity(db, ctx, lead) {
+  const excluded = [lead.family];
+  try {
+    const first = choose(db, ctx.prompt, ctx.reviewer, excluded);
+    if (ctx.reviewer !== 'auto') return 1;
+    excluded.push(first.family);
+    choose(db, ctx.prompt, 'auto', excluded);
+    return 2;
+  } catch (err) {
+    if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+    return excluded.length - 1;
+  }
 }
 
 async function runTeam(db, ctx, inspect) {
@@ -346,7 +366,7 @@ async function runTeam(db, ctx, inspect) {
   const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer);
   const lead = choose(db, prompt, member, reserved?.family, 'planner');
   if (ctx.execute !== true) {
-    return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true };
+    return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }
   const goal = { fingerprint, team: true, steps: [], sealed: true };
   const prior = claimGoal(db, key, goal);
@@ -354,7 +374,8 @@ async function runTeam(db, ctx, inspect) {
   let state = stopped(db, goal, ctx);
   let independent = false;
   for (;;) {
-    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer, independent }, state);
+    const turn = nextTurn({ prompt, lead: lead.id, worker: reviewer, independent,
+      capacity: () => questionCapacity(db, ctx, lead) }, state);
     if (!turn) return state;
     let advanced;
     try {
@@ -367,7 +388,7 @@ async function runTeam(db, ctx, inspect) {
     }
     state = stopped(db, goal, ctx);
     if (advanced) { independent = false; continue; }
-    // A planned sibling may still work after a confirmed local timeout. Never
+    // A planned sibling may still work after a confirmed local failure. Never
     // reopen the failed question, change a pin, or proceed on ambiguous delivery.
     independent = mayContinue(db, goal, ctx, turn);
     if (!independent) return state;

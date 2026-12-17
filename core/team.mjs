@@ -29,12 +29,20 @@ function assignment(p) {
     questions: p.questions, question: selected[0], selected };
 }
 
+function fitRound(plan, width) {
+  if (plan?.action !== 'ask') return plan;
+  if (width === 0) return { stop: 'NO_AVAILABLE_ENGINE' };
+  if (width !== 1 || plan.selected.length < 2) return plan;
+  const [first, ...deferred] = plan.selected;
+  return { ...plan, selected: [first], deferred };
+}
+
 function readPlan(steps) {
   const decisions = [];
   const assigned = new Set();
   for (const task of steps.filter(s => s.stage.startsWith('plan-'))) {
-    const plan = task.output && decision(task.output, decisions.length);
-    if (!plan) return { decisions, stop: task.error_code || 'INCOMPLETE_PLAN' };
+    const plan = task.output && fitRound(decision(task.output, decisions.length), task.width);
+    if (!plan || plan.stop) return { decisions, stop: plan?.stop || task.error_code || 'INCOMPLETE_PLAN' };
     for (const q of plan.selected ?? []) {
       if (assigned.size >= LIMIT) return { decisions, stop: 'TEAM_LIMIT' };
       if (assigned.has(q)) return { decisions, stop: 'REPEATED_QUESTION' };
@@ -62,7 +70,7 @@ function outcome(last) {
   return 'incomplete';
 }
 
-function planningBrief(prompt, state) {
+function planningBrief(prompt, state, width) {
   const asked = state.decisions.flatMap(d => d.selected);
   const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
     question: asked[i], answer: s.output,
@@ -73,13 +81,16 @@ function planningBrief(prompt, state) {
     '需要专业判断时返回 {"action":"ask","criterion":"成功条件","questions":["未解问题"],"next":0,"reason":"先解决它的理由"}。next 是从零开始的序号。每项不超过600字。问题要能独立理解。',
     '缺必要材料、授权或工具时返回 {"action":"gap","reason":"缺什么，为什么无法继续"}。',
   ];
-  if (LIMIT - answers.length >= 2) {
+  if (!width) instruction.push('当前没有可用的独立答题成员。根据已收证据决定 finish 或 gap，无答复时只能 gap。');
+  if (width === 1) instruction.push('当前每轮只有一位独立答题成员。只选一道最重要的问题，收到回答后再决定是否继续。');
+  if (width > 1 && LIMIT - answers.length >= 2) {
     instruction.push('两题互不依赖且值得分别探究时，可另填整数 also 指向另一个问题。两位成员不会看到彼此的答案。');
   }
   instruction.push('还可提问' + (LIMIT - answers.length) + '次。');
   if (answers.length) instruction.push('已有充分依据时返回 {"action":"finish","candidate":"完整候选","reason":"依据和未决取舍"}。');
   if (answers.length >= LIMIT) instruction.push('本轮必须 finish 或 gap。');
-  return [...instruction, JSON.stringify({ goal: prompt, answers })].join('\n');
+  const deferred = state.decisions.at(-1)?.deferred;
+  return [...instruction, JSON.stringify({ goal: prompt, answers, deferred })].join('\n');
 }
 
 export function nextTurn(ctx, state) {
@@ -90,8 +101,9 @@ export function nextTurn(ctx, state) {
   const question = assigned[count];
   if (state.stop && !(ctx.independent && question)) return null;
   if (!question) {
-    return { stage: 'plan-' + state.decisions.length, role: 'planner', pin: state.steps[0]?.member ?? ctx.lead,
-      prompt: planningBrief(ctx.prompt, state) };
+    const width = ctx.capacity();
+    return { stage: 'plan-' + state.decisions.length, width, role: 'planner', pin: state.steps[0]?.member ?? ctx.lead,
+      prompt: planningBrief(ctx.prompt, state, width) };
   }
   const sibling = state.steps.at(-1).stage.startsWith('answer-');
   const avoid = [state.steps[0].family];

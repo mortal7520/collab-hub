@@ -21,6 +21,10 @@ export function channelAllowed(agent, caps) {
     caps.includes(cap) || (cap === 'remote_relay' && caps.includes('isolated_bot')));
 }
 
+export function subscriptionUnavailable(driver, code, detail) {
+  return driver === 'claude-cli' && code === 'PROVIDER_TURN_FAILED' && CLAUDE_SUBSCRIPTION.test(detail);
+}
+
 function probeDenied(agent, day, cutoff, now) {
   const probe = agent.last_probe_at;
   return probe >= day && probe <= now && (SUBSCRIPTION_ERROR.test(agent.last_error) ||
@@ -86,8 +90,7 @@ export function recentEvidence(db, agent, role, now, matchesDomain = null) {
     const short = row.event_at >= cutoff;
     if (short && ['PROVIDER_TURN_FAILED', 'MUSE_ERROR'].includes(code) && ++turnFailures >= 3) return { blocked: true };
     if (AUTH_CODES.has(code) && (short || code.startsWith('SUBSCRIPTION_'))) return { blocked: true };
-    if (agent.driver === 'claude-cli' && code === 'PROVIDER_TURN_FAILED' &&
-        CLAUDE_SUBSCRIPTION.test(row.detail)) return { blocked: true };
+    if (subscriptionUnavailable(agent.driver, code, row.detail)) return { blocked: true };
     if ((!code || /^(?:CLI_EXIT_FAILED|EXEC_FAILED|ENGINE_FAILED|AGY_NATIVE_FAILED|DSH_RUN_FAILED|AUTH_ERROR)$/.test(code)) &&
         (SUBSCRIPTION_ERROR.test(row.detail) || (short && LOGIN_ERROR.test(row.detail)))) return { blocked: true };
   }

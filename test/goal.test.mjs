@@ -330,3 +330,34 @@ test('two independently assigned questions share the same plan but not answers o
     assert.equal(turns.length,count);
   }
 });
+
+test('a confirmed subscription failure preserves independent work and the next plan sees actual capacity', async t => {
+  const { db, opts } = fixture(t);
+  const plan = JSON.stringify({action:'ask',criterion:'evidence',reason:'separate issues',
+    questions:['backend SQLite','other issue'],next:0,also:1});
+  const turns = [];
+  const job = {...opts, reviewer:'auto', team:true, requestId:'new-failure', testExecutor:async(a,o)=>{
+    turns.push({id:a.id, prompt:o.prompt});
+    if (a.id === 'claude') throw Object.assign(new Error("Claude Code can't use your Claude subscription"),{code:'PROVIDER_TURN_FAILED'});
+    if (a.id === 'agy') return {ok:true,text:'independent answer'};
+    return {ok:true,text:turns.length===3 ? JSON.stringify({action:'finish',candidate:'ready',reason:'sufficient'}) : plan};
+  }};
+  const failed = await runGoal(db,job);
+  assert.deepEqual(turns.map(x=>x.id),['codex','claude','agy']);
+  assert.equal(failed.status,'incomplete');
+  assert.equal(failed.stop,'PROVIDER_TURN_FAILED');
+  assert.deepEqual(failed.graph.branches,[failed.steps[2].task_id]);
+  assert.match(turns[2].prompt,/other issue/);
+  assert.doesNotMatch(turns[2].prompt,/backend SQLite/);
+  const next={...job,requestId:'after-failure'};
+  assert.equal((await runGoal(db,{...next,execute:false})).question_capacity,1);
+  turns.length=0;
+  const ready=await runGoal(db,next);
+  assert.equal(ready.status,'candidate');
+  assert.deepEqual(turns.map(x=>x.id),['codex','agy','codex']);
+  assert.doesNotMatch(turns[0].prompt,/also/);
+  assert.match(turns[2].prompt,/"deferred":\["other issue"\]/);
+  assert.deepEqual(ready.decisions[0].selected,['backend SQLite']);
+  assert.deepEqual((await runGoal(db,next)).decisions,ready.decisions);
+  assert.equal(turns.length,3);
+});
