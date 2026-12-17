@@ -1503,7 +1503,7 @@ async function reviewResults(db, run, ctx) {
   if (!result.ok || !ctx.prepareTeam || allTasks.length < 2) return result;
   const integration = await checkComposition(db, allTasks, ctx.dir, (cmd, sandboxProfile, cwd) =>
     buildVerifyCiRunner(cmd, { sandboxProfile, cfg:ctx.cfg })({worktree_path:cwd}, 2));
-  if (['failed','checking'].includes(integration.status)) return { ...result, ok:false, merge_status:'blocked', integration };
+  if (integration.cleanup_error || ['failed','checking'].includes(integration.status)) return { ...result, ok:false, merge_status:'blocked', integration };
   return { ...result, integration };
 }
 

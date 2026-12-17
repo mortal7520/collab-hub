@@ -51,7 +51,7 @@ function workProgress(db, project, id) {
   const usable = branches.filter(b => b.candidate).length;
   const active = branches.filter(b => ['running','finalizing','dispatched'].includes(b.status) || b.review === 'in_progress').length;
   const integration = compositionReport(db,tasks,branches);
-  const status = integration?.status === 'failed' ? 'integration_failed' : active || integration?.status === 'checking' ? 'working' : usable === branches.length ? 'reviewed' : usable ? 'partial' : 'incomplete';
+  const status = integration?.cleanup_error ? 'cleanup_failed' : integration?.status === 'failed' ? 'integration_failed' : active || integration?.status === 'checking' ? 'working' : usable === branches.length ? 'reviewed' : usable ? 'partial' : 'incomplete';
   return { ...base, status, active, usable, ...(integration && {integration}), plan_id: team.request_id,
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
 }

@@ -77,8 +77,12 @@ export function delegationReport(db, task) {
 // A repair uses one round in the parent and one in its child (maxCiRounds: 1).
 // Count actual executions across that lineage, never infer a round from a new ID.
 function checkBudget(task, chosen) {
-  const used = task.ci_round + (chosen.parent_id ? chosen.ci_round : 0);
-  return used < MAX_CI_ROUNDS && used < task.max_ci_rounds && chosen.ci_round < chosen.max_ci_rounds;
+  const originalRounds = task.ci_round;
+  const revisionRounds = chosen.parent_id ? chosen.ci_round : 0;
+  // Only the selected version would run again. Its local ceiling and the
+  // total path ceiling must both have room for exactly one more execution.
+  return originalRounds + revisionRounds + 1 <= MAX_CI_ROUNDS &&
+    originalRounds <= task.max_ci_rounds && chosen.ci_round + 1 <= chosen.max_ci_rounds;
 }
 
 function loadInputs(db, tasks, dir) {
@@ -139,7 +143,7 @@ export async function checkComposition(db, tasks, dir, runner) {
     result = {status:'failed',code:err.code || 'COMPOSITION_FAILED'};
   } finally {
     try { if (root) fs.rmSync(root,{recursive:true,force:true,maxRetries:3}); }
-    catch { result = {status:'failed',code:'COMPOSITION_CLEANUP_FAILED'}; }
+    catch { result.cleanup_error = 'COMPOSITION_CLEANUP_FAILED'; }
   }
   runInTx(db, () => {
     const row = kvGet(db,key);
