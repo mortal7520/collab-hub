@@ -30,108 +30,52 @@ function parseCheckSpec(spec) {
 }
 
 function isValidHeaderText(value) {
-  return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
+  return typeof value === 'string' && value.trim() && value.isWellFormed() && !CONTROL_CHAR_RE.test(value);
 }
 
 function parsePublicHeader(bytes) {
-  const probe = bytes.subarray(0, MAX_HEADER_BYTES + 2);
-  const lfIdx = probe.indexOf(0x0a);
-  let lineEnd = lfIdx === -1 ? probe.length : lfIdx;
-  if (lfIdx !== -1 && lineEnd > 0 && probe[lineEnd - 1] === 0x0d) {
-    lineEnd -= 1;
-  }
-  if (lineEnd < HEADER_PREFIX.length || lineEnd > MAX_HEADER_BYTES) {
-    return null;
-  }
-  let line;
+  const first = bytes.subarray(0, MAX_HEADER_BYTES + 2);
+  const lf = first.indexOf(10);
+  const end = lf < 0 ? first.length : lf - Number(first[lf - 1] === 13);
+  if (end > MAX_HEADER_BYTES) return null;
   try {
-    line = UTF8_DECODER.decode(probe.subarray(0, lineEnd));
-  } catch {
-    return null;
-  }
-  if (!line.startsWith(HEADER_PREFIX)) return null;
-  const jsonText = line.slice(HEADER_PREFIX.length);
-  if (!jsonText.startsWith('{') || !jsonText.endsWith('}') || /[\r\u2028\u2029]/.test(jsonText)) {
-    return null;
-  }
-  let payload;
-  try {
-    payload = JSON.parse(jsonText);
-  } catch {
-    return null;
-  }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return null;
-  }
-  const keys = Object.keys(payload);
-  if (keys.length !== 2 || !Object.hasOwn(payload, 'description') || !Object.hasOwn(payload, 'rules')) {
-    return null;
-  }
-  if (!isValidHeaderText(payload.description)) {
-    return null;
-  }
-  if (!Array.isArray(payload.rules) || payload.rules.length < 1 || payload.rules.length > MAX_FAILED_IDS) {
-    return null;
-  }
-  for (const rule of payload.rules) {
-    if (!isValidHeaderText(rule)) return null;
-  }
-  return { description: payload.description, rules: [...payload.rules] };
+    const line = UTF8_DECODER.decode(first.subarray(0, end));
+    if (!line.startsWith(HEADER_PREFIX) || CONTROL_CHAR_RE.test(line)) return null;
+    const value = JSON.parse(line.slice(HEADER_PREFIX.length));
+    if (value && Object.hasOwn(value, 'description') && Object.hasOwn(value, 'rules') &&
+        Object.keys(value).length === 2 && isValidHeaderText(value.description) &&
+        Array.isArray(value.rules) && value.rules.length && value.rules.length <= MAX_FAILED_IDS &&
+        value.rules.every(isValidHeaderText)) return { description: value.description, rules: value.rules };
+  } catch { /* No readable public declaration. Named checks still work. */ }
+  return null;
 }
 
-function resolveCheckFile(cfg, name, rootReal = null) {
+// Read once. Never import a host module or run its dependencies to discover its contract.
+function readCheck(cfg, name, discovery) {
   const rel = 'local/goal-checks/' + name + '.mjs';
   const file = validateSandboxPath(rel, cfg.appRoot).canonical;
-  const resolvedRoot = rootReal ?? fs.realpathSync(cfg.appRoot);
-  if (path.relative(resolvedRoot, file).split(path.sep).join('/') !== rel || !fs.existsSync(file)) {
-    return null;
-  }
-  const stat = fs.statSync(file);
-  return stat.isFile() ? { file, stat } : null;
-}
-
-function readExactUpTo(fd, maxBytes) {
-  const chunks = [];
-  let total = 0;
-  const bufSize = Math.min(maxBytes, 16384);
-  while (total < maxBytes) {
-    const chunk = Buffer.allocUnsafe(Math.min(bufSize, maxBytes - total));
-    const n = fs.readSync(fd, chunk, 0, chunk.length, null);
-    if (n === 0) break;
-    chunks.push(n === chunk.length ? chunk : chunk.subarray(0, n));
-    total += n;
-  }
-  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-}
-
-function readDiscoveryEntry(cfg, name, pin, rootReal) {
-  let fd = -1;
+  const missing = () => makeError('CHECK_UNAVAILABLE', 'Requested host check is not installed.');
+  if (path.relative(fs.realpathSync(cfg.appRoot), file).split(path.sep).join('/') !== rel ||
+      !fs.existsSync(file) || !fs.statSync(file).isFile()) throw missing();
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
-    const resolved = resolveCheckFile(cfg, name, rootReal);
-    if (!resolved || resolved.stat.size > MAX_DISCOVERY_BYTES) return null;
-    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
-    fd = fs.openSync(resolved.file, openFlags);
-    const fst = fs.fstatSync(fd);
-    if (!fst.isFile() || fst.size > MAX_DISCOVERY_BYTES) return null;
-    const head = readExactUpTo(fd, MAX_HEADER_BYTES + 2);
-    const header = parsePublicHeader(head);
-    if (!header) return null;
-    let bytes = head;
-    if (head.length === MAX_HEADER_BYTES + 2) {
-      const rest = readExactUpTo(fd, MAX_DISCOVERY_BYTES - head.length + 1);
-      if (head.length + rest.length > MAX_DISCOVERY_BYTES) return null;
-      if (rest.length > 0) bytes = Buffer.concat([head, rest], head.length + rest.length);
-    }
-    const revision = sha256Hex(bytes);
-    if (revision !== pin) return null;
-    return { name, revision, description: header.description, rules: header.rules };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== -1) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw missing();
+    if (!discovery) return fs.readFileSync(fd);
+    if (stat.size > MAX_DISCOVERY_BYTES) throw missing();
+    const buf = Buffer.alloc(stat.size + 1);
+    if (fs.readSync(fd, buf) !== stat.size) throw missing();
+    return buf.subarray(0, stat.size);
+  } finally { fs.closeSync(fd); }
+}
+
+function pinnedCheck(cfg, name, discovery = false) {
+  const bytes = readCheck(cfg, name, discovery);
+  const revision = sha256Hex(bytes);
+  if (revision !== process.env[pinEnvKey(name)]) {
+    throw makeError('CHECK_NOT_PINNED', 'Host check does not match its configured SHA-256.');
   }
+  return { bytes, revision, header: parsePublicHeader(bytes) };
 }
 
 function unavailable(sha256 = '') {
@@ -198,33 +142,16 @@ export function parseCheckResult(res, sha256) {
 }
 
 export function listChecks(cfg) {
-  if (!cfg || typeof cfg.appRoot !== 'string' || !cfg.appRoot) return [];
-  let rootReal;
-  try {
-    rootReal = fs.realpathSync(cfg.appRoot);
-  } catch {
-    return [];
-  }
-
-  const candidates = [];
-  const seenNames = new Set();
-  for (const key of Object.keys(process.env)) {
-    const match = PIN_ENV_RE.exec(key);
-    if (!match) continue;
-    const pin = process.env[key];
-    if (typeof pin !== 'string' || !SHA256_HEX_RE.test(pin)) continue;
-    const name = match[1].toLowerCase().replaceAll('_', '-');
-    if (seenNames.has(name)) continue;
-    seenNames.add(name);
-    candidates.push({ name, pin });
-  }
-  candidates.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
   const catalog = [];
-  for (const { name, pin } of candidates) {
+  for (const key of Object.keys(process.env).sort()) {
+    const match = PIN_ENV_RE.exec(key);
+    if (!match || !SHA256_HEX_RE.test(process.env[key])) continue;
+    const name = match[1].toLowerCase().replaceAll('_', '-');
+    try {
+      const { revision, header } = pinnedCheck(cfg, name, true);
+      if (header) catalog.push({ name, revision, ...header });
+    } catch { /* Missing, stale and private entries do not affect other methods. */ }
     if (catalog.length >= MAX_CATALOG_ENTRIES) break;
-    const entry = readDiscoveryEntry(cfg, name, pin, rootReal);
-    if (entry) catalog.push(entry);
   }
   return catalog;
 }
@@ -237,18 +164,10 @@ export function loadCheck(cfg, name) {
     throw makeError('INVALID_CHECK', 'Expected a host check name.');
   }
   const { name: checkName, expectedRevision } = parsed;
-  const resolved = resolveCheckFile(cfg, checkName);
-  if (!resolved) {
-    throw makeError('CHECK_UNAVAILABLE', 'Requested host check is not installed.');
-  }
-  const bytes = fs.readFileSync(resolved.file);
-  const revision = sha256Hex(bytes);
-  const pin = process.env[pinEnvKey(checkName)];
-  if (revision !== pin) throw makeError('CHECK_NOT_PINNED', 'Host check does not match its configured SHA-256.');
+  const { bytes, revision, header } = pinnedCheck(cfg, checkName);
   if (expectedRevision && revision !== expectedRevision) {
     throw makeError('CHECK_REVISION_CHANGED', 'Requested host check revision does not match installed revision.');
   }
-  const header = parsePublicHeader(bytes);
   const run = async text => {
     const room = fs.mkdtempSync(path.join(cfg.dataDir, 'evaluate-'));
     try {

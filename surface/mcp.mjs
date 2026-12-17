@@ -2,6 +2,7 @@ import readline from 'node:readline';
 import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
 import { runGoal } from '../core/goal.mjs';
+import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
@@ -22,6 +23,7 @@ const MCP_TOOLS = Object.freeze([
       properties: {
         project_dir: { type: 'string', description: 'Restrict task receipts and counts to this project and omit approvals.' },
         details: { type: 'boolean', description: 'Include full private records only when project_dir is absent.' },
+        checks_only: { type: 'boolean', description: 'Return only published output checks, version hashes and numbered rules. No execution or health probe.' },
         verify_tools: { type: 'boolean', description: 'Run live OSS binary verification.' },
         reconcile: { type: 'boolean', description: 'Run async orphan/cooldown reconciliation before reporting.' },
       },
@@ -36,7 +38,7 @@ const MCP_TOOLS = Object.freeze([
         prompt: { type: 'string' },
         goal: { type: 'string', description: 'For read-only team writing or decisions, supply goal instead of prompt, with project_dir and request_id. Optional member and reviewer_member. Returns a candidate for verification. Repeat intact to inspect.' },
         reviewer_member: { type: 'string', description: 'Independent contributor for goal only.' },
-        output_check: { type: 'string', description: 'Host-pinned professional check for goal. Verify the first output and request a cross-family repair only when necessary.' },
+        output_check: { type: 'string', description: 'Host check for goal. Discover via collab_status(checks_only=true). Use name@revision to bind the listed rules.' },
         draft: { type: 'string', description: 'Existing material to check first. With goal and output_check only. If it fails, member may revise once.' },
         resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
         request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
@@ -129,6 +131,7 @@ const MCP_TOOLS = Object.freeze([
 ]);
 
 async function handleStatus(db, args, cfg) {
+  if (args.checks_only === true) return { output_checks: listChecks(cfg) };
   const rec = args.reconcile ? await reconcileOnce(db, { cfg }) : null;
   const tools = args.verify_tools ? verifyTools({ cfg, writeStatus: false }) : null;
   const mail = await checkMailHubAvailable(cfg);

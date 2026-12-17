@@ -1,6 +1,7 @@
 import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
 import { runGoal } from '../core/goal.mjs';
+import { listChecks } from '../core/delivery.mjs';
 import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
@@ -32,7 +33,7 @@ const DB_COMMANDS = Object.freeze({
     member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
     execute: f.execute === true, cfg,
   }),
-  status: (db, _sub, f, cfg) => ({
+  status: (db, _sub, f, cfg) => f['checks-only'] === true ? { output_checks: listChecks(cfg) } : ({
     version: PKG_VERSION, db: cfg.dbPath,
     agents: agentAvailability(db), local_surfaces: probeLocalSurfaces(cfg), sandbox: probeSandbox(cfg),
     cooldowns: db.prepare('SELECT * FROM cooldowns').all(),

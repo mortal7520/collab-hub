@@ -1,9 +1,12 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import assert from 'node:assert/strict';
 import {openDb} from '../core/db.mjs';
 import {sha256Hex, resolveRuntimeConfig} from '../core/config.mjs';
 import {runGoal} from '../core/goal.mjs';
-import {parseCheckResult, loadCheck} from '../core/delivery.mjs';
+import {parseCheckResult, loadCheck, listChecks} from '../core/delivery.mjs';
 import {handleMcpJsonRpc} from '../surface/mcp.mjs';
 
 function lab(t, initialOutput = 'first') {
@@ -140,4 +143,65 @@ test('failed retries, missing tools and supplied material leave verified reminde
   const next=await runGoal(db,{...opts,requestId:'after'});
   assert.deepEqual(next.method.focus,[2]);
   assert.deepEqual((await runGoal(db,{...opts,requestId:'clean'})).method.focus,[]);
+});
+
+test('discover only explicit pinned descriptions, without dispatch, imports or unrelated status', async t=>{
+  const appRoot=fs.mkdtempSync(path.join(os.tmpdir(),'catalog-'));
+  const dir=path.join(appRoot,'local','goal-checks');
+  fs.mkdirSync(dir,{recursive:true});
+  const cfg={...resolveRuntimeConfig(),appRoot};
+  const db=openDb(':memory:');
+  const description='Check recorded durations';
+  const rules=['Unique entries','Sum the durations'];
+  const header='// @collab-check '+JSON.stringify({description,rules});
+  const install=(name,first,pinned=true)=>{
+    const key='COLLAB_HUB_CHECK_'+name.toUpperCase().replaceAll('-','_')+'_SHA256';
+    const old=process.env[key];
+    const bytes=first+'\r\nthrow Error("do not publish private code");\n';
+    fs.writeFileSync(path.join(dir,name+'.mjs'),bytes);
+    const revision=sha256Hex(bytes);
+    if(pinned) process.env[key]=revision;
+    t.after(()=>{if(old===undefined) delete process.env[key];else process.env[key]=old;});
+    return revision;
+  };
+  t.after(()=>{db.close();fs.rmSync(appRoot,{recursive:true,force:true});});
+  const name='day-book';
+  const revision=install(name,header);
+  install('unpublished','// ordinary host checker');
+  install('untrusted',header,false);
+  install('too-big',header+'\n'+'a'.repeat(256*1024));
+  install('malformed','// @collab-check {"description":"oops","rules":[]}');
+  install('mismatch',header);
+  fs.appendFileSync(path.join(dir,'mismatch.mjs'),'changed');
+  install('surplus','// @collab-check {"description":"x","rules":["one"],"extra":true}');
+  install('multiline','// @collab-check '+JSON.stringify({description:'A\nB',rules}));
+  install('oversize','// @collab-check '+JSON.stringify({description:'长'.repeat(500),rules}));
+  const result=await handleMcpJsonRpc(db,{id:7,method:'tools/call',params:{name:'collab_status',
+    arguments:{checks_only:true}}},cfg);
+  assert.deepEqual(JSON.parse(result.result.content[0].text),{output_checks:[{name,revision,description,rules}]});
+  assert.equal(loadCheck(cfg,'unpublished').name,'unpublished');
+  assert.equal(loadCheck(cfg,name+'@'+revision).name,name);
+  assert.throws(()=>loadCheck(cfg,name+'@bad'),{code:'INVALID_CHECK'});
+  assert.throws(()=>loadCheck(cfg,name+'@'+'a'.repeat(64)),{code:'CHECK_REVISION_CHANGED'});
+  assert.throws(()=>loadCheck(cfg,'mismatch'),{code:'CHECK_NOT_PINNED'});
+  const names=Array.from({length:17},(_,i)=>'item-'+String(i).padStart(2,'0'));
+  for (const key of names.slice().reverse()) install(key,header);
+  assert.deepEqual(listChecks(cfg).map(c=>c.name),[name,...names.slice(0,15)]);
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,0);
+});
+
+test('carry the selected rule meanings into both generation and correction, never into replay',async t=>{
+  const {db,opts,inputs}=lab(t);
+  const original=opts.checkProvider;
+  const job={...opts,checkProvider:(...args)=>({...original(...args),description:'Ledger checks',rules:['Valid rows','Valid sum']})};
+  const r=await runGoal(db,job);
+  assert.equal(r.output,'fixed');
+  assert.equal(inputs.length,2);
+  for(const input of inputs){
+    assert.match(input.prompt,/Ledger checks/);
+    assert.match(input.prompt,/\[2,"Valid sum"\]/);
+  }
+  const stored=await runGoal(db,{...job,checkProvider:()=>assert.fail('unexpected re-resolution')});
+  assert.equal(stored.inspection_only,true);
+  assert.equal(inputs.length,2);
 });
