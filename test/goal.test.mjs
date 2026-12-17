@@ -4,7 +4,7 @@ import { openDb } from '../core/db.mjs';
 import { runGoal } from '../core/goal.mjs';
 import { runDbCommand } from '../bin/cli-commands.mjs';
 import { handleMcpJsonRpc } from '../surface/mcp.mjs';
-import { resolveRuntimeConfig } from '../core/config.mjs';
+import { resolveRuntimeConfig, sha256Hex } from '../core/config.mjs';
 
 function fixture(t) {
   const db = openDb(':memory:');
@@ -553,15 +553,38 @@ test('a sealed team decision keeps a literal body out of the control fields', as
     'confirmed', frame];
   const job = { ...opts, team: true, testExecutor: async () => ({ ok: true, text: replies.shift() }) };
   const r = await runGoal(db, job);
+  const expected = { task_id: r.steps.at(-1).task_id, sha256: sha256Hex(body) };
+  assert.equal(r.status, 'candidate');
   assert.equal(r.output, body);
   assert.equal(r.accepted, false);
   assert.equal(r.steps.length, 3);
-  assert.equal((await runGoal(db, job)).output, body);
+  assert.deepEqual(r.graph.candidate, expected);
+  assert.equal(r.graph.artifacts.at(-1).sha256, sha256Hex(frame));
+  assert.notEqual(r.graph.candidate.sha256, r.graph.artifacts.at(-1).sha256);
+  assert.notEqual(r.graph.candidate.sha256, sha256Hex(body.replaceAll('\r\n', '\n')));
+  assert.doesNotMatch(JSON.stringify(r.graph), /note|中文/);
+  const replay = await runGoal(db, job);
+  assert.equal(replay.output, body);
+  assert.deepEqual(replay.graph.candidate, expected);
+  const jsonReplies = [JSON.stringify({ action:'ask', questions:['legacy?'], next:0, criterion:'scope', reason:'check' }),
+    'ok', JSON.stringify({ action:'finish', candidate:'legacy\r\nbody', reason:'verified' })];
+  const jsonJob = { ...opts, requestId: 'json-candidate', team: true, testExecutor: async () => ({ ok: true, text: jsonReplies.shift() }) };
+  const embedded = await runGoal(db, jsonJob);
+  assert.equal(embedded.status, 'candidate');
+  assert.equal(embedded.output, 'legacy\r\nbody');
+  assert.equal(embedded.accepted, false);
+  assert.equal(Object.hasOwn(embedded.graph, 'candidate'), false);
   db.exec("UPDATE kv SET value_json=json_remove(value_json,'$.framed') WHERE key LIKE 'goal:%'");
   const legacy = await runGoal(db, job);
   assert.equal(legacy.inspection_only, true);
   assert.equal(legacy.stop, 'INCOMPLETE_PLAN');
   assert.equal(legacy.output, null);
+  assert.equal(Object.hasOwn(legacy.graph, 'candidate'), false);
+  const oldRecord = await runGoal(db, jsonJob);
+  assert.equal(oldRecord.inspection_only, true);
+  assert.equal(oldRecord.status, 'candidate');
+  assert.equal(oldRecord.output, 'legacy\r\nbody');
+  assert.equal(Object.hasOwn(oldRecord.graph, 'candidate'), false);
 });
 
 test('malformed headers and mixed candidates cannot produce team candidates', async t => {
