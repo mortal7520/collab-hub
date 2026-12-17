@@ -54,7 +54,7 @@ export function classifyPromptIntent(promptText, client = 'claude') {
   }
   for (const [member, re] of MEMBER_PATTERNS) {
     if (re.test(text)) {
-      const gateNote = member === 'dots' ? ' Live GitHub issue publication requires Tier-2 external_send approval. The dry_run option is preview only.' : '';
+      const gateNote = member === 'dots' ? ' Tier-2 external_send requires an installed operator. A task cannot grant issue publication. Use dry_run for previews.' : '';
       return advisory(text, 'delegate',
         `For authorized delegation, collab_run(member="${member}") keeps the member pinned and records durable checkpoints.${gateNote} ${DELEGATE_GUIDANCE}`, member);
     }
@@ -109,7 +109,7 @@ function projectReceipts(db, project) {
 }
 
 function readDbSummaryReadOnly(cfg, project) {
-  const empty = { agents_online: 0, agents_total: 0, active_tasks: 0, unresolved: 0, pending_approvals: 0, cooldowns: 0 };
+  const empty = { agents_online: 0, agents_total: 0, active_tasks: 0, unresolved: 0, cooldowns: 0 };
   if (!cfg.dbPath || !fs.existsSync(cfg.dbPath)) return empty;
   let db = null;
   try {
@@ -118,11 +118,10 @@ function readDbSummaryReadOnly(cfg, project) {
     const agents = db.prepare('SELECT status FROM agents WHERE enabled = 1').all();
     const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE ${ONGOING}) AS active_tasks,
       COUNT(*) FILTER (WHERE remote_active = 1 AND NOT (${ONGOING})) AS unresolved FROM tasks`).get();
-    const pending = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND expires_at > ?").get(nowIso()).n;
     const cooldowns = db.prepare('SELECT COUNT(*) AS n FROM cooldowns WHERE until_at > ?').get(nowIso()).n;
     return {
       agents_online: agents.filter((a) => a.status === 'online').length,
-      agents_total: agents.length, ...counts, pending_approvals: pending, cooldowns,
+      agents_total: agents.length, ...counts, cooldowns,
       ...(project && { receipts: projectReceipts(db, project) }),
     };
   } catch { return empty; }
@@ -229,7 +228,7 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
     const summary = readDbSummaryReadOnly(cfg, sessionProject(stdinText, cwd));
     const ultra = await runUltraBurnBrief(cfg, 650);
     const lines = [
-      `[CollabHub v${PKG_VERSION} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | unresolved=${summary.unresolved} | approvals=${summary.pending_approvals} | cooldowns=${summary.cooldowns}]`,
+      `[CollabHub v${PKG_VERSION} | engines=${summary.agents_online}/${summary.agents_total} | active=${summary.active_tasks} | unresolved=${summary.unresolved} | cooldowns=${summary.cooldowns}]`,
       'On continuation, honor the user’s latest decisions and rejections. Never revive work from references alone.',
     ];
     if (summary.receipts?.length) {
@@ -249,7 +248,7 @@ export function runStatuslineHud({ format = 'statusline', cfg = resolveRuntimeCo
   try {
     const s = readDbSummaryReadOnly(cfg);
     if (format === 'json') return JSON.stringify({ version: PKG_VERSION, ...s });
-    return `CollabHub v${PKG_VERSION} | engines ${s.agents_online}/${s.agents_total} | active ${s.active_tasks} | approvals ${s.pending_approvals}${s.cooldowns ? ` | cd ${s.cooldowns}` : ''}`;
+    return `CollabHub v${PKG_VERSION} | engines ${s.agents_online}/${s.agents_total} | active ${s.active_tasks}${s.cooldowns ? ` | cd ${s.cooldowns}` : ''}`;
   } catch {
     return `CollabHub v${PKG_VERSION} | offline`;
   }

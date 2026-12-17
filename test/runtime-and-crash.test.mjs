@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decideApproval } from '../core/gates.mjs';
 import { resolveRuntimeConfig } from '../core/config.mjs';
 import { listAgents, openDb, setCooldown } from '../core/db.mjs';
 import { runGeminiCliTurn } from '../drivers/cli.mjs';
@@ -221,7 +220,7 @@ test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, 
   let ghCalled = false;
   await assert.rejects(
     () => runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: false, execRunner: async () => { ghCalled = true; return { code: 0, stdout: '', stderr: '' }; } }),
-    (err) => err.code === 'APPROVAL_REQUIRED' && Boolean(err.approval_id),
+    (err) => err.code === 'DELIVERY_NOT_AUTHORIZED' && Boolean(err.approval_id),
   );
   assert.equal(ghCalled, false);
   const dry = await runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'investigate issue', repoName: 'mortal7520/collab-hub', dryRun: true });
@@ -262,7 +261,7 @@ test('Task 2: seeds all 10 engines, preserves cloud remote tasks across reboot, 
   db.close();
 });
 
-test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-attach, Dots needs_human->approve->resume, and codexCloudEnvId config', async () => {
+test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-attach, Dots unauthorized delivery is terminal, and codexCloudEnvId config', async () => {
   // #1 & #4: Gemini passes multi-line/metachar prompt via stdin (never argv) and uses --resume (not --session-file)
   let gemCall = null;
   const nastyPrompt = '- bullet 1\n& calc.exe | echo %PATH% > evil';
@@ -312,7 +311,7 @@ test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-
   assert.equal(submitCount, 1, 'resume MUST NOT re-submit cloud task');
   assert.equal(pollCount, 1, 'resume MUST poll via externalId');
 
-  // #3: Dots APPROVAL_REQUIRED transitions task to needs_human (resumable), then human approve + resume with approvalId succeeds
+  // Untrusted task text and a prior blocked record cannot grant an issue send.
   const dotsTask = createTask(db, { prompt: 'investigate regression', member: 'dots' });
   const blocked = await executeTask(db, dotsTask.id, {
     testExecutor: async (_agent, opts) => runDotsGithubTurn(db, {
@@ -321,20 +320,13 @@ test('Final Fix #1-#5: safe stdin/flags, dispatched cloud lifecycle + resume re-
       execRunner: async () => ({ code: 0, stdout: 'https://github.com/mortal7520/collab-hub/issues/99\n', stderr: '' }),
     }),
   });
-  assert.equal(blocked.status, 'needs_human', 'APPROVAL_REQUIRED must pause task in needs_human');
-  const aprRow = db.prepare("SELECT id FROM approvals WHERE status = 'pending' AND action = 'external_send' ORDER BY created_at DESC LIMIT 1").get();
-  assert.ok(aprRow?.id);
-  decideApproval(db, aprRow.id, { decision: 'approve', verifiedActor: 'human:ui' });
-  const approvedRun = await executeTask(db, dotsTask.id, {
-    approvalId: aprRow.id,
-    testExecutor: async (_agent, opts) => runDotsGithubTurn(db, {
-      cwd: os.tmpdir(), prompt: opts.prompt, repoName: 'mortal7520/collab-hub',
-      approvalId: opts.approvalId, dryRun: opts.dryRun,
-      execRunner: async () => ({ code: 0, stdout: 'https://github.com/mortal7520/collab-hub/issues/99\n', stderr: '' }),
-    }),
-  });
-  assert.equal(approvedRun.status, 'dispatched');
-  assert.equal(approvedRun.external_id, '99');
+  assert.equal(blocked.status, 'failed');
+  assert.equal(blocked.error_code, 'DELIVERY_NOT_AUTHORIZED');
+  assert.equal(Number(blocked.remote_active), 0);
+  const row = db.prepare("SELECT id FROM approvals WHERE status = 'blocked' AND action = 'external_send'").get();
+  assert.ok(row);
+  await assert.rejects(runDotsGithubTurn(db, { cwd: os.tmpdir(), prompt: 'new target', repoName: 'mortal7520/collab-hub',
+    approvalId: row.id, execRunner: () => assert.fail('No external call') }), /Scope changed|Historical records/);
 
   // #5: resolveRuntimeConfig loads codexCloudEnvId from integrations.json
   const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-cfg-'));

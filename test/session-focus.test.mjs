@@ -51,7 +51,8 @@ test('SessionStart scopes receipts across CLI clients', async t => {
     assert.deepEqual(cli(client, payload), out, client);
     const text = client === 'antigravity' ? out.injectSteps[0].systemMessage.systemMessage :
       ['claude', 'gemini'].includes(client) ? out.hookSpecificOutput.additionalContext : out.additionalContext;
-    assert.match(text, /active=7 .*unresolved=1 .*approvals=1/);
+    assert.match(text, /active=7 .*unresolved=1/);
+    assert.doesNotMatch(text, /approvals=/);
     assert.match(text, /latest decisions and rejections.*references/i);
     assert.doesNotMatch(text, /PRIVATE|Tools \(|auto-route active|--execute/i);
     assert.deepEqual(text.match(/t_\w+ \w+ \w+/g), [

@@ -29,17 +29,12 @@ function seed(db) {
 
 function checkSafe(data, scoped = false) {
   assert.doesNotMatch(JSON.stringify(data), /PRIVATE/);
-  assert.deepEqual({ ...data.counts }, { active: scoped ? 0 : 3, uncertain: 1, pending: scoped ? 0 : 1 });
+  assert.deepEqual({ ...data.counts }, { active: scoped ? 0 : 3, uncertain: 1, pending: 0 });
   assert.equal(data.recent_tasks.length, scoped ? 1 : 15);
   assert.deepEqual(Object.keys(data.recent_tasks[0]).sort(),
     ['ci_round', 'error_code', 'id', 'member', 'remote_active', 'role', 'status', 'updated_at']);
-  if (scoped) {
-    assert.equal(data.recent_tasks[0].id, 'mine');
-    assert.deepEqual(data.pending_approvals, []);
-  } else {
-    assert.deepEqual(data.pending_approvals.map(a => a.id), ['live']);
-    assert.deepEqual(Object.keys(data.pending_approvals[0]).sort(), ['action', 'expires_at', 'id', 'status']);
-  }
+  if (scoped) assert.equal(data.recent_tasks[0].id, 'mine');
+  assert.deepEqual(data.pending_approvals, []);
 }
 
 test('receipt queries scope before limiting and fail closed for invalid filters', t => {
@@ -79,7 +74,7 @@ test('CLI and MCP status require explicit unscoped details and preserve poll', a
   checkSafe(await rpc({ details: true, project_dir: filter }), true);
   for (const full of [cli('status', '--details'), await rpc({ details: true })]) {
     assert.equal(full.recent_tasks[0].prompt, 'PRIVATE');
-    assert.deepEqual(full.pending_approvals.map(a => a.payload.key), ['PRIVATE']);
+    assert.deepEqual(full.pending_approvals, []);
   }
   assert.equal(cli('poll').tasks[0].prompt, 'PRIVATE');
   assert.equal((await rpc({ task_id: 'mine' }, 'collab_poll')).task.prompt, 'PRIVATE');

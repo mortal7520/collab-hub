@@ -1,7 +1,7 @@
 import { recentEvidence } from '../drivers/routing.mjs';
 import { REMOTE_ACTIVE_SQL, getActiveCooldown, listAgents } from './db.mjs';
 import path from 'node:path';
-import { nowIso, safeJsonParse } from './config.mjs';
+import { nowIso } from './config.mjs';
 import { listTasks } from './runtime.mjs';
 
 export const ACTIVE_TASK_SQL = "status IN ('running', 'dispatched', 'finalizing')";
@@ -37,15 +37,8 @@ export function receiptSummary(db, { project_dir, details } = {}) {
     SELECT id, member, status, role, updated_at, ci_round, error_code, ${REMOTE_ACTIVE_SQL} AS remote_active
     FROM tasks ${where} ORDER BY updated_at DESC LIMIT 15`).all(...params);
 
-  // Approvals have no reliable project binding.
-  const now = nowIso();
-  const pending = "FROM approvals WHERE status = 'pending' AND expires_at > ?";
-  counts.pending = scoped ? 0 : db.prepare(`SELECT COUNT(*) AS n ${pending}`).get(now).n;
-  const fields = full ? '*' : 'id, action, status, expires_at';
-  const approvals = scoped ? [] : db.prepare(`SELECT ${fields} ${pending}
-    ORDER BY created_at DESC LIMIT 20`).all(now);
-  const pending_approvals = full
-    ? approvals.map(row => ({ ...row, payload: safeJsonParse(row.payload_json, {}) }))
-    : approvals;
+  // Keep wire fields stable. Historical requests cannot be acted on here.
+  counts.pending = 0;
+  const pending_approvals = [];
   return { counts, recent_tasks, pending_approvals };
 }
