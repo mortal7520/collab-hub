@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { inspectRequest } from './run-request.mjs';
+import { digest, inspectRequest, projectScope } from './run-request.mjs';
 import { nextTurn, parseTeamReply, teamSnapshot } from './team.mjs';
 import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
@@ -14,7 +14,6 @@ import { selectEngine } from '../drivers/index.mjs';
 // Only the existing official read-only transports. No tool name or execution
 // option is interpreted from a goal or a colleague's output.
 const families = new Map([['codex-cli', 'openai'], ['agy-acp', 'google'], ['claude-cli', 'anthropic']]);
-const digest = data => sha256Hex(JSON.stringify(data));
 const review = { role: 'reviewer', intent: 'review', requiredCapabilities: ['review'] };
 const DECISION = /^(0|[1-9]\d?)\r?\n([^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,400})(?:\r?\n)?$/u;
 const checkMemoryKey = (scope, method) => 'check-focus:generated:' + digest([scope, method.name, method.revision]);
@@ -176,7 +175,6 @@ function brief(stage, goal, work) {
   return [rules, job[stage], '目标与材料', goal + sources].join('\n');
 }
 
-const projectScope = dir => process.platform === 'win32' ? dir.toLowerCase() : dir;
 const requestPattern = /^[\w.-][\w.:-]{0,95}$/;
 const turnId = (key, stage) => 'goal.' + key.slice(5) + '.' + stage;
 const goalKey = (scope, id) => 'goal:' + digest([scope, id]);
@@ -357,7 +355,7 @@ function explorationInput(db, options) {
   if (team !== true || prompt !== undefined || typeof projectDir !== 'string' || !projectDir.trim()) {
     throw makeError('INVALID_GOAL', 'Explore a team question without a replacement prompt.');
   }
-  const scope = projectScope(path.resolve(projectDir));
+  const scope = projectScope(projectDir);
   if (options.evidence === undefined) {
     const source = branchSource(db, scope, fromTeam, requestId);
     return { source, prompt: branchBrief(source) };
@@ -376,7 +374,7 @@ export async function runGoal(db, options) {
     if (result.status === 'capability_gap' && !source.gap_task) result.evidence_request_id = supplyId(source);
   }
   if (options.team && result.open_questions) {
-    const key = goalKey(projectScope(path.resolve(options.projectDir)), options.requestId);
+    const key = goalKey(projectScope(options.projectDir), options.requestId);
     result.explorations = explorations(key, result.delivery ? { ...result, status: 'candidate' } : result);
   }
   return result;
@@ -391,7 +389,7 @@ function answerPool({ cfg, scope, groupCount }, team, fromTeam) {
   if (!team || groupCount || fromTeam !== undefined) return;
   const pool = cfg?.integrations?.publicTeam;
   if (typeof pool?.projectDir !== 'string' || !path.isAbsolute(pool.projectDir) ||
-      projectScope(path.resolve(pool.projectDir)) !== scope) return;
+      projectScope(pool.projectDir) !== scope) return;
   if (!Array.isArray(pool.reviewers)) throw makeError('INVALID_TEAM_POOL', 'Expected a reviewer list.');
   return pool;
 }
@@ -431,7 +429,7 @@ const activeCount = steps => steps.filter(s => ['created','running','finalizing'
 // Never infer the planner from titles, prompts or another project's task IDs.
 export function planningProgress(db, project, id) {
   if (!id) return { active: null }; // Historical reservations have no child reference.
-  const key = goalKey(projectScope(path.resolve(project)), id);
+  const key = goalKey(projectScope(project), id);
   const saved = kvGet(db, key);
   if (!saved) return { plan_id: id, active: null };
   if (!/^planning\.[a-f0-9]{64}$/.test(id) || !saved.sealed || !saved.team || !Array.isArray(saved.steps) ||
@@ -445,15 +443,15 @@ export function planningProgress(db, project, id) {
 
 // Progress is safe to share with a supervisor that has no copy of the brief.
 // Never run the goal, select a method, or include a member's text.
-export async function teamProgress(db, projectDir, requestId) {
+export function teamProgress(db, projectDir, requestId) {
   if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
     throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
   }
-  const key = goalKey(projectScope(path.resolve(projectDir)), requestId);
+  const key = goalKey(projectScope(projectDir), requestId);
   const saved = kvGet(db, key);
   if (!saved?.sealed || !(saved.team || saved.emptyCatalog)) return null;
   const state = snapshot(db, saved);
-  const checked = await checkedTeam(db, { key, fingerprint: saved.fingerprint }, state);
+  const checked = checkedTeam(db, { key, fingerprint: saved.fingerprint }, state);
   // Before preselection, ordinary team records had no auto marker. An
   // associated delivery receipt still takes precedence over a candidate.
   const legacy = saved.auto === undefined && checked.stop === 'MISSING_CHECK_RECEIPT';
@@ -469,7 +467,7 @@ export async function teamProgress(db, projectDir, requestId) {
 
 // The final check consumes the sealed body, never the planner envelope. Bind
 // its private receipt to the original turns. Only the first caller may advance.
-async function checkedTeam(db, ctx, state, plan) {
+function checkedTeam(db, ctx, state, plan) {
   if (state.status !== 'candidate') return state;
   if (!state.decisions) throw makeError('INVALID_TEAM_RECEIPT', 'Missing team source.');
   const { graph, output: draft } = state;
@@ -483,13 +481,24 @@ async function checkedTeam(db, ctx, state, plan) {
     return now.status === 'candidate' && now.output === draft && digest(now.graph.artifacts) === proof;
   };
   const child = { ...ctx, key, fingerprint, draft, valid, teamDraft: true };
-  let delivery;
   if (!plan || state.inspection_only) {
     const prior = kvGet(db, key);
-    if (prior) delivery = inspectGoal(db, prior, child);
-  } else if (completeText(draft) && valid()) {
-    // Repair belongs to a reviewer outside the planner family, only on a failed rule.
+    const delivery = prior && inspectGoal(db, prior, child);
+    // A poll already owns one SQLite read snapshot, with no async boundary.
+    return finish(delivery, db.isTransaction || valid());
+  }
+  return verify();
+
+  function finish(delivery, intact) {
+    if (intact && delivery) return { ...state, delivery, ok: delivery.ok, status: delivery.status, output: delivery.output };
+    return { ...state, ok: false, output: null, status: 'incomplete',
+      stop: intact ? 'MISSING_CHECK_RECEIPT' : 'GOAL_INPUT_CHANGED' };
+  }
+
+  async function verify() {
+    if (!completeText(draft) || !valid()) return finish(null, false);
     Object.assign(plan.stages.at(-1), { pin: ctx.reviewer, member: ctx.reviewer, avoid: state.steps[0].family });
+    let delivery;
     try {
       delivery = await runDelivery(db, child, plan);
     } catch (err) {
@@ -499,11 +508,9 @@ async function checkedTeam(db, ctx, state, plan) {
       kvSetLossless(db, key, saved);
       delivery = snapshot(db, saved, draft);
     }
+    // Never rely on a pre-dispatch snapshot after an external call.
+    return finish(delivery, valid());
   }
-  const pending = { ...state, ok: false, output: null, status: 'incomplete' };
-  if (!valid()) return { ...pending, stop: 'GOAL_INPUT_CHANGED' };
-  if (!delivery) return { ...pending, stop: 'MISSING_CHECK_RECEIPT' };
-  return { ...state, delivery, ok: delivery.ok, status: delivery.status, output: delivery.output };
 }
 
 // A team and its checker share one selection. Never ask the selector to

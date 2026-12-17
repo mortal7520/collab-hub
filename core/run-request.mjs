@@ -2,19 +2,19 @@ import path from 'node:path';
 import { makeError, resolveRuntimeConfig, safeJsonParse, sha256Hex } from './config.mjs';
 import { kvSetLossless } from './db.mjs';
 
-function scope(dir) {
+export function projectScope(dir) {
   const root = path.resolve(dir);
   return process.platform === 'win32' ? root.toLowerCase() : root;
 }
 
-function digest(value) {
+export function digest(value) {
   return sha256Hex(JSON.stringify(value));
 }
 
 function verifyBatch(db, root, { batch_id, task_ids }) {
   const rows = db.prepare('SELECT id, project_dir FROM tasks WHERE batch_id = ? ORDER BY rowid').all(batch_id);
   if (!Array.isArray(task_ids) || rows.length < 2 || rows.length !== task_ids.length ||
-      rows.some((row, i) => row.id !== task_ids[i] || !row.project_dir?.trim() || scope(row.project_dir) !== root)) {
+      rows.some((row, i) => row.id !== task_ids[i] || !row.project_dir?.trim() || projectScope(row.project_dir) !== root)) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Batch membership changed. Inspect original tasks.');
   }
 }
@@ -41,7 +41,7 @@ function readReceipt(db, key, root, fingerprint, saved) {
   }
   const task = typeof saved?.taskId === 'string' &&
     db.prepare("SELECT project_dir FROM tasks WHERE id = ? AND project_dir <> ''").get(saved.taskId);
-  if (!task || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
+  if (!task || projectScope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid saved request. Inspect existing tasks.', { status_code: 409 });
   }
   if (saved.fingerprint !== fingerprint) {
@@ -51,7 +51,7 @@ function readReceipt(db, key, root, fingerprint, saved) {
 }
 
 export function inspectRequest(db, project, id) {
-  const root = scope(project);
+  const root = projectScope(project);
   const key = 'run-request:' + digest([root, id]);
   const row = db.prepare('SELECT value_json FROM kv WHERE key=?').get(key);
   if (!row) return null;
@@ -65,7 +65,7 @@ export function runReceipt(db, opts) {
   const input = requestInputs(opts);
   if (!input) return null;
   const { requestId, fileSets, projectDir, cfg, team } = input;
-  const root = scope(projectDir || (cfg || resolveRuntimeConfig()).workspaceRoot);
+  const root = projectScope(projectDir || (cfg || resolveRuntimeConfig()).workspaceRoot);
   const key = 'run-request:' + digest([root, requestId]);
   const fingerprint = digest([
     opts.prompt, opts.title ?? '', opts.member ?? 'auto', opts.role ?? 'implementer', opts.intent,

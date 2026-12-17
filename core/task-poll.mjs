@@ -57,12 +57,12 @@ function workProgress(db, project, id) {
     steps: team.turns.map(s => ({ task_id: s.task_id, stage: s.stage })), branches };
 }
 
-async function progress(db, project, id) {
-  const goal = await teamProgress(db, project, id);
+function progress(db, project, id) {
   // One short read snapshot. Never hold it over an async wait.
   const outer = db.isTransaction;
   if (!outer) db.exec('BEGIN');
   try {
+    const goal = teamProgress(db, project, id);
     const work = workProgress(db, project, id);
     if (goal && work) throw makeError('REQUEST_ID_CONFLICT', 'Separate goals and implementations share this ID.');
     return goal ?? work;
@@ -82,7 +82,7 @@ export async function pollTask(db, taskId, { wait_ms, since, project_dir } = {})
   const previous = since?.toLowerCase();
   const team = typeof taskId === 'string' && taskId.startsWith('goal:');
   for (;;) {
-    const task = team ? await progress(db, project_dir, taskId.slice(5)) : readTask(db, taskId);
+    const task = team ? progress(db, project_dir, taskId.slice(5)) : readTask(db, taskId);
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.

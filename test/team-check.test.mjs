@@ -153,6 +153,30 @@ test('one project-scoped ID follows selection, planning, checks and repair witho
   assert.deepEqual(observations,[expected(1,0),expected(1,0),expected(1,0),expected(1,1),expected(1,1)]);
   const {task,revision}=await progress(db,opts);
   assert.deepEqual(task,expected(0,1,'checks_passed'));
+  // Every component must see the same committed snapshot. No reader owns
+  // the caller's transaction, and no planning history is read twice.
+  const prepare=db.prepare;
+  const reads=[];
+  db.prepare=function(sql){
+    assert.equal(this.isTransaction,true);
+    const statement=prepare.call(this,sql);
+    if(!/\bFROM kv\b/i.test(sql)) return statement;
+    return {get(key){ reads.push(key); return statement.get(key); }};
+  };
+  db.exec('PRAGMA query_only=ON');
+  try {
+    assert.deepEqual((await progress(db,opts)).task,task);
+    assert.equal(db.isTransaction,false);
+    const once=reads.splice(0);
+    const records=once.filter(k=>k.startsWith('goal:'));
+    assert.equal(records.length,2); // Team and the final check.
+    assert.notEqual(records[0],records[1]);
+    db.exec('BEGIN');
+    assert.deepEqual((await progress(db,opts)).task,task);
+    assert.equal(db.isTransaction,true);
+    assert.deepEqual(reads,once);
+    db.exec('ROLLBACK');
+  } finally { db.prepare=prepare; db.exec('PRAGMA query_only=OFF'); }
   const rpc=async args=>(await handleMcpJsonRpc(db,{id:1,method:'tools/call',params:{name:'collab_poll',arguments:args}},opts.cfg)).result;
   const args={task_id:id,project_dir:opts.projectDir,wait_ms:0};
   assert.deepEqual((await rpc(args)).structuredContent,{task,revision});
