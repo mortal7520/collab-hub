@@ -49,12 +49,12 @@ function intactTurn(t, status, member) {
 }
 
 function readTaskOutput(db, taskId, member) {
-  const t = getTask(db, taskId);
+  const t = getTask(db, taskId) ?? {};
   const ready = intactTurn(t, 'completed', member) && !t.error_code && t.result_text?.trim();
   // The runtime caps stored turn results. Never certify an ambiguous prefix.
   const output = ready ? completeText(t.result_text) : null;
-  const error = ready && !output ? 'INCOMPLETE_GOAL_OUTPUT' : t?.error_code;
-  return { status: t?.status, error_code: error, output, ...(t?.remote_active && {pending_remote:true}) };
+  const error = ready && !output ? 'INCOMPLETE_GOAL_OUTPUT' : t.error_code;
+  return { status: t.status, error_code: error, output, ...(t.remote_active && {pending_remote:true}) };
 }
 
 function parseSelection(text) {
@@ -683,7 +683,8 @@ async function prepareMethod(db, goal, ctx, plan) {
 
 // An interrupted check can only resume under its original method. An already
 // passed check is a receipt, even if publication didn't finish.
-function unfinishedCheck(saved, method) {
+function unfinishedCheck(saved, method, fingerprint) {
+  if (!saved.sealed || saved.stop || saved.fingerprint !== fingerprint) return false;
   if (saved.draft?.status === 'passed' || saved.steps.some(s => s.check?.status === 'passed')) return false;
   return !saved.check || (saved.check.name === method.name && saved.check.revision === method.revision);
 }
@@ -696,8 +697,7 @@ async function runDelivery(db, ctx, plan) {
   if (!stages.length) goal.emptyCatalog = true;
   const saved = claimGoal(db, key, goal, ctx.lease);
   if (saved) {
-    if (ctx.lease && ctx.teamDraft && !saved.stop && saved.fingerprint === fingerprint &&
-        saved.sealed && unfinishedCheck(saved, plan.method)) {
+    if (ctx.lease && ctx.teamDraft && unfinishedCheck(saved, plan.method, fingerprint)) {
       return deliver(db, saved, ctx, plan.method, stages);
     }
     return inspectGoal(db, saved, ctx);
@@ -831,12 +831,21 @@ function queueTeam(db, ctx, goal, assignment) {
   });
 }
 
-function requireAssignment(ctx, saved, assignment) {
+const backgroundRun = ctx => ctx.background && ctx.execute === true;
+
+// A worker reads the claimed record. Never create a replacement under a lease.
+function openTeam(db, ctx, plan) {
+  if (!ctx.lease) {
+    return { fingerprint: ctx.fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
+  }
+  const saved = kvGet(db, ctx.key);
   ctx.lease.assert();
-  if (!saved?.team || !saved.sealed || saved.contract !== assignment.contract ||
-      saved.fingerprint !== ctx.fingerprint || ctx.key !== ctx.lease.key) {
+  if (!backgroundRun(ctx) || !saved?.team || !saved.sealed ||
+      saved.fingerprint !== ctx.fingerprint || ctx.key !== ctx.lease.key ||
+      saved.contract !== assignmentFor(ctx, plan.method).contract) {
     throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
   }
+  return saved;
 }
 
 function planner(db, ctx, first) {
@@ -846,15 +855,12 @@ function planner(db, ctx, first) {
 }
 
 async function runTeam(db, ctx, inspect, plan = {}) {
-  const { key, fingerprint, reviewer } = ctx;
-  const saved = ctx.lease && kvGet(db, key);
-  const goal = saved || { fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
-  if (ctx.background && ctx.execute === true) {
-    const assignment = assignmentFor(ctx, plan.method);
-    if (!ctx.lease) return queueTeam(db, ctx, goal, assignment);
-    requireAssignment(ctx, saved, assignment);
+  const { key, reviewer } = ctx;
+  const goal = openTeam(db, ctx, plan);
+  if (backgroundRun(ctx) && !ctx.lease) {
+    return queueTeam(db, ctx, goal, assignmentFor(ctx, plan.method));
   }
-  const lead = planner(db, ctx, saved?.steps[0]);
+  const lead = planner(db, ctx, goal.steps[0]);
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }

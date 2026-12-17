@@ -283,8 +283,7 @@ function storeLocal(file, output, sha256) {
   }
 }
 
-export async function receiveLocal(db, cfg, read, check, expected) {
-  const before = read();
+function checkPickup(cfg, before, expected) {
   const matched = before.receipt && inspectLocal(cfg, before, expected);
   // An exact pickup only reads a published object. Even a checked draft
   // awaiting collection must not cause a check or a write on this path.
@@ -295,30 +294,38 @@ export async function receiveLocal(db, cfg, read, check, expected) {
   if (!before.output || !(before.receipt ? next === 'done' : ['verify','collect'].includes(next))) {
     throw makeError('GOAL_NOT_READY', 'Inspect the original goal. No new delivery.');
   }
+  return next;
+}
+
+function publishLocal(db, cfg, read, before, method, sha256) {
+  const { key, version, output } = before;
+  const existing = () => {
+    const current = read();
+    if (version !== current.version || output !== current.output) {
+      throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
+    }
+    return current.receipt;
+  };
+  if (!existing()) storeLocal(destination(cfg, version), output, sha256);
+  // Publish only after read-back. Never hold a SQLite lock across file I/O.
+  return runInTx(db, () => {
+    if (existing()) return true;
+    kvSetLossless(db, 'received:' + key, { layout: 2, version, sha256, check: method, seal: digest([version,method]) });
+    return false;
+  });
+}
+
+export async function receiveLocal(db, cfg, read, check, expected) {
+  const before = read();
+  const next = checkPickup(cfg, before, expected);
   const method = before.task.handoff.verified_by ?? await verifyLocal(cfg, before, check);
   if (check !== undefined && check !== method && check !== method.split('@')[0]) {
     throw makeError('CHECK_REVISION_CHANGED', 'Receipt belongs to another check.');
   }
-  const { key, version, output } = before;
+  const { version } = before;
   const sha256 = before.task.handoff.artifact.sha256;
-  let replayed = true;
-  if (!before.receipt) {
-    if (next === 'verify') loadCheck(cfg, method);
-    const existing = () => {
-      const current = read();
-      if (version !== current.version || output !== current.output) {
-        throw makeError('GOAL_INPUT_CHANGED', 'Source changed.');
-      }
-      return current.receipt;
-    };
-    if (!existing()) storeLocal(destination(cfg, version), output, sha256);
-    // Publish only after read-back. Never hold a SQLite lock across file I/O.
-    replayed = runInTx(db, () => {
-      if (existing()) return true;
-      kvSetLossless(db, 'received:' + key, { layout: 2, version, sha256, check: method, seal: digest([version,method]) });
-      return false;
-    });
-  }
+  if (next === 'verify') loadCheck(cfg, method);
+  const replayed = before.receipt ? true : publishLocal(db, cfg, read, before, method, sha256);
   const current = read();
   const file = inspectLocal(cfg, current, expected);
   const h = current.task?.handoff;

@@ -268,6 +268,12 @@ export function startReconciler(db, cfg = resolveRuntimeConfig(), { intervalMs =
   let stopped = false;
   let running = false;
 
+  // A slow agent must not stall remote polling or renewal of file leases.
+  function wake() {
+    if (stopped || advancing) return;
+    advancing = advanceBackground(db, cfg, {testExecutor}).catch(() => {}).finally(() => { advancing = null; });
+  }
+
   const tick = async () => {
     if (stopped || running) return;
     running = true;
@@ -280,10 +286,7 @@ export function startReconciler(db, cfg = resolveRuntimeConfig(), { intervalMs =
         && Boolean(db.prepare("SELECT 1 FROM tasks WHERE batch_id IS NOT NULL AND status = 'created' LIMIT 1").get());
       await reconcileOnce(db, { pollRemote: hasDispatched, dispatchQueued: hasDispatched || hasQueuedBatch, cfg });
       if (shouldProbe) await probeEngines(db, cfg).catch(() => {});
-      // A slow agent must not stall remote polling or renewal of file leases.
-      if (!stopped && !advancing) {
-        advancing = advanceBackground(db, cfg, {testExecutor}).catch(() => {}).finally(() => { advancing = null; });
-      }
+      wake();
     } catch {
       /* keep background reconciler alive on transient SQLite busy/IO error */
     } finally {
