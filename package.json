@@ -30,7 +30,8 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "collab-hub": "./bin/collab-hub.mjs"
+    "collab-hub": "./bin/collab-hub.mjs",
+    "collab-hub-merge": "./bin/merge.mjs"
   },
   "scripts": {
     "start": "node bin/collab-hub.mjs serve",

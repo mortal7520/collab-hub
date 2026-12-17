@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeGitRef, assertSafeId, makeError, resolveRuntimeConfig } from '../core/config.mjs';
 import { recordAudit } from '../core/db.mjs';
-import { requireApproval } from '../core/gates.mjs';
+import { deliveryHash, localDelivery, requireApproval } from '../core/gates.mjs';
 import { releaseWindowsSrtWriteRoots, SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
 
@@ -226,55 +226,68 @@ export function commitWorktreeChanges(worktreePath, { taskId = 'task', member = 
   }
 }
 
-export function mergeWorktree(db, {
-  repoDir, branchName, baseRef = 'main', approvalId = null, actor = 'system', surface = 'cli',
-  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(),
-} = {}) {
+export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = false) {
   assertSafeGitRef(branchName);
   assertSafeGitRef(baseRef);
-  if (isWorktreeDirty(repoDir)) {
-    throw makeError('MAIN_WORKTREE_DIRTY', `Refusing merge: target repository "${repoDir}" has uncommitted changes`, { status_code: 409 });
+  const read = (...args) => git(repoDir, ['--no-replace-objects', ...args]).stdout.trim();
+  if (isWorktreeDirty(repoDir)) throw makeError('MAIN_WORKTREE_DIRTY', 'Uncommitted changes in merge target', { status_code: 409 });
+  const base = 'refs/heads/' + baseRef;
+  if (!git(repoDir, ['show-ref', '--verify', '--quiet', base], { allowFail: true }).ok) {
+    throw makeError('INVALID_BASE_BRANCH', 'Target must be a local branch', { status_code: 400 });
   }
-  const headSha = getHeadSha(repoDir, branchName);
-  if (!git(repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${baseRef}`], { allowFail: true }).ok) {
-    throw makeError('INVALID_BASE_BRANCH', `Target baseRef "${baseRef}" is not a local branch (refs/heads/${baseRef} missing)`, { status_code: 400 });
+  const baseSha = read('rev-parse', '--verify', base);
+  const headSha = read('rev-parse', '--verify', 'refs/heads/' + branchName);
+  if (fastForward) read('merge-base', '--is-ancestor', baseSha, headSha);
+  const payload = { repo_dir: fs.realpathSync.native(repoDir), branch_name: branchName, base_ref: baseRef,
+    base_sha: baseSha, head_sha: headSha, head_tree: read('rev-parse', headSha + '^{tree}'), fast_forward: fastForward };
+  return { targetId: branchName, payload, expectedHash: deliveryHash('merge_worktree', branchName, payload) };
+}
+
+export function mergeWorktree(db, {
+  repoDir, branchName, baseRef = 'main', approvalId = null, actor = 'system', surface = 'cli',
+  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(), expectedHash, fastForward = false,
+} = {}) {
+  const { targetId, payload } = mergeScope(repoDir, branchName, baseRef, fastForward);
+  const headSha = payload.head_sha;
+  if (!expectedHash || approvalId) {
+    return requireApproval(db, 'merge_worktree', { targetId, payload, approvalId, actor, surface });
   }
-  const origBranch = git(repoDir, ['symbolic-ref', '--short', 'HEAD'], { allowFail: true }).stdout.trim();
-  const gate = requireApproval(db, 'merge_worktree', {
-    targetId: branchName,
-    summary: `Merge ${branchName} (${headSha.slice(0, 8)}) into ${baseRef}`,
-    payload: { repo_dir: path.resolve(repoDir), branch_name: branchName, base_ref: baseRef, head_sha: headSha },
-    approvalId, actor, surface,
-  });
+  const assertBase = () => {
+    if (git(repoDir, ['symbolic-ref', 'HEAD']).stdout.trim() !== 'refs/heads/' + baseRef ||
+        mergeScope(repoDir, branchName, baseRef, fastForward).expectedHash !== expectedHash) {
+      throw makeError('DELIVERY_DRIFT', 'Checkout, baseline or candidate changed');
+    }
+  };
+  assertBase();
+  const gate = localDelivery(db, 'merge_worktree', { targetId, payload, expectedHash });
 
   const driverBin = useWeave ? (weaveDriverOverride || getToolPath('weave-driver', cfg)) : null;
   let result;
   try {
-    const co = git(repoDir, ['checkout', baseRef], { allowFail: true });
-    if (!co.ok) result = { ok: false, error: `checkout ${baseRef} failed: ${(co.stderr || co.stdout).slice(0, 200)}` };
-    else if (driverBin) result = runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha);
+    assertBase();
+    if (fastForward) {
+      git(repoDir, ['--no-replace-objects', 'merge', '--ff-only', '--no-autostash', headSha]);
+      if (getHeadSha(repoDir) !== headSha || isWorktreeDirty(repoDir)) throw Error('Fast forward not confirmed');
+      result = { ok: true, merged_sha: headSha, driver: 'git-ff', fallback_used: false };
+    } else if (driverBin) result = runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha);
     else result = runPlainGitMerge(repoDir, branchName, headSha);
   } catch (err) {
     result = { ok: false, error: String(err.message || err).slice(0, 240) };
-  } finally {
-    if (origBranch && origBranch !== baseRef && !isWorktreeDirty(repoDir)) {
-      git(repoDir, ['checkout', origBranch], { allowFail: true });
-    }
   }
 
   recordAudit(db, {
     action: result.ok ? 'merge.succeeded' : 'merge.failed',
-    tier: 2, actor, targetId: branchName, approvalId: gate.approval?.id || null,
+    tier: 2, actor, targetId: branchName, approvalId: gate.receipt.id,
     detail: { base_ref: baseRef, approved_head_sha: headSha, ...(result.ok ? { merged_sha: result.merged_sha, driver: result.driver, fallback_used: result.fallback_used } : { error: result.error }) },
   });
   if (!result.ok) throw makeError('MERGE_CONFLICT', `Merge conflict merging ${branchName} (${headSha.slice(0, 8)}) into ${baseRef}: ${result.error}`);
-  return { ...result, branch_name: branchName, approved_head_sha: headSha, base_ref: baseRef, approval_id: gate.approval?.id || null };
+  return { ...result, branch_name: branchName, approved_head_sha: headSha, base_ref: baseRef, approval_id: gate.receipt.id };
 }
 
 function runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha) {
   return withTransientWeave(repoDir, driverBin, ({ driverCmd, removeTransient }) => {
     const res = git(repoDir, [
-      '-c', 'merge.weave.name=Weave semantic merge',
+      '--no-replace-objects', '-c', 'merge.weave.name=Weave semantic merge',
       '-c', `merge.weave.driver=${driverCmd}`,
       'merge', '--no-ff', headSha, '-m', `Merge ${branchName} (${headSha.slice(0, 8)}) via CollabHub v11`,
     ], { env: { ...process.env, WEAVE_EVENT: '1' }, allowFail: true });
@@ -284,7 +297,7 @@ function runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha) {
     }
     git(repoDir, ['merge', '--abort'], { allowFail: true });
     removeTransient();
-    const fb = git(repoDir, ['merge', '--no-ff', headSha, '-m', `Merge ${branchName} (${headSha.slice(0, 8)}) (git 3-way fallback)`], { allowFail: true });
+    const fb = git(repoDir, ['--no-replace-objects', 'merge', '--no-ff', headSha, '-m', `Merge ${branchName} (${headSha.slice(0, 8)}) (git 3-way fallback)`], { allowFail: true });
     if (fb.ok) return { ok: true, merged_sha: getHeadSha(repoDir, 'HEAD'), driver: 'git-ort-fallback', weave_events: [], fallback_used: true };
     git(repoDir, ['merge', '--abort'], { allowFail: true });
     return { ok: false, error: (fb.stderr || fb.stdout || res.stderr || res.stdout).slice(0, 240) };
@@ -292,7 +305,7 @@ function runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha) {
 }
 
 function runPlainGitMerge(repoDir, branchName, headSha) {
-  const res = git(repoDir, ['merge', '--no-ff', headSha, '-m', `Merge ${branchName} (${headSha.slice(0, 8)})`], { allowFail: true });
+  const res = git(repoDir, ['--no-replace-objects', 'merge', '--no-ff', headSha, '-m', `Merge ${branchName} (${headSha.slice(0, 8)})`], { allowFail: true });
   if (res.ok) return { ok: true, merged_sha: getHeadSha(repoDir, 'HEAD'), driver: 'git-ort', weave_events: [], fallback_used: false };
   git(repoDir, ['merge', '--abort'], { allowFail: true });
   return { ok: false, error: (res.stderr || res.stdout).slice(0, 240) };
