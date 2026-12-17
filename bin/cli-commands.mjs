@@ -30,7 +30,7 @@ function parseList(raw) {
 const DB_COMMANDS = Object.freeze({
   goal: (db, sub, f, cfg) => runGoal(db, {
     prompt: f['from-team'] === undefined ? String(f.prompt || sub || '').trim() : undefined,
-    fromTeam: f['from-team'], requestId: f['request-id'], outputCheck: f['output-check'],
+    evidence: f.evidence, fromTeam: f['from-team'], requestId: f['request-id'], outputCheck: f['output-check'],
     team: f.team, member: f.member, reviewer: f.reviewer, projectDir: f.cwd || cfg.workspaceRoot, draft: f.draft,
     execute: f.execute === true, cfg,
   }),
@@ -136,9 +136,9 @@ const DB_COMMANDS = Object.freeze({
 });
 
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
-  if (flags?.['from-team'] !== undefined) {
-    const fields = ['team', 'from-team', 'request-id', 'member', 'reviewer', 'cwd', 'execute'];
-    if (cmd !== 'goal' || sub || !flags.cwd || Object.keys(flags).some(k => !fields.includes(k))) {
+  if (flags?.['from-team'] !== undefined || flags?.evidence !== undefined) {
+    const fields = ['team', 'from-team', 'evidence', 'request-id', 'member', 'reviewer', 'cwd', 'execute'];
+    if (cmd !== 'goal' || sub || !flags.cwd || !flags['from-team'] || Object.keys(flags).some(k => !fields.includes(k))) {
       throw makeError('INVALID_GOAL', 'Use goal --team --from-team with --cwd and an exploration request ID only.');
     }
   }

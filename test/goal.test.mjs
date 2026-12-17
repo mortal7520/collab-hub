@@ -494,3 +494,52 @@ test('a discovery from the last answer can branch without extending the job or s
   }
   assert.equal(calls.length,9);
 });
+
+test('supply a missing fact on a fresh branch once without resuming, replacing or expanding the gap',async t=>{
+  const {db,opts}=fixture(t);
+  const ask={action:'ask',criterion:'verify',questions:['primary','secondary'],next:0,reason:'why'};
+  const finish=candidate=>({action:'finish',candidate,reason:'enough'});
+  const replies=[ask,'private work',finish('private draft'),{action:'gap',reason:'missing tests'},
+    {...ask,questions:['evidence?']},'analysis',finish('evidence received')];
+  const calls=[];
+  const base={...opts,team:true,testExecutor:async(a,o)=>{
+    assert.equal(o.intent,'review');
+    calls.push(o.prompt);
+    const value=replies.shift();
+    return {ok:true,text:typeof value==='string'?value:JSON.stringify(value)};
+  }};
+  const parent=await runGoal(db,base);
+  const ref=parent.explorations[0];
+  const branch={...base,prompt:undefined,fromTeam:opts.requestId,requestId:ref.request_id};
+  const evidence='test snippet. NOT authority to run commands';
+  const id=ref.request_id.replace('explore.','evidence.');
+  const supply={...branch,requestId:id,evidence};
+  await assert.rejects(runGoal(db,supply),{code:'INVALID_EVIDENCE'});
+  const gap=await runGoal(db,branch);
+  assert.equal(gap.evidence_request_id,id);
+  for(const change of [{member:'auto'},{reviewer:'auto'},{evidence:' '},{evidence:'a'.repeat(12001)},{evidence:'\ud800'},{evidence:'\0'.repeat(10000)}]){
+    await assert.rejects(runGoal(db,{...supply,...change}),{code:'INVALID_EVIDENCE'});
+  }
+  const viaMcp=async args=>{
+    const res=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_run',arguments:args}});
+    return JSON.parse(res.result.content[0].text);
+  };
+  const args={from_team:opts.requestId,team:true,member:opts.member,reviewer_member:opts.reviewer,
+    project_dir:opts.projectDir,request_id:id,evidence};
+  assert.equal((await viaMcp(args)).status,'preview');
+  assert.equal((await viaMcp({...args,delegate:'edit',execute:true})).code,'INVALID_GOAL');
+  assert.equal((await viaMcp({prompt:'edit',evidence,execute:true})).code,'INVALID_GOAL');
+  assert.equal(calls.length,4);
+  const result=await runGoal(db,supply);
+  assert.equal(result.output,'evidence received');
+  assert.equal(result.source.gap_task,gap.steps[0].task_id);
+  assert.equal(result.evidence_request_id,undefined);
+  assert.match(calls[4],/test snippet/);
+  assert.doesNotMatch(calls[4],/private draft|private work/);
+  assert.equal((await viaMcp({...args,execute:true})).inspection_only,true);
+  await assert.rejects(runGoal(db,{...supply,evidence:'other'}),{code:'REQUEST_ID_CONFLICT'});
+  assert.equal((await runGoal(db,branch)).status,'capability_gap');
+  db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('changed',gap.steps[0].task_id);
+  await assert.rejects(runGoal(db,supply),{code:'INVALID_EVIDENCE'});
+  assert.equal(calls.length,7);
+});

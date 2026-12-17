@@ -296,20 +296,54 @@ function planGoal(db, prompt, { member, reviewer, outputCheck, supplied, cfg, li
   return { auto, catalog, method, stages };
 }
 
+const branchBrief = ref => JSON.stringify({ question: ref.question, criterion: ref.criterion });
+const supplyId = ref => 'evidence.' + ref.request_id.slice('explore.'.length);
+
+// Only a verified terminal gap can accept one new, explicitly supplied body.
+// It is data, never a path, executable request, tool grant, or automatic retry.
+function withEvidence(db, scope, source, { requestId, evidence, member = 'auto', reviewer = 'auto' }) {
+  if (requestId !== supplyId(source) || typeof evidence !== 'string' ||
+      !evidence.trim() || evidence.length > 12000 || !evidence.isWellFormed()) {
+    throw makeError('INVALID_EVIDENCE', 'Expected one bounded text excerpt and its evidence ID.');
+  }
+  const key = goalKey(scope, source.request_id);
+  const prior = kvGet(db, key);
+  const identity = digest([branchBrief(source), member, reviewer]);
+  const expected = goalFingerprint(identity, true, source.from_team, source.request_id);
+  const gap = prior?.team && prior.sealed && prior.fingerprint === expected && snapshot(db, prior);
+  if (gap?.status !== 'capability_gap') {
+    throw makeError('INVALID_EVIDENCE', 'No matching verified gap with these original member choices.');
+  }
+  const plan = gap.decisions.at(-1);
+  const prompt = JSON.stringify({ question: source.question, criterion: source.criterion,
+    missing: plan.reason, untrusted_evidence: evidence });
+  if (!completeText(prompt)) throw makeError('INVALID_EVIDENCE', 'Encoded excerpt too long.');
+  return { prompt, source: { ...source, gap_task: plan.task_id, evidence_sha256: sha256Hex(evidence) } };
+}
+
 function explorationInput(db, options) {
   const { fromTeam, team, prompt, projectDir, requestId } = options;
   if (team !== true || prompt !== undefined || typeof projectDir !== 'string' || !projectDir.trim()) {
     throw makeError('INVALID_GOAL', 'Explore a team question without a replacement prompt.');
   }
-  return branchSource(db, projectScope(path.resolve(projectDir)), fromTeam, requestId);
+  const scope = projectScope(path.resolve(projectDir));
+  if (options.evidence === undefined) {
+    const source = branchSource(db, scope, fromTeam, requestId);
+    return { source, prompt: branchBrief(source) };
+  }
+  if (typeof requestId !== 'string') throw makeError('INVALID_EVIDENCE', 'Missing evidence ID.');
+  const original = requestId.replace(/^evidence\./, 'explore.');
+  return withEvidence(db, scope, branchSource(db, scope, fromTeam, original), options);
 }
 
 export async function runGoal(db, options) {
-  const source = options.fromTeam === undefined ? null : explorationInput(db, options);
-  // Share only the question and criterion, never the parent draft or transcript.
-  const prompt = source ? JSON.stringify({ question: source.question, criterion: source.criterion }) : options.prompt;
+  const { prompt, source } = options.fromTeam === undefined && options.evidence === undefined
+    ? { prompt: options.prompt } : explorationInput(db, options);
   const result = await startGoal(db, { ...options, prompt });
-  if (source) result.source = source;
+  if (source) {
+    result.source = source;
+    if (result.status === 'capability_gap' && !source.gap_task) result.evidence_request_id = supplyId(source);
+  }
   if (options.team && result.graph) {
     const key = goalKey(projectScope(path.resolve(options.projectDir)), options.requestId);
     result.explorations = explorations(key, result);
