@@ -892,15 +892,13 @@ test('Dogfood gap fixes: Muse delivered/answered, DSH interrupted, Win trailing-
     });
     assert.equal(julesRunning.pending_remote, true);
 
-    // G5: Stop hook hashes untracked code file content so second edit re-triggers reminder; truncated JSON prompt still routes
     const newFile = path.join(dir, 'fresh.mjs');
     fs.writeFileSync(newFile, 'export const v = 1;\n', 'utf8');
     const s1 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
-    assert.ok(s1.output.length > 0);
+    assert.equal(s1.output,'');
     fs.writeFileSync(newFile, 'export const v = 2;\n', 'utf8');
     const s2 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
-    assert.ok(s2.output.length > 0, 'Modifying untracked code file content MUST invalidate stop diffHash');
-
+    assert.equal(s2.output,'');
     const truncated = '{"prompt":"请用跨模型盲审 review 一下改动 ' + 'x'.repeat(200);
     const routed = await runHostHook('prompt-route', { client: 'claude', cwd: dir, stdinText: truncated, env: { ...process.env, COLLAB_HUB_AUTO_ROUTE: '1' } });
     assert.ok(routed.output.length > 0, 'Truncated oversized JSON stdin MUST still recover prompt intent');

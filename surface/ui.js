@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-let state = { agents: [], local_surfaces: {}, approvals: [], tasks: [], cooldowns: [], audit_chain: { ok: true, count: 0 } };
+let state = { agents: [], local_surfaces: {}, tasks: [], cooldowns: [], audit_chain: { ok: true, count: 0 } };
 let runBusy = false;
 let savedPlan = null;
 
@@ -82,13 +82,6 @@ function renderNeeds() {
   const cds = state.cooldowns || [];
 
   $('needsCount').textContent = blocked.length || '';
-  $('history').innerHTML = state.approvals.map(r =>
-    `<details><summary>${esc(r.action)} · ${esc(r.status)} · ${esc(r.id)}</summary>
-      <p>${esc(r.summary)}</p><code>${esc(r.target_id)}</code>
-      <p class="meta">SHA-256　${esc(r.payload_sha256)}</p>
-      <pre tabindex="0">${esc(JSON.stringify(r.payload, null, 2))}</pre>
-    </details>`).join('') || '<div class="empty">暂无记录。</div>';
-
   $('blockedList').innerHTML = blocked.length ? blocked.map((t) => `
     <div class="row">
       <div>
@@ -138,7 +131,7 @@ async function refresh() {
   try {
     const data = await api('/api/status', window.AbortSignal?.timeout ? { signal: window.AbortSignal.timeout(15000) } : {});
     if (ticket !== sequence) return;
-    if (data.ok === false || !Array.isArray(data.approvals)) throw Error();
+    if (data.ok === false || !Array.isArray(data.tasks)) throw Error();
     state = data;
     $('connection').textContent = '';
     $('healthBadge').textContent = '';
@@ -276,7 +269,7 @@ document.addEventListener('click', async (e) => {
   if (btn.id === 'btnReconcile') {
     try {
       const r = await api('/api/reconcile', { method: 'POST', body: '{}' });
-      toast(`已核对，失联任务 ${r.orphaned_tasks.length} 项，已过期的历史记录 ${r.expired_approvals} 项。`);
+      toast(`已核对，失联任务 ${r.orphaned_tasks.length} 项。`);
       refresh();
     } catch (err) { toast(err.message, true); }
     return;
@@ -314,5 +307,5 @@ window.setInterval?.(() => {
 }, 20000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 const sse = new EventSource('/api/events');
-for (const ev of ['task', 'approval', 'reconcile']) sse.addEventListener(ev, () => refresh());
+for (const ev of ['task', 'reconcile']) sse.addEventListener(ev, () => refresh());
 refresh();

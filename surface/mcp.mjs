@@ -3,7 +3,6 @@ import { makeError, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs
 import { verifyAuditChain } from '../core/db.mjs';
 import { delegate, runGoal } from '../core/goal.mjs';
 import { listChecks } from '../core/delivery.mjs';
-import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { agentAvailability, receiptSummary } from '../core/receipt-summary.mjs';
 import { cancelTask, listTasks, steerTask } from '../core/runtime.mjs';
@@ -11,7 +10,6 @@ import { pollTask } from '../core/task-poll.mjs';
 import { probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
 import { resumeOrchestratedTask, runOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
-import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 
 const MCP_TOOLS = Object.freeze([
@@ -59,7 +57,6 @@ const MCP_TOOLS = Object.freeze([
         sandbox_profile: { type: 'string', enum: ['review', 'implement', 'strict'], description: 'Optional OS sandbox profile from sandbox.json.' },
         allow_failover: { type: 'boolean', description: 'Allow 429 failover even when member is explicitly pinned.' },
         execute: { type: 'boolean', description: 'When false (default), returns plan/task without spawning.' },
-        approval_id: { type: 'string', description: 'Existing scoped external_send reference for cloud/Dots dispatch. No authority is granted by this field.' },
         dry_run: { type: 'boolean', description: 'When true, generates cloud/Dots handoff packet without publishing externally.' },
         max_ci_rounds: { type: 'integer', minimum: 1, maximum: 2 },
       },
@@ -90,26 +87,6 @@ const MCP_TOOLS = Object.freeze([
         task_id: { type: 'string' },
         message: { type: 'string' },
         cancel: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'collab_approve',
-    description: 'Inspect protected action records or check a scoped operation. Requests cannot issue grants.',
-    inputSchema: {
-      type: 'object',
-      required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['list', 'merge_worktree', 'delete_dirty_worktree', 'delete_branch', 'external_send'] },
-        approval_id: { type: 'string' },
-        branch_approval_id: { type: 'string' },
-        note: { type: 'string' },
-        repo_dir: { type: 'string' },
-        worktree_path: { type: 'string' },
-        branch_name: { type: 'string' },
-        base_ref: { type: 'string' },
-        target_id: { type: 'string' },
-        payload: { type: 'object' },
       },
     },
   },
@@ -248,34 +225,6 @@ async function handleSteer(db, args, cfg) {
   return steerTask(db, args.task_id, args.message, cfg);
 }
 
-function handleApprove(db, args, cfg) {
-  if (args.action === 'decide') {
-    throw makeError('MCP_SELF_APPROVAL_FORBIDDEN', 'MCP callers cannot issue grants');
-  }
-  if (args.action === 'list') return { approvals: listApprovals(db, { limit: 50 }) };
-  if (args.action === 'merge_worktree') {
-    return mergeWorktree(db, {
-      repoDir: args.repo_dir || cfg.workspaceRoot, branchName: args.branch_name,
-      baseRef: args.base_ref || 'main', approvalId: args.approval_id || null, actor: 'mcp', surface: 'mcp', cfg,
-    });
-  }
-  if (args.action === 'delete_dirty_worktree' || args.action === 'delete_branch') {
-    return removeWorktree(db, {
-      repoDir: args.repo_dir || cfg.workspaceRoot, worktreePath: args.worktree_path || '',
-      branchName: args.branch_name || null, deleteBranch: args.action === 'delete_branch',
-      approvalId: args.approval_id || null, branchApprovalId: args.branch_approval_id || null, actor: 'mcp', surface: 'mcp',
-    });
-  }
-  if (args.action === 'external_send') {
-    const gate = requireApproval(db, 'external_send', {
-      targetId: args.target_id || 'external', summary: args.note || 'External send',
-      payload: args.payload || {}, approvalId: args.approval_id || null, actor: 'mcp', surface: 'mcp',
-    });
-    return { ok: true, allowed: true, approval_id: gate.approval?.id };
-  }
-  throw makeError('UNKNOWN_ACTION', `Unsupported approval action: ${args.action}`);
-}
-
 function handleReview(db, args, cfg) {
   return runBlindReview(db, {
     repoDir: args.repo_dir, baseRef: args.base_ref || 'HEAD~1', headRef: args.head_ref || 'HEAD',
@@ -291,7 +240,6 @@ const TOOL_HANDLERS = Object.freeze({
   collab_run: handleRun,
   collab_poll: handlePoll,
   collab_steer: handleSteer,
-  collab_approve: handleApprove,
   collab_review: handleReview,
 });
 
@@ -317,7 +265,7 @@ export async function handleMcpJsonRpc(db, msg, cfg = resolveRuntimeConfig()) {
     } catch (err) {
       return {
         jsonrpc: '2.0', id,
-        result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: true, code: err.code || 'TOOL_ERROR', message: err.message, approval_id: err.approval_id || null }) }] },
+        result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: true, code: err.code || 'TOOL_ERROR', message: err.message }) }] },
       };
     }
   }

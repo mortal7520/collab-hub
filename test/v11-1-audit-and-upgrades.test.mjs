@@ -59,7 +59,7 @@ test('D1 + C6 + I13: Antigravity 0-indexed PreInvocation, Stop marker isolation 
     git(['commit', '-m', 'init']);
     fs.writeFileSync(path.join(dir, 'index.mjs'), 'export const x = 2;\n', 'utf8');
 
-    // remind mode on Antigravity returns allow AND must NOT poison dedup marker for block mode
+    // Old remind and block configurations must both allow exit
     const remind = await runHostHook('stop', {
       client: 'antigravity', cwd: os.tmpdir(),
       stdinText: JSON.stringify({ continuationActive: false, terminationReason: 'NO_TOOL_CALL', workspacePaths: [dir] }),
@@ -72,7 +72,7 @@ test('D1 + C6 + I13: Antigravity 0-indexed PreInvocation, Stop marker isolation 
       stdinText: JSON.stringify({ continuationActive: false, terminationReason: 'NO_TOOL_CALL', workspacePaths: [dir] }),
       env: { COLLAB_HUB_STOP_GATE: 'block' },
     });
-    assert.equal(JSON.parse(blocked.output).decision, 'continue');
+    assert.deepEqual(JSON.parse(blocked.output), {decision:'allow'});
 
     const cont = await runHostHook('stop', {
       client: 'antigravity', cwd: dir,

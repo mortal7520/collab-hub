@@ -70,7 +70,7 @@ test('SessionStart scopes receipts across CLI clients', async t => {
   }
 });
 
-test('Stop hides filenames and suppresses repeat reminders', async t => {
+test('Stop returns no prompts or filenames on dirty worktrees', async t => {
   const cfg = fixture(t);
   const cwd = cfg.appRoot;
   for (const dir of ['objects', 'refs']) fs.mkdirSync(path.join(cwd, '.git', dir), { recursive: true });
@@ -79,7 +79,7 @@ test('Stop hides filenames and suppresses repeat reminders', async t => {
   const opts = { cfg, cwd, env: {} };
   assert.equal((await runHostHook('Stop', { ...opts, stdinText: '{"stop_hook_active":true}' })).output, '');
   const { output } = await runHostHook('Stop', opts);
-  assert.match(output, /cross-family blind review/i);
+  assert.equal(output, '');
   assert.doesNotMatch(output, /PRIVATE|--execute/);
   assert.equal((await runHostHook('Stop', opts)).output, '');
 });

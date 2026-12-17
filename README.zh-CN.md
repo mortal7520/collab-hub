@@ -80,13 +80,13 @@ node bin/collab-hub.mjs run --prompt "Update docs" --file-sets "README.md;FAQ.md
 ```mermaid
 flowchart LR
   subgraph Clients["全宿主直接对话与人工入口"]
-    CLI["CLI / 意图路由与防循环 Stop Hook / HUD"]
+    CLI["CLI / 意图路由 / HUD"]
     MCPClients["Claude Code / Codex / Gemini CLI / Antigravity / WSL DSH"]
     Browser["Web UI (Needs You / Runs)"]
   end
 
   subgraph Shell["CollabHub v11 模块化控制面 (向下分层, 0 依赖)"]
-    Surface["surface/ (6 MCP, 10 HTTP 路由, Hooks, 2 视图 UI)"]
+    Surface["surface/ (5 MCP, HTTP 路由, Hooks, 2 视图 UI)"]
     Core["core/ (闸门, OS 沙箱, 运行时, owner_pid 对账, 编排工作流)"]
     Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
     Adapters["adapters/ (vcs+weave, mail 租约, diff/sem/fallow, 跨家族盲审)"]
@@ -188,7 +188,7 @@ node bin/collab-hub.mjs import-v7
 
 ## MCP 与常用命令
 
-### 6 个 MCP 工具（`node bin/collab-hub.mjs mcp` 或 `POST http://127.0.0.1:5290/mcp`）
+### 5 个 MCP 工具（`node bin/collab-hub.mjs mcp` 或 `POST http://127.0.0.1:5290/mcp`）
 
 | 工具名 | 作用 |
 |---|---|
@@ -196,7 +196,6 @@ node bin/collab-hub.mjs import-v7
 | `collab_run` | 规划或执行任务（默认单引擎；互不相交 `file_sets` 才并行），或通过 `resume_task_id` 续跑/重挂 |
 | `collab_poll` | 查询单个任务及步骤检查点（`task_id`），或列出近期任务 |
 | `collab_steer` | 写入引导意见（持久化到 `steps`）或取消运行中任务 |
-| `collab_approve` | 查阅历史记录。旧编号不能授予权限。 |
 | `collab_review` | 生成或执行服务端校验作者的跨家族盲审包（`repo_dir`，可选 `task_id` / `base_ref` / `head_ref` / `spec`） |
 
 MCP 客户端配置示例（Claude Code / Codex / Antigravity）：
@@ -227,7 +226,6 @@ collab-hub resume <task_id>                    # 从检查点续跑，或重挂�
 collab-hub review --repo . --task <task_id>    # 构建或执行服务端校验作者的跨家族盲审
 collab-hub preview --repo . --branch <branch>  # weave
 collab-hub affected-tests --repo .             # 通过 sem impact --tests 列出受影响测试
-collab-hub approve list                        # 只读历史记录
 collab-hub reconcile                           # 手动执行一次孤儿清理、冷却与过期对账
 collab-hub hud --format statusline             # 毫秒级只读状态栏 HUD
 ```

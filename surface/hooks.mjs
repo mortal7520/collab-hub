@@ -1,10 +1,9 @@
 import { ACTIVE_TASK_SQL as ONGOING } from '../core/receipt-summary.mjs';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { nowIso, PKG_VERSION, resolveRuntimeConfig, safeJsonParse, sha256Hex } from '../core/config.mjs';
+import { nowIso, PKG_VERSION, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 
 const HOOK_BUDGET_MS = 1100;
 const CODE_FILE_RE = /\.(?:m?js|cjs|tsx?|jsx|py|go|rs|java|kt|cs|cpp|cc|c|h|hpp|rb|php|sh|ps1|sql|html|css|scss|vue|svelte|json|toml|ya?ml)$/i;
@@ -139,56 +138,6 @@ function formatContextPayload(client, hookEventName, text) {
   return JSON.stringify({ additionalContext: text });
 }
 
-function inspectDirtyCodeRepo(cwd) {
-  try {
-    const status = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=normal'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    const files = status.split(/\r?\n/).map((l) => l.slice(3).trim()).filter((f) => f && CODE_FILE_RE.test(f));
-    if (!files.length) return null;
-    let diffBody = '';
-    try {
-      diffBody = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD'], { cwd, encoding: 'utf8', timeout: 350, windowsHide: true, maxBuffer: 512 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).slice(0, 32768);
-    } catch { /* unborn HEAD */ }
-    const untrackedDigest = status.split(/\r?\n/)
-      .filter((l) => l.startsWith('?? '))
-      .map((l) => l.slice(3).trim())
-      .filter((f) => f && CODE_FILE_RE.test(f))
-      .slice(0, 8)
-      .map((f) => {
-        try { return `${f}:${fs.readFileSync(path.join(cwd, f), 'utf8').slice(0, 4096)}`; }
-        catch { return f; }
-      }).join('\n');
-    return { files, diffHash: sha256Hex(`${status}\n${diffBody}\n${untrackedDigest}`) };
-  } catch { return null; }
-}
-
-function handleStopHook({ client, stdinText, cwd, env }) {
-  const noop = client === 'antigravity' ? JSON.stringify({ decision: 'allow' }) : '';
-  const mode = String(env.COLLAB_HUB_STOP_GATE || 'remind').trim().toLowerCase();
-  if (mode === 'off' || mode === '0' || mode === 'false') return noop;
-  if (client === 'antigravity' && mode !== 'block') return noop;
-  const rawIn = String(stdinText || '').trim();
-  const payload = safeJsonParse(rawIn, {});
-  if (payload?.stop_hook_active === true || /"stop_hook_active"\s*:\s*true/i.test(rawIn)) return noop;
-  if (payload?.continuationActive === true || /"continuationActive"\s*:\s*true/i.test(rawIn)) return noop;
-  if (client === 'antigravity' && payload?.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') return noop;
-  const workDir = String(payload?.common?.cwd || payload?.cwd || payload?.workspacePaths?.[0] || payload?.workspaceRoots?.[0] || cwd || process.cwd());
-  const dirty = inspectDirtyCodeRepo(workDir);
-  if (!dirty) return noop;
-
-  const markerKey = `${client}:${mode}:${path.resolve(workDir)}`;
-  const markerFile = path.join(os.tmpdir(), `collab-hub-stop-${sha256Hex(markerKey).slice(0, 12)}.txt`);
-  try {
-    if (fs.existsSync(markerFile) && fs.readFileSync(markerFile, 'utf8').trim() === dirty.diffHash) return noop;
-    fs.writeFileSync(markerFile, dirty.diffHash, 'utf8');
-  } catch { /* ignore temp marker failures */ }
-
-  const cmd = client === 'claude' ? '/codex:review or `collab-hub review --working`' : '`collab-hub review --working`';
-  const msg = `[CollabHub] ${dirty.files.length} changed files. Team handles cross-family blind review of critical changes and verifies fixes. Preview: ${cmd}. A preview is not a verdict. Do not ask the user to review.`;
-  if (client === 'antigravity') return JSON.stringify({ decision: 'continue', reason: msg });
-  if (mode === 'block') return JSON.stringify({ decision: client === 'gemini' ? 'deny' : 'block', reason: msg });
-  return client === 'claude' || client === 'gemini' ? JSON.stringify({ systemMessage: msg }) : JSON.stringify({ additionalContext: msg });
-}
-
 export async function runHostHook(event, { client = 'claude', stdinText = '', cwd = process.cwd(), env = process.env, cfg = resolveRuntimeConfig() } = {}) {
   const guard = setTimeout(() => { process.exitCode = 0; }, HOOK_BUDGET_MS);
   guard.unref();
@@ -223,7 +172,7 @@ export async function runHostHook(event, { client = 'claude', stdinText = '', cw
       return { ok: true, output: formatContextPayload(client, eventName, hit.directive) };
     }
     if (ev === 'stop' || ev === 'afteragent') {
-      return { ok: true, output: handleStopHook({ client, stdinText, cwd, env }) };
+      return { ok: true, output: client === 'antigravity' ? '{"decision":"allow"}' : '' };
     }
     const summary = readDbSummaryReadOnly(cfg, sessionProject(stdinText, cwd));
     const ultra = await runUltraBurnBrief(cfg, 650);

@@ -80,13 +80,13 @@ Previous versions (archived intact at tag [`legacy/v7-monolith`](https://github.
 ```mermaid
 flowchart LR
   subgraph Clients["Direct-Chat Hosts & Human Surfaces"]
-    CLI["CLI / Prompt-Route & Anti-Loop Stop Hooks / HUD"]
+    CLI["CLI / Prompt routing / HUD"]
     MCPClients["Claude Code / Codex / Gemini CLI / Antigravity / WSL DSH"]
     Browser["Web UI (Needs You / Runs)"]
   end
 
   subgraph Shell["CollabHub v11 Modular Control Plane (layered, 0 npm deps)"]
-    Surface["surface/ (6 MCP tools, 10 HTTP routes, hooks, 2-view UI)"]
+    Surface["surface/ (5 MCP tools, HTTP routes, hooks, 2-view UI)"]
     Core["core/ (gates, sandbox, runtime, owner_pid reconcile, workflow)"]
     Drivers["drivers/ (cli, dsh, muse, cloud + Codync)"]
     Adapters["adapters/ (vcs + weave, mail leases, diff/sem/fallow, blind review)"]
@@ -188,7 +188,7 @@ node bin/collab-hub.mjs import-v7
 
 ## MCP & CLI Reference
 
-### 6 MCP Tools (`node bin/collab-hub.mjs mcp` or `POST http://127.0.0.1:5290/mcp`)
+### 5 MCP Tools (`node bin/collab-hub.mjs mcp` or `POST http://127.0.0.1:5290/mcp`)
 
 | Tool | Purpose |
 |---|---|
@@ -196,7 +196,6 @@ node bin/collab-hub.mjs import-v7
 | `collab_run` | Plan or execute a task (single-agent default; disjoint `file_sets` for parallel) or resume an interrupted task via `resume_task_id` |
 | `collab_poll` | Inspect one task with step checkpoints (`task_id`) or list recent tasks |
 | `collab_steer` | Send steering guidance (persisted in `steps`) or cancel a running task |
-| `collab_approve` | Inspect records. Historical IDs grant no authority. |
 | `collab_review` | Build or run an independent cross-family blind review packet (`repo_dir`, optional `task_id` / `base_ref` / `head_ref` / `spec`) |
 
 Example MCP client config (Claude Code, Codex, or Antigravity):
@@ -227,7 +226,6 @@ collab-hub resume <task_id>                    # Replay checkpoints or re-attach
 collab-hub review --repo . --task <task_id>    # Build/run server-verified cross-family blind review
 collab-hub preview --repo . --branch <branch>  # weave
 collab-hub affected-tests --repo .             # List affected tests via sem impact --tests
-collab-hub approve list                        # Read-only history
 collab-hub reconcile                           # Run one async orphan/cooldown/expiry pass
 collab-hub hud --format statusline             # Sub-second read-only statusline HUD
 ```

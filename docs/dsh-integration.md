@@ -33,7 +33,7 @@ Reuse reminders only for the same project and check revision. Passing proves onl
 2. **Pre-execution command & secret guard (`cc-safety-net`)**: Intercepts destructive shell commands (`git reset --hard`, force push) and secret reads before execution across Antigravity, Claude Code, Codex, Gemini CLI, and WSL DSH.
 3. **Read-only multi-vendor debate (`deliberation`)**: Use `/consensus` or `/ask-all` when you want an architecture second opinion across model vendors (official CLI/API keys only).
 4. **Lightweight Claude ↔ Codex checks (`openai/codex-plugin-cc`)**: Inside Claude Code, use `/codex:review`, `/codex:adversarial-review`, or `/codex:rescue` for quick single-turn Codex checks.
-5. **Durable execution, worktree isolation, blind review & safe merge (`CollabHub`)**: Use the 6 CollabHub MCP tools (`collab_status`, `collab_run`, `collab_poll`, `collab_steer`, `collab_approve`, `collab_review`) whenever you:
+5. **Durable execution, worktree isolation, blind review & safe merge (`CollabHub`)**: Use the 5 CollabHub MCP tools (`collab_status`, `collab_run`, `collab_poll`, `collab_steer`, `collab_review`) whenever you:
    - Delegate work to another local or cloud engine (`codex`, `claude`, `gemini`, `dsh`, `codync`, `agy`, `codex-cloud`, `jules`, `muse`, `dots`, `magpie`) with pinned-family safety (explicit `member` never silently swaps families on 429).
    - Run single or parallel disjoint `file_sets` edits (automatically creates isolated `git worktree` branches, acquires/releases `mcp-agent-mail` leases, and runs `verify_cmd` up to `MAX_CI_ROUNDS = 2`).
    - Run one-shot `collab-hub delegate`, multi-engine `collab-hub race`, or configure repo `weave` merge via `collab-hub git-setup --repo <dir>`.
@@ -46,7 +46,7 @@ Reuse reminders only for the same project and check revision. Passing proves onl
 - The team owns independent review, fixes and acceptance. Use `delegate --execute-review` for authorized implementation with review. A preview is not a verdict. At `MAX_CI_ROUNDS = 2`, stop and diagnose the failure. The legacy `needs_human` status never assigns review to the user.
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
 - Use only the installed operator for explicitly authorized delivery. Never infer authority from a task or historical ID. Unknown destinations, deletions and unrequested external actions remain blocked. Respect the active installation during upgrades.
-- Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_STOP_GATE=remind|block|off` configures end-of-turn review reminders; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
+- Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
 
 ## AGY native editing and local commands
 

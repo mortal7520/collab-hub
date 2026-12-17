@@ -81,7 +81,7 @@ function readStdinBounded(idleMs = 180, maxMs = 450) {
 async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   if (cmd === 'hook') {
     const evKey = String(sub || 'session-start').trim().toLowerCase().replace(/[\s_-]+/g, '');
-    const needsStdin = ['sessionstart', 'promptroute', 'userpromptsubmit', 'beforeagent', 'preinvocation', 'stop', 'afteragent'].includes(evKey);
+    const needsStdin = ['sessionstart', 'promptroute', 'userpromptsubmit', 'beforeagent', 'preinvocation'].includes(evKey);
     const stdinText = needsStdin ? await readStdinBounded(180, 450) : '';
     const res = await runHostHook(sub || 'session-start', { client: flags.client || 'claude', stdinText, cwd: flags.cwd || process.cwd(), cfg });
     if (res.output) process.stdout.write(`${res.output}\n`);
@@ -169,7 +169,7 @@ async function main() {
       out(result);
       if (((cmd === 'goal' || cmd === 'delegate') && result.ok === false) || hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db)) process.exitCode = 1;
     } else {
-      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | steer | approve list | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
+      process.stdout.write(`CollabHub v${PKG_VERSION} — Modular Multi-Agent Control Plane\nCommands: serve | mcp | status | doctor | sandbox-check | sandbox-exec | sync-hosts [--check] | goal | run | delegate | race | resume | poll | steer | preview | git-setup | remove-worktree | review [--working] | reconcile | tools [--verify|enable|disable] | import-v7 | muse-extract | hook | hud\n`);
     }
   } finally {
     closeBatonPool();

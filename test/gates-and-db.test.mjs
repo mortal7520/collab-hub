@@ -93,7 +93,7 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
   ]) {
     const reply = await handleMcpJsonRpc(db, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'collab_approve', arguments: args } }, cfg);
     assert.equal(reply.result.isError, true);
-    assert.match(reply.result.content[0].text, /DELIVERY_NOT_AUTHORIZED/);
+    assert.equal(JSON.parse(reply.result.content[0].text).code, 'UNKNOWN_TOOL');
   }
   assert.equal(db.prepare('SELECT count(*) n FROM approvals').get().n,0);
   const pendingMerge = {id:'legacy_merge'};
@@ -105,7 +105,7 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
     params: { name: 'collab_approve', arguments: { action: 'decide', approval_id: pendingMerge.id, decision: 'approve' } },
   }, cfg);
   assert.equal(selfApprove.result.isError, true, 'MCP decide MUST be rejected');
-  assert.match(selfApprove.result.content[0].text, /MCP_SELF_APPROVAL_FORBIDDEN/);
+  assert.equal(JSON.parse(selfApprove.result.content[0].text).code, 'UNKNOWN_TOOL');
 
   assert.throws(() => localDelivery(db, 'merge_worktree', { targetId: 'fake', payload: {}, expectedHash: deliveryHash('merge_worktree','fake',{}) }), { code: 'UNTRUSTED_OPERATOR' });
   const { server } = createHttpServer(db, cfg, { startLoop: false });
@@ -119,13 +119,13 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
     assert.equal(rootRes.headers.get('set-cookie'), null, 'GET / must never mint auth cookies');
     assert.equal(fs.existsSync(path.join(dir, 'human-ui.token')), false, 'human-ui.token file must never be written');
 
-    // /api/gate without Origin or Sec-Fetch-Site MUST be 403
-    const noOriginGate = await fetch(`${baseUrl}/api/gate`, {
+    // /api/review without Origin or Sec-Fetch-Site MUST be 403
+    const noOriginReview = await fetch(`${baseUrl}/api/review`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CollabHub-CSRF': '1' },
       body: JSON.stringify({ action: 'external_send', target_id: 'chat1', payload: { text: 'ping' } }),
     });
-    assert.equal(noOriginGate.status, 403);
-    assert.equal((await noOriginGate.json()).code, 'ORIGIN_REQUIRED');
+    assert.equal(noOriginReview.status, 403);
+    assert.equal((await noOriginReview.json()).code, 'ORIGIN_REQUIRED');
 
     for (const body of [
       { action: 'merge_worktree', repo_dir: repoDir, branch_name: wt.branch_name, base_ref: 'main' },
@@ -134,8 +134,7 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
       { action: 'external_send', target_id: 'chat1', payload: { text: 'ping' } },
     ]) {
       const res = await fetch(`${baseUrl}/api/gate`, { method: 'POST', headers: browserHdrs, body: JSON.stringify(body) });
-      assert.equal(res.status, 403);
-      assert.equal((await res.json()).code, 'DELIVERY_NOT_AUTHORIZED');
+      assert.equal(res.status, 404);
     }
 
     for (const route of ['/api/approvals', '/api/pair']) {

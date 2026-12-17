@@ -4,14 +4,12 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { nowIso, PKG_VERSION, REPO_ROOT } from '../core/config.mjs';
 import { kvGet, listAgents, verifyAuditChain } from '../core/db.mjs';
-import { listApprovals, requireApproval } from '../core/gates.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { cancelTask, getTask, listTasks, steerTask } from '../core/runtime.mjs';
 import { probeSandboxCached } from '../core/sandbox.mjs';
 import { probeLocalSurfaces, probeUltraBurnAsync, verifyTools } from '../core/tools.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, resumeOrchestratedTask } from '../core/workflow.mjs';
 import { checkMailHubAvailable } from '../adapters/mail.mjs';
-import { mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { runBlindReview } from '../adapters/review.mjs';
 import { handleMcpJsonRpc } from './mcp.mjs';
 
@@ -143,7 +141,7 @@ async function handleGetRoutes(ctx, req, res, p, url) {
       sandbox: probeSandboxCached(cfg, process.env, { skipWsl: true }),
       ...(ultraBurn.available ? { ultra_burn: ultraBurn } : {}),
       cooldowns: db.prepare('SELECT * FROM cooldowns ORDER BY until_at DESC').all(),
-      approvals: listApprovals(db, { limit: 40 }), tasks: listTasks(db, { limit: 40 }),
+      tasks: listTasks(db, { limit: 40 }),
       audit_chain: verifyAuditChain(db), mail_hub: mail, ...(verify ? { tools: verify } : {}),
     });
     return true;
@@ -214,26 +212,6 @@ async function handleRunStartPost(ctx, req, res, p, url) {
   sendJson(res, 202, { ok: true, accepted: true, task_id: taskId });
 }
 
-async function handleGatePost(ctx, req, res) {
-  const { db, cfg, readJsonBody, sendJson } = ctx;
-  const body = await readJsonBody(req);
-  const action = String(body.action || '');
-  if (action === 'merge_worktree') {
-    sendJson(res, 200, mergeWorktree(db, { repoDir: body.repo_dir || cfg.workspaceRoot, branchName: body.branch_name, baseRef: body.base_ref || 'main', approvalId: body.approval_id || null, actor: 'http', surface: 'http', cfg }));
-    return;
-  }
-  if (action === 'delete_dirty_worktree' || action === 'delete_branch') {
-    sendJson(res, 200, removeWorktree(db, { repoDir: body.repo_dir || cfg.workspaceRoot, worktreePath: body.worktree_path || '', branchName: body.branch_name || null, deleteBranch: action === 'delete_branch', approvalId: body.approval_id || null, branchApprovalId: body.branch_approval_id || null, actor: 'http', surface: 'http' }));
-    return;
-  }
-  if (action === 'external_send') {
-    const gate = requireApproval(db, 'external_send', { targetId: body.target_id || 'external', summary: body.summary || 'External send', payload: body.payload || {}, approvalId: body.approval_id || null, actor: 'http', surface: 'http' });
-    sendJson(res, 200, { ok: true, allowed: true, approval_id: gate.approval?.id });
-    return;
-  }
-  sendJson(res, 400, { ok: false, code: 'UNKNOWN_GATE_ACTION', error: `Unsupported action: ${action}` });
-}
-
 async function handlePostRoutes(ctx, req, res, p, url) {
   const { db, cfg, readJsonBody, sendJson, broadcast, guards, pendingPlans } = ctx;
   if (p === '/api/runs') {
@@ -281,7 +259,6 @@ async function handlePostRoutes(ctx, req, res, p, url) {
     await handleRunControlPost(ctx, req, res, p);
     return true;
   }
-  if (p === '/api/gate') { guards.assertStrictBrowserPost(req); await handleGatePost(ctx, req, res); return true; }
   if (p === '/api/review') {
     guards.assertStrictBrowserPost(req);
     const body = await readJsonBody(req);

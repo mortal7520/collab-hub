@@ -35,7 +35,7 @@ test('Gate #2: hooks exit 0 in <1.5s read-only when server is offline, statuslin
   const init = await handleMcpJsonRpc(db, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   assert.equal(init.result.serverInfo.name, 'collab-hub');
   const list = await handleMcpJsonRpc(db, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  assert.ok(Array.isArray(list.result.tools) && list.result.tools.length <= 6);
+  assert.deepEqual(list.result.tools.map(t => t.name).sort(), ['collab_poll', 'collab_review', 'collab_run', 'collab_status', 'collab_steer']);
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -155,7 +155,6 @@ test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilin
   assert.equal(nonGitStop.ok, true);
   assert.equal(nonGitStop.output, '');
 
-  // Dirty git repo Stop hook: remind once per diff hash, suppress repeat & stop_hook_active, support opt-in block
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-v101-stop-'));
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, windowsHide: true });
   execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: dir, windowsHide: true });
@@ -167,11 +166,7 @@ test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilin
 
   const stop1 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
   assert.equal(stop1.ok, true);
-  assert.ok(stop1.output.length > 0, 'first stop on dirty code should emit non-blocking reminder');
-  assert.match(stop1.output, /review --working|codex:review/i);
-  assert.match(stop1.output, /Do not ask the user to review/);
-
-  // Repeat stop on identical diff hash MUST be suppressed (anti-loop)
+  assert.equal(stop1.output, '');
   const stop2 = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'remind' } });
   assert.equal(stop2.output, '', 'repeat stop on same diff hash must not loop');
 
@@ -179,10 +174,10 @@ test('Task 4: UserPromptSubmit intent router & anti-loop Stop nudge handle bilin
   const activeStop = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: JSON.stringify({ stop_hook_active: true }), env: { ...process.env, COLLAB_HUB_STOP_GATE: 'block' } });
   assert.equal(activeStop.output, '');
 
-  // Opt-in block mode on fresh dirty change returns decision: "block"
+  // Old block mode cannot force review on exit
   fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 3;\n', 'utf8');
   const blocked = await runHostHook('stop', { client: 'claude', cwd: dir, stdinText: '{}', env: { ...process.env, COLLAB_HUB_STOP_GATE: 'block' } });
-  assert.equal(JSON.parse(blocked.output).decision, 'block');
+  assert.equal(blocked.output, '');
 
   // COLLAB_HUB_STOP_GATE=off suppresses completely
   fs.writeFileSync(path.join(dir, 'mod.mjs'), 'export const a = 4;\n', 'utf8');
