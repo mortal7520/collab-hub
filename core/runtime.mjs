@@ -735,6 +735,10 @@ export async function executeTask(db, taskId, {
   if (initialTask.constraints_corrupt) {
     throw makeError('CORRUPT_CONSTRAINTS', `Task "${taskId}" has corrupted or truncated execution constraints and cannot execute safely`, { status_code: 409 });
   }
+  if (initialTask.constraints?.required_capabilities?.includes('web_browser') &&
+      /^goal\/.+\/answer-\d+$/.test(initialTask.title) && (!cfg.teamAnswer || initialTask.status !== 'created')) {
+    throw makeError('WEB_ANSWER_INSPECTION_ONLY', 'A team web turn cannot be restarted.');
+  }
   if (constraintPatch && Object.keys(constraintPatch).length) {
     validateTaskConstraintsPayload(initialTask.constraints, constraintPatch);
   }

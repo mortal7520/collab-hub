@@ -89,6 +89,7 @@ export function resolveRuntimeConfig(env = process.env) {
     mailUrl: `http://127.0.0.1:${Number.isInteger(mailPort) && mailPort > 0 ? mailPort : 5291}`,
     integrations: {
       nodeExe: process.execPath || 'node',
+      publicTeam: localInt.publicTeam,
       batonLauncher: pick('batonLauncher', 'COLLAB_HUB_BATON_LAUNCHER'),
       wslDistro: pick('wslDistro', 'COLLAB_HUB_WSL_DISTRO'),
       wslUser: pick('wslUser', 'COLLAB_HUB_WSL_USER'),

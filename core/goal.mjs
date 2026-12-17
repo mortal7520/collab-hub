@@ -7,7 +7,7 @@ import { makeError, sha256Hex } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
 import { getTask } from './runtime.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, runDelegatePipeline } from './workflow.mjs';
-import { subscriptionUnavailable } from '../drivers/routing.mjs';
+import { subscriptionUnavailable, webAnswerer } from '../drivers/routing.mjs';
 import { selectEngine } from '../drivers/index.mjs';
 
 // Only the existing official read-only transports. No tool name or execution
@@ -18,8 +18,9 @@ const review = { role: 'reviewer', intent: 'review', requiredCapabilities: ['rev
 const DECISION = /^(0|[1-9]\d?)\r?\n([^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,400})(?:\r?\n)?$/u;
 const checkMemoryKey = (scope, method) => 'check-focus:generated:' + digest([scope, method.name, method.revision]);
 
-function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMember = null) {
-  const skip = listAgents(db).filter(a => !families.has(a.driver) || families.get(a.driver) !== a.family ||
+function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMember = null, pool = null) {
+  const skip = listAgents(db).filter(a => (pool && !pool.reviewers.includes(a.id)) ||
+    (!(families.has(a.driver) && families.get(a.driver) === a.family) && !webAnswerer(a, pool)) ||
     [otherFamily].flat().includes(a.family) || !a.roles.includes(role) || ['offline', 'needs_auth', 'degraded'].includes(a.status));
   const { agent } = selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) });
   return agent;
@@ -254,10 +255,13 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const selecting = stage === 'select';
   const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
   const allowed = () => (!ctx.valid || ctx.valid()) && (selecting || canProceed(db, goal));
-  const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member);
+  const pool = stage.startsWith('answer-') ? ctx.pool : null;
+  const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member, pool);
+  const web = webAnswerer(agent, pool);
   if (!allowed()) return false;
   const created = await createOrchestratedRun(db, {
-    ...review, role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
+    ...review, ...(web && { requiredCapabilities: ['review','web_browser'] }),
+    role, cfg, projectDir: dir, member: agent.id, execute: true, useWorktree: false,
     requestId: 'goal.' + key.slice(5) + '.' + stage, title: 'goal/' + requestId + '/' + stage,
     prompt,
   });
@@ -274,7 +278,8 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
     goal.steps.push(entry);
   }
   kvSetLossless(db, key, goal);
-  await executeOrchestratedRun(db, created, { cfg, testExecutor, allowFailover: false });
+  const bound = pool ? { ...cfg, teamAnswer: { id: agent.id, family: agent.family, driver: agent.driver, pool } } : cfg;
+  await executeOrchestratedRun(db, created, { cfg: bound, testExecutor, allowFailover: false });
   return selecting || sealContribution(db, key, goal, entry);
 }
 
@@ -386,6 +391,14 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   }
   const fingerprint = goalFingerprint(identity, team, fromTeam, requestId);
   const ctx = { key, scope, dir, prompt, requestId, member, reviewer, cfg, execute, testExecutor, checkProvider, draft, fingerprint, groupCount };
+  // Only a direct, standalone goal can use a host-designated public project.
+  // No inherited evidence, implementation plans, repair or synthesis go to the web.
+  const pool = cfg?.integrations?.publicTeam;
+  if (team && !groupCount && fromTeam === undefined && typeof pool?.projectDir === 'string' &&
+      path.isAbsolute(pool.projectDir) && projectScope(path.resolve(pool.projectDir)) === scope) {
+    if (!Array.isArray(pool.reviewers)) throw makeError('INVALID_TEAM_POOL', 'Expected a reviewer list.');
+    ctx.pool = pool;
+  }
   const inspect = saved => inspectGoal(db, saved, ctx);
   const prior = kvGet(db, key);
   if (prior) {
@@ -544,6 +557,7 @@ function mayContinue(db, goal, ctx, turn) {
 // provider refusal, in-flight job or detached session as missing evidence.
 function omissionProof(db, entry) {
   const t = entry && getTask(db, entry.task);
+  if (t?.constraints?.required_capabilities?.includes('web_browser')) return null;
   if (t?.status !== 'failed' || t.member !== entry.member || t.remote_active || t.external_id ||
       t.file_set_corrupt || t.constraints_corrupt || t.session_id || t.result_text || !t.finished_at) return null;
   if (t.error_code !== 'TIMEOUT_STEP') {
@@ -580,10 +594,10 @@ function keepIndependentAnswer(db, goal, ctx, state) {
 function questionCapacity(db, ctx, lead) {
   const excluded = [lead.family];
   try {
-    const first = choose(db, ctx.prompt, ctx.reviewer, excluded);
+    const first = choose(db, ctx.prompt, ctx.reviewer, excluded, 'reviewer', null, ctx.pool);
     if (ctx.reviewer !== 'auto') return 1;
     excluded.push(first.family);
-    choose(db, ctx.prompt, 'auto', excluded);
+    choose(db, ctx.prompt, 'auto', excluded, 'reviewer', null, ctx.pool);
     return 2;
   } catch (err) {
     if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
@@ -593,7 +607,7 @@ function questionCapacity(db, ctx, lead) {
 
 async function runTeam(db, ctx, inspect, plan = {}) {
   const { key, fingerprint, prompt, member, reviewer } = ctx;
-  const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer);
+  const reserved = reviewer === 'auto' ? null : choose(db, prompt, reviewer, null, 'reviewer', null, ctx.pool);
   const lead = choose(db, prompt, member, reserved?.family, 'planner');
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };

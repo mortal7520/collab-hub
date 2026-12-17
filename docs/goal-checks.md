@@ -20,6 +20,14 @@ The host snapshots the pinned file in an isolated working directory. Strict OS e
 
 Write exactly one JSON object to stdout, with only `sha256` (the lowercase SHA-256 of the untouched input bytes) and `failed` (an array). Exit 0 with no failed rules to pass. Exit 1 with one to sixteen unique integer rule IDs from 1 through 99 to request revision. Other exits, ambiguous receipts and missing enforcement stop the job. A check cannot return extra instructions to the worker.
 
+## Ask independent questions from a public project
+
+The default team uses native read-only members. For a dedicated public project, the host can set `publicTeam` in its integrations file. Set `projectDir` to that exact absolute directory, `bridge` to the absolute installed EgoLite bridge CLI path, and `reviewers` to the allowed answerer IDs. Include any native answerers you want to keep. Omit the setting to restore the default. Subdirectories do not inherit it.
+
+Use `goal --team` with the project directory and a fresh request ID. Preview `question_capacity` before execution if useful. A browser answerer receives the goal text, criterion and its question. Use only material cleared for the listed services. The supported browser registrations are `gemini-ego` and `muse-ego`. They cannot plan, repair, implement or approve through this route. The setting does not apply to implementation teams or exploration of a previous result.
+
+If a web reply times out or lacks a complete matching receipt, inspect the original bridge record by task ID. The team never restarts that web turn. Automatic selection avoids the affected browser member for an hour or until a later successful turn. A fresh goal may use fewer members. A missing reply still counts as missing.
+
 ## Follow a team without sending its brief again
 
 On a host where `collab_poll` advertises `project_dir`, use `task_id="goal:trial-1"` with the original absolute project directory. The CLI equivalent is `collab-hub poll goal:trial-1 --cwd <absolute-project-path> --wait-ms 0`. Use the original request ID in place of `trial-1`.

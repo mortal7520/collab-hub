@@ -1,4 +1,4 @@
-import { channelAllowed, recentEvidence } from './routing.mjs';
+import { channelAllowed, recentEvidence, webAnswerer } from './routing.mjs';
 import { makeError, nowIso, parseRetryAfterSeconds, resolveRuntimeConfig } from '../core/config.mjs';
 import { getActiveCooldown, listAgents, setCooldown } from '../core/db.mjs';
 import { runProcess } from '../core/proc.mjs';
@@ -166,10 +166,24 @@ export function selectEngine(db, {
   throw makeError('NO_AVAILABLE_ENGINE', `No eligible engine available (skipped: ${skipped.map((s) => `${s.id}:${s.reason}`).join(', ')})`);
 }
 
-async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, onSpawn }) {
+async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, heartbeatMs = 60000, onSpawn, cfg }) {
   const cmd = agent.config?.command;
   if (!cmd) throw makeError('INVALID_AGENT_CONFIG', `generic-cli agent "${agent.id}" missing command`);
   const argv = (agent.config.args || []).map((a) => String(a).replace(/\{\{prompt\}\}/g, String(prompt || '')).replace(/\{\{cwd\}\}/g, String(cwd || '')));
+  if (cfg?.teamAnswer) {
+    // The bridge may flatten partial replies into completed records. Require
+    // the actual end of this answer before admitting it to the team's graph.
+    const end = '[[end-' + trackKey + ']]';
+    const stdinText = prompt + '\n答复完成后，最后单独一行原样写 ' + end;
+    // The bridge adds 30 s to its own timeout. Leave time to persist the receipt.
+    // Gemini buffers output. Only Muse emits real polling heartbeats.
+    const silent = agent.config.site === 'gemini' ? heartbeatMs : Infinity;
+    const seconds = Math.min(120, Math.floor((Math.min(stepMs, totalMs, silent) - 35000) / 1000));
+    if (!Number.isFinite(seconds) || seconds < 20) throw makeError('WEB_BUDGET_TOO_SHORT', 'Not enough time for a web turn.');
+    const res = await runProcess(cmd, [...argv, '--task-id', trackKey, '--timeout', String(seconds), '--json'],
+      { cwd, stdinText, trackKey, stepMs, totalMs, heartbeatMs, onSpawn });
+    return browserReply(res, agent.config.site, trackKey, end);
+  }
   const res = await runProcess(cmd, argv, { cwd, stdinText: argv.some((a) => a === String(prompt || '')) ? null : String(prompt || ''), trackKey, stepMs, totalMs, onSpawn });
   if (res.code !== 0) {
     const detail = extractCliErrorTail(res, agent.id);
@@ -177,6 +191,21 @@ async function runGenericCli(agent, { cwd, prompt, trackKey, stepMs, totalMs, on
     throw makeError(is429 ? 'RATE_LIMITED' : 'CLI_EXIT_FAILED', detail, { is429 });
   }
   return { ok: true, text: res.stdout.trim() };
+}
+
+function browserReply(res, site, task, end) {
+  let r;
+  try { r = JSON.parse(res.stdout); } catch { /* an ambiguous receipt is not an answer */ }
+  const text = typeof r?.reply === 'string' ? r.reply.trim() : '';
+  const body = text.slice(0, -end.length).trimEnd();
+  if (r?.task_id === task && r.site === site && ['RATE_LIMITED','429','QUOTA_EXCEEDED'].includes(String(r.code))) {
+    throw makeError('RATE_LIMITED', 'Browser provider rate limited this turn.');
+  }
+  if (res.code !== 0 || r?.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated ||
+      r.site !== site || r.task_id !== task || !text.endsWith('\n' + end) || !body || body.includes(end)) {
+    throw makeError('INCOMPLETE_WEB_ANSWER', 'Missing complete bound answer. Inspect the bridge receipt before any further action.');
+  }
+  return { ok: true, text: body };
 }
 
 const DRIVER_DISPATCH = Object.freeze({
@@ -247,6 +276,12 @@ function recordTurnFailure(db, agent, err) {
 
 export async function runEngineTurn(db, agent, opts = {}) {
   const fullOpts = buildTurnOptions(agent, opts);
+  const bind = fullOpts.cfg?.teamAnswer;
+  if (bind && (agent.id !== bind.id || agent.family !== bind.family || agent.driver !== bind.driver ||
+      fullOpts.role !== 'reviewer' || fullOpts.intent !== 'review' || !fullOpts.trackKey ||
+      (bind.driver === 'generic-cli' && !webAnswerer(agent, bind.pool)))) {
+    throw makeError('TEAM_ROUTE_CHANGED', 'The selected independent answer route changed.');
+  }
   try {
     if (typeof fullOpts.testExecutor === 'function') return await fullOpts.testExecutor(agent, fullOpts);
     const handler = DRIVER_DISPATCH[agent.driver];

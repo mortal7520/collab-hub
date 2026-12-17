@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { safeJsonParse } from '../core/config.mjs';
 import { kvGet } from '../core/db.mjs';
 
@@ -9,6 +10,20 @@ const AUTH_CODES = new Set([
 const SUBSCRIPTION_ERROR = /(?:subscription (?:is |has )?(?:expired|ended|inactive|unavailable|required|not active|not available|does not (?:include|support|allow))|no active subscription|not (?:available|included|supported) (?:on|for|with|in) (?:your |this |the )?(?:current )?(?:plan|subscription)|订阅(?:已过期|不可用))/i;
 const CLAUDE_SUBSCRIPTION = /^\s*Claude Code (?:can['’]t|cannot) use your Claude subscription\b/i;
 const LOGIN_ERROR = /(?:not logged in|please (?:log in|sign in|run \/login)|invalid authentication credentials|(?:login|authentication|sign[- ]in) (?:failed|required)|invalid api key|未登录|登录失败)/i;
+
+// A public question can use the host's two registered browser transports.
+// Never turn an arbitrary generic CLI, alias or extra argument into a team member.
+export function webAnswerer(a, pool) {
+  if (!pool || a.driver !== 'generic-cli' || a.status !== 'online' || !a.enabled ||
+      !a.capabilities.includes('web_browser') || !a.capabilities.includes('review') ||
+      !a.roles.includes('reviewer') || !pool.reviewers.includes(a.id)) return false;
+  const site = a.id === 'gemini-ego' ? 'gemini' : a.id === 'muse-ego' ? 'muse' : null;
+  const c = a.config;
+  return Boolean(site && a.family === (site === 'gemini' ? 'google' : 'muse') &&
+    c?.managed_by === 'ego-web-bridge' && c.site === site && c.command === process.execPath &&
+    typeof pool.bridge === 'string' && path.isAbsolute(pool.bridge) &&
+    JSON.stringify(c.args) === JSON.stringify([pool.bridge, 'run', '--site', site, '--cwd', '{{cwd}}']));
+}
 
 export function channelAllowed(agent, caps) {
   const channels = {
@@ -88,6 +103,8 @@ export function recentEvidence(db, agent, role, now, matchesDomain = null) {
     }
     const code = row.error_code || '';
     const short = row.event_at >= cutoff;
+    if (short && agent.driver === 'generic-cli' && agent.capabilities.includes('web_browser') &&
+        ['TIMEOUT_STEP','TIMEOUT_TOTAL','TIMEOUT_HEARTBEAT','INCOMPLETE_WEB_ANSWER'].includes(code)) return { blocked: true };
     if (short && ['PROVIDER_TURN_FAILED', 'MUSE_ERROR'].includes(code) && ++turnFailures >= 3) return { blocked: true };
     if (AUTH_CODES.has(code) && (short || code.startsWith('SUBSCRIPTION_'))) return { blocked: true };
     if (subscriptionUnavailable(agent.driver, code, row.detail)) return { blocked: true };
