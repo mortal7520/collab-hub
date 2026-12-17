@@ -386,3 +386,28 @@ test('a missing author receipt never produces a handoff or a file', async t=>{
   await assert.rejects(runDbCommand(db,'collect','goal:'+opts.requestId,{cwd:opts.projectDir},opts.cfg),
     {code:'REQUEST_RECEIPT_INVALID'});
 });
+
+test('an interrupted collector can only finish a committed and verified private copy', async t=>{
+  const {db,opts,checked,calls}=trial(t,['passed']);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ch-prepared-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  opts.cfg.dataDir=dir;
+  const result=await runGoal(db,opts);
+  const collect=()=>runDbCommand(db,'collect','goal:'+opts.requestId,{cwd:opts.projectDir},opts.cfg);
+  db.exec("CREATE TEMP TRIGGER fail_save BEFORE INSERT ON kv WHEN new.key LIKE 'received:%' BEGIN SELECT RAISE(ABORT,'injected failure'); END");
+  await assert.rejects(collect(),/injected failure/);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  db.exec('DROP TRIGGER fail_save');
+  const link=fs.linkSync;
+  fs.linkSync=()=>{throw new Error('interrupted after commit');};
+  try { await assert.rejects(collect(),/interrupted after commit/); }
+  finally { fs.linkSync=link; }
+  assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'prepared');
+  const received=await collect();
+  assert.equal(received.delivery,'read_back');
+  assert.equal(received.replayed,false);
+  assert.equal(fs.readFileSync(received.file,'utf8'),result.output);
+  assert.deepEqual(fs.readdirSync(dir),[path.basename(received.file)]);
+  assert.equal(checked.length,1);
+  assert.equal(calls.length,3);
+});
