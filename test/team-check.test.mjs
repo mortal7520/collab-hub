@@ -29,6 +29,7 @@ function trial(t, outcomes, decision = '1\nfits') {
     listMethods:() => [method],
     testExecutor:async (agent, job) => {
       calls.push([agent.id, job.intent, job.prompt]);
+      if (job.prompt.includes('"methods":')) return {ok:true,text:decision};
       if (responses.length) return {ok:true,text:responses.shift()};
       return {ok:true,text:job.role === 'planner' ? decision : 'corrected'};
     } };
@@ -69,9 +70,12 @@ test('automatic selection sees no draft, one pinned independent revision retains
   opts.outputCheck = '@auto';
   const result = await runGoal(db,opts);
   assert.equal(result.output,'corrected');
-  assert.deepEqual(calls.map(c=>c[0]),['codex','agy','codex','codex','agy']);
+  assert.deepEqual(calls.map(c=>c[0]),['codex','codex','agy','codex','agy']);
   assert.ok(calls.every(c=>c[1]==='review'));
-  assert.doesNotMatch(calls[3][2],/witness|answer/);
+  assert.doesNotMatch(calls[0][2],/witness|answer/);
+  assert.match(calls[1][2],/include reference/);
+  assert.doesNotMatch(calls[2][2],/include reference/);
+  assert.match(calls[3][2],/include reference/);
   assert.ok(calls[4][2].includes(JSON.stringify(original)));
   assert.deepEqual(checked,[[original,opts.prompt],['corrected',opts.prompt]]);
   const [first,edit] = result.delivery.steps;
@@ -80,6 +84,47 @@ test('automatic selection sees no draft, one pinned independent revision retains
   db.prepare("UPDATE tasks SET result_text='changed' WHERE id=?").run(edit.task_id);
   assert.equal((await runGoal(db,opts)).output,null);
   assert.equal(calls.length,5);
+});
+
+test('no applicable method stops before planning and another reader cannot spend a turn', async t=>{
+  const {db,opts,calls,checked} = trial(t,[],'0\nwrong tool');
+  opts.outputCheck='@auto';
+  assert.equal((await runGoal(db,{...opts,execute:false})).status,'preview');
+  const first=await runGoal(db,opts);
+  assert.equal(first.status,'capability_gap');
+  assert.equal(first.selection.reason,'wrong tool');
+  assert.deepEqual(first.steps,[]);
+  assert.equal((await runGoal(db,opts)).selection.task_id,first.selection.task_id);
+  assert.equal(calls.length,1);
+  assert.equal(checked.length,0);
+});
+
+test('a changed selection during planning prevents the next question and all certification',async t=>{
+  const {db,opts,calls,checked}=trial(t,['passed']);
+  const run=opts.testExecutor;
+  opts.outputCheck='@auto';
+  opts.testExecutor=async (...args)=>{
+    const result=await run(...args);
+    if(calls.length===2) db.exec("UPDATE tasks SET result_text='1' WHERE title LIKE '%/select'");
+    return result;
+  };
+  assert.equal((await runGoal(db,opts)).status,'incomplete');
+  assert.equal((await runGoal(db,opts)).output,null);
+  assert.equal(calls.length,2);
+  assert.equal(checked.length,0);
+});
+
+test('generated team repairs teach only rule numbers to the next planner until a clean pass',async t=>{
+  const {db,opts}=trial(t,['revise','passed']);
+  assert.equal((await runGoal(db,opts)).output,'corrected');
+  for(const id of ['next','clean']){
+    const run=trial(t,['passed']);
+    const r=await runGoal(db,{...run.opts,requestId:id});
+    assert.equal(r.status,'checks_passed');
+    assert.equal(run.calls[0][2].includes('需要返工的检查编号为 1'),id==='next');
+    assert.doesNotMatch(run.calls[0][2],/corrected|witness/);
+    assert.doesNotMatch(run.calls[1][2],/需要返工/);
+  }
 });
 
 for (const status of ['unavailable','revise']) {
