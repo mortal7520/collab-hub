@@ -31,20 +31,25 @@ function hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db = null) {
 function parseArgs(argv) {
   const pos = [];
   const flags = {};
+  let repeated = false;
   let passthrough = [];
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--') { passthrough = argv.slice(i + 1); break; }
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
-      if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
+      const key = a.slice(2, eq > 0 ? eq : undefined);
+      if (Object.hasOwn(flags, key)) repeated = true;
+      if (eq > 0) flags[key] = a.slice(eq + 1);
       else {
-        const key = a.slice(2);
         const takesVal = !BOOL_FLAGS.has(key) || (key === 'verify' && argv[i + 1] && !argv[i + 1].startsWith('--') && pos[0] !== 'tools');
         if (takesVal && argv[i + 1] && !argv[i + 1].startsWith('--')) { flags[key] = argv[i + 1]; i += 1; }
         else flags[key] = true;
       }
     } else pos.push(a);
+  }
+  if (pos[0] === 'collect' && (repeated || pos.length !== 2 || passthrough.length)) {
+    throw makeError('INVALID_GOAL', 'Collect takes one goal and one value per option.');
   }
   return { cmd: pos[0] || 'help', sub: pos[1] || '', pos, flags, passthrough };
 }

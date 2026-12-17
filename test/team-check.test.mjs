@@ -360,6 +360,14 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   setRemote(0);
   assert.deepEqual(fs.readdirSync(dir),[]);
   assert.equal((await detail()).next,'collect');
+  const changes=()=>db.prepare('SELECT total_changes() AS n').get().n;
+  const pending=changes();
+  for(const expect of [true,0,'','0'.repeat(63),'G'.repeat(64),['a'.repeat(64)]]){
+    await assert.rejects(collect({expect}),{code:'INVALID_GOAL'});
+  }
+  await assert.rejects(collect({expect:'0'.repeat(64)}),{code:'RECEIPT_MISMATCH'});
+  assert.equal(changes(),pending);
+  assert.deepEqual(fs.readdirSync(dir),[]);
   const copies=await Promise.all([collect(),collect()]);
   assert.deepEqual(copies.map(c=>c.replayed).sort(),[false,true]);
   const [{file,sha256}]=copies;
@@ -372,23 +380,39 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   assert.equal(read.delivery,'read_back');
   assert.equal(read.next,'done');
   assert.equal(read.verified_by,opts.outputCheck);
+  const expect=read.receipt_id;
+  assert.match(expect,/^[a-f0-9]{64}$/);
+  assert.notEqual(expect,sha256);
+  const published=changes();
+  for(const receipt of [expect,expect.toUpperCase()]){
+    assert.deepEqual(await collect({expect:receipt}),{...copies[0],replayed:true});
+  }
+  await assert.rejects(collect({expect:sha256}),{code:'RECEIPT_MISMATCH'});
+  await assert.rejects(collect({cwd:dir,expect}),{code:'RECEIPT_MISMATCH'});
+  assert.equal(changes(),published);
   const row=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'received:goal:%'").get();
   const update=db.prepare('UPDATE kv SET value_json=? WHERE key=?');
   const previous=JSON.parse(row.value_json);
-  for(const change of [{version:'v1'},{version:'f'.repeat(64)},{check:'x@1'}]){
+  assert.equal(expect,previous.seal);
+  for(const change of [{version:'v1'},{version:'f'.repeat(64)},{check:'x@1'},{check:'other@'+'5'.repeat(64)}]){
     const altered={...previous,...change};
     altered.seal=sha256Hex(JSON.stringify([altered.version,altered.check]));
     update.run(JSON.stringify(altered),row.key);
-    assert.equal((await detail()).delivery,'unconfirmed');
+    const changed=await detail();
+    assert.equal(changed.delivery,'unconfirmed');
+    assert.equal(changed.receipt_id,undefined);
+    await assert.rejects(collect({expect:altered.seal}),{code:'RECEIPT_MISMATCH'});
     await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   }
   update.run(row.value_json,row.key);
   assert.equal((await detail()).delivery,'read_back');
   fs.writeFileSync(file,'keep this local change');
+  await assert.rejects(collect({expect}),{code:'RECEIPT_MISMATCH'});
   assert.equal((await detail()).delivery,'unconfirmed');
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   assert.equal(fs.readFileSync(file,'utf8'),'keep this local change');
   fs.unlinkSync(file);
+  await assert.rejects(collect({expect}),{code:'RECEIPT_MISMATCH'});
   assert.equal((await detail()).delivery,'unconfirmed');
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   assert.equal(fs.existsSync(file),false);

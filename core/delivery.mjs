@@ -217,7 +217,7 @@ function matchesFile(file, expected) {
   } catch { return false; }
 }
 
-export function inspectLocal(cfg, source) {
+export function inspectLocal(cfg, source, expected) {
   const row = source.receipt;
   if (!row) return;
   const { task: { handoff: h }, key, version } = source;
@@ -226,8 +226,9 @@ export function inspectLocal(cfg, source) {
   const file = destination(cfg, prior?.layout === undefined ? key?.slice(5) : version);
   if (!file || !h.artifact || !SHA256_HEX_RE.test(version) || prior?.version !== version ||
       (prior.layout !== undefined && prior.layout !== 2) || prior.sha256 !== h.artifact.sha256 ||
-      !parseCheckSpec(prior.check)?.expectedRevision || prior.seal !== digest([version,prior.check]) ||
-      !matchesFile(file, prior.sha256)) {
+      !parseCheckSpec(prior.check)?.expectedRevision || (h.check && prior.check !== h.check.name+'@'+h.check.revision) ||
+      prior.seal !== digest([version,prior.check]) ||
+      (expected !== undefined && expected !== prior.seal) || !matchesFile(file, prior.sha256)) {
     h.delivery = 'unconfirmed';
     h.next = 'inspect_original';
     return;
@@ -236,6 +237,7 @@ export function inspectLocal(cfg, source) {
   h.artifact.status = 'checked';
   h.next = 'done';
   h.verified_by = prior.check;
+  h.receipt_id = prior.seal;
   return file;
 }
 
@@ -281,9 +283,14 @@ function storeLocal(file, output, sha256) {
   }
 }
 
-export async function receiveLocal(db, cfg, read, check) {
+export async function receiveLocal(db, cfg, read, check, expected) {
   const before = read();
-  if (before.receipt) inspectLocal(cfg, before);
+  const matched = before.receipt && inspectLocal(cfg, before, expected);
+  // An exact pickup only reads a published object. Even a checked draft
+  // awaiting collection must not cause a check or a write on this path.
+  if (expected !== undefined && !matched) {
+    throw makeError('RECEIPT_MISMATCH', 'No intact local delivery matches this receipt.');
+  }
   const next = before.task?.handoff?.next;
   if (!before.output || !(before.receipt ? next === 'done' : ['verify','collect'].includes(next))) {
     throw makeError('GOAL_NOT_READY', 'Inspect the original goal. No new delivery.');
@@ -313,10 +320,10 @@ export async function receiveLocal(db, cfg, read, check) {
     });
   }
   const current = read();
-  const file = inspectLocal(cfg, current);
+  const file = inspectLocal(cfg, current, expected);
   const h = current.task?.handoff;
   if (!file || version !== current.version || h?.delivery !== 'read_back' || h.verified_by !== method) {
     throw makeError('LOCAL_RECEIPT_UNCONFIRMED', 'Inspect local bytes and receipt. No replacement.');
   }
-  return { ok: true, id: current.task.id, file, sha256, check: method, replayed, delivery: h.delivery };
+  return { ok: true, id: current.task.id, file, sha256, receipt_id: h.receipt_id, check: method, replayed, delivery: h.delivery };
 }

@@ -40,7 +40,17 @@ collab-hub collect goal:case-42 --cwd /absolute/project --output-check example
 collab-hub collect goal:case-42 --cwd /absolute/project
 ```
 
-The local CLI returns a file path and SHA-256 digest after reading the bytes back and committing the receipt. The private file lives in the configured data directory on a filesystem supporting hard links. A failed commit can leave an unpublished file. A retry can reuse matching bytes. A missing or altered file after publication yields `unconfirmed` and no replacement. A local receipt leaves `accepted=false`. Publication, independent review and implementation handoffs remain separate.
+After local read-back, the CLI returns a path, the file's SHA-256 digest and a `receipt_id`. A CLI or MCP poll with handoff enabled also returns `task.handoff.receipt_id` for an intact local delivery. The file digest identifies the bytes. The receipt also identifies the project, request, version and verification method.
+
+To pick up an exact delivery, keep the project and request you already know. Supply the full 64-digit hexadecimal receipt ID obtained independently from the sender.
+
+```sh
+collab-hub collect goal:case-42 --cwd /absolute/project --expect "$receipt_id"
+```
+
+This form only reopens an existing receipt. A different edition, a missing file or a draft awaiting collection returns `RECEIPT_MISMATCH`. Stop there. Retrying without `--expect` could create a delivery. The ID grants no access and cannot establish who sent it.
+
+The private file lives in the configured data directory on a filesystem supporting hard links. An interrupted first collection can leave an unpublished file. An ordinary collection can reuse matching bytes. If a published file is missing or altered, the handoff reports `unconfirmed` and leaves the file alone. Local read-back leaves `accepted=false`.
 
 ## Letting the local service finish a checked team goal
 

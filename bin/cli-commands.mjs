@@ -101,11 +101,12 @@ const DB_COMMANDS = Object.freeze({
     const check = f['output-check'];
     if (!sub?.startsWith('goal:') || typeof f.cwd !== 'string' || !f.cwd.trim() ||
         (check !== undefined && (typeof check !== 'string' || !check.trim())) ||
-        Object.keys(f).some(k => !['cwd','output-check'].includes(k))) {
-      throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>].');
+        (f.expect !== undefined && (typeof f.expect !== 'string' || !/^[a-f0-9]{64}$/i.test(f.expect))) ||
+        Object.keys(f).some(k => !['cwd','output-check','expect'].includes(k))) {
+      throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>] [--expect <receipt-id>].');
     }
     const read = () => readProgress(db, f.cwd, sub.slice(5), true);
-    return await receiveLocal(db, cfg, read, check?.trim());
+    return await receiveLocal(db, cfg, read, check?.trim(), f.expect?.toLowerCase());
   },
   poll: (db, sub, f, cfg) => {
     if (!sub && (f.handoff !== undefined || f.cwd !== undefined)) {
