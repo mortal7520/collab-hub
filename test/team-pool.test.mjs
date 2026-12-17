@@ -92,6 +92,7 @@ test('generic web transport needs the correct task, site and full reply terminat
     if(mode==='site')result.site='muse';
     if(mode==='duplicate')result.deduplicated=true;
     if(mode==='limit')result.code=429;
+    if(mode==='contradiction')result.code='TIMEOUT';
     if(arg('--timeout')!==(mode==='short'?'21':result.site==='muse'?'120':'25'))process.exit(1);
     console.log(JSON.stringify(result));
   `);
@@ -105,6 +106,6 @@ test('generic web transport needs the correct task, site and full reply terminat
   const result=await runEngineTurn(db,muse,{cfg:bound,intent:'review',role:'reviewer',trackKey:'t_two',cwd:job.projectDir,prompt:'ok'});
   assert.equal(result.text,'answer');
   await assert.rejects(ask('ok',{stepMs:50000}),{code:'WEB_BUDGET_TOO_SHORT'});
-  for(const mode of ['partial','wrong','site','duplicate'])await assert.rejects(ask(mode),{code:'INCOMPLETE_WEB_ANSWER'});
+  for(const mode of ['partial','wrong','site','duplicate','contradiction'])await assert.rejects(ask(mode),{code:'INCOMPLETE_WEB_ANSWER'});
   await assert.rejects(ask('limit'),{code:'RATE_LIMITED'});
 });

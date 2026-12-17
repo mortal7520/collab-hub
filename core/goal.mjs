@@ -5,7 +5,7 @@ import { contributionGraph, nextContribution } from './goal-graph.mjs';
 import { listChecks, loadCheck } from './delivery.mjs';
 import { makeError, sha256Hex } from './config.mjs';
 import { kvGet, kvSetLossless, listAgents, runInTx } from './db.mjs';
-import { getTask } from './runtime.mjs';
+import { getTask, isTeamWebTurn } from './runtime.mjs';
 import { createOrchestratedRun, executeOrchestratedRun, runDelegatePipeline } from './workflow.mjs';
 import { subscriptionUnavailable, webAnswerer } from '../drivers/routing.mjs';
 import { selectEngine } from '../drivers/index.mjs';
@@ -559,7 +559,7 @@ function mayContinue(db, goal, ctx, turn) {
 // provider refusal, in-flight job or detached session as missing evidence.
 function omissionProof(db, entry) {
   const t = entry && getTask(db, entry.task);
-  if (t?.constraints?.required_capabilities?.includes('web_browser')) return null;
+  if (isTeamWebTurn(t)) return null;
   if (t?.status !== 'failed' || t.member !== entry.member || t.remote_active || t.external_id ||
       t.file_set_corrupt || t.constraints_corrupt || t.session_id || t.result_text || !t.finished_at) return null;
   if (t.error_code !== 'TIMEOUT_STEP') {

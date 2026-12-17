@@ -720,6 +720,17 @@ function classifyFencedWrite(db, taskId, fence, writeFn, onDriftFn) {
   });
 }
 
+export function isTeamWebTurn(task) {
+  return task?.constraints?.required_capabilities?.includes('web_browser') &&
+    /^goal\/.+\/answer-\d+$/.test(task.title);
+}
+
+function assertTurnOwner(task, cfg) {
+  if (isTeamWebTurn(task) && (!cfg.teamAnswer || task.status !== 'created' || cfg.teamAnswer.id !== task.member)) {
+    throw makeError('WEB_ANSWER_INSPECTION_ONLY', 'A team web turn cannot be restarted.');
+  }
+}
+
 export async function executeTask(db, taskId, {
   intent = null, approvalId = null, dryRun = false, ciRunner = null, ciRunnerFactory = null, testExecutor = null,
   cfg = resolveRuntimeConfig(), allowFailover = null, sandboxProfile = null,
@@ -735,10 +746,7 @@ export async function executeTask(db, taskId, {
   if (initialTask.constraints_corrupt) {
     throw makeError('CORRUPT_CONSTRAINTS', `Task "${taskId}" has corrupted or truncated execution constraints and cannot execute safely`, { status_code: 409 });
   }
-  if (initialTask.constraints?.required_capabilities?.includes('web_browser') &&
-      /^goal\/.+\/answer-\d+$/.test(initialTask.title) && (!cfg.teamAnswer || initialTask.status !== 'created')) {
-    throw makeError('WEB_ANSWER_INSPECTION_ONLY', 'A team web turn cannot be restarted.');
-  }
+  assertTurnOwner(initialTask, cfg);
   if (constraintPatch && Object.keys(constraintPatch).length) {
     validateTaskConstraintsPayload(initialTask.constraints, constraintPatch);
   }

@@ -206,7 +206,7 @@ function browserReply(res, site, task, end) {
   if (matched && ['RATE_LIMITED','429','QUOTA_EXCEEDED'].includes(String(r.code))) {
     throw makeError('RATE_LIMITED', 'Browser provider rate limited this turn.');
   }
-  if (!matched || !body || res.code !== 0 || r.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated) {
+  if (!matched || !body || res.code !== 0 || r.code || r.ok !== true || r.status !== 'completed' || r.partial || r.deduplicated) {
     throw makeError('INCOMPLETE_WEB_ANSWER', 'Missing complete bound answer. Inspect the bridge receipt before any further action.');
   }
   return { ok: true, text: body };
