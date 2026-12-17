@@ -426,7 +426,9 @@ export async function teamProgress(db, projectDir, requestId) {
   const selector = saved.selection?.task ?? checked.delivery?.selection?.task_id;
   if (selector) work.push({ status: getTask(db, selector)?.status });
   const active = work.filter(s => ['running','finalizing','dispatched'].includes(s.status)).length;
-  return { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length, accepted: false };
+  const missing = state.graph.issues.some(issue => issue.optional);
+  return { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length,
+    ...(missing && { optional_missing: true }), accepted: false };
 }
 
 // The final check consumes the sealed body, never the planner envelope. Bind

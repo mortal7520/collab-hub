@@ -26,6 +26,10 @@ On a host where `collab_poll` advertises `project_dir`, use `task_id="goal:trial
 
 `active` counts work in progress and `usable` counts recorded answer branches. Neither count certifies the result. An incomplete team may have no active member between steps or after a failure. Use the returned `revision` as `since` to wait for summary changes. This read never sends work or returns the brief, replies or draft.
 
+When two questions are independent, the planner can mark one as exploratory before either answer arrives. Both are required by default. A confirmed local step timeout or unavailable subscription on the exploratory question can leave the planner enough evidence to continue. It cannot retry that question. If the main answer is missing, access was denied or delivery is uncertain, the team stops.
+
+Look for `optional_missing: true` in the progress summary even when a candidate passed its checks. The original team's `graph.issues` identifies the failed step. The answer remains unusable. No consumer should count it as supporting evidence.
+
 ## Let the team find a check
 
 To publish a check to local clients, put a single public JSON comment on the first line before review and pinning. The short description and numbered requirements will also be shared with members working on that goal. Never include private material.

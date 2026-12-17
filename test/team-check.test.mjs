@@ -86,7 +86,12 @@ test('losing a side investigation still requires checking, repairing and recheck
   assert.equal(result.accepted,false);
   assert.deepEqual(checked.map(([text])=>text),['draft','fixed']);
   assert.equal(result.graph.issues[0].optional,true);
-  assert.equal((await progress(db,job)).task.status,'checks_passed');
+  const summary=await progress(db,job);
+  assert.deepEqual(summary.task,{id:'goal:'+job.requestId,status:'checks_passed',active:0,usable:1,
+    optional_missing:true,accepted:false});
+  const read=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'collab_poll',
+    arguments:{project_dir:job.projectDir,task_id:summary.task.id,wait_ms:0}}},job.cfg);
+  assert.deepEqual(read.result.structuredContent,summary);
   db.prepare('UPDATE tasks SET result_text=? WHERE id=?').run('different',result.graph.branches[0]);
   assert.equal((await progress(db,job)).task.status,'incomplete');
   assert.equal((await runGoal(db,job)).output,null);
