@@ -71,7 +71,8 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        task_id: { type: 'string' },
+        task_id: { type: 'string', description: 'Task ID or goal:<request_id> for team progress without content.' },
+        project_dir: { type: 'string', description: 'Required absolute project path for goal:<request_id>.' },
         wait_ms: { type: 'integer', minimum: 0, maximum: 25000 },
         since: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
         status: { type: 'string' },
@@ -230,6 +231,9 @@ async function handleRun(db, args, cfg) {
 }
 
 async function handlePoll(db, args) {
+  if (args.request_id !== undefined || (args.project_dir !== undefined && !args.task_id?.startsWith?.('goal:'))) {
+    throw makeError('INVALID_GOAL', 'For team progress use task_id=goal:<request_id> and project_dir.');
+  }
   if (args.task_id) {
     const result = await pollTask(db, args.task_id, args);
     if (result.task === null) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);

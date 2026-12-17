@@ -94,9 +94,48 @@ test('no applicable method stops before planning and another reader cannot spend
   assert.equal(first.status,'capability_gap');
   assert.equal(first.selection.reason,'wrong tool');
   assert.deepEqual(first.steps,[]);
+  assert.equal((await progress(db,opts)).task.status,'capability_gap');
   assert.equal((await runGoal(db,opts)).selection.task_id,first.selection.task_id);
   assert.equal(calls.length,1);
   assert.equal(checked.length,0);
+});
+
+function progress(db,opts,flags={}) {
+  return runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.projectDir,'wait-ms':'0',...flags},opts.cfg);
+}
+
+test('one project-scoped ID follows selection, planning, checks and repair without returning content',async t=>{
+  const {db,opts,calls,checked}=trial(t,['revise','passed']);
+  opts.outputCheck='@auto';
+  const run=opts.testExecutor;
+  const observations=[];
+  opts.testExecutor=async (...args)=>{
+    observations.push((await progress(db,opts)).task);
+    return run(...args);
+  };
+  await runGoal(db,opts);
+  const id='goal:'+opts.requestId;
+  const expected=(active,usable,status='incomplete')=>({id,status,active,usable,accepted:false});
+  assert.deepEqual(observations,[expected(1,0),expected(1,0),expected(1,0),expected(1,1),expected(1,1)]);
+  const {task,revision}=await progress(db,opts);
+  assert.deepEqual(task,expected(0,1,'checks_passed'));
+  const rpc=async args=>(await handleMcpJsonRpc(db,{id:1,method:'tools/call',params:{name:'collab_poll',arguments:args}},opts.cfg)).result;
+  const args={task_id:id,project_dir:opts.projectDir,wait_ms:0};
+  assert.deepEqual((await rpc(args)).structuredContent,{task,revision});
+  assert.deepEqual((await rpc({...args,since:revision})).structuredContent,
+    {task_id:id,revision,unchanged:true,status:'checks_passed'});
+  for(const bad of [{task_id:id},{...args,project_dir:'.'},{...args,project_dir:opts.projectDir+'/elsewhere'},
+    {request_id:opts.requestId},{project_dir:opts.projectDir}]){
+    assert.equal((await rpc(bad)).isError,true);
+  }
+  await assert.rejects(runDbCommand(db,'poll','',{'request-id':opts.requestId},opts.cfg),{code:'REQUEST_ID_UNSUPPORTED'});
+  await assert.rejects(runDbCommand(db,'poll','',{cwd:opts.projectDir},opts.cfg),{code:'INVALID_GOAL'});
+  db.exec("UPDATE tasks SET result_text='private tampering' WHERE title LIKE '%/answer-0'");
+  const changed=await progress(db,opts,{since:revision});
+  assert.deepEqual(changed.task,expected(0,0));
+  assert.notEqual(changed.revision,revision);
+  assert.equal(calls.length,5);
+  assert.equal(checked.length,2);
 });
 
 test('a changed selection during planning prevents the next question and all certification',async t=>{

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { makeError, sha256Hex } from './config.mjs';
 import { kvGet } from './db.mjs';
+import { teamProgress } from './goal.mjs';
 import { assertCrossFamily } from '../adapters/review.mjs';
 import { getTask } from './runtime.mjs';
 
@@ -86,7 +87,7 @@ function readTask(db, taskId) {
   return task;
 }
 
-export async function pollTask(db, taskId, { wait_ms, since } = {}) {
+export async function pollTask(db, taskId, { wait_ms, since, project_dir } = {}) {
   if (wait_ms !== undefined && (!Number.isInteger(wait_ms) || wait_ms < 0 || wait_ms > 25000)) {
     throw makeError('INVALID_WAIT_MS', 'wait_ms must be an integer from 0 to 25000');
   }
@@ -95,12 +96,14 @@ export async function pollTask(db, taskId, { wait_ms, since } = {}) {
   }
   const deadline = performance.now() + (wait_ms ?? 0);
   const previous = since?.toLowerCase();
+  const team = typeof taskId === 'string' && taskId.startsWith('goal:');
   for (;;) {
-    const task = readTask(db, taskId);
+    const task = team ? await teamProgress(db, project_dir, taskId.slice(5)) : readTask(db, taskId);
     if (!task || (wait_ms === undefined && since === undefined)) return { task };
 
     // A revision watches every field, even after completion. Initial waits only watch decisions.
-    if (previous || performance.now() >= deadline || !canWaitForDecision(task)) {
+    const pending = team ? task.active > 0 : canWaitForDecision(task);
+    if (previous || performance.now() >= deadline || !pending) {
       const revision = sha256Hex(JSON.stringify(task));
       if (revision !== previous) return { task, revision };
       if (performance.now() >= deadline) {

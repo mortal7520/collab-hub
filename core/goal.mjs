@@ -404,6 +404,28 @@ function inspectGoal(db, prior, ctx) {
   return { ...snapshot(db, prior, ctx.draft), replayed: true, inspection_only: true };
 }
 
+// Progress is safe to share with a supervisor that has no copy of the brief.
+// Never run the goal, select a method, or include a member's text.
+export async function teamProgress(db, projectDir, requestId) {
+  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !requestPattern.test(requestId)) {
+    throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
+  }
+  const key = goalKey(projectScope(path.resolve(projectDir)), requestId);
+  const saved = kvGet(db, key);
+  if (!saved?.sealed || !(saved.team || saved.emptyCatalog)) return null;
+  const state = snapshot(db, saved);
+  const checked = await checkedTeam(db, { key, fingerprint: saved.fingerprint }, state);
+  // Before preselection, ordinary team records had no auto marker. An
+  // associated delivery receipt still takes precedence over a candidate.
+  const legacy = saved.auto === undefined && checked.stop === 'MISSING_CHECK_RECEIPT';
+  const status = legacy ? state.status : checked.status;
+  const work = state.steps.concat(checked.delivery?.steps ?? []);
+  const selector = saved.selection?.task ?? checked.delivery?.selection?.task_id;
+  if (selector) work.push({ status: getTask(db, selector)?.status });
+  const active = work.filter(s => ['running','finalizing','dispatched'].includes(s.status)).length;
+  return { id: 'goal:' + requestId, status, active, usable: state.graph.branches.length, accepted: false };
+}
+
 // The final check consumes the sealed body, never the planner envelope. Bind
 // its private receipt to the original turns. Only the first caller may advance.
 async function checkedTeam(db, ctx, state, plan) {

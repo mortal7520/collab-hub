@@ -20,6 +20,12 @@ The host snapshots the pinned file in an isolated working directory. Strict OS e
 
 Write exactly one JSON object to stdout, with only `sha256` (the lowercase SHA-256 of the untouched input bytes) and `failed` (an array). Exit 0 with no failed rules to pass. Exit 1 with one to sixteen unique integer rule IDs from 1 through 99 to request revision. Other exits, ambiguous receipts and missing enforcement stop the job. A check cannot return extra instructions to the worker.
 
+## Follow a team without sending its brief again
+
+On a host where `collab_poll` advertises `project_dir`, use `task_id="goal:trial-1"` with the original absolute project directory. The CLI equivalent is `collab-hub poll goal:trial-1 --cwd <absolute-project-path> --wait-ms 0`. Use the original request ID in place of `trial-1`.
+
+`active` counts work in progress and `usable` counts recorded answer branches. Neither count certifies the result. An incomplete team may have no active member between steps or after a failure. Use the returned `revision` as `since` to wait for summary changes. This read never sends work or returns the brief, replies or draft.
+
 ## Let the team find a check
 
 To publish a check to local clients, put a single public JSON comment on the first line before review and pinning. The short description and numbered requirements will also be shared with members working on that goal. Never include private material.
