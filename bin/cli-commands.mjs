@@ -73,7 +73,7 @@ const DB_COMMANDS = Object.freeze({
       requiredCapabilities: parseList(f.caps), member: f.member || 'auto', fileSets: parseFileSets(f['file-sets']),
       verifyCmd: typeof f.verify === 'string' ? f.verify : null, spec: typeof f.spec === 'string' ? f.spec : '',
       reviewerMember: f.reviewer || 'auto', sandboxProfile: f.sandbox || null,
-      executeReview: f['execute-review'] === true, cfg,
+      executeReview: f.team === true || f['execute-review'] === true, cfg,
     });
   },
   race: (db, sub, f, cfg) => {

@@ -427,7 +427,7 @@ function inspectGoal(db, prior, ctx) {
 // Progress is safe to share with a supervisor that has no copy of the brief.
 // Never run the goal, select a method, or include a member's text.
 export async function teamProgress(db, projectDir, requestId) {
-  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !requestPattern.test(requestId)) {
+  if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir) || !(requestPattern.test(requestId) || /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(requestId))) {
     throw makeError('INVALID_GOAL', 'Provide an absolute project directory and goal:<request_id>.');
   }
   const key = goalKey(projectScope(path.resolve(projectDir)), requestId);

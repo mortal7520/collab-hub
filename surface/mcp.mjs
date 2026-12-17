@@ -68,7 +68,7 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Task ID or goal:<request_id> for team progress without content.' },
+        task_id: { type: 'string', description: 'Task ID or goal:<request_id> for team planning, execution and reviewed versions without content.' },
         project_dir: { type: 'string', description: 'Required absolute project path for goal:<request_id>.' },
         wait_ms: { type: 'integer', minimum: 0, maximum: 25000 },
         since: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },

@@ -33,6 +33,32 @@ function requestInputs(opts) {
   return { requestId, fileSets, projectDir, cfg, team };
 }
 
+function readReceipt(db, key, root, fingerprint, saved) {
+  if (saved?.phase && saved.check === digest([key, saved.fingerprint, saved.phase, saved.source])) {
+    if (saved.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Different delegation already reserved.');
+    if (saved.phase === 'assigned') verifyBatch(db, root, saved.source);
+    return { replayed: true, inspection_only: true, ok: false, phase: saved.phase, ...saved.source };
+  }
+  const task = typeof saved?.taskId === 'string' &&
+    db.prepare("SELECT project_dir FROM tasks WHERE id = ? AND project_dir <> ''").get(saved.taskId);
+  if (!task || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
+    throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid saved request. Inspect existing tasks.', { status_code: 409 });
+  }
+  if (saved.fingerprint !== fingerprint) {
+    throw makeError('REQUEST_ID_CONFLICT', 'Request ID already used with different parameters.', { status_code: 409 });
+  }
+  return { replayed: true, task_id: saved.taskId, inspection_only: true };
+}
+
+export function inspectRequest(db, project, id) {
+  const root = scope(project);
+  const key = 'run-request:' + digest([root, id]);
+  const row = db.prepare('SELECT value_json FROM kv WHERE key=?').get(key);
+  if (!row) return null;
+  const saved = safeJsonParse(row.value_json);
+  return readReceipt(db, key, root, saved?.fingerprint, saved);
+}
+
 // A caller-supplied ID, never a prompt, identifies a retry in one project.
 // Read before planning, then recheck and bind inside createTask's BEGIN IMMEDIATE.
 export function runReceipt(db, opts) {
@@ -60,25 +86,8 @@ export function runReceipt(db, opts) {
       }
       return null;
     }
-    return readReceipt(db, key, root, fingerprint, row.value_json);
+    return readReceipt(db, key, root, fingerprint, safeJsonParse(row.value_json));
   };
-  function readReceipt(db, key, root, fingerprint, raw) {
-    const saved = safeJsonParse(raw);
-    if (saved?.phase && saved.check === digest([key, saved.fingerprint, saved.phase, saved.source])) {
-      if (saved.fingerprint !== fingerprint) throw makeError('REQUEST_ID_CONFLICT', 'Different delegation already reserved.');
-      if (saved.phase === 'assigned') verifyBatch(db, root, saved.source);
-      return { replayed: true, inspection_only: true, ok: false, phase: saved.phase, ...saved.source };
-    }
-    const task = typeof saved?.taskId === 'string' &&
-      db.prepare("SELECT project_dir FROM tasks WHERE id = ? AND project_dir <> ''").get(saved.taskId);
-    if (!task || scope(task.project_dir) !== root || saved.check !== digest([key, saved.taskId, saved.fingerprint])) {
-      throw makeError('REQUEST_RECEIPT_INVALID', 'Invalid saved request. Inspect existing tasks.', { status_code: 409 });
-    }
-    if (saved.fingerprint !== fingerprint) {
-      throw makeError('REQUEST_ID_CONFLICT', 'Request ID already used with different parameters.', { status_code: 409 });
-    }
-    return { replayed: true, task_id: saved.taskId, inspection_only: true };
-  }
   // Reserve the original ID before any read-only agents run. Only this closure can
   // replace its unchanged reservation when createTask binds the implementation.
   register.record = (phase, source) => {

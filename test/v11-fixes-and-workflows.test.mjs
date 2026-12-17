@@ -983,6 +983,10 @@ test('one team request binds every independent worktree, scopes advice, and requ
   const {result:r,db,opts,cfg,edits,reviews,duplicate,mail}=await batchCase(t,'block');
   assert.equal(r.ok,false);
   assert.equal(r.merge_ready,false);
+  const progress=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir},cfg);
+  assert.equal(progress.task.status,'partial');
+  assert.equal(progress.task.usable,1);
+  assert.equal(progress.task.branches[1].candidate,null);
   assert.deepEqual(r.reviews.map(x=>x.recommendation),['PASS','BLOCK']);
   assert.deepEqual(r.reviews.map(x=>x.task_id),r.task_ids);
   assert.equal(r.tasks.length,2);
@@ -1008,6 +1012,8 @@ test('one team request binds every independent worktree, scopes advice, and requ
   assert.deepEqual(replay.task_ids,r.task_ids);
   await assert.rejects(delegate(db,{...opts,fileSets:[...opts.fileSets].reverse()}),{code:'REQUEST_ID_CONFLICT'});
   db.prepare('UPDATE tasks SET batch_id=NULL WHERE id=?').run(r.task_ids[0]);
+  await assert.rejects(runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir},cfg),
+    {code:'REQUEST_RECEIPT_INVALID'});
   await assert.rejects(delegate(db,opts),{code:'REQUEST_RECEIPT_INVALID'});
   assert.equal(edits.length,2);
 });
@@ -1034,7 +1040,16 @@ test('partial independence advice keeps one combined implementation',async t=>{
 });
 
 test('a substantive objection revises only the affected batch worker and rechecks the full change',async t=>{
-  const {result:r,db,cfg,edits,reviews,mail}=await batchCase(t,'repair');
+  const {result:r,db,cfg,edits,reviews,mail,opts}=await batchCase(t,'repair');
+  const receipt=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir,'wait-ms':'0'},cfg);
+  assert.equal(receipt.task.status,'reviewed');
+  assert.equal(receipt.task.accepted,false);
+  assert.equal(receipt.task.merge_ready,false);
+  assert.equal(receipt.task.usable,2);
+  assert.equal(receipt.task.branches[1].candidate.task_id,r.revisions[0].revision.id);
+  assert.doesNotMatch(JSON.stringify(receipt),/combined proposal|make two exports|inspect left/);
+  const again=await runDbCommand(db,'poll','goal:'+opts.requestId,{cwd:opts.repoDir,since:receipt.revision},cfg);
+  assert.equal(again.unchanged,true);
   assert.equal(r.ok,true);
   assert.equal(r.revisions.length,1);
   const [revision]=r.revisions;

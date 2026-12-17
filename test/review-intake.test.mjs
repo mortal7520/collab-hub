@@ -264,6 +264,14 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   assert.match(prompts[2],/independent constraint/);
   assert.match(prompts[3],/keep the key/);
   assert.doesNotMatch(prompts[4],/keep the key|independent constraint/);
+  const inspect={name:'collab_poll',arguments:{task_id:'goal:'+opts.requestId,project_dir:repoDir}};
+  const current=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:3,method:'tools/call',params:inspect});
+  const progress=current.result.structuredContent.task;
+  assert.equal(progress.status,'reviewed');
+  assert.equal(progress.steps.length,3);
+  assert.equal(progress.branches[0].candidate.head_sha,result.review.head_sha);
+  assert.equal(progress.accepted,false);
+  assert.equal(actions.length,5);
   assert.equal(result.review.team.turns.length,3);
   assert.equal(result.review.team.graph.branches.length,1);
   assert.equal(result.review.recommendation,'PASS');
