@@ -75,6 +75,27 @@ function linkAnswers(graph, decisions, steps) {
   return { ...links };
 }
 
+function openQuestions(decisions) {
+  const proposed = new Map();
+  const asked = new Set();
+  for (const plan of decisions) {
+    if (plan.action !== 'ask') continue;
+    for (const raw of plan.questions ?? []) {
+      const question = typeof raw === 'string' ? raw.trim() : '';
+      if (question && !proposed.has(question)) proposed.set(question, plan.task_id ?? null);
+    }
+    for (const raw of plan.selected ?? []) {
+      const question = typeof raw === 'string' ? raw.trim() : '';
+      if (question) asked.add(question);
+    }
+  }
+  const open = [];
+  for (const [question, plan] of proposed) {
+    if (!asked.has(question)) open.push({ question, plan });
+  }
+  return open;
+}
+
 // Rebuild the decision trail from the same sealed turns used by the main goal.
 export function teamSnapshot(steps, graph) {
   const plan = readPlan(steps);
@@ -83,7 +104,8 @@ export function teamSnapshot(steps, graph) {
   const problem = graph.issues[0]?.reason || plan.stop;
   const status = problem ? 'incomplete' : outcome(last);
   return { ok: status === 'candidate', accepted: false, status, graph, steps,
-    decisions: plan.decisions, ...(problem && { stop: problem }),
+    decisions: plan.decisions, open_questions: openQuestions(plan.decisions),
+    ...(problem && { stop: problem }),
     output: status === 'candidate' ? last.candidate : null };
 }
 
@@ -98,6 +120,7 @@ function planningBrief(prompt, state, width) {
   const answers = state.steps.filter(s => s.stage.startsWith('answer-')).map((s,i) => ({
     question: asked[i], answer: s.output,
   }));
+  const open_questions = state.open_questions ?? openQuestions(state.decisions);
   const instruction = [
     guard, '你负责解决原问题。自己定义可核验的成功条件、拆出未知点，优先问会改变决策的那个。让成员挑战前提、尝试不同解法。',
     '每次按新证据更新未解问题，说明上一份回答如何改变判断。不要凑人数或重复已问问题。不能改原目标。只输出一个 JSON 对象。',
@@ -110,10 +133,13 @@ function planningBrief(prompt, state, width) {
     instruction.push('两题互不依赖且值得分别探究时，可另填整数 also 指向另一个问题。两位成员不会看到彼此的答案。');
   }
   instruction.push('还可提问' + (LIMIT - answers.length) + '次。');
+  if (open_questions.length) {
+    instruction.push('open_questions 是此前提出但从未选去询问的题目及最早规划任务号，仅供参考，不必逐一提问；信息充分时可直接收束（finish）。');
+  }
   if (answers.length) instruction.push('已有充分依据时返回 {"action":"finish","candidate":"完整候选","reason":"依据和未决取舍"}。');
   if (answers.length >= LIMIT) instruction.push('本轮必须 finish 或 gap。');
   const deferred = state.decisions.at(-1)?.deferred;
-  return [...instruction, JSON.stringify({ goal: prompt, answers, deferred })].join('\n');
+  return [...instruction, JSON.stringify({ goal: prompt, answers, deferred, open_questions })].join('\n');
 }
 
 export function nextTurn(ctx, state) {
