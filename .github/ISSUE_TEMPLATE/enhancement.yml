@@ -20,5 +20,5 @@ body:
       options:
         - label: Fits within the <=5,000 prod LOC / <=400 LOC per file / 0 runtime npm deps budget
           required: true
-        - label: Does not weaken Tier-2 human approval gates or proxy consumer OAuth
+        - label: Does not weaken local delivery permissions or proxy consumer OAuth
           required: true

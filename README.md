@@ -101,7 +101,7 @@ flowchart LR
 
   CLI --> Surface
   MCPClients --> Surface
-  Browser -->|"POST /api/pair + HttpOnly cookie"| Surface
+  Browser -->|"GET /api/status"| Surface
   Surface --> Core
   Core --> Drivers
   Core --> Adapters
@@ -139,10 +139,10 @@ Every external binary is declared in [`tools.json`](tools.json) and checked at r
 
 ## Six Engineering Laws
 
-1. **Fail-Closed Tier-2 Human Approvals** — `merge_worktree`, `delete_dirty_worktree`, `delete_branch`, and `external_send` require an explicit, payload-hashed approval consumed atomically in the same SQLite transaction as the SHA-256 hash-chained audit row.
-   - **Zero agent self-approval**: MCP `collab_approve` exposes listing and gated execution only (calling `decide` returns `MCP_SELF_APPROVAL_FORBIDDEN`). CLI approval decisions are removed (`CLI_APPROVAL_REMOVED`), blocking PTY agent bypasses.
-   - **Browser pairing + OS presence**: `GET /` sets no cookies and writes no token files. Humans pair the Web UI via `POST /api/pair` (one-time TTY console code or Windows Hello `UserConsentVerifier`), receiving an `HttpOnly; SameSite=Strict` cookie. `/api/pair`, `/api/approvals`, `/api/gate`, and `/api/review` enforce exact-port `Host`, exact-port `Origin`, `Sec-Fetch-Site: same-origin`, `X-CollabHub-CSRF: 1`, and `Content-Type: application/json`. On Windows, approvals verify live physical presence via `UserConsentVerifier` with a strict unavailable-enum allowlist (all unexpected errors fail closed).
-   - **TOCTOU head pinning**: `merge_worktree` validates `refs/heads/<baseRef>` before consuming approval, hashes the exact `head_sha`, and merges that exact SHA (`git merge --no-ff <headSha>`). Pushing a commit after approval invalidates the approval immediately.
+1. **Scoped delivery**. The lead coordinates work and independent review within the user’s instruction. Only an installed local operator can reserve a protected delivery.
+   - A merge binds the repository, base commit, candidate commit, candidate tree and strategy. Any mismatch stops delivery.
+   - Record each effect once before execution. Preserve receipts and check the original outcome if delivery is uncertain.
+   - Browser requests, MCP, the generic CLI and task text cannot grant permissions. An unconfigured host refuses protected work. See [security boundaries](SECURITY.md).
 2. **Single-Agent Default** — `planExecution` defaults to 1 engine. Parallel worktrees are allowed only when declared `file_sets` are strictly disjoint and `mcp-agent-mail` leases are available. Original `required_capabilities` are frozen in SQLite so failover never drops capability requirements.
 3. **Hard 2-Round CI Cap** — `MAX_CI_ROUNDS = 2`. Round 3 never executes; the task stops in `needs_human`.
 4. **Server-Derived Cross-Family Blind Review** — `collab_review` derives the commit author strictly from server state (`task_id` verified against `tasks.branch_name^{commit}` SHA, `collab/<member>/...` branch, or unambiguous git author/trailer metadata), rejects caller spoofing and multi-vendor ambiguous families (`dsh`/`magpie`), passes `(spec, git diff --no-ext-diff --no-textconv, sem diff, fallow audit)` with zero author transcript, and blocks same-family reviewers.
@@ -174,7 +174,7 @@ npm run tools:verify
 node bin/collab-hub.mjs serve --port 5290
 ```
 
-When started in an interactive terminal, `serve` prints a single-use pairing code to the console (never written to disk or non-TTY service logs). Open `http://127.0.0.1:5290` to pair with the code or Windows Hello.
+Open `http://127.0.0.1:5290` for tasks and history.
 
 ### Upgrading from Legacy v7 (`hub.db`)
 
@@ -192,11 +192,11 @@ node bin/collab-hub.mjs import-v7
 
 | Tool | Purpose |
 |---|---|
-| `collab_status` | Live engine health, active cooldowns, pending approvals, recent tasks, SHA-256 audit chain status, and optional `reconcile` / `verify_tools` |
+| `collab_status` | Live engine health, active cooldowns, recent tasks, SHA-256 audit chain status, and optional `reconcile` / `verify_tools` |
 | `collab_run` | Plan or execute a task (single-agent default; disjoint `file_sets` for parallel) or resume an interrupted task via `resume_task_id` |
 | `collab_poll` | Inspect one task with step checkpoints (`task_id`) or list recent tasks |
 | `collab_steer` | Send steering guidance (persisted in `steps`) or cancel a running task |
-| `collab_approve` | List approvals or execute a Tier-2 gated action (`merge_worktree`, `delete_dirty_worktree`, `delete_branch`, `external_send`) with an existing human `approval_id`; deciding approvals via MCP is blocked |
+| `collab_approve` | Inspect records. Historical IDs grant no authority. |
 | `collab_review` | Build or run an independent cross-family blind review packet (`repo_dir`, optional `task_id` / `base_ref` / `head_ref` / `spec`) |
 
 Example MCP client config (Claude Code, Codex, or Antigravity):
@@ -217,7 +217,7 @@ Example MCP client config (Claude Code, Codex, or Antigravity):
 ```bash
 collab-hub serve [--port 5290]                 # Run loopback HTTP + Web UI + /mcp + 15s reconciler
 collab-hub mcp                                 # Run stdio MCP server (6 tools)
-collab-hub status                              # Print engines, cooldowns, approvals, tasks, audit chain
+collab-hub status                              # Print engines, cooldowns, tasks, audit chain
 collab-hub doctor                              # Audit all 5 local hosts, 4 cloud lanes, and OSS plugin slots
 collab-hub sync-hosts [--check]                # Generate or drift-check Claude/Codex/Gemini/AGY/DSH manifests
 collab-hub tools --verify                      # Verify tools.json binaries, plugins, SHA-256, SPDX, OAuth guard
@@ -225,9 +225,9 @@ collab-hub review --working --execute          # Ad-hoc cross-family blind revie
 collab-hub run --prompt "..." [--execute]      # Plan or run a task (single-agent default)
 collab-hub resume <task_id>                    # Replay checkpoints or re-attach remote DSH/Muse run
 collab-hub review --repo . --task <task_id>    # Build/run server-verified cross-family blind review
-collab-hub preview --repo . --branch <branch>  # Preview merge via weave before requesting approval
+collab-hub preview --repo . --branch <branch>  # weave
 collab-hub affected-tests --repo .             # List affected tests via sem impact --tests
-collab-hub approve list                        # Read-only pending approval list (decisions require Web UI)
+collab-hub approve list                        # Read-only history
 collab-hub reconcile                           # Run one async orphan/cooldown/expiry pass
 collab-hub hud --format statusline             # Sub-second read-only statusline HUD
 ```
@@ -248,7 +248,7 @@ collab-hub/
 │   ├── proc.mjs            # 4-timeout process runner + async PID/start_time & tree kill
 │   ├── cli-drivers.mjs     # Official CLI drivers (claude, codex, agy ACP) + 429 detection
 │   ├── engines.mjs         # Engine priority router, warm DSH pool, Muse poll, Magpie gateway
-│   ├── gates.mjs           # Tier-2 fail-closed gates + Windows Hello UserConsentVerifier
+│   ├── gates.mjs           # Local operator, scope and audit
 │   ├── runtime.mjs         # CAS task state machine, step checkpoints, MAX_CI_ROUNDS = 2
 │   └── reconcile.mjs       # 15s async reconciler (kills prior-boot orphans, preserves remote)
 ├── adapters/
@@ -256,10 +256,10 @@ collab-hub/
 │   └── review.mjs          # Server-derived cross-family blind review (sem, fallow, caveman)
 ├── surface/
 │   ├── mcp.mjs             # 6-tool JSON-RPC MCP server (stdio + Streamable HTTP)
-│   ├── http.mjs            # 10-route loopback HTTP server, pairing, strict browser CSRF guards
+│   ├── http.mjs            # Loopback HTTP and CSRF checks
 │   ├── hooks.mjs           # <1.5s read-only fail-open host hooks & statusline HUD
 │   ├── ui.html             # Zero-build 2-view Web UI (Needs You / Runs)
-│   └── ui.js               # Same-origin SSE + pairing & approval controls
+│   └── ui.js               # Tasks and history
 ├── scripts/check-budget.mjs # CI gate: layer boundaries, 0 runtime deps, 0 shell:true, 0 copyleft
 └── test/                   # Gates, crash-recovery, host-surface, and real-OSS-binary tests
 ```

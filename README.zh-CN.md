@@ -101,7 +101,7 @@ flowchart LR
 
   CLI --> Surface
   MCPClients --> Surface
-  Browser -->|"POST /api/pair + HttpOnly Cookie"| Surface
+  Browser -->|"GET /api/status"| Surface
   Surface --> Core
   Core --> Drivers
   Core --> Adapters
@@ -139,10 +139,10 @@ flowchart LR
 
 ## 6 条硬工程约束
 
-1. **Tier-2 代码级人工审批闸门** — `merge_worktree`、`delete_dirty_worktree`、`delete_branch`、`external_send` 必须持有绑定了请求载荷 SHA-256 的人工审批，并在同一 SQLite 事务中原子消费审批与写入哈希链审计。
-   - **杜绝 Agent 自审批**：MCP `collab_approve` 只允许查列表和带已批 ID 执行，调用 `decide` 直接返回 `MCP_SELF_APPROVAL_FORBIDDEN`；CLI 审批决策彻底移除（`CLI_APPROVAL_REMOVED`），封死 PTY 伪终端绕过。
-   - **浏览器配对与系统级在场验证**：`GET /` 不下发 Cookie、不落盘任何 Token 文件。人工通过 `POST /api/pair`（交互终端一次性配对码或 Windows Hello `UserConsentVerifier`）换取 `HttpOnly; SameSite=Strict` Cookie；`/api/pair`、`/api/approvals`、`/api/gate`、`/api/review` 强制校验精确端口 `Host`、精确端口 `Origin`、`Sec-Fetch-Site: same-origin`、`X-CollabHub-CSRF: 1` 与 `application/json`。Windows 上审批直接触发系统级 Windows Hello 验证，仅放行 3 个官方不可用枚举值，任何脚本报错或超时全部 fail-closed。
-   - **防 TOCTOU 篡改**：`merge_worktree` 在消费审批前先校验 `refs/heads/<baseRef>`，载荷锁定精确 `head_sha` 并合并该 SHA；审批后再追加提交会直接因哈希不匹配被拒。
+1. **按已授权范围交付**。主控按用户给定的目标安排执行和独立复核。受保护的交付只由已安装的专用本机程序处理。
+   - 本机合入锁定仓库、基线、候选提交、文件树和合入方式。版本不符时停止。
+   - 每项操作开始前先写一次性审计记录。保留原始回执，结果不明时只查原单。
+   - 网页、MCP、普通 CLI 和任务文本都不能授予写入权限。未配置专用入口时明确拒绝。详见 [安全边界](SECURITY.md)。
 2. **默认单 Agent 起步** — `planExecution` 默认只派 1 个引擎；只有声明严格互不相交的 `file_sets` 且 `mcp-agent-mail` 文件租约可用时才并行。初始 `required_capabilities` 冻结入库，故障切换绝不降级能力约束。
 3. **CI 最多 2 轮** — `MAX_CI_ROUNDS = 2`，第 3 轮永不执行，自动停在 `needs_human`。
 4. **服务端校验作者的跨家族盲审** — `collab_review` 拒绝轻信调用方自报 `author_member`，改为从数据库 `task_id`（并校验 `head_ref^{commit}` 与 `tasks.branch_name` 一致）、`collab/<member>/...` 分支或无歧义 Git 作者/Trailer 推导作者，拒绝模糊多厂商家族（`dsh`/`magpie`）与同家族互审，审查包只提供规范、`git diff --no-ext-diff --no-textconv`、`sem diff` 与 `fallow audit`，不附带作者对话记录。
@@ -174,7 +174,7 @@ npm run tools:verify
 node bin/collab-hub.mjs serve --port 5290
 ```
 
-在交互终端启动 `serve` 时，会在控制台输出一次性配对码（绝不写入磁盘或后台服务日志）。打开 `http://127.0.0.1:5290` 后可用配对码或 Windows Hello 完成配对。
+打开 `http://127.0.0.1:5290` 查看任务和历史记录。
 
 ### 从旧版 v7（`hub.db`）平滑导入
 
@@ -192,11 +192,11 @@ node bin/collab-hub.mjs import-v7
 
 | 工具名 | 作用 |
 |---|---|
-| `collab_status` | 查看引擎健康、冷却队列、待审批项、近期任务、SHA-256 审计链，可选触发 `reconcile` / `verify_tools` |
+| `collab_status` | 查看引擎健康、冷却队列、近期任务、SHA-256 审计链，可选触发 `reconcile` / `verify_tools` |
 | `collab_run` | 规划或执行任务（默认单引擎；互不相交 `file_sets` 才并行），或通过 `resume_task_id` 续跑/重挂 |
 | `collab_poll` | 查询单个任务及步骤检查点（`task_id`），或列出近期任务 |
 | `collab_steer` | 写入引导意见（持久化到 `steps`）或取消运行中任务 |
-| `collab_approve` | 查看审批列表，或携带人工已批 `approval_id` 执行 Tier-2 操作；禁止通过 MCP 自行审批 |
+| `collab_approve` | 查阅历史记录。旧编号不能授予权限。 |
 | `collab_review` | 生成或执行服务端校验作者的跨家族盲审包（`repo_dir`，可选 `task_id` / `base_ref` / `head_ref` / `spec`） |
 
 MCP 客户端配置示例（Claude Code / Codex / Antigravity）：
@@ -217,7 +217,7 @@ MCP 客户端配置示例（Claude Code / Codex / Antigravity）：
 ```bash
 collab-hub serve [--port 5290]                 # 启动本机 HTTP + Web UI + /mcp + 15s 对账
 collab-hub mcp                                 # 启动 stdio MCP 服务（6 个工具）
-collab-hub status                              # 输出引擎、冷却、审批、任务与审计链状态
+collab-hub status                              # 输出引擎、冷却、任务与审计链状态
 collab-hub doctor                              # 一键体检 5 个本地宿主、4 条云端通道与开源插件槽位
 collab-hub sync-hosts [--check]                # 生成或漂移校验 Claude/Codex/Gemini/AGY/DSH 原生清单
 collab-hub tools --verify                      # 校验 tools.json 二进制、插件、SHA-256、许可证与 OAuth 禁令
@@ -225,9 +225,9 @@ collab-hub review --working --execute          # 对当前未提交工作区发�
 collab-hub run --prompt "..." [--execute]      # 规划或执行任务（默认单引擎）
 collab-hub resume <task_id>                    # 从检查点续跑，或重挂远端 DSH / Muse 任务
 collab-hub review --repo . --task <task_id>    # 构建或执行服务端校验作者的跨家族盲审
-collab-hub preview --repo . --branch <branch>  # 审批前用 weave 预览语义合并结果
+collab-hub preview --repo . --branch <branch>  # weave
 collab-hub affected-tests --repo .             # 通过 sem impact --tests 列出受影响测试
-collab-hub approve list                        # 只读查看待审批列表（审批必须在 Web UI 完成）
+collab-hub approve list                        # 只读历史记录
 collab-hub reconcile                           # 手动执行一次孤儿清理、冷却与过期对账
 collab-hub hud --format statusline             # 毫秒级只读状态栏 HUD
 ```
@@ -248,7 +248,7 @@ collab-hub/
 │   ├── proc.mjs            # 4 超时进程执行器与异步 PID/启动时间检查、进程树终止
 │   ├── cli-drivers.mjs     # 官方 CLI 驱动（claude、codex、agy ACP）与 429 检测
 │   ├── engines.mjs         # 引擎优先级路由、温池 DSH、Muse 轮询、Magpie 网关
-│   ├── gates.mjs           # Tier-2 硬闸门与 Windows Hello UserConsentVerifier
+│   ├── gates.mjs           # 本机身份、操作范围和审计
 │   ├── runtime.mjs         # CAS 任务状态机、步骤检查点、MAX_CI_ROUNDS = 2
 │   └── reconcile.mjs       # 15 秒异步对账器（清理崩溃遗留子进程、保护远端任务）
 ├── adapters/
@@ -256,10 +256,10 @@ collab-hub/
 │   └── review.mjs          # 服务端校验作者的跨家族盲审（sem、fallow、caveman）
 ├── surface/
 │   ├── mcp.mjs             # 6 工具 JSON-RPC MCP 服务（stdio + Streamable HTTP）
-│   ├── http.mjs            # 10 路由本机 HTTP 服务、配对与严格浏览器 CSRF 防护
+│   ├── http.mjs            # 回环 HTTP 与跨站请求防护
 │   ├── hooks.mjs           # <1.5s 只读 fail-open 宿主 Hook 与状态栏 HUD
 │   ├── ui.html             # 零构建 2 视图 Web UI（Needs You / Runs）
-│   └── ui.js               # 同源 SSE、配对与人工审批交互
+│   └── ui.js               # 任务与历史记录
 ├── scripts/check-budget.mjs # CI 门禁：向下分层边界、0 运行时依赖、0 shell:true、0 传染协议
 └── test/                   # 闸门矩阵、崩溃恢复、宿主接口与真实开源二进制集成测试
 ```

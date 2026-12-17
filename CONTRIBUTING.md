@@ -18,7 +18,7 @@ Every pull request must pass all of the following:
    - `fallow dead-code --fail-on-issues --quiet` -> 0 issues
    - `fallow dupes --fail-on-issues --quiet` -> 0 clone groups
 4. **Core invariants (see [`AGENTS.md`](AGENTS.md))**:
-   - Never expose approval decisions over MCP or non-verified CLI channels.
+   - Keep local operator authority out of MCP, HTTP and generic CLI requests.
    - Never proxy consumer OAuth credentials through third-party gateways.
    - Keep external tool integration optional or fail-safe where binaries are absent on CI runners.
 
