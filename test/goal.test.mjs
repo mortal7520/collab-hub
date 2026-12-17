@@ -466,3 +466,31 @@ test('another client can explore a sealed open question without replaying a pare
   assert.deepEqual((await runGoal(db,parent)).explorations,[]);
   assert.equal(turns.length,6);
 });
+
+test('a discovery from the last answer can branch without extending the job or sharing its candidate',async t=>{
+  const {db,opts}=fixture(t);
+  const ask={action:'ask',criterion:'verify',questions:['first'],next:0,reason:'why'};
+  const finish={action:'finish',candidate:'private candidate',reason:'done',criterion:'measure impact'};
+  const calls=[];
+  for(const [name,questions,expected] of [
+    ['late',['first',' new idea ','new idea'],1],['malformed',[false],0],['oversize',Array(7).fill('extra'),0],
+  ]){
+    const replies=[JSON.stringify(ask),'evidence',JSON.stringify({...finish,questions})];
+    const job={...opts,requestId:name,team:true,testExecutor:async(a,o)=>{
+      calls.push(o.prompt);
+      return {ok:true,text:replies.shift()};
+    }};
+    const parent=await runGoal(db,job);
+    assert.equal(parent.output,finish.candidate);
+    assert.equal(parent.explorations.length,expected);
+    if(!expected)continue;
+    const [ref]=parent.explorations;
+    assert.equal(ref.plan,parent.steps.at(-1).task_id);
+    assert.equal(ref.criterion,finish.criterion);
+    assert.equal(ref.question,'new idea');
+    const child=await runGoal(db,{...job,prompt:undefined,fromTeam:name,requestId:ref.request_id,execute:false});
+    assert.equal(child.status,'preview');
+    assert.deepEqual(child.source,{...ref,from_team:name});
+  }
+  assert.equal(calls.length,9);
+});
