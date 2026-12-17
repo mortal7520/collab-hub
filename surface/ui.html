@@ -17,7 +17,7 @@
     body { margin:0; background:var(--paper); color:var(--ink); overflow-wrap:anywhere;
       font:15px/1.6 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif }
     header { background:var(--brand); color:var(--panel) }
-    .bar,.brand,nav,.actions,.headline,.row,.badges,.approval-actions,.title,.versions {
+    .bar,.brand,nav,.actions,.headline,.row,.badges,.title,.versions {
       display:flex; align-items:center; gap:12px; flex-wrap:wrap }
     .bar { max-width:1160px; padding:0 24px; margin:auto; gap:36px }
     .brand { font-size:20px; font-weight:650; letter-spacing:-.5px; gap:10px }
@@ -60,9 +60,9 @@
     .warn { color:var(--warn) }
     .empty { text-align:center; padding:24px 0 }
     .title { gap:8px; margin-bottom:var(--gap) }
-    .badge.warn:not(#pairBadge),.pill-bar span {
+    .badge.warn,.pill-bar span {
       padding:3px 9px; border-radius:5px; background:var(--paper) }
-    .badge.warn:not(#pairBadge) { background:var(--amber) }
+    .badge.warn { background:var(--amber) }
     .lead { margin:8px 0 20px; color:var(--muted) }
     .scope { margin:16px 0; border-block:1px solid var(--line) }
     .row { padding:14px 0; gap:8px }
@@ -77,23 +77,6 @@
     .risk { padding:12px 16px; border-left:3px solid var(--warn); background:var(--amber); color:var(--warn) }
     summary { padding:11px 0; color:var(--muted); font-size:14px }
     summary:hover { color:var(--accent) }
-    .approval-actions { border-top:1px solid var(--line); padding-top:20px; margin-top:10px }
-    .approval-actions button { min-height:48px }
-    .approval-actions small { flex:1 1 210px }
-    .reference { font-size:14px; color:var(--muted) }
-    .reference bdi { color:var(--ink); font:600 14px var(--mono); margin-left:4px }
-    #deadline.urgent { color:var(--err); font-weight:600 }
-    #btnAll { margin-top:12px; border:0; padding-inline:4px; color:var(--accent); background:transparent; text-decoration:underline; text-underline-offset:4px }
-    #pairBar { flex-direction:column; padding:0 0 12px; margin-bottom:20px; border-bottom:1px solid var(--line) }
-    .pair-intro { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px }
-    .pair-intro h2 { margin-bottom:4px }
-    .pair-intro p { font-size:14px; color:var(--muted) }
-    #pairBar summary { padding-bottom:6px; color:var(--accent) }
-    #pairBar label { flex:0 1 auto }
-    #pairBar .actions { align-items:flex-end }
-    #pairCodeInput { width:13em }
-    #notice:empty { display:none }
-    #notice { scroll-margin-block:20px }
     pre { max-height:320px; padding:14px; margin:8px 0; overflow:auto; white-space:pre-wrap;
       background:var(--paper); border-radius:var(--radius) }
     .grid { display:grid; gap:var(--gap) }
@@ -102,9 +85,9 @@
     .actions label { flex:1 1 200px }
     .pill-bar { display:flex; flex-wrap:wrap; gap:8px }
     .history { margin-top:16px }
-    #notice:not(:empty),#connection:not(:empty),.toast {
+    #connection:not(:empty),.toast {
       padding:12px 16px; margin-bottom:16px; background:var(--light); border-radius:var(--radius) }
-    #notice.err:not(:empty),#connection:not(:empty),.toast.err { background:var(--rose); color:var(--err) }
+    #connection:not(:empty),.toast.err { background:var(--rose); color:var(--err) }
     .toast { position:fixed; bottom:0; left:50%; transform:translateX(-50%); width:min(90%,540px);
       display:none; border:1px solid var(--line); box-shadow:0 4px 20px #11292122; pointer-events:none }
     @media(max-height:780px) and (min-width:821px) {
@@ -126,14 +109,9 @@
       .badges .badge { font-size:12px }
       #btnRefresh { padding-left:0; font-size:13px }
       .headline { margin:0 4px 10px }
-      .reference,.reference bdi,#deadline { font-size:13px }
       .title { gap:4px; margin-bottom:12px }
-      #btnPairHello { width:100%; min-height:48px }
       .repo { grid-template-columns:20px 1fr; gap:3px 8px; padding:9px 0 }
       .versions { grid-column:2; font-size:13px }
-      .approval-actions { gap:8px; padding-top:12px }
-      .approval-actions small { flex-basis:100% }
-      .approval-actions button { flex:1 1 auto; padding-inline:8px }
         .lead { margin:6px 0 12px }
       .scope { margin:12px 0 }
       .risk { font-size:14px; padding:8px 10px }
@@ -149,13 +127,12 @@
         </svg>CollabHub
       </div>
       <nav aria-label="工作台">
-        <button id="tabNeeds" class="active" data-view="needs" aria-current="page">待确认 <span id="needsCount"></span></button>
+        <button id="tabNeeds" class="active" data-view="needs" aria-current="page">待处理 <span id="needsCount"></span></button>
         <button id="tabRuns" data-view="runs">任务 <span id="runsCount"></span></button>
         <button id="tabSystem" data-view="system">系统</button>
       </nav>
       <div class="badges">
         <span id="healthBadge" class="badge">连接中</span>
-        <span id="pairBadge" class="badge"></span>
         <button id="btnRefresh">刷新</button>
       </div>
     </div>
@@ -163,41 +140,16 @@
   <main>
     <div id="connection" role="alert"></div>
     <section id="viewNeeds">
-      <div class="headline" id="queue" hidden>
-        <strong><span id="pendingAprCount"></span> 项待确认</strong>
-        <select id="choose" aria-label="切换申请" hidden></select>
-      </div>
-      <div class="card">
-        <div id="notice" role="status" tabindex="-1"></div>
-        <div id="pairBar" style="display:none">
-          <div class="pair-intro">
-            <div>
-              <h2>先配对这个浏览器</h2>
-              <p>配对不会放行申请。核对内容后，再单独确认。</p>
-            </div>
-            <button id="btnPairHello" class="primary">用 Windows Hello 配对</button>
-          </div>
-          <details>
-            <summary>改用控制台的一次性配对码</summary>
-            <div class="actions">
-              <label>一次性配对码<input id="pairCodeInput" type="password" autocomplete="off"></label>
-              <button id="btnPairCode">使用配对码</button>
-            </div>
-          </details>
-        </div>
-        <div id="approvalsList">正在读取申请…</div>
-      </div>
-      <button id="btnAll" hidden>返回全部待办</button>
-      <details class="history" id="recent" hidden>
-        <summary>最近的决定与结果</summary>
-        <div id="history"></div>
-      </details>
-    </section>
-    <section id="viewRuns" style="display:none" class="grid">
       <div class="card">
         <h2>需要处理的任务 <span id="blockedCount"></span></h2>
         <div id="blockedList"></div>
       </div>
+      <details class="history">
+        <summary>最近的操作记录</summary>
+        <div id="history"></div>
+      </details>
+    </section>
+    <section id="viewRuns" style="display:none" class="grid">
       <div class="card grid">
         <h2>新建任务</h2>
         <label>任务要求与验收条件<textarea id="runPrompt"></textarea></label>

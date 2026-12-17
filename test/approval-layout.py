@@ -31,7 +31,7 @@ MEASURE = """button => {
 }"""
 
 
-def measure(browser, paired):
+def measure(browser, fragment):
     context = browser.new_context(offline=True, service_workers="block")
     page = context.new_page()
     errors = []
@@ -45,24 +45,24 @@ def measure(browser, paired):
             if url == "https://fixture.invalid/ui.js":
                 return route.fulfill(path=UI / "ui.js", content_type="text/javascript")
             if url == "https://fixture.invalid/api/status":
-                return route.fulfill(json={**STATUS, "paired": paired})
+                return route.fulfill(json=STATUS)
         errors.append(url)
         route.abort()
 
     context.route("**/*", serve)
     page.add_init_script("window.EventSource = class { addEventListener() {} }")
-    page.goto("https://fixture.invalid/")
-    page.wait_for_selector("#approvalsList code", timeout=5000)
-    assert page.locator("#pairBadge").inner_text() == ("已配对" if paired else "未配对")
-    assert page.locator("#approvalsList code").text_content() == TARGET
-    # Until paired the only primary action is pairing. Never offer an unusable decision.
-    assert page.locator("[data-decide]").count() == (2 if paired else 0)
-    selector = "#approvalsList button[data-decide]" if paired else "#btnPairHello"
-    for width in (390, 700, 768, 1024, 1366):
+    page.goto("https://fixture.invalid/" + fragment)
+    page.wait_for_selector("#blockedList button", timeout=5000)
+    assert page.locator("[data-decide], input[type=password]").count() == 0
+    page.locator(".history > summary").click()
+    page.locator("#history summary").click()
+    assert page.locator("#history code").text_content() == TARGET
+    for width in (320, 390, 700, 768, 1024, 1366):
         page.set_viewport_size({"width": width, "height": 844})
-        buttons = [b.evaluate(MEASURE) for b in page.locator(selector).all()]
-        assert [b["action"] for b in buttons] == (["approve", "reject"] if paired else ["btnPairHello"])
-        yield {"width": width, "paired": paired, "buttons": buttons,
+        page.evaluate("window.scrollTo(0, 0)")
+        buttons = [b.evaluate(MEASURE) for b in page.locator("#blockedList button").all()]
+        assert len(buttons) == 2
+        yield {"width": width, "fragment": fragment, "buttons": buttons,
                "overflow": page.evaluate("document.documentElement.scrollWidth - innerWidth")}
     context.close()
     assert not errors, errors
@@ -71,8 +71,9 @@ def measure(browser, paired):
 if __name__ == "__main__":
     with sync_playwright() as driver:
         chrome = driver.chromium.launch(channel="chrome", headless=True)
-        results = [row for paired in (False, True) for row in measure(chrome, paired)]
+        fragments = ("", "#approval=apr_000000000000", "#approvals=apr_000000000000,apr_000000000001")
+        results = [row for fragment in fragments for row in measure(chrome, fragment)]
         print(json.dumps({"chrome": chrome.version, "results": results}))
         chrome.close()
         assert all(r["overflow"] == 0 and all(b["inside"] and b["hit"] for b in r["buttons"])
-                   for r in results), "Approval actions overflow or are covered"
+                   for r in results), "Task actions overflow or are covered"

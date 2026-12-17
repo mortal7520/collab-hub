@@ -148,7 +148,7 @@ function loadUiHarness(onFetch) {
   };
   let clickHandler = null;
   const statusPayload = {
-    version: '11.1.0', paired: true, agents: [], local_surfaces: {},
+    version: '11.1.0', agents: [], local_surfaces: {},
     approvals: [], tasks: [], cooldowns: [], audit_chain: { ok: true, count: 0 },
   };
   const sandbox = {
