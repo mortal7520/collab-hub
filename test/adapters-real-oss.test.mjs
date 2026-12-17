@@ -5,11 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { REPO_ROOT, resolveRuntimeConfig } from '../core/config.mjs';
-import { openDb } from '../core/db.mjs';
-import { decideApproval } from '../core/gates.mjs';
+import { hostFixture } from './host-fixture.mjs';
 import { getToolPath, probeLocalSurfaces, verifyTools } from '../core/tools.mjs';
 import { acquireMailFileLease, releaseMailFileLease } from '../adapters/mail.mjs';
-import { createWorktree, mergeWorktree, previewMergeWithWeave } from '../adapters/vcs.mjs';
+import { createWorktree, mergeScope, mergeWorktree, previewMergeWithWeave } from '../adapters/vcs.mjs';
 import { checkWriteHubFactLock, compressReadOnlyDiff, retrieveCavemanHandle, runFallowCheck, runSemCertify, runSemDiff } from '../adapters/diff.mjs';
 
 function makeGitRepo(prefix) {
@@ -82,16 +81,13 @@ test('Real OSS binary: Ataraxy-Labs/weave preview + semantic merge + zero repo p
   git(['add', 'math.mjs']);
   git(['commit', '-m', 'update beta on main']);
 
-  // Deep OSS use: weave preview before requesting Tier-2 approval!
+  // Deep OSS use: weave preview before the scoped merge.
   const preview = previewMergeWithWeave(dir, wt.branch_name, cfg);
   assert.equal(preview.ok, true, `weave preview failed: ${preview.output}`);
 
-  const db = openDb(':memory:');
-  let aprId = null;
-  try { mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, baseRef: 'main', cfg }); }
-  catch (err) { assert.equal(err.code, 'APPROVAL_REQUIRED'); aprId = err.approval_id; }
-  decideApproval(db, aprId, { decision: 'approve', verifiedActor: 'human:ui' });
-  const merged = mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, baseRef: 'main', approvalId: aprId, cfg });
+  const { db } = hostFixture(t);
+  assert.throws(() => mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, cfg }), { code: 'DELIVERY_NOT_AUTHORIZED' });
+  const merged = mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, baseRef: 'main', expectedHash: mergeScope(dir, wt.branch_name).expectedHash, cfg });
   assert.equal(merged.ok, true);
   assert.equal(merged.driver, 'weave');
   assert.ok(merged.weave_events.length >= 1);
@@ -109,11 +105,7 @@ test('Real OSS binary: Ataraxy-Labs/weave preview + semantic merge + zero repo p
   git(['add', 'math.mjs']);
   git(['commit', '-m', 'bottom edit on main']);
 
-  let apr2 = null;
-  try { mergeWorktree(db, { repoDir: dir, branchName: wt2.branch_name, baseRef: 'main', cfg }); }
-  catch (err) { apr2 = err.approval_id; }
-  decideApproval(db, apr2, { decision: 'approve', verifiedActor: 'human:ui' });
-  const fbMerged = mergeWorktree(db, { repoDir: dir, branchName: wt2.branch_name, baseRef: 'main', approvalId: apr2, weaveDriverOverride: 'nonexistent-broken-weave-bin', cfg });
+  const fbMerged = mergeWorktree(db, { repoDir: dir, branchName: wt2.branch_name, baseRef: 'main', expectedHash: mergeScope(dir, wt2.branch_name).expectedHash, weaveDriverOverride: 'nonexistent-broken-weave-bin', cfg });
   assert.equal(fbMerged.ok, true);
   assert.equal(fbMerged.driver, 'git-ort-fallback');
   assert.equal(fbMerged.fallback_used, true);

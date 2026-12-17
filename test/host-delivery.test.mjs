@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { hostFixture } from './host-fixture.mjs';
+import { deliveryHash, localDelivery, requireApproval } from '../core/gates.mjs';
+import { mergeScope, mergeWorktree } from '../adapters/vcs.mjs';
+import { verifyAuditChain } from '../core/db.mjs';
+
+test('only an installed operator may reserve an exact effect, once, without issuing credentials', t => {
+  const { db, policy, install, dir } = hostFixture(t, ['external_send']);
+  const action = 'external_send';
+  const payload = { message: 'deploy:site-me:fixture' };
+  const targetId = 'site-me-fixture';
+  const scope = { payload, targetId, expectedHash: deliveryHash(action, targetId, payload) };
+  const invoke = opts => localDelivery(db, action, { ...scope, ...opts });
+  assert.throws(() => requireApproval(db, action, { ...scope, actor: 'local-release', surface: 'manual' }),
+    { code: 'DELIVERY_NOT_AUTHORIZED' });
+  for (const field of ['username','database','uid','release','node','entry','sha256']) {
+    const obj = field in policy ? policy : policy.hosts[0];
+    const prior = obj[field];
+    obj[field] = 'drift';
+    install();
+    assert.throws(() => invoke(), { code: 'UNTRUSTED_OPERATOR' });
+    obj[field] = prior;
+  }
+  install();
+  for (const op of ['delete_dirty_worktree','delete_branch','spend','unknown']) {
+    assert.throws(() => localDelivery(db, op, scope), { code: 'DELIVERY_SCOPE' });
+  }
+  assert.throws(() => invoke({ payload: { message: 'other' } }), { code: 'DELIVERY_DRIFT' });
+  const selector = path.join(dir, 'local', 'dashboard-release.txt');
+  const selected = fs.readFileSync(selector);
+  fs.writeFileSync(selector, 'earlier-release');
+  assert.throws(() => invoke(), { code: 'UNTRUSTED_OPERATOR' });
+  fs.writeFileSync(selector, selected);
+  assert.equal(invoke({ validateOnly: true }).allowed, true);
+  assert.equal(invoke().receipt.status, 'consumed');
+  assert.throws(() => invoke(), { code: 'DELIVERY_CLOSED' });
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM approvals WHERE status <> 'blocked'").get().n, 0);
+  assert.equal(verifyAuditChain(db).ok, true);
+});
+
+test('withdrawal and write failure never leave usable grants', t => {
+  const { db } = hostFixture(t, ['modify_production']);
+  const action = 'modify_production';
+  const targetId = 'local-test';
+  const payload = { from: 'a', to: 'b' };
+  const expectedHash = deliveryHash(action, targetId, payload);
+  const apply = opts => localDelivery(db, action, { targetId, payload, expectedHash, ...opts });
+  db.exec("CREATE TRIGGER fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk'); END");
+  assert.throws(() => apply(), /disk/);
+  db.exec('DROP TRIGGER fail');
+  assert.equal(apply({ revoke: true }).allowed, false);
+  assert.throws(() => apply(), { code: 'DELIVERY_CLOSED' });
+  assert.equal(verifyAuditChain(db).ok, true);
+});
+
+test('moved main or candidate blocks before reservation, exact fast forward retains the original object', t => {
+  const { dir, db } = hostFixture(t);
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir);
+  const git = (...args) => execFileSync('git', args, { cwd: repoDir, windowsHide: true, encoding: 'utf8' }).trim();
+  const commit = msg => git('-c','user.name=Fixture', '-c','user.email=fixture@example.invalid','commit','--no-gpg-sign','--allow-empty','-qm',msg);
+  git('init','-q','-b','main');
+  commit('remote');
+  const from = git('rev-parse','HEAD');
+  commit('local');
+  const base = git('rev-parse','HEAD');
+  commit('candidate');
+  const to = git('rev-parse','HEAD');
+  git('branch','next',to);
+  git('switch','-q','--detach');
+  git('branch','-f','main',base);
+  git('switch','-q','main');
+  const scope = mergeScope(repoDir,'next','main',true);
+  const merge = () => mergeWorktree(db, {repoDir, branchName:'next', fastForward:true, expectedHash:scope.expectedHash});
+  git('update-ref','refs/heads/main',from,base);
+  assert.throws(merge, { code: 'DELIVERY_DRIFT' });
+  git('update-ref','refs/heads/main',base,from);
+  git('branch','-f','next',base);
+  assert.throws(merge, { code: 'DELIVERY_DRIFT' });
+  git('branch','-f','next',to);
+  assert.equal(merge().merged_sha, to);
+  assert.equal(git('rev-parse','main'), to);
+  assert.throws(merge, { code: 'DELIVERY_DRIFT' });
+  assert.equal(verifyAuditChain(db).ok, true);
+});
