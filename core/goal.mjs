@@ -18,6 +18,9 @@ const review = { role: 'reviewer', intent: 'review', requiredCapabilities: ['rev
 const DECISION = /^(0|[1-9]\d?)\r?\n([^\u0000-\u001f\u007f-\u009f\u2028\u2029]{1,400})(?:\r?\n)?$/u;
 const checkMemoryKey = (scope, method) => 'check-focus:generated:' + digest([scope, method.name, method.revision]);
 
+const unavailable = err => ['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code);
+const sourceCurrent = ctx => !ctx.valid || ctx.valid();
+
 function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMember = null, pool = null) {
   const skip = listAgents(db).filter(a => (pool && !pool.reviewers.includes(a.id)) ||
     (!(families.has(a.driver) && families.get(a.driver) === a.family) && !webAnswerer(a, pool)) ||
@@ -26,7 +29,7 @@ function choose(db, prompt, member, otherFamily, role = 'reviewer', preferredMem
     return selectEngine(db, { ...review, role, member, prompt, preferredMember, exclude: skip.map(a => a.id) }).agent;
   } catch (err) {
     // Only selection, before a turn has been created, may defer for cooldown.
-    if (['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) {
+    if (unavailable(err)) {
       const until = listAgents(db, { onlyEnabled: true })
         .filter(a => (member === 'auto' || member === a.id) && !skip.some(s => s.id === a.id))
         .map(a => getActiveCooldown(db,a.id)?.until_at).filter(Boolean).sort()[0];
@@ -40,10 +43,14 @@ function completeText(text) {
   return text.length < 32000 && text.isWellFormed() ? text : null;
 }
 
+function intactTurn(t, status, member) {
+  return t?.status === status && t.member === member && !t.remote_active &&
+    !t.constraints_corrupt && !t.file_set_corrupt;
+}
+
 function readTaskOutput(db, taskId, member) {
   const t = getTask(db, taskId);
-  const ready = t?.status === 'completed' && !t.remote_active && !t.error_code &&
-    !t.constraints_corrupt && !t.file_set_corrupt && t.member === member && t.result_text?.trim();
+  const ready = intactTurn(t, 'completed', member) && !t.error_code && t.result_text?.trim();
   // The runtime caps stored turn results. Never certify an ambiguous prefix.
   const output = ready ? completeText(t.result_text) : null;
   const error = ready && !output ? 'INCOMPLETE_GOAL_OUTPUT' : t?.error_code;
@@ -271,7 +278,7 @@ async function dispatchStage(db, goal, ctx, { stage, pin, avoid, member, prompt,
   const { key, dir, cfg, requestId, testExecutor } = ctx;
   const selecting = stage === 'select';
   const role = assignedRole ?? (selecting ? 'planner' : 'reviewer');
-  const allowed = () => (!ctx.lease || ctx.lease.assert()) && (!ctx.valid || ctx.valid()) && (selecting || canProceed(db, goal));
+  const allowed = () => (!ctx.lease || ctx.lease.assert()) && sourceCurrent(ctx) && (selecting || canProceed(db, goal));
   const pool = stage.startsWith('answer-') ? ctx.pool : null;
   const agent = choose(db, routeBy ?? ctx.prompt, pin, avoid ?? goal.steps.at(-1)?.family, role, member, pool);
   const web = webAnswerer(agent, pool);
@@ -646,7 +653,7 @@ function checkedTeam(db, ctx, state, plan) {
     try {
       delivery = await runDelivery(db, child, plan);
     } catch (err) {
-      if (ctx.lease || !['NO_AVAILABLE_ENGINE', 'ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+      if (ctx.lease || !unavailable(err)) throw err;
       // The owner can record an outage only on its own still-current input.
       return runInTx(db, () => {
         const saved = kvGet(db, key);
@@ -674,6 +681,13 @@ async function prepareMethod(db, goal, ctx, plan) {
   return canProceed(db, goal);
 }
 
+// An interrupted check can only resume under its original method. An already
+// passed check is a receipt, even if publication didn't finish.
+function unfinishedCheck(saved, method) {
+  if (saved.draft?.status === 'passed' || saved.steps.some(s => s.check?.status === 'passed')) return false;
+  return !saved.check || (saved.check.name === method.name && saved.check.revision === method.revision);
+}
+
 async function runDelivery(db, ctx, plan) {
   const { auto, stages, selection } = plan;
   const { key, fingerprint, draft, execute } = ctx;
@@ -682,9 +696,8 @@ async function runDelivery(db, ctx, plan) {
   if (!stages.length) goal.emptyCatalog = true;
   const saved = claimGoal(db, key, goal, ctx.lease);
   if (saved) {
-    if (ctx.lease && ctx.teamDraft && !saved.stop && saved.fingerprint === fingerprint && saved.sealed &&
-        saved.draft?.status !== 'passed' && !saved.steps.some(s => s.check?.status === 'passed') &&
-        (!saved.check || (saved.check.name === plan.method.name && saved.check.revision === plan.method.revision))) {
+    if (ctx.lease && ctx.teamDraft && !saved.stop && saved.fingerprint === fingerprint &&
+        saved.sealed && unfinishedCheck(saved, plan.method)) {
       return deliver(db, saved, ctx, plan.method, stages);
     }
     return inspectGoal(db, saved, ctx);
@@ -713,16 +726,20 @@ async function contribute(db, goal, ctx, method, stages, steps, action) {
   return dispatchStage(db, goal, ctx, { ...next, prompt });
 }
 
-async function deliver(db, goal, ctx, method, stages) {
-  const { key, scope } = ctx;
-  const memoryKey = method && checkMemoryKey(scope, method);
-  if (method && !goal.check) {
-    goal.check = { name: method.name, revision: method.revision, focus: remembered(db, memoryKey) };
+function checkFocus(db, goal, ctx, method) {
+  const key = checkMemoryKey(ctx.scope, method);
+  if (!goal.check) {
+    goal.check = { name: method.name, revision: method.revision, focus: remembered(db, key) };
     saveProgress(db, ctx, goal);
   }
+  return key;
+}
+
+async function deliver(db, goal, ctx, method, stages) {
+  const memoryKey = method && checkFocus(db, goal, ctx, method);
   // Re-read after every contribution and every check. No replay enters this loop.
   let result = stopped(db, goal, ctx);
-  while ((!ctx.valid || ctx.valid()) && canProceed(db, goal)) {
+  while (sourceCurrent(ctx) && canProceed(db, goal)) {
     const action = nextContribution(result.graph, result.steps, Boolean(method));
     if (!action) break;
     const advanced = await contribute(db, goal, ctx, method, stages, result.steps, action);
@@ -747,8 +764,7 @@ function mayContinue(db, goal, ctx, turn) {
 function omissionProof(db, entry) {
   const t = entry && getTask(db, entry.task);
   if (isTeamWebTurn(t)) return null;
-  if (t?.status !== 'failed' || t.member !== entry.member || t.remote_active || t.external_id ||
-      t.file_set_corrupt || t.constraints_corrupt || t.session_id || t.result_text || !t.finished_at) return null;
+  if (!intactTurn(t, 'failed', entry?.member) || t.external_id || t.session_id || t.result_text || !t.finished_at) return null;
   if (t.error_code !== 'TIMEOUT_STEP') {
     const agent = listAgents(db).find(a => a.id === t.member);
     if (!subscriptionUnavailable(agent?.driver, t.error_code, t.error_message)) return null;
@@ -789,7 +805,7 @@ function questionCapacity(db, ctx, lead) {
     choose(db, ctx.prompt, 'auto', excluded, 'reviewer', null, ctx.pool);
     return 2;
   } catch (err) {
-    if (!['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
+    if (!unavailable(err)) throw err;
     if (ctx.lease && err.deferredUntil && excluded.length === 1) throw err;
     return excluded.length - 1;
   }
@@ -802,29 +818,43 @@ function assignmentFor(ctx, method) {
   return { input, contract };
 }
 
+function queueTeam(db, ctx, goal, assignment) {
+  const { key, dir, requestId } = ctx;
+  const { input, contract } = assignment;
+  return runInTx(db, () => {
+    if (kvGet(db, key) || inspectRequest(db, dir, requestId)) {
+      throw makeError('REQUEST_ID_CONFLICT', 'Inspect the existing project request.');
+    }
+    kvSetLossless(db, key, { ...goal, contract });
+    kvSetLossless(db, 'wake:' + key, { input, generation: 0, store: digest(projectScope(ctx.cfg.dataDir)) });
+    return { ok: true, id: 'goal:' + requestId, status: 'queued', accepted: false };
+  });
+}
+
+function requireAssignment(ctx, saved, assignment) {
+  ctx.lease.assert();
+  if (!saved?.team || !saved.sealed || saved.contract !== assignment.contract ||
+      saved.fingerprint !== ctx.fingerprint || ctx.key !== ctx.lease.key) {
+    throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
+  }
+}
+
+function planner(db, ctx, first) {
+  if (first) return { id: first.member, family: first.family };
+  const reserved = ctx.reviewer === 'auto' ? null : choose(db, ctx.prompt, ctx.reviewer, null, 'reviewer', null, ctx.pool);
+  return choose(db, ctx.prompt, ctx.member, reserved?.family, 'planner');
+}
+
 async function runTeam(db, ctx, inspect, plan = {}) {
-  const { key, fingerprint, prompt, member, reviewer } = ctx;
+  const { key, fingerprint, reviewer } = ctx;
   const saved = ctx.lease && kvGet(db, key);
   const goal = saved || { fingerprint, team: true, steps: [], sealed: true, framed: true, auto: plan.auto };
   if (ctx.background && ctx.execute === true) {
-    const {input, contract} = assignmentFor(ctx, plan.method);
-    if (!ctx.lease) {
-      return runInTx(db, () => {
-        if (kvGet(db, key) || inspectRequest(db, ctx.dir, ctx.requestId)) {
-          throw makeError('REQUEST_ID_CONFLICT', 'Inspect the existing project request.');
-        }
-        kvSetLossless(db, key, { ...goal, contract });
-        kvSetLossless(db, 'wake:' + key, { input, generation: 0, store: digest(projectScope(ctx.cfg.dataDir)) });
-        return { ok: true, id: 'goal:' + ctx.requestId, status: 'queued', accepted: false };
-      });
-    }
-    ctx.lease.assert();
-    if (!saved?.team || !saved.sealed || saved.contract !== contract || saved.fingerprint !== fingerprint ||
-        key !== ctx.lease.key) throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
+    const assignment = assignmentFor(ctx, plan.method);
+    if (!ctx.lease) return queueTeam(db, ctx, goal, assignment);
+    requireAssignment(ctx, saved, assignment);
   }
-  const first = saved?.steps[0];
-  const reserved = first || reviewer === 'auto' ? null : choose(db, prompt, reviewer, null, 'reviewer', null, ctx.pool);
-  const lead = first ? {id:first.member, family:first.family} : choose(db, prompt, member, reserved?.family, 'planner');
+  const lead = planner(db, ctx, saved?.steps[0]);
   if (ctx.execute !== true) {
     return { status: 'preview', planner: lead.id, worker: reviewer, intent: 'review', dynamic: true, question_capacity: questionCapacity(db, ctx, lead) };
   }
@@ -839,8 +869,7 @@ async function runTeam(db, ctx, inspect, plan = {}) {
 
 function runningAnswer(db, current) {
   const task = getTask(db, current.task);
-  if (task?.status !== 'running' || task.member !== current.member || task.remote_active || task.external_id ||
-      task.error_code || task.file_set_corrupt || task.constraints_corrupt) return false;
+  if (!intactTurn(task, 'running', current.member) || task.external_id || task.error_code) return false;
   return db.prepare("SELECT 1 FROM steps WHERE task_id=? AND kind='engine_turn' AND exec_gen=? AND status='running'")
     .get(current.task, task.exec_gen);
 }
@@ -870,25 +899,28 @@ async function teamTurn(db, goal, ctx, team, state, turn) {
   return both.every(result => result.value);
 }
 
+async function ask(db, ctx, goal, team, state, turn, criteria) {
+  if (criteria && turn.role === 'planner') turn.prompt = [...criteria, turn.prompt].join('\n');
+  try {
+    return await teamTurn(db, goal, ctx, team, state, turn);
+  } catch (err) {
+    if (ctx.lease || !unavailable(err)) throw err;
+    goal.stop = err.code;
+    saveProgress(db, ctx, goal);
+    return null;
+  }
+}
+
 async function pursueQuestions(db, ctx, goal, lead, criteria) {
-  const { key, prompt, reviewer } = ctx;
   let state = stopped(db, goal, ctx);
   let independent = false;
   for (;;) {
-    const team = { prompt, groupCount: ctx.groupCount, lead: lead.id, worker: reviewer, independent,
+    const team = { prompt: ctx.prompt, groupCount: ctx.groupCount, lead: lead.id, worker: ctx.reviewer, independent,
       capacity: () => questionCapacity(db, ctx, lead) };
     const turn = nextTurn(team, state);
     if (!turn) return state;
-    if (criteria && turn.role === 'planner') turn.prompt = [...criteria, turn.prompt].join('\n');
-    let advanced;
-    try {
-      advanced = await teamTurn(db, goal, ctx, team, state, turn);
-    } catch (err) {
-      if (ctx.lease || !['NO_AVAILABLE_ENGINE','ENGINE_UNAVAILABLE'].includes(err.code)) throw err;
-      goal.stop = err.code;
-      saveProgress(db, ctx, goal);
-      return stopped(db, goal, ctx);
-    }
+    const advanced = await ask(db, ctx, goal, team, state, turn, criteria);
+    if (advanced === null) return stopped(db, goal, ctx);
     state = stopped(db, goal, ctx);
     if (state.stop && keepIndependentAnswer(db, goal, ctx, state)) {
       state = stopped(db, goal, ctx);
