@@ -30,7 +30,7 @@ const producer = `
 function stored(file) {
   const db=new DatabaseSync(file,{readOnly:true});
   try {
-    const kv=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%' ORDER BY key").all();
+    const kv=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'goal:%' OR key LIKE 'received:%' ORDER BY key").all();
     const tasks=db.prepare('SELECT id,result_text FROM tasks ORDER BY rowid').all();
     return {kv,tasks};
   } finally { db.close(); }
@@ -49,6 +49,8 @@ function checkHandoff(writerRoot, readerRoot, dir) {
   assert.equal(refusal.status,1);
   assert.equal(JSON.parse(refusal.stderr).code,'INVALID_CHECK');
   assert.equal(refusal.stdout,'');
+  assert.deepEqual(stored(file),initial);
+  assert.equal(fs.readdirSync(path.dirname(file)).some(n=>n.startsWith('received-')),false);
   assert.equal(initial.kv.length,1);
   assert.equal(initial.tasks.length,3);
   const record=JSON.parse(initial.kv[0].value_json);

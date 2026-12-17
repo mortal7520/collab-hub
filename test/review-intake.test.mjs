@@ -308,6 +308,12 @@ test('one team request turns evidence into isolated work and a fresh blind revie
   assert.equal((await handoff()).handoff.artifact.status,'reviewed');
   kvSetLossless(db,key,{...original,review_status:'failed',error_code:'AGY_PERMISSION_DENIED',recommendation:undefined});
   const unreviewed=await handoff();
+  const query={task_id:'goal:'+opts.requestId,project_dir:repoDir,handoff:true};
+  const received=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:4,method:'tools/call',
+    params:{name:'collab_poll',arguments:query}},cfg);
+  assert.deepEqual(received.result.structuredContent.task,unreviewed);
+  assert.equal(unreviewed.accepted,false);
+  await assert.rejects(runDbCommand(db,'collect',query.task_id,{cwd:repoDir},cfg),{code:'GOAL_NOT_READY'});
   assert.equal(unreviewed.usable,0);
   assert.equal(unreviewed.merge_ready,false);
   assert.equal(unreviewed.branches[0].candidate,null);

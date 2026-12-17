@@ -330,7 +330,16 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   const result=await runGoal(db,opts);
   const id='goal:'+opts.requestId;
   const collect=(extra={})=>runDbCommand(db,'collect',id,{cwd:opts.projectDir,...extra},opts.cfg);
-  const detail=async()=>(await progress(db,opts,{handoff:true})).task.handoff;
+  const detail=async()=>{
+    const cli=await progress(db,opts,{handoff:true});
+    const rpc=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',
+      params:{name:'collab_poll',arguments:{task_id:id,project_dir:opts.projectDir,handoff:true,wait_ms:0}}},opts.cfg);
+    assert.deepEqual(rpc.result.structuredContent,cli);
+    assert.equal(cli.task.accepted,false);
+    assert.doesNotMatch(JSON.stringify([cli,rpc.result]),/ch-receive-|audit changes|witness|corrected|trace evidence/);
+    for(const key of ['draft','text','output','file','prompt'])assert.equal(Object.hasOwn(cli.task.handoff,key),false);
+    return cli.task.handoff;
+  };
   await assert.rejects(collect({cwd:dir}),{code:'GOAL_NOT_READY'});
   for (const bad of [{cwd:undefined},{cwd:true},{'output-check':true},{'output-check':''}]) {
     await assert.rejects(collect(bad),{code:'INVALID_GOAL'});
@@ -350,20 +359,19 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   await assert.rejects(changed,{code:'GOAL_INPUT_CHANGED'});
   setRemote(0);
   assert.deepEqual(fs.readdirSync(dir),[]);
+  assert.equal((await detail()).next,'collect');
   const copies=await Promise.all([collect(),collect()]);
   assert.deepEqual(copies.map(c=>c.replayed).sort(),[false,true]);
   const [{file,sha256}]=copies;
   assert.equal(path.dirname(file),dir);
+  assert.deepEqual(copies[1],{...copies[0],replayed:!copies[0].replayed});
+  assert.deepEqual(fs.readdirSync(dir),[path.basename(file)]);
   assert.equal(fs.readFileSync(file,'utf8'),result.output);
   assert.equal(sha256,sha256Hex(result.output));
   const read=await detail();
   assert.equal(read.delivery,'read_back');
   assert.equal(read.next,'done');
   assert.equal(read.verified_by,opts.outputCheck);
-  const rpc=await handleMcpJsonRpc(db,{jsonrpc:'2.0',id:1,method:'tools/call',
-    params:{name:'collab_poll',arguments:{task_id:id,project_dir:opts.projectDir,handoff:true}}},opts.cfg);
-  assert.deepEqual(rpc.result.structuredContent.task.handoff,read);
-  for(const key of ['draft','text','output','file','prompt'])assert.equal(Object.hasOwn(read,key),false);
   const row=db.prepare("SELECT key,value_json FROM kv WHERE key LIKE 'received:goal:%'").get();
   const update=db.prepare('UPDATE kv SET value_json=? WHERE key=?');
   const previous=JSON.parse(row.value_json);
@@ -381,6 +389,7 @@ test('local collection is exclusive, checks the receiving bytes, and never expor
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   assert.equal(fs.readFileSync(file,'utf8'),'keep this local change');
   fs.unlinkSync(file);
+  assert.equal((await detail()).delivery,'unconfirmed');
   await assert.rejects(collect(),{code:'GOAL_NOT_READY'});
   assert.equal(fs.existsSync(file),false);
   assert.equal(checked.length,2);
@@ -420,6 +429,12 @@ test('a failed commit can reuse exactly verified bytes without publishing a part
   const [privateCopy]=fs.readdirSync(dir);
   const inode=fs.statSync(path.join(dir,privateCopy),{bigint:true}).ino;
   assert.equal(inode,initial);
+  const orphan=path.join(dir,privateCopy);
+  fs.writeFileSync(orphan,'local change during recovery');
+  await assert.rejects(collect(),{code:'LOCAL_RECEIPT_UNCONFIRMED'});
+  assert.equal(fs.readFileSync(orphan,'utf8'),'local change during recovery');
+  assert.equal((await progress(db,opts,{handoff:true})).task.handoff.delivery,'no_receipt');
+  fs.writeFileSync(orphan,result.output);
   const received=await collect();
   assert.equal(received.delivery,'read_back');
   assert.equal(received.replayed,false);
