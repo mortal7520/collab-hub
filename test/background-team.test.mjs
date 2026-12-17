@@ -183,18 +183,26 @@ test('only explicitly checked local team goals can enter the reconciler',async t
   for (const change of [{team:false},{outputCheck:'@auto'},{outputCheck:undefined},{projectDir:'.'},{draft:'draft'}]) {
     await assert.rejects(runGoal(db,{...opts,...change}),{code:'INVALID_GOAL'});
   }
-  for (const args of [{prompt:'run'},{goal:'run',delegate:true},{goal:'run',prompt:'edit'}]) {
+  const run = {team:true,background:true,project_dir:opts.projectDir,execute:true,request_id:'mixed',output_check:'trace'};
+  for (const args of [{prompt:'run'},{goal:'run',delegate:'edit',files:['item.txt'],intent:'implement',verify_cmd:'node --version'},
+                      {goal:'run',from_team:'prior',evidence:'item'},{goal:'run',prompt:'edit'},{goal:'run',request_id:''}]) {
     const rpc=await handleMcpJsonRpc(db,{id:1,method:'tools/call',params:{name:'collab_run',
-      arguments:{...args,team:true,background:true,project_dir:opts.projectDir,execute:true}}},opts.cfg);
-    assert.ok(rpc.error || rpc.result?.isError);
+      arguments:{...run,...args}}},opts.cfg);
+    assert.equal(rpc.result.isError,true);
+    assert.equal(JSON.parse(rpc.result.content[0].text).code,'INVALID_GOAL');
   }
-  await assert.rejects(runDbCommand(db,'run','',{background:true,prompt:'edit'},opts.cfg),{code:'INVALID_GOAL'});
+  const cli={background:true,team:true,cwd:opts.projectDir,prompt:'check','request-id':'mixed','output-check':'trace'};
+  for(const [cmd,change] of [['run',{}],['goal',{cwd:true}],['goal',{'file-sets':'items'}],['goal',{'request-id':''}]]){
+    await assert.rejects(runDbCommand(db,cmd,'',{...cli,...change},opts.cfg),{code:'INVALID_GOAL'});
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM tasks').get().n,0);
   await tick();
   assert.deepEqual(calls,[]);
   assert.equal(db.prepare("SELECT count(*) n FROM kv WHERE key GLOB 'wake:*'").get().n,0);
 });
 
 function interruptWrite(db, predicate) {
+  let fired=false;
   const prepare = db.prepare.bind(db);
   db.prepare = sql => {
     const entry=prepare(sql);
@@ -202,6 +210,7 @@ function interruptWrite(db, predicate) {
     const run=entry.run.bind(entry);
     entry.run=(...args)=>{
       if (predicate(sql,...args)) {
+        fired=true;
         db.prepare=prepare;
         throw Object.assign(new Error('database is locked'),{code:'ERR_SQLITE_ERROR',errcode:5});
       }
@@ -209,13 +218,15 @@ function interruptWrite(db, predicate) {
     };
     return entry;
   };
+  return () => assert.equal(fired,true,'expected SQLite write was not reached');
 }
 
 test('a failed parent write after task reservation never dispatches that unbound turn',async t=>{
   const {db,enqueue,tick,calls,poll}=lab(t,[]);
   await enqueue();
-  interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('goal:'));
+  const confirm=interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('goal:'));
   await tick();
+  confirm();
   await tick();
   assert.equal((await poll()).continuation.status,'blocked');
   assert.deepEqual(calls,[]);
@@ -223,20 +234,28 @@ test('a failed parent write after task reservation never dispatches that unbound
   assert.equal(db.prepare('SELECT count(*) n FROM steps').get().n,0);
 });
 
-test('a busy local receipt commit reopens matching bytes and never reissues a contribution',async t=>{
-  const {db,dir,enqueue,tick,calls,checks,poll}=lab(t,[JSON.stringify(ask),'source',finish]);
-  await enqueue();
-  await tick();
-  await tick();
-  interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('received:'));
-  await tick();
-  const files=readdirSync(dir);
-  assert.equal(files.filter(f=>f.startsWith('received-')).length,1);
-  await tick();
-  assert.equal((await poll()).handoff.delivery,'read_back');
-  assert.deepEqual(calls,['codex','agy','codex']);
-  assert.deepEqual(checks,['verified text']);
-  assert.deepEqual(readdirSync(dir),files);
+test('a busy receipt commit reopens matching bytes even with all models offline',async t=>{
+  for(const offline of [false,true]){
+    const {db,dir,enqueue,tick,calls,checks,poll}=lab(t,[JSON.stringify(ask),'source',finish]);
+    const receipts=()=>db.prepare("SELECT count(*) n FROM kv WHERE key GLOB 'received:goal:*'").get().n;
+    await enqueue();
+    await tick();
+    await tick();
+    const confirm=interruptWrite(db,(sql,key)=>sql.startsWith('INSERT INTO kv') && key.startsWith('received:'));
+    await tick();
+    confirm();
+    assert.equal(receipts(),0);
+    assert.equal((await poll()).handoff.delivery,'no_receipt');
+    const files=readdirSync(dir);
+    assert.equal(files.filter(f=>f.startsWith('received-')).length,1);
+    if(offline)db.exec('UPDATE agents SET enabled=0');
+    await tick();
+    assert.equal(receipts(),1);
+    assert.equal((await poll()).handoff.delivery,'read_back');
+    assert.deepEqual(calls,['codex','agy','codex']);
+    assert.deepEqual(checks,['verified text']);
+    assert.deepEqual(readdirSync(dir),files);
+  }
 });
 
 test('a correction can wait for a pinned reviewer and complete with just one repair',async t=>{
@@ -267,7 +286,8 @@ test('resubmission stays read-only after queue retirement, including after a hos
     const replies=done?[JSON.stringify(ask),'evidence',finish]:[JSON.stringify({action:'gap',reason:'need sources'})];
     const {db,opts,calls,checks,method,enqueue,tick,poll}=lab(t,replies);
     await enqueue();
-    while(replies.length) await tick();
+    for(let i=0;i<(done?3:1);i++) await tick();
+    assert.equal(replies.length,0);
     const original=await poll();
     const before=db.prepare('SELECT total_changes() n').get().n;
     const repeat=await enqueue();
@@ -284,4 +304,22 @@ test('resubmission stays read-only after queue retirement, including after a hos
     assert.equal(calls.length,done?3:1);
     assert.equal(checks.length,done?1:0);
   }
+});
+
+test('a sealed turn still running under its original ID is observed without any dispatch',async t=>{
+  const {db,enqueue,tick,calls,poll} = lab(t,[JSON.stringify(ask),'evidence',finish]);
+  await enqueue();
+  await tick();
+  // The original receipt can be temporarily in flight. A new claim may
+  // only follow that receipt. It cannot resend the prompt or change the pin.
+  db.exec("UPDATE tasks SET status='running' WHERE member='codex'");
+  await tick();
+  assert.equal((await poll()).handoff.next,'wait');
+  assert.equal((await poll()).continuation.status,'queued');
+  assert.deepEqual(calls,['codex']);
+  db.exec("UPDATE tasks SET status='completed' WHERE member='codex'");
+  await tick();
+  await tick();
+  assert.equal((await poll()).handoff.delivery,'read_back');
+  assert.deepEqual(calls,['codex','agy','codex']);
 });

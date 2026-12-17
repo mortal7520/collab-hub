@@ -151,7 +151,7 @@ const DB_COMMANDS = Object.freeze({
 export async function runDbCommand(db, cmd, sub, flags, cfg) {
   if (flags?.background !== undefined) {
     const allowed = ['background','team','request-id','member','reviewer','cwd','output-check','prompt','execute'];
-    if (cmd !== 'goal' || !flags.cwd || Object.keys(flags).some(k => !allowed.includes(k))) {
+    if (cmd !== 'goal' || typeof flags.cwd !== 'string' || !flags.cwd.trim() || Object.keys(flags).some(k => !allowed.includes(k))) {
       throw makeError('INVALID_GOAL', 'Background work takes only a checked team goal and an explicit project.');
     }
   }

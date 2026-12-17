@@ -85,23 +85,29 @@ export async function advanceBackground(db, cfg, {testExecutor,checkProvider} = 
     const prior = read();
     const before = prior.task.handoff;
     completed = before.evidence.filter(e=>e.valid).length;
-    if (before.work === 'uncertain' || prior.task.active) {
+    if (prior.pending || (prior.task.active && !prior.executing)) {
       return lease.finish({reason:'INSPECT_ORIGINAL',completed});
     }
+    // Follow the original running step. A bare reservation has no such owner.
+    if (prior.executing) return lease.finish({again:true});
     let state;
     if (!prior.receipt) {
+      // Already checked? Only compare the retired input to the current
+      // host. No execution lease or execute permission goes to inspection.
+      const execute = before.next !== 'collect';
       state = await runGoal(db, {projectDir,requestId,prompt,member,reviewer,outputCheck,
-        cfg,testExecutor,checkProvider,lease,team:true,background:true,execute:true});
+        cfg,testExecutor,checkProvider,lease:execute ? lease : undefined,team:true,background:true,execute});
     }
     const current = read();
     const handoff = current.task.handoff;
     const valid = handoff.evidence.filter(e=>e.valid).length;
+    if (current.pending) return lease.finish({reason:state?.stop || 'INSPECT_ORIGINAL',completed:valid});
     if (current.receipt || handoff.next === 'collect') {
       await receiveLocal(db,cfg,read);
       return lease.finish({});
     }
     if (state?.status === 'incomplete' && !state.stop && !state.delivery &&
-        !state.inspection_only && valid > completed && handoff.work !== 'uncertain') {
+        !state.inspection_only && valid > completed) {
       return lease.finish({again:true});
     }
     return lease.finish({reason:state?.stop || state?.status || 'INSPECT_ORIGINAL',completed:valid});

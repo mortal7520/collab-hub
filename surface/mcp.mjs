@@ -163,16 +163,15 @@ function handleExploration(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
-  if (Object.hasOwn(args,'background') && !Object.hasOwn(args,'goal')) {
-    throw makeError('INVALID_GOAL', 'Background work requires a team goal.');
+  if (!Object.hasOwn(args, 'background')) {
+    if (Object.hasOwn(args, 'from_team') || Object.hasOwn(args, 'evidence')) return handleExploration(db, args, cfg);
+    if (Object.hasOwn(args, 'files') || Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
   }
-  if (Object.hasOwn(args, 'from_team') || Object.hasOwn(args, 'evidence')) return handleExploration(db, args, cfg);
-  if (Object.hasOwn(args, 'files') || Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
-  if (['goal', 'team', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
+  if (['goal', 'team', 'background', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
     const fields = ['goal', 'team', 'background', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
-      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, member, reviewer_member, output_check, draft and execute.');
+      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, background, member, reviewer_member, output_check, draft and execute.');
     }
     return runGoal(db, {
       team: args.team, background: args.background, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,

@@ -516,7 +516,8 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
     };
     else if (notice) summary.continuation = { status: 'blocked', notice };
   }
-  if (!handoff) return { task: summary };
+  const pending = work.some(s => s.pending_remote || s.error_code === 'INCOMPLETE_WEB_ANSWER');
+  if (!handoff) return { task: summary, pending };
   const child = checked.delivery;
   if (!/^[a-f0-9]{64}$/.test(saved.fingerprint) ||
       state.steps.some(s => !/^(plan|answer)-\d+$/.test(s.stage) || !bound(db, projectDir, key, s.stage, s.task_id)) ||
@@ -525,7 +526,7 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
         i > 1 || s.stage !== 'repair' || !bound(db, projectDir, checkKey(ctx,state).key, 'repair', s.task_id))) {
     throw makeError('REQUEST_RECEIPT_INVALID', 'Unbound team step.');
   }
-  const pending = work.some(s => s.pending_remote || s.error_code === 'INCOMPLETE_WEB_ANSWER');
+  const executing = work.some(s => ['running','finalizing'].includes(s.status));
   const output = pending || active ? null : legacy ? state.output : checked.output;
   const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
   const artifact = output && { status: legacy ? 'candidate' : 'checked',
@@ -542,7 +543,7 @@ export function readTeamVersion(db, projectDir, requestId, handoff) {
     ...(state.open_questions?.length && { open_questions: state.open_questions.length }),
   };
   // Only task is public. The local receiver consumes the exact body from this snapshot.
-  return { task: summary, key, output, version: digest([key, saved.fingerprint, selector, summary.handoff]) };
+  return { task: summary, pending, executing, key, output, version: digest([key, saved.fingerprint, selector, summary.handoff]) };
 }
 
 function checkKey(ctx,state) {
