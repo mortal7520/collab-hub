@@ -109,6 +109,7 @@ test('check a supplied artifact before selecting a worker, never autoaccept, nev
   assert.deepEqual(checks,['fixed','wrong','fixed']);
   assert.equal(inputs.length,1);
   assert.match(inputs[0].prompt,/wrong/);
+  assert.doesNotMatch(inputs[0].prompt,/另一位成员的成果/);
   const other=await runGoal(db,{...opts,outputCheck:'different',requestId:'other'});
   assert.deepEqual(other.method.focus,[]);
 });

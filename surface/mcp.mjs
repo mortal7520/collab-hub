@@ -149,7 +149,7 @@ async function handleStatus(db, args, cfg) {
 }
 
 async function handleRun(db, args, cfg) {
-  if (args.goal !== undefined) {
+  if (['goal', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
     const fields = ['goal', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
     if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
         typeof args.project_dir !== 'string' || !args.project_dir.trim()) {

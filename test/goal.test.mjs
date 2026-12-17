@@ -88,3 +88,40 @@ test('failed or empty work cannot trigger later stages or a replay dispatch', as
   }
   assert.equal(count, 2);
 });
+
+test('ordinary goals never hand off or deliver an ambiguous prefix, even on inspection', async t => {
+  const { db, opts } = fixture(t);
+  const tail = '唯一异议：不能上线';
+  for (const [stage, length] of [[1,32009],[2,32009],[3,32009],[2,32000],[2,31999]]) {
+    const calls = [];
+    const text = 'A'.repeat(length - tail.length) + tail;
+    const job = { ...opts, requestId: [stage,length].join('-'), testExecutor: async (_, o) => {
+      calls.push(o.prompt);
+      return { ok: true, text: calls.length === stage ? text : 'ok' };
+    }};
+    const result = await runGoal(db, job);
+    const complete = length < 32000;
+    assert.equal(result.status, complete ? 'candidate' : 'incomplete');
+    assert.equal(result.accepted, false);
+    const receipt = result.steps[stage - 1];
+    assert.equal(receipt.output, complete ? text : null);
+    assert.equal(receipt.error_code, complete ? null : 'INCOMPLETE_GOAL_OUTPUT');
+    if (complete) assert.ok(calls[2].includes(tail));
+    const repeat = await runGoal(db, job);
+    assert.equal(repeat.inspection_only, true);
+    assert.deepEqual(repeat.steps, result.steps);
+    assert.equal(calls.length, complete ? 3 : stage);
+  }
+});
+
+test('MCP goal-only fields cannot fall through into an implementation or resume', async t => {
+  const { db } = fixture(t);
+  for (const extra of [{draft:'copy'}, {output_check:'@auto'}, {reviewer_member:'agy'}, {draft:'copy',output_check:'@auto'}]) {
+    for (const base of [{prompt:'校对'}, {resume_task_id:'absent'}]) {
+      const r = await handleMcpJsonRpc(db, { jsonrpc:'2.0', id:1, method:'tools/call',
+        params:{name:'collab_run',arguments:{...base,...extra,execute:false}} });
+      assert.equal(JSON.parse(r.result.content[0].text).code, 'INVALID_GOAL');
+    }
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM tasks').get().n, 0);
+});
