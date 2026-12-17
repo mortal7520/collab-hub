@@ -261,3 +261,27 @@ test('a correction can wait for a pinned reviewer and complete with just one rep
   assert.deepEqual(checks,['verified text','corrected']);
   assert.deepEqual(calls,['codex','agy','codex','agy']);
 });
+
+test('resubmission stays read-only after queue retirement, including after a host change',async t=>{
+  for(const done of [true,false]){
+    const replies=done?[JSON.stringify(ask),'evidence',finish]:[JSON.stringify({action:'gap',reason:'need sources'})];
+    const {db,opts,calls,checks,method,enqueue,tick,poll}=lab(t,replies);
+    await enqueue();
+    while(replies.length) await tick();
+    const original=await poll();
+    const before=db.prepare('SELECT total_changes() n').get().n;
+    const repeat=await enqueue();
+    assert.equal(repeat.inspection_only,true);
+    assert.equal(repeat.status,original.status);
+    assert.equal(repeat.output,undefined);
+    method.revision='c'.repeat(64);
+    await assert.rejects(enqueue(),{code:'GOAL_INPUT_CHANGED'});
+    method.revision='a'.repeat(64);
+    opts.cfg.integrations.publicTeam={projectDir:opts.projectDir,reviewers:['agy']};
+    await assert.rejects(enqueue(),{code:'GOAL_INPUT_CHANGED'});
+    assert.deepEqual(await poll(),original);
+    assert.equal(db.prepare('SELECT total_changes() n').get().n,before);
+    assert.equal(calls.length,done?3:1);
+    assert.equal(checks.length,done?1:0);
+  }
+});

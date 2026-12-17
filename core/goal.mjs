@@ -431,10 +431,12 @@ async function startGoal(db, { prompt, fromTeam, projectDir, requestId, member =
   const prior = kvGet(db, key);
   if (prior && !lease) {
     const state = inspect(prior);
-    const ticket = background && kvGet(db, 'wake:' + key);
-    if (ticket) {
+    if (background) {
+      // Retired assignments still describe the original host and check.
+      // Historical inspection by ID is independent of today's configuration.
+      const ticket = kvGet(db, 'wake:' + key);
       const { input, contract } = assignmentFor(ctx, checkProvider(cfg,outputCheck));
-      if (prior.contract !== contract || digest(input) !== digest(ticket.input)) {
+      if (prior.contract !== contract || (ticket && digest(input) !== digest(ticket.input))) {
         throw makeError('GOAL_INPUT_CHANGED', 'The background assignment changed.');
       }
       return { ...readTeamVersion(db, dir, requestId, false).task, replayed: true,
