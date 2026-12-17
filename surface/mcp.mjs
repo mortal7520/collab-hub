@@ -162,34 +162,38 @@ function handleExploration(db, args, cfg) {
     member, reviewer: reviewer_member, execute: execute === true, cfg });
 }
 
+function handleGoal(db, args, cfg) {
+  const fields = ['goal', 'team', 'background', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
+  if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
+      typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
+    throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, background, member, reviewer_member, output_check, draft and execute.');
+  }
+  return runGoal(db, {
+    team: args.team, background: args.background, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
+    member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
+  });
+}
+
 async function handleRun(db, args, cfg) {
-  if (!Object.hasOwn(args, 'background')) {
-    if (Object.hasOwn(args, 'from_team') || Object.hasOwn(args, 'evidence')) return handleExploration(db, args, cfg);
-    if (Object.hasOwn(args, 'files') || Object.hasOwn(args, 'delegate') || Object.hasOwn(args, 'review_spec')) return handleDelegate(db, args, cfg);
+  const has = (...keys) => keys.some(k => Object.hasOwn(args, k));
+  if (!has('background')) {
+    if (has('from_team', 'evidence')) return handleExploration(db, args, cfg);
+    if (has('files', 'delegate', 'review_spec')) return handleDelegate(db, args, cfg);
   }
-  if (['goal', 'team', 'background', 'draft', 'output_check', 'reviewer_member'].some(k => Object.hasOwn(args, k))) {
-    const fields = ['goal', 'team', 'background', 'project_dir', 'request_id', 'member', 'reviewer_member', 'execute', 'output_check', 'draft'];
-    if (Object.keys(args).some(k => !fields.includes(k)) || typeof args.goal !== 'string' ||
-        typeof args.project_dir !== 'string' || !args.project_dir.trim()) {
-      throw makeError('INVALID_GOAL', 'Provide goal, project_dir and request_id. Optional fields are team, background, member, reviewer_member, output_check, draft and execute.');
-    }
-    return runGoal(db, {
-      team: args.team, background: args.background, prompt: args.goal.trim(), projectDir: args.project_dir, requestId: args.request_id,
-      member: args.member, reviewer: args.reviewer_member, outputCheck: args.output_check, draft: args.draft, execute: args.execute === true, cfg,
-    });
-  }
+  if (has('goal', 'team', 'background', 'draft', 'output_check', 'reviewer_member')) return handleGoal(db, args, cfg);
   if (args.request_id !== undefined && (args.resume_task_id !== undefined || args.issue_plan_handle)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
   }
+  const options = {
+    approvalId: args.approval_id || null,
+    dryRun: Boolean(args.dry_run),
+    verifyCmd: args.verify_cmd || null,
+    sandboxProfile: args.sandbox_profile || null,
+    allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
+    cfg,
+  };
   if (args.resume_task_id) {
-    const resumed = await resumeOrchestratedTask(db, String(args.resume_task_id), {
-      intent: args.intent || null, approvalId: args.approval_id || null,
-      dryRun: Boolean(args.dry_run),
-      verifyCmd: args.verify_cmd || null,
-      sandboxProfile: args.sandbox_profile || null,
-      allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
-      cfg,
-    });
+    const resumed = await resumeOrchestratedTask(db, String(args.resume_task_id), { ...options, intent: args.intent || null });
     return { resumed: true, task: resumed };
   }
   if (!String(args.prompt || '').trim()) throw makeError('MISSING_PROMPT', 'Provide prompt or resume_task_id');
@@ -201,14 +205,9 @@ async function handleRun(db, args, cfg) {
     fileSets: args.file_sets === undefined ? [] : args.file_sets,
     requiredCapabilities: args.required_capabilities,
     useWorktree: args.use_worktree !== undefined ? Boolean(args.use_worktree) : null,
-    verifyCmd: args.verify_cmd || null,
-    sandboxProfile: args.sandbox_profile || null,
-    allowFailover: args.allow_failover !== undefined ? Boolean(args.allow_failover) : null,
     maxCiRounds: args.max_ci_rounds || 2,
     execute: args.request_id === undefined ? Boolean(args.execute) : args.execute,
-    approvalId: args.approval_id || null,
-    dryRun: Boolean(args.dry_run),
-    cfg,
+    ...options,
   });
 }
 
@@ -221,7 +220,7 @@ async function handlePoll(db, args, cfg) {
     if (result.task === null) throw makeError('TASK_NOT_FOUND', `Task not found: ${args.task_id}`);
     return result;
   }
-  return { tasks: listTasks(db, { status: args.status || null, limit: args.limit || 25 }) };
+  return { tasks: listTasks(db, { status: args.status, limit: args.limit || 25 }) };
 }
 
 async function handleSteer(db, args, cfg) {

@@ -27,6 +27,9 @@ function parseList(raw) {
   return raw ? String(raw).split(',').map((s) => s.trim()).filter(Boolean) : [];
 }
 
+const nonempty = s => typeof s === 'string' && Boolean(s.trim());
+const only = (flags, allowed) => Object.keys(flags).every(k => allowed.includes(k));
+
 const DB_COMMANDS = Object.freeze({
   goal: (db, sub, f, cfg) => runGoal(db, {
     prompt: f['from-team'] === undefined ? String(f.prompt || sub || '').trim() : undefined,
@@ -99,10 +102,9 @@ const DB_COMMANDS = Object.freeze({
   },
   collect: async (db, sub, f, cfg) => {
     const check = f['output-check'];
-    if (!sub?.startsWith('goal:') || typeof f.cwd !== 'string' || !f.cwd.trim() ||
-        (check !== undefined && (typeof check !== 'string' || !check.trim())) ||
+    if (!sub?.startsWith('goal:') || !nonempty(f.cwd) || (check !== undefined && !nonempty(check)) ||
         (f.expect !== undefined && (typeof f.expect !== 'string' || !/^[a-f0-9]{64}$/i.test(f.expect))) ||
-        Object.keys(f).some(k => !['cwd','output-check','expect'].includes(k))) {
+        !only(f, ['cwd','output-check','expect'])) {
       throw makeError('INVALID_GOAL', 'Use collect goal:<id> --cwd <project> [--output-check <name>] [--expect <receipt-id>].');
     }
     const read = () => readProgress(db, f.cwd, sub.slice(5), true);
@@ -149,19 +151,23 @@ const DB_COMMANDS = Object.freeze({
   }),
 });
 
-export async function runDbCommand(db, cmd, sub, flags, cfg) {
-  if (flags?.background !== undefined) {
-    const allowed = ['background','team','request-id','member','reviewer','cwd','output-check','prompt','execute'];
-    if (cmd !== 'goal' || typeof flags.cwd !== 'string' || !flags.cwd.trim() || Object.keys(flags).some(k => !allowed.includes(k))) {
+function checkGoalFlags(cmd, sub, flags) {
+  const shared = ['team','request-id','member','reviewer','cwd','execute'];
+  const scoped = (...keys) => cmd === 'goal' && flags.cwd && only(flags, shared.concat(keys));
+  if (flags.background !== undefined) {
+    if (!nonempty(flags.cwd) || !scoped('background','output-check','prompt')) {
       throw makeError('INVALID_GOAL', 'Background work takes only a checked team goal and an explicit project.');
     }
   }
-  if (flags?.['from-team'] !== undefined || flags?.evidence !== undefined) {
-    const fields = ['team', 'from-team', 'evidence', 'request-id', 'member', 'reviewer', 'cwd', 'execute'];
-    if (cmd !== 'goal' || sub || !flags.cwd || !flags['from-team'] || Object.keys(flags).some(k => !fields.includes(k))) {
+  if (flags['from-team'] !== undefined || flags.evidence !== undefined) {
+    if (sub || !flags['from-team'] || !scoped('from-team','evidence')) {
       throw makeError('INVALID_GOAL', 'Use goal --team --from-team with --cwd and an exploration request ID only.');
     }
   }
+}
+
+export async function runDbCommand(db, cmd, sub, flags, cfg) {
+  if (flags) checkGoalFlags(cmd, sub, flags);
   if (flags?.team !== undefined && !['goal','delegate'].includes(cmd)) throw makeError('INVALID_GOAL', 'Team requires goal or delegate.');
   if (flags?.['request-id'] !== undefined && (!['run', 'goal', 'delegate'].includes(cmd) || flags['resume-task-id'] !== undefined)) {
     throw makeError('REQUEST_ID_UNSUPPORTED', '--request-id is for new runs only.');

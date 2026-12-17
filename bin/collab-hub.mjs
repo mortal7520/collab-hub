@@ -28,30 +28,34 @@ function hasUnsuccessfulCheckedWorkerResult(cmd, flags, result, db = null) {
   return workers.some((t) => NONZERO_WORKER_STATUSES.has(t?.status) && isCheckedWorkerTask(t, db, checkedIds));
 }
 
+function parseOption(token, next, cmd) {
+  const eq = token.indexOf('=');
+  if (eq > 0) return {key: token.slice(2,eq), value: token.slice(eq+1), consumed: 1};
+  const key = token.slice(2);
+  const takesValue = !BOOL_FLAGS.has(key) || (key === 'verify' && cmd !== 'tools');
+  if (takesValue && next && !next.startsWith('--')) return {key, value:next, consumed:2};
+  return {key, value:true, consumed:1};
+}
+
 function parseArgs(argv) {
   const pos = [];
-  const flags = {};
+  const flags = Object.create(null);
   let repeated = false;
   let passthrough = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === '--') { passthrough = argv.slice(i + 1); break; }
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      const key = a.slice(2, eq > 0 ? eq : undefined);
-      if (Object.hasOwn(flags, key)) repeated = true;
-      if (eq > 0) flags[key] = a.slice(eq + 1);
-      else {
-        const takesVal = !BOOL_FLAGS.has(key) || (key === 'verify' && argv[i + 1] && !argv[i + 1].startsWith('--') && pos[0] !== 'tools');
-        if (takesVal && argv[i + 1] && !argv[i + 1].startsWith('--')) { flags[key] = argv[i + 1]; i += 1; }
-        else flags[key] = true;
-      }
-    } else pos.push(a);
+  for (let i = 0; i < argv.length;) {
+    const token = argv[i];
+    if (token === '--') { passthrough = argv.slice(i + 1); break; }
+    if (!token.startsWith('--')) { pos.push(token); i++; continue; }
+    const { key, value, consumed } = parseOption(token, argv[i+1], pos[0]);
+    if (Object.hasOwn(flags, key)) repeated = true;
+    flags[key] = value;
+    i += consumed;
   }
-  if (pos[0] === 'collect' && (repeated || pos.length !== 2 || passthrough.length)) {
+  const [cmd, sub] = pos;
+  if (cmd === 'collect' && (repeated || pos.length !== 2 || passthrough.length)) {
     throw makeError('INVALID_GOAL', 'Collect takes one goal and one value per option.');
   }
-  return { cmd: pos[0] || 'help', sub: pos[1] || '', pos, flags, passthrough };
+  return { cmd: cmd || 'help', sub: sub || '', pos, flags, passthrough };
 }
 
 function out(obj) {
