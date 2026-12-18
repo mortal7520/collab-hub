@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeGitRef, assertSafeId, makeError, resolveRuntimeConfig } from '../core/config.mjs';
 import { recordAudit } from '../core/db.mjs';
-import { deliveryHash, recordDelivery, requireApproval } from '../core/gates.mjs';
+import { deliveryHash, recordDelivery, rejectUnsafeOperation } from '../core/gates.mjs';
 import { releaseWindowsSrtWriteRoots, SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
 
@@ -280,6 +280,9 @@ export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = 
   if (!git(repoDir, ['show-ref', '--verify', '--quiet', base], { allowFail: true }).ok) {
     throw makeError('INVALID_BASE_BRANCH', 'Target must be a local branch', { status_code: 400 });
   }
+  if (fastForward && read('symbolic-ref', 'HEAD') !== base) {
+    throw makeError('DELIVERY_DRIFT', 'Check out the target branch before merging');
+  }
   const baseSha = read('rev-parse', '--verify', base);
   const headSha = read('rev-parse', '--verify', 'refs/heads/' + branchName);
   if (fastForward) read('merge-base', '--is-ancestor', baseSha, headSha);
@@ -295,7 +298,7 @@ export function mergeWorktree(db, {
   const { targetId, payload } = mergeScope(repoDir, branchName, baseRef, fastForward);
   const headSha = payload.head_sha;
   if (!expectedHash || approvalId) {
-    return requireApproval(db, 'merge_worktree', { targetId, payload, approvalId, actor, surface });
+    return rejectUnsafeOperation(db, 'merge_worktree', { targetId, payload, approvalId, actor, surface });
   }
   const assertBase = () => {
     if (git(repoDir, ['symbolic-ref', 'HEAD']).stdout.trim() !== 'refs/heads/' + baseRef ||
@@ -323,10 +326,10 @@ export function mergeWorktree(db, {
   recordAudit(db, {
     action: result.ok ? 'merge.succeeded' : 'merge.failed',
     tier: 2, actor, targetId: branchName, approvalId: delivery.receipt.id,
-    detail: { base_ref: baseRef, approved_head_sha: headSha, ...(result.ok ? { merged_sha: result.merged_sha, driver: result.driver, fallback_used: result.fallback_used } : { error: result.error }) },
+    detail: { base_ref: baseRef, head_sha: headSha, ...(result.ok ? { merged_sha: result.merged_sha, driver: result.driver, fallback_used: result.fallback_used } : { error: result.error }) },
   });
   if (!result.ok) throw makeError('MERGE_CONFLICT', `Merge conflict merging ${branchName} (${headSha.slice(0, 8)}) into ${baseRef}: ${result.error}`);
-  return { ...result, branch_name: branchName, approved_head_sha: headSha, base_ref: baseRef, approval_id: delivery.receipt.id };
+  return { ...result, branch_name: branchName, head_sha: headSha, base_ref: baseRef, receipt_id: delivery.receipt.id };
 }
 
 function runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha) {
@@ -374,8 +377,8 @@ export function removeWorktree(db, {
     payload: { repo_dir: path.resolve(repoDir), branch_name: branchName },
     approvalId: dirty ? branchApprovalId : (branchApprovalId || approvalId), actor, surface,
   };
-  if (dirty) return requireApproval(db, 'delete_dirty_worktree', dirtyOpts);
-  if (deleteBranch && branchName) return requireApproval(db, 'delete_branch', branchOpts);
+  if (dirty) return rejectUnsafeOperation(db, 'delete_dirty_worktree', dirtyOpts);
+  if (deleteBranch && branchName) return rejectUnsafeOperation(db, 'delete_branch', branchOpts);
   if (worktreePath && fs.existsSync(worktreePath)) {
     git(repoDir, ['worktree', 'remove', worktreePath]);
     const srtWinPath = process.platform === 'win32' ? getToolPath('srt-win') : null;

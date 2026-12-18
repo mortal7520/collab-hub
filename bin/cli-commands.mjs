@@ -3,7 +3,7 @@ import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
 import { delegate, runGoal } from '../core/goal.mjs';
 import { listChecks, receiveLocal } from '../core/delivery.mjs';
-import { listApprovals, requireApproval } from '../core/gates.mjs';
+import { listApprovals, rejectUnsafeOperation } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
@@ -130,7 +130,7 @@ const DB_COMMANDS = Object.freeze({
       return mergeExact(db, [f['dry-run'] ? '--check' : '--deliver', f.repo, f.base, f.branch, f.from, f.to]);
     }
     return mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub,
-      baseRef: f.base || 'main', approvalId: f.approval || null, actor: 'cli', surface: 'cli', cfg });
+      baseRef: f.base || 'main', actor: 'cli', surface: 'cli', cfg });
   },
   preview: (_db, sub, f, cfg) => previewMergeWithWeave(f.repo || cfg.workspaceRoot, f.branch || sub, cfg),
   'git-setup': (_db, sub, f, cfg) => setupGitWeaveRepo(f.repo || sub || cfg.workspaceRoot, { remove: Boolean(f.remove), cfg }),
@@ -148,8 +148,8 @@ const DB_COMMANDS = Object.freeze({
     const r = await runProcess(bin, ['run', '--task', taskText, '--manager-agent', String(f.manager || 'claude_code'), '--executor-agent', String(f.executor || 'codex')], { cwd: f.cwd || cfg.workspaceRoot, totalMs: 600000, stepMs: 600000, heartbeatMs: 120000 });
     return { ok: r.code === 0, tool: 'lh-harness', stdout: r.stdout.slice(-8000), stderr: r.stderr.slice(-2000) };
   },
-  'remove-worktree': (db, sub, f, cfg) => removeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, worktreePath: f.path || sub, branchName: f.branch || null, deleteBranch: Boolean(f['delete-branch']), approvalId: f.approval || null, branchApprovalId: f['branch-approval'] || null, actor: 'cli', surface: 'cli' }),
-  'external-send': (db, sub, f) => requireApproval(db, 'external_send', { targetId: f.target || sub || 'external', summary: f.summary || 'External send', payload: { message: f.message || '' }, approvalId: f.approval || null, actor: 'cli', surface: 'cli' }),
+  'remove-worktree': (db, sub, f, cfg) => removeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, worktreePath: f.path || sub, branchName: f.branch || null, deleteBranch: Boolean(f['delete-branch']), actor: 'cli', surface: 'cli' }),
+  'external-send': (db, sub, f) => rejectUnsafeOperation(db, 'external_send', { targetId: f.target || sub || 'external', summary: f.summary || 'External send', payload: { message: f.message || '' }, actor: 'cli', surface: 'cli' }),
   review: (db, _sub, f, cfg) => runBlindReview(db, {
     repoDir: f.repo || cfg.workspaceRoot, baseRef: f.base || 'HEAD~1', headRef: f.head || 'HEAD',
     taskId: f.task || null, workingTree: Boolean(f.working), spec: f.spec || '',

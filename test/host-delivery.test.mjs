@@ -129,6 +129,7 @@ test('one maintenance CLI delivers two versions across a selector change with no
     git('add','result.txt');
     git('commit','-qm',version,'--no-gpg-sign');
     const head = git('rev-parse','HEAD');
+    assert.throws(() => run('--check',git('rev-parse','main'),head),/DELIVERY_DRIFT/);
     git('switch','-q','main');
     const base = git('rev-parse','HEAD');
     assert.equal(JSON.parse(run('--check',base,head)).payload.head_sha,head);

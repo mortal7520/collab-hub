@@ -1520,7 +1520,7 @@ function delegateResult(run, { requestId, executeReview }, { allTasks, reviews, 
   const statuses = new Set(reviews.map((r) => r.status));
   if (reviews.length < allTasks.length) statuses.add('not_started');
   const reviewStatus = statuses.size === 1 ? [...statuses][0] : 'partial';
-  // Review text is not a verdict, and a preview is not Tier-2 merge approval.
+  // A preview cannot establish that a review ran.
   const verified = requestId === undefined || reviews.every(r => r.ok === true);
   const ok = allCompleted && verified && reviewStatus === (executeReview ? 'executed' : 'prepared');
   return {
@@ -1588,7 +1588,7 @@ export async function runEngineRace(db, {
     try {
       removeWorktree(db, { repoDir: dir, worktreePath: wt.worktreePath, deleteBranch: false });
       cleanedLosers.push(wt.taskId);
-    } catch { /* preserve dirty loser worktree under Tier-2 safety */ }
+    } catch { /* preserve uncommitted changes */ }
   }
   return { ok: Boolean(winner), batch_id: batchId, winner, candidates: ranked, cleaned_loser_worktrees: cleanedLosers };
 }

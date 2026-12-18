@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { assertSafeGitRev, findOnPath, makeError, parseRetryAfterSeconds, resolveRuntimeConfig, safeJsonParse } from '../core/config.mjs';
 import { DEFAULT_CODYNC_ROLE_BOTS } from '../core/db.mjs';
-import { requireApproval } from '../core/gates.mjs';
+import { rejectUnsafeOperation } from '../core/gates.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { assertMagpieOAuthClean, getToolPath, hasGeminiExtension, isToolEnabled } from '../core/tools.mjs';
 import { extractCliErrorTail, RATE_LIMIT_RE, resolveOfficialCliBin, unwrapWinNpmShim } from './cli.mjs';
@@ -162,21 +162,13 @@ export async function runDotsGithubTurn(db, {
   if (pollOnly) throw makeError('MISSING_EXTERNAL_ID', 'Cannot poll dots without issue number');
 
   const title = `[CollabHub -> Dots] ${String(prompt || '').replace(/\s+/g, ' ').trim().slice(0, 72)}`;
-  const body = `## Delegated Cloud Task (OpenAI Dots via GitHub Bus)\n\n${String(prompt || '').trim()}\n\n_Created by CollabHub v11 (Tier-2 external_send gated). Reply on this issue or open a PR referencing it._`;
+  const body = `## Delegated Cloud Task (OpenAI Dots via GitHub Bus)\n\n${String(prompt || '').trim()}\n\n_Created by CollabHub v11. Reply on this issue or open a PR referencing it._`;
   if (dryRun) {
     return { ok: true, external_id: null, reattached: false, pending_remote: false, dry_run: true, text: JSON.stringify({ repo: slug, title, body, note: 'Dry-run only. No GitHub issue was created.' }, null, 2) };
   }
 
-  const exe = execRunner ? 'gh' : findOnPath(['gh'], process.env);
-  if (approvalId && !exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
-  requireApproval(db, 'external_send', { targetId: `github:${slug}`, summary: title, payload: { repo: slug, title, body }, approvalId, actor: 'engine:dots', surface: 'runtime' });
-  if (!exe) throw makeError('CLI_NOT_FOUND', 'GitHub CLI (`gh`) not found on PATH');
-  const res = await runner(exe, ['issue', 'create', '--repo', slug, '--title', title, '--body', body], { cwd, stepMs, totalMs: stepMs });
-  checkCliExit(res, 'gh issue create');
-  const url = String(res.stdout || '').trim();
-  const num = /\/issues\/(\d+)\b/.exec(url)?.[1] || null;
-  if (num) onExternalRef?.({ external_id: num, session_id: null });
-  return { ok: true, external_id: num, reattached: false, pending_remote: Boolean(num), dry_run: false, text: url.slice(0, 4000) };
+  return rejectUnsafeOperation(db, 'external_send', { targetId: `github:${slug}`, payload: { repo: slug, title, body },
+    approvalId, surface: 'runtime' });
 }
 
 function assertLoopbackMagpieUrl(rawUrl) {
@@ -347,7 +339,7 @@ export async function probeCloudDriver(driver, cfg = resolveRuntimeConfig(), age
     const ghUnix = path.join(os.homedir(), '.config', 'gh', 'hosts.yml');
     const authed = Boolean(process.env.GH_TOKEN || process.env.GITHUB_TOKEN || fs.existsSync(ghHosts) || fs.existsSync(ghUnix));
     return authed
-      ? { status: 'online', available: true, detail: 'gh CLI ready (GitHub bus for Dots, Tier-2 gated)' }
+      ? { status: 'online', available: true, detail: 'gh CLI ready for Dots previews and issue reads' }
       : { status: 'needs_auth', available: false, detail: 'run `gh auth login` for Dots GitHub bus' };
   }
   if (driver === 'codync-acp') {

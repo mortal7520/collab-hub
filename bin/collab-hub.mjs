@@ -192,7 +192,8 @@ async function main() {
     import('../drivers/dsh.mjs'),
     import('./cli-commands.mjs'),
   ]);
-  const db = openDb(cfg.dbPath);
+  const db = cmd === 'merge' && flags['dry-run']
+    ? (await import('./merge.mjs')).mergePreviewDb(cfg.dbPath) : openDb(cfg.dbPath);
   if (cmd === 'mcp') { startMcpStdio(db, cfg); return; }
   if (cmd === 'serve') {
     const port = Number(flags.port || cfg.port);

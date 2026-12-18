@@ -32,7 +32,7 @@ test('host injects advisory guidance only for enabled, matched prompts', async (
   for (const [prompt, member, detail] of [
     ['让 agy 修改配置', 'agy', /member="agy".*pinned/i],
     ['并行修改 core 和 surface', 'auto', /disjoint.*file_sets.*worktrees.*leases/i],
-    ['delegate to dots', 'dots', /Tier-2.*external_send.*dry_run/],
+    ['delegate to dots', 'dots', /dry_run.*GitHub issue.*never publishes/],
   ]) {
     const hit = classifyPromptIntent(prompt);
     assert.equal(hit.target_member, member);

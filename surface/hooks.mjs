@@ -53,7 +53,7 @@ export function classifyPromptIntent(promptText, client = 'claude') {
   }
   for (const [member, re] of MEMBER_PATTERNS) {
     if (re.test(text)) {
-      const gateNote = member === 'dots' ? ' Tier-2 external_send requires an installed operator. A task cannot grant issue publication. Use dry_run for previews.' : '';
+      const gateNote = member === 'dots' ? ' Use dry_run to preview a GitHub issue. Follow published issues by their existing number. A task never publishes a draft.' : '';
       return advisory(text, 'delegate',
         `For authorized delegation, collab_run(member="${member}") keeps the member pinned and records durable checkpoints.${gateNote} ${DELEGATE_GUIDANCE}`, member);
     }

@@ -55,6 +55,11 @@ export function requireApproval(db, action, options = {}) {
   // Compatibility only. Routine work has no grant, queue or identity prompt.
   if (['status','poll','review','verify','tools_verify','reconcile','run','worktree_create','steer','import_v7']
       .includes(String(action).trim().toLowerCase())) return { allowed: true, approval: null };
+  return rejectUnsafeOperation(db, action, options);
+}
+
+// No interactive fallback. A blocked request finishes here.
+export function rejectUnsafeOperation(db, action, options = {}) {
   const { targetId = '', payload = {}, approvalId, surface } = options;
   const hash = deliveryHash(action, targetId, payload);
   if (approvalId) {
@@ -65,7 +70,12 @@ export function requireApproval(db, action, options = {}) {
   }
   const audit = recordAudit(db, { action: 'delivery.blocked', tier: 2, actor: 'gate',
     targetId: String(targetId), detail: { requested_action: action, payload_sha256: hash } });
-  throw makeError('DELIVERY_NOT_AUTHORIZED', 'Protected action requires an authorized local operator', {
+  const reason = action === 'merge_worktree' ? 'Merge needs the repository, branches and exact --from and --to commits'
+    : action === 'delete_dirty_worktree' ? 'Uncommitted files preserved'
+    : action === 'delete_branch' ? 'Worktree cleanup preserves branches'
+    : action === 'external_send' ? 'No destination-specific sender on this interface. Nothing sent.'
+    : 'Unsupported operation';
+  throw makeError('DELIVERY_NOT_AUTHORIZED', reason, {
     status_code: 403, tier: 2, audit_id: audit.id, action, target_id: String(targetId), surface,
   });
 }
