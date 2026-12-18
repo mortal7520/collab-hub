@@ -1,7 +1,7 @@
 {
   "name": "collab-hub",
   "version": "11.1.0",
-  "description": "Zero-dependency, modular multi-agent orchestration control plane wiring real MIT/Apache-2.0 OSS tools (git worktree, weave, sem, fallow, ast-grep, mcp-agent-mail, magpie, jj, caveman, sandbox-runtime, Codync).",
+  "description": "Give your AI agents a shared goal. They can question assumptions, work in parallel and pick up where another session left off.",
   "type": "module",
   "license": "MIT",
   "repository": {
