@@ -1,3 +1,4 @@
+import { mergeExact } from './merge.mjs';
 import { makeError, PKG_VERSION } from '../core/config.mjs';
 import { verifyAuditChain } from '../core/db.mjs';
 import { delegate, runGoal } from '../core/goal.mjs';
@@ -124,7 +125,13 @@ const DB_COMMANDS = Object.freeze({
     if ((sub === 'list' || !sub) && !f.decision) return { approvals: listApprovals(db, { limit: 50 }) };
     throw makeError('CLI_APPROVAL_REMOVED', 'CLI callers cannot issue grants. Inspect the local delivery record.', { status_code: 403 });
   },
-  merge: (db, sub, f, cfg) => mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub, baseRef: f.base || 'main', approvalId: f.approval || null, actor: 'cli', surface: 'cli', cfg }),
+  merge: (db, sub, f, cfg) => {
+    if (!sub && only(f, ['repo','base','branch','from','to','dry-run']) && f.repo && f.base && f.branch && f.from && f.to) {
+      return mergeExact(db, [f['dry-run'] ? '--check' : '--deliver', f.repo, f.base, f.branch, f.from, f.to]);
+    }
+    return mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub,
+      baseRef: f.base || 'main', approvalId: f.approval || null, actor: 'cli', surface: 'cli', cfg });
+  },
   preview: (_db, sub, f, cfg) => previewMergeWithWeave(f.repo || cfg.workspaceRoot, f.branch || sub, cfg),
   'git-setup': (_db, sub, f, cfg) => setupGitWeaveRepo(f.repo || sub || cfg.workspaceRoot, { remove: Boolean(f.remove), cfg }),
   'affected-tests': (_db, _sub, f, cfg) => selectAffectedTests(f.repo || cfg.workspaceRoot, { baseRef: f.base || 'HEAD~1', headRef: f.head || 'HEAD', cfg }),

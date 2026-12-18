@@ -1,38 +1,29 @@
 #!/usr/bin/env node
-// Dedicated local operator. Never import this from a task or launch it through a server.
-import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { isDeepStrictEqual } from 'node:util';
-import { REPO_ROOT } from '../core/config.mjs';
-import { installedMergeRoute, localDelivery } from '../core/gates.mjs';
+import { openDb } from '../core/db.mjs';
+import { resolveRuntimeConfig } from '../core/config.mjs';
+import { recordDelivery } from '../core/gates.mjs';
 import { mergeScope, mergeWorktree } from '../adapters/vcs.mjs';
 
-function main([mode, name, expected, ...extra]) {
-  if (!['--check', '--deliver', '--withdraw'].includes(mode) || !/^[a-z0-9-]{1,64}$/.test(name || '') ||
-      extra.length || (mode === '--check' ? expected !== undefined : !/^[0-9a-f]{64}$/.test(expected))) {
-    throw Error('Expected --check NAME or --deliver/--withdraw NAME DIGEST');
+// Explicit Git inputs, never a stored route or a grant. A reviewed commit
+// protects against a moving source branch. No HTTP, MCP or model entry.
+export function mergeExact(db, [mode, repoDir, baseRef, branchName, baseline, commit, ...extra]) {
+  if (!['--check', '--deliver', '--withdraw'].includes(mode) ||
+      !/^[a-f0-9]{40}$/.test(baseline || '') || !repoDir || !path.isAbsolute(repoDir) || !/^[a-f0-9]{40}$/.test(commit || '') ||
+      extra.length || Object.keys(process.env).some(k => /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)$/i.test(k))) {
+    throw Error('Expected --check|--deliver|--withdraw ABSOLUTE_REPO BASE BRANCH BASE_COMMIT HEAD_COMMIT');
   }
-  const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-  const { appRoot } = read(path.join(REPO_ROOT, '.collab-hub.local.json'));
-  if (!path.isAbsolute(appRoot)) throw Error('Missing installation');
-  const policy = read(path.join(appRoot, 'local', 'delivery-hosts.json'));
-  const host = policy.hosts.find(h => h.entry === process.argv[1] && h.action === 'merge_worktree');
-  const route = installedMergeRoute(host?.routes, name);
-  const { repoDir, branchName, baseRef, fastForward } = route;
-  const scope = mergeScope(repoDir, branchName, baseRef, fastForward);
-  const db = new DatabaseSync(path.join(appRoot, 'data', 'v10.db'), { readOnly: mode === '--check' });
-  try {
-    if (!isDeepStrictEqual(policy, read(path.join(appRoot, 'local', 'delivery-hosts.json')))) throw Error('Operator changed');
-    if (mode === '--check') {
-      localDelivery(db, 'merge_worktree', { ...scope, routeName: name, validateOnly: true });
-      return scope;
-    }
-    if (scope.expectedHash !== expected) throw Error('Merge target changed');
-    if (mode === '--withdraw') return localDelivery(db, 'merge_worktree', { ...scope, routeName: name, revoke: true });
-    return mergeWorktree(db, { repoDir, branchName, baseRef, fastForward, routeName: name, expectedHash: expected, actor: 'local-merge' });
-  } finally { db.close(); }
+  const scope = mergeScope(repoDir, branchName, baseRef, true);
+  if (scope.payload.base_sha !== baseline || scope.payload.head_sha !== commit || scope.payload.base_sha === commit) throw Error('Merge target changed');
+  if (mode === '--deliver') return mergeWorktree(db, { repoDir, branchName, baseRef,
+      fastForward: true, expectedHash: scope.expectedHash, actor: 'local-merge' });
+  recordDelivery(db, 'merge_worktree', { ...scope, validateOnly: mode === '--check', revoke: mode === '--withdraw' });
+  return scope;
 }
 
-try { console.log(JSON.stringify(main(process.argv.slice(2)))); }
-catch (err) { console.error(err.code || err.message); process.exitCode = 1; }
+if (import.meta.main) {
+  const db = openDb(resolveRuntimeConfig().dbPath);
+  try { console.log(JSON.stringify(mergeExact(db, process.argv.slice(2)))); }
+  catch (err) { console.error(err.code || err.message); process.exitCode = 1; }
+  finally { db.close(); }
+}

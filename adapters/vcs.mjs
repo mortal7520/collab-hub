@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertSafeGitRef, assertSafeId, makeError, resolveRuntimeConfig } from '../core/config.mjs';
 import { recordAudit } from '../core/db.mjs';
-import { deliveryHash, localDelivery, requireApproval } from '../core/gates.mjs';
+import { deliveryHash, recordDelivery, requireApproval } from '../core/gates.mjs';
 import { releaseWindowsSrtWriteRoots, SECRET_FILE_RE } from '../core/sandbox.mjs';
 import { getToolPath } from '../core/tools.mjs';
 
@@ -273,6 +273,9 @@ export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = 
   assertSafeGitRef(baseRef);
   const read = (...args) => git(repoDir, ['--no-replace-objects', ...args]).stdout.trim();
   if (isWorktreeDirty(repoDir)) throw makeError('MAIN_WORKTREE_DIRTY', 'Uncommitted changes in merge target', { status_code: 409 });
+  if (fs.realpathSync.native(read('rev-parse','--show-toplevel')) !== fs.realpathSync.native(repoDir)) {
+    throw makeError('DELIVERY_SCOPE', 'Use the repository root');
+  }
   const base = 'refs/heads/' + baseRef;
   if (!git(repoDir, ['show-ref', '--verify', '--quiet', base], { allowFail: true }).ok) {
     throw makeError('INVALID_BASE_BRANCH', 'Target must be a local branch', { status_code: 400 });
@@ -287,7 +290,7 @@ export function mergeScope(repoDir, branchName, baseRef = 'main', fastForward = 
 
 export function mergeWorktree(db, {
   repoDir, branchName, baseRef = 'main', approvalId = null, actor = 'system', surface = 'cli',
-  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(), expectedHash, routeName, fastForward = false,
+  useWeave = true, weaveDriverOverride = null, cfg = resolveRuntimeConfig(), expectedHash, fastForward = false,
 } = {}) {
   const { targetId, payload } = mergeScope(repoDir, branchName, baseRef, fastForward);
   const headSha = payload.head_sha;
@@ -301,7 +304,7 @@ export function mergeWorktree(db, {
     }
   };
   assertBase();
-  const gate = localDelivery(db, 'merge_worktree', { targetId, payload, expectedHash, routeName });
+  const delivery = recordDelivery(db, 'merge_worktree', { targetId, payload, expectedHash });
 
   const driverBin = useWeave ? (weaveDriverOverride || getToolPath('weave-driver', cfg)) : null;
   let result;
@@ -319,11 +322,11 @@ export function mergeWorktree(db, {
 
   recordAudit(db, {
     action: result.ok ? 'merge.succeeded' : 'merge.failed',
-    tier: 2, actor, targetId: branchName, approvalId: gate.receipt.id,
+    tier: 2, actor, targetId: branchName, approvalId: delivery.receipt.id,
     detail: { base_ref: baseRef, approved_head_sha: headSha, ...(result.ok ? { merged_sha: result.merged_sha, driver: result.driver, fallback_used: result.fallback_used } : { error: result.error }) },
   });
   if (!result.ok) throw makeError('MERGE_CONFLICT', `Merge conflict merging ${branchName} (${headSha.slice(0, 8)}) into ${baseRef}: ${result.error}`);
-  return { ...result, branch_name: branchName, approved_head_sha: headSha, base_ref: baseRef, approval_id: gate.receipt.id };
+  return { ...result, branch_name: branchName, approved_head_sha: headSha, base_ref: baseRef, approval_id: delivery.receipt.id };
 }
 
 function runWeaveOrFallbackMerge(repoDir, driverBin, branchName, headSha) {
