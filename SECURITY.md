@@ -31,3 +31,7 @@ CollabHub runs strictly on loopback (`127.0.0.1` / `localhost` / `[::1]`) and as
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities via [GitHub Security Advisories](https://github.com/mortal7520/collab-hub/security/advisories/new) instead of opening a public issue. Include reproduction steps, affected file and line numbers, and impact.
+
+## Local release command
+
+The installed CLI uses the active GitHub account and existing delivery journal. The digest compares content and does not grant access. No release sender is exposed to HTTP or MCP. Prior standalone attempts remain visible to duplicate detection. The separate legacy maintenance installation is not loaded by this command.

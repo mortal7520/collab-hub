@@ -434,3 +434,14 @@ means text was returned, including a possible rejection; it is not approval.
 review and `unverified` afterwards. Neither text nor a Weave preview grants
 permission. Check findings and CI against the revisions before requesting the
 installed local merge policy.
+
+## GitHub source releases
+
+The local CLI ships with the app. A new repository or version needs no extra installer, project list or program fingerprint. Use an existing GitHub CLI session. Keep the JSON input local, with exactly five strings: `repo` (owner/name), `sha` (full default branch tip), `tag`, `title`, `body`.
+
+- `collab-hub release --check FILE` reads the account, repository, push CI, tip and previous releases. Automation saves the JSON preview and its expectedHash.
+- `collab-hub release --deliver FILE DIGEST` repeats the checks, records one attempt and creates a published Latest source release. It never pushes a branch or uploads local files.
+- `collab-hub release --withdraw PREVIEW DIGEST` closes that exact preview before sending.
+- `collab-hub release --inspect FILE` checks the remote tag, commit and release. After an uncertain result use inspection only. A missing tag does not prove the attempt failed.
+
+Reuse [GitHub CLI v2.104.0](https://github.com/cli/cli/tree/v2.104.0) (MIT) for account and API access. [Release Please v17.13.0](https://github.com/googleapis/release-please/tree/v17.13.0) (Apache-2.0) manages version PRs, which this workflow does not need. No new runtime dependency or daemon.
