@@ -1,0 +1,4 @@
+{
+  "id": "collabhub",
+  "requirements": { "paseo": ">=0.21.6" }
+}
