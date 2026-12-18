@@ -133,6 +133,10 @@ async function refresh() {
     if (ticket !== sequence) return;
     if (data.ok === false || !Array.isArray(data.tasks)) throw Error();
     state = data;
+    if (savedPlan?.lookup) {
+      const task = data.tasks.find(t => t.id === savedPlan.lookup);
+      if (task) observeStart(savedPlan,task);
+    }
     $('connection').textContent = '';
     $('healthBadge').textContent = '';
     $('version').textContent = `v${state.version}`;
@@ -155,9 +159,9 @@ async function refresh() {
 const RUN_MODES = {
   true: {
     extra: { execute: true },
-    err: '任务是否送达尚不确定，请先查看近期任务。',
+    err: '尚未收到任务回执，不会重复提交。',
     label: '已启动',
-    guard: (onlyForm) => ({ onlyForm, block: '上次运行结果不明，请先核对近期任务，避免重复运行。' }),
+    guard: (onlyForm) => ({ onlyForm, block: '尚未收到任务回执，已暂停重复提交。' }),
   },
   false: {
     extra: { execute: false, issue_plan_handle: true },
@@ -211,20 +215,41 @@ function parseRunReply(res, execute) {
   return { taskId, plan: res.plan, handle: res.plan_handle };
 }
 
+function observeStart(pending, task) {
+  if (!task?.id || savedPlan !== pending || (pending.lookup && task.id !== pending.lookup)) return;
+  pending.lookup = task.id;
+  if (!task.status || task.status === 'created') return;
+  savedPlan = { onlyForm: pending.onlyForm, block: `已有任务 ${task.id}，未重复提交。` };
+  toast(`已找回任务 ${task.id}，状态为 ${taskStatus(task)}。`);
+}
+
+// Lost POST responses are reconciled by exact identity, never by resending.
+async function inspectStart(pending) {
+  const url = pending.lookup ? '/api/runs/' + encodeURIComponent(pending.lookup)
+    : pending.request ? '/api/status?request_id=' + encodeURIComponent(pending.request) : null;
+  if (url) {
+    try {
+      const res = await api(url, window.AbortSignal?.timeout ? {signal:window.AbortSignal.timeout(5000)} : {}, 200);
+      observeStart(pending,res.task);
+    } catch { /* keep the original guarded request */ }
+  }
+  if (savedPlan === pending) toast(pending.block, true);
+  refresh();
+}
+
 async function runSavedPlan(form, formJson) {
-  if (savedPlan.block) return toast(savedPlan.block, true);
+  if (savedPlan.block) return inspectStart(savedPlan);
   if (formJson !== savedPlan.formJson) return toast('任务要求已更改，请重新生成计划。', true);
   const { taskId, handle } = savedPlan;
-  savedPlan = { block: `已尝试启动 ${taskId}，请先核对近期任务。` };
-  const res = await api(`/api/runs/${encodeURIComponent(taskId)}/start`, {
-    method: 'POST',
-    body: JSON.stringify({ plan_handle: handle, form }),
-  }, 202);
+  const pending = savedPlan = { lookup: taskId, block: `尚未收到 ${taskId} 的启动回执，未重复提交。` };
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(taskId)}/start`, {
+      method: 'POST', body: JSON.stringify({ plan_handle: handle, form }),
+    }, 202);
+    if (res.accepted !== true || res.task_id !== taskId) return inspectStart(pending);
+  } catch { return inspectStart(pending); }
   refresh();
-  if (res.accepted !== true || res.task_id !== taskId) {
-    return toast(`无法确认 ${taskId} 是否已启动，请先核对近期任务。`, true);
-  }
-  savedPlan = { onlyForm: formJson, block: `计划 ${taskId} 已启动，请核对近期任务。` };
+  savedPlan = { onlyForm: formJson, block: `计划 ${taskId} 已启动，未重复提交。` };
   toast(`已受理 ${taskId}`);
 }
 
@@ -232,9 +257,18 @@ async function postNewRun(execute, form, formJson) {
   const mode = RUN_MODES[execute];
   setPlanPreview(null);
   savedPlan = mode.guard(formJson);
-  const res = await api('/api/runs', { method: 'POST', body: JSON.stringify({ ...form, ...mode.extra }) }, 201);
-  const parsed = parseRunReply(res, execute);
-  if (!parsed) return toast(mode.err, true);
+  const request = execute && form.file_sets.length <= 1 && window.crypto?.randomUUID
+    ? 'ui-' + window.crypto.randomUUID() : undefined;
+  if (request) savedPlan.request = request;
+  let parsed;
+  try {
+    const res = await api('/api/runs', { method: 'POST', body: JSON.stringify({ ...form, ...mode.extra, request_id: request }) }, 201);
+    parsed = parseRunReply(res, execute);
+  } catch (err) {
+    if (request && !err.code) return inspectStart(savedPlan);
+    throw err;
+  }
+  if (!parsed) return request ? inspectStart(savedPlan) : toast(mode.err, true);
   savedPlan = execute ? null : { taskId: parsed.taskId, handle: parsed.handle, formJson };
   setPlanPreview(parsed.plan);
   toast(`${mode.label} ${parsed.taskId} (${parsed.plan.mode})`);

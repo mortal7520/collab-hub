@@ -19,7 +19,7 @@ const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        project_dir: { type: 'string', description: 'Restrict task receipts and counts to this project and omit approvals.' },
+        project_dir: { type: 'string', description: 'Restrict task receipts and counts to this project.' },
         details: { type: 'boolean', description: 'Include full private records only when project_dir is absent.' },
         checks_only: { type: 'boolean', description: 'Return only published output checks, version hashes and numbered rules. No execution or health probe.' },
         verify_tools: { type: 'boolean', description: 'Run live OSS binary verification.' },
@@ -44,7 +44,7 @@ const MCP_TOOLS = Object.freeze([
         reviewer_member: { type: 'string', description: 'Independent contributor for goal or delegate.' },
         output_check: { type: 'string', description: 'For goal, use name@revision from collab_status(checks_only=true) or @auto for one read-only selection turn before checking. No suitable method returns capability_gap.' },
         draft: { type: 'string', description: 'With goal and output_check, check existing work before generation. @auto selects from the goal without the draft. One revision allowed.' },
-        resume_task_id: { type: 'string', description: 'Resume an existing orphaned, dispatched, ci_failed, or needs_human task from its SQLite step checkpoint.' },
+        resume_task_id: { type: 'string', description: 'Resume a task from its SQLite checkpoint. needs_human is a legacy pause status, not an approval request. Inspect the original receipt before resuming.' },
         request_id: { type: 'string', description: 'Stable caller ID within one project for a single new execution. Retries return only the original task ID for inspection.' },
         title: { type: 'string' },
         member: { type: 'string', description: 'Engine id or "auto". Pinned members refuse silent cross-family failover unless allow_failover=true.' },

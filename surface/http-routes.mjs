@@ -1,3 +1,4 @@
+import { inspectRequest } from '../core/run-request.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -133,6 +134,13 @@ async function handleGetRoutes(ctx, req, res, p, url) {
     return true;
   }
   if (p === '/api/status') {
+    const requestId = url.searchParams.get('request_id');
+    if (requestId !== null) {
+      const receipt = /^ui-[0-9a-f-]{36}$/.test(requestId) && inspectRequest(db, cfg.workspaceRoot, requestId);
+      const task = receipt?.task_id && getTask(db, receipt.task_id);
+      sendJson(res, 200, { ok: true, task: task ? { id: task.id, status: task.status } : null });
+      return true;
+    }
     const [mail, ultraBurn] = await Promise.all([checkMailHubAvailable(cfg), probeUltraBurnAsync(cfg)]);
     const verify = url.searchParams.get('verify_tools') === '1' ? verifyTools({ cfg, writeStatus: false }) : null;
     sendJson(res, 200, {

@@ -35,7 +35,7 @@ async function boot(t) {
     });
     return { status: res.status, body: await res.json() };
   };
-  return { db, post, calls: () => calls, seen };
+  return { db, base, post, calls: () => calls, seen };
 }
 
 const taskStatus = (db, id) => db.prepare('SELECT status FROM tasks WHERE id = ?').get(id)?.status;
@@ -134,7 +134,7 @@ test('cooling planned member never switches or runs and preserves verify_cmd and
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM steps WHERE task_id = ? AND kind = 'ci_check' AND status = 'completed'").get(id2).n, 1);
 });
 
-function loadUiHarness(onFetch) {
+function loadUiHarness(onFetch, crypto) {
   const els = new Map();
   const el = (id) => {
     if (!els.has(id)) {
@@ -156,7 +156,7 @@ function loadUiHarness(onFetch) {
       getElementById: el,
       addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
     },
-    window: { prompt: () => null },
+    window: { crypto, prompt: () => null },
     EventSource: class { addEventListener() {} },
     fetch: async (url, opts = {}) => {
       if (url === '/api/status') return { ok: true, status: 200, json: async () => statusPayload };
@@ -204,6 +204,7 @@ test('ui.js guards lost Plan/start/direct responses, blocks fast double-click, a
   let planHandler = () => Promise.reject(new Error('first plan lost'));
   const uiB = loadUiHarness(async (url, opts) => {
     const body = opts.body ? JSON.parse(opts.body) : null;
+    if (!opts.method && /^\/api\/runs\/t_p[2456]$/.test(url)) return okJson({ok:true,task:null},200);
     planCalls.push({ url, body });
     return planHandler(url, body);
   });
@@ -295,4 +296,42 @@ test('ui.js guards lost Plan/start/direct responses, blocks fast double-click, a
   uiB.el('runPrompt').value = 'edited after truthy start';
   await uiB.click('btnExec', 1);
   assert.equal(planCalls.length, 16);
+});
+
+test('lost start responses are reconciled once by exact ID without another run', async () => {
+  const uuid='11111111-1111-4111-8111-111111111111';
+  for (const plan of [false,true]) {
+    const calls=[];
+    const ui=loadUiHarness(async(url,opts)=>{
+      calls.push(url);
+      if (!opts.method) {
+        assert.equal(url,plan?'/api/runs/t_seen':'/api/status?request_id=ui-'+uuid);
+        return {ok:true,status:200,json:async()=>({ok:true,task:{id:'t_seen',status:'running'}})};
+      }
+      if (plan && url==='/api/runs') return {ok:true,status:201,json:async()=>({
+        ok:true,task:{id:'t_seen'},plan:{mode:'single_agent'},plan_handle:'unused'})};
+      if(!plan)assert.equal(JSON.parse(opts.body).request_id,'ui-'+uuid);
+      throw Error('lost response');
+    }, {randomUUID:()=>uuid});
+    ui.el('runPrompt').value='private';
+    if(plan)await ui.click('btnPlan');
+    await ui.click('btnExec');
+    assert.match(ui.el('toast').textContent,/t_seen.*running/);
+    await ui.click('btnExec');
+    assert.equal(calls.length,plan?3:2);
+  }
+});
+
+test('direct status lookup returns only the bound task ID and status without dispatch',async t=>{
+  const {db,base,post,calls}=await boot(t);
+  const request_id='ui-11111111-1111-4111-8111-111111111111';
+  const read=async id=>(await fetch(base+'/api/status?request_id='+id)).json();
+  assert.equal((await read(request_id)).task,null);
+  const res=await post('/api/runs',{...FORM,execute:true,request_id});
+  assert.equal(res.status,201);
+  const id=res.body.task.id;
+  await settle(db,id);
+  assert.deepEqual(await read(request_id),{ok:true,task:{id,status:taskStatus(db,id)}});
+  assert.equal((await read(request_id+'b')).task,null);
+  assert.equal(calls(),1);
 });
