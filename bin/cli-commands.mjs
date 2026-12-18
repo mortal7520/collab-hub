@@ -129,6 +129,9 @@ const DB_COMMANDS = Object.freeze({
     if (!sub && only(f, ['repo','base','branch','from','to','dry-run']) && f.repo && f.base && f.branch && f.from && f.to) {
       return mergeExact(db, [f['dry-run'] ? '--check' : '--deliver', f.repo, f.base, f.branch, f.from, f.to]);
     }
+    if (f['dry-run']) {
+      throw makeError('INVALID_MERGE_PREVIEW', 'Use merge --repo ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA --dry-run');
+    }
     return mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub,
       baseRef: f.base || 'main', actor: 'cli', surface: 'cli', cfg });
   },

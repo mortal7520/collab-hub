@@ -140,6 +140,12 @@ test('one maintenance CLI delivers two versions across a selector change with no
       {env:{...process.env,COLLAB_HUB_APP_ROOT:dir,COLLAB_HUB_DB_PATH:path.join(dir,'data','v10.db')},
         cwd:dir,encoding:'utf8',windowsHide:true,stdio:'pipe'});
     assert.throws(() => command('--to',head),/Ambiguous merge/);
+    const before = db.prepare('SELECT COUNT(*) n FROM audit').get().n;
+    assert.throws(() => execFileSync(process.execPath, [path.join(REPO_ROOT,'bin','collab-hub.mjs'),
+      'merge','next','--repo',repo,'--base','main','--dry-run'],
+      {env:{...process.env,COLLAB_HUB_APP_ROOT:dir,COLLAB_HUB_DB_PATH:path.join(dir,'data','v10.db')},
+        cwd:dir,encoding:'utf8',windowsHide:true,stdio:'pipe'}),/INVALID_MERGE_PREVIEW/);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM audit').get().n,before);
     fs.writeFileSync(path.join(repo,'keep.txt'),'untouched');
     assert.throws(() => command(),/MAIN_WORKTREE_DIRTY/);
     assert.equal(fs.readFileSync(path.join(repo,'keep.txt'),'utf8'),'untouched');
