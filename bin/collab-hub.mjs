@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { makeError, ensureRuntimeDirs, PKG_VERSION, resolveRuntimeConfig } from '../core/config.mjs';
-import { runHostHook, runStatuslineHud } from '../surface/hooks.mjs';
 
 const BOOL_FLAGS = new Set([
   'execute', 'working', 'remove', 'check', 'verify', 'cancel', 'dry-run', 'compress',
@@ -89,6 +88,7 @@ function readStdinBounded(idleMs = 180, maxMs = 450) {
 
 async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
   if (cmd === 'hook') {
+    const { runHostHook } = await import('../surface/hooks.mjs');
     const evKey = String(sub || 'session-start').trim().toLowerCase().replace(/[\s_-]+/g, '');
     const needsStdin = ['sessionstart', 'promptroute', 'userpromptsubmit', 'beforeagent', 'preinvocation'].includes(evKey);
     const stdinText = needsStdin ? await readStdinBounded(180, 450) : '';
@@ -97,6 +97,7 @@ async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
     process.exit(0);
   }
   if (cmd === 'hud') {
+    const { runStatuslineHud } = await import('../surface/hooks.mjs');
     process.stdout.write(`${runStatuslineHud({ format: flags.format || 'statusline', cfg })}\n`);
     process.exit(0);
   }

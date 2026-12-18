@@ -75,7 +75,7 @@ export async function getProcessStartTimeAsync(pid) {
       const { stdout } = await execFileAsync('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-Command',
         `$p = Get-Process -Id ${n} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToUniversalTime().ToString('o') }`,
-      ], { encoding: 'utf8', timeout: 2500, windowsHide: true });
+      ], { encoding: 'utf8', timeout: n === process.pid ? 10000 : 2500, windowsHide: true });
       return String(stdout || '').trim() || null;
     } catch { return null; }
   }
