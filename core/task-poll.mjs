@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { makeError, resolveRuntimeConfig, sha256Hex } from './config.mjs';
 import { delegationReport, compositionReport } from './candidates.mjs';
 import { inspectLocal } from './delivery.mjs';
-import { planningProgress, readTeamVersion } from './goal.mjs';
+import { handoffDecision, planningProgress, readTeamVersion } from './goal.mjs';
 import { getTask } from './runtime.mjs';
 
 function canWaitForDecision(task) {
@@ -23,10 +23,11 @@ function readTask(db, taskId, evidence) {
 
 function planningView(db, project, ref, handoff) {
   const plan = planningProgress(db, project, ref.plan_id ?? ref.team?.request_id);
-  const waiting = plan.active > 0;
   const view = { status: ref.phase, usable: 0, stop: ref.error_code || ref.team?.stop, ...plan };
-  if (handoff) view.handoff = { work: waiting ? 'running' : 'incomplete', artifact: null,
-    next: waiting ? 'wait' : 'inspect_original', delivery: 'no_receipt' };
+  if (handoff) {
+    const { work, next } = handoffDecision(plan);
+    view.handoff = { work, artifact: null, next, delivery: 'no_receipt' };
+  }
   return view;
 }
 
@@ -79,22 +80,16 @@ function planningEvidence(db, project, team, steps) {
   return JSON.stringify(steps) === JSON.stringify(source) ? plan.evidence : null;
 }
 
-function nextAction(work, evidence, artifact, result) {
-  if (!evidence || work === 'uncertain') return 'inspect_original';
-  if (work === 'running') return 'wait';
-  if (work === 'complete') return 'inspect_version';
-  if (artifact.status === 'checked' && !result.integration &&
-      !result.branches.some(b => b.verdict === 'BLOCK')) return 'resolve_review';
-  return 'inspect_original';
-}
-
-function versionHandoff(result, live, versions, evidence) {
+function versionHandoff(result, active, versions, evidence) {
+  const pending = versions.some(v => v.remote);
   const reviewed = result.status === 'reviewed';
-  const work = versions.some(v => v.remote) ? 'uncertain' :
-    live ? 'running' : reviewed ? 'complete' : 'incomplete';
-  const status = reviewed ? 'reviewed' : versions.every(v => v.snapshot) ? 'checked' : 'incomplete';
-  const artifact = { status, versions };
-  return { work, evidence, artifact, next: nextAction(work, evidence, artifact, result), delivery: 'no_receipt' };
+  const intact = versions.every(v => v.snapshot);
+  const status = reviewed ? 'reviewed' : intact ? 'checked' : 'incomplete';
+  const unresolved = intact && !result.integration && !result.branches.some(b => b.verdict === 'BLOCK');
+  const { work, next } = handoffDecision({pending, active}, reviewed && 'inspect_version',
+    unresolved ? 'resolve_review' : undefined);
+  return { work, evidence, artifact: { status, versions },
+    next: evidence ? next : 'inspect_original', delivery: 'no_receipt' };
 }
 
 function implementationView(db, project, ref, handoff) {

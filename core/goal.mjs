@@ -545,22 +545,26 @@ function requireSources(db, project, ctx, state, child, selector) {
   }
 }
 
-function handoffDecision({ pending, active }, status, artifact) {
+// Use the same precedence for planning, local bodies and reviewed branches.
+// A ready action means someone can inspect the result, never that it was delivered.
+export function handoffDecision({ pending, active }, ready, missing = 'inspect_original') {
   if (pending) return { work: 'uncertain', next: 'inspect_original' };
   if (active) return { work: 'running', next: 'wait' };
-  if (artifact) return { work: 'complete', next: artifact.status === 'candidate' ? 'verify' : 'collect' };
-  return { work: 'incomplete', next: status === 'capability_gap' ? 'supply_input' : 'inspect_original' };
+  if (ready) return { work: 'complete', next: ready };
+  return { work: 'incomplete', next: missing };
 }
 
-function artifactRef(state, child, output, legacy) {
+function localVersion(activity, state, child, result, legacy) {
+  const output = activity.pending || activity.active ? null : result.output;
+  if (!output) return { output, artifact: output };
   const author = child?.steps.find(s => s.stage === 'repair') ?? state.steps.at(-1);
-  return { status: legacy ? 'candidate' : 'checked', sha256: sha256Hex(output), task_id: author.task_id };
+  const artifact = { status: legacy ? 'candidate' : 'checked', sha256: sha256Hex(output), task_id: author.task_id };
+  return { output, artifact, ready: legacy ? 'verify' : 'collect' };
 }
 
 function artifactHandoff(activity, state, child, result, legacy) {
-  const output = activity.pending || activity.active ? null : result.output;
-  const artifact = output && artifactRef(state, child, output, legacy);
-  const { work, next } = handoffDecision(activity, result.status, artifact);
+  const { output, artifact, ready } = localVersion(activity, state, child, result, legacy);
+  const { work, next } = handoffDecision(activity, ready, result.status === 'capability_gap' ? 'supply_input' : undefined);
   const method = child?.method;
   const handoff = {
     work, artifact, evidence: state.graph.artifacts, next, delivery: 'no_receipt',
