@@ -85,9 +85,9 @@ test('Real OSS binary: Ataraxy-Labs/weave preview + semantic merge + zero repo p
   const preview = previewMergeWithWeave(dir, wt.branch_name, cfg);
   assert.equal(preview.ok, true, `weave preview failed: ${preview.output}`);
 
-  const { db, route } = hostFixture(t);
+  const { db } = hostFixture(t);
   assert.throws(() => mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, cfg }), { code: 'DELIVERY_NOT_AUTHORIZED' });
-  const merged = mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, baseRef: 'main', ...route(dir, wt.branch_name), expectedHash: mergeScope(dir, wt.branch_name).expectedHash, cfg });
+  const merged = mergeWorktree(db, { repoDir: dir, branchName: wt.branch_name, baseRef: 'main', expectedHash: mergeScope(dir, wt.branch_name).expectedHash, cfg });
   assert.equal(merged.ok, true);
   assert.equal(merged.driver, 'weave');
   assert.ok(merged.weave_events.length >= 1);
@@ -105,7 +105,7 @@ test('Real OSS binary: Ataraxy-Labs/weave preview + semantic merge + zero repo p
   git(['add', 'math.mjs']);
   git(['commit', '-m', 'bottom edit on main']);
 
-  const fbMerged = mergeWorktree(db, { repoDir: dir, branchName: wt2.branch_name, baseRef: 'main', ...route(dir, wt2.branch_name), expectedHash: mergeScope(dir, wt2.branch_name).expectedHash, weaveDriverOverride: 'nonexistent-broken-weave-bin', cfg });
+  const fbMerged = mergeWorktree(db, { repoDir: dir, branchName: wt2.branch_name, baseRef: 'main', expectedHash: mergeScope(dir, wt2.branch_name).expectedHash, weaveDriverOverride: 'nonexistent-broken-weave-bin', cfg });
   assert.equal(fbMerged.ok, true);
   assert.equal(fbMerged.driver, 'git-ort-fallback');
   assert.equal(fbMerged.fallback_used, true);

@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { REPO_ROOT, sha256Hex } from '../core/config.mjs';
 import { openDb, verifyAuditChain } from '../core/db.mjs';
-import { deliveryHash, localDelivery, requireApproval } from '../core/gates.mjs';
+import { deliveryHash, recordDelivery, requireApproval } from '../core/gates.mjs';
 import { importFromLegacyHub } from '../core/import-v7.mjs';
 import { createWorktree, mergeScope, mergeWorktree, removeWorktree } from '../adapters/vcs.mjs';
 import { createHttpServer } from '../surface/http.mjs';
@@ -107,7 +107,7 @@ test('Gate #5 + P0-1: Tier-2 blocks unapproved MCP/HTTP/CLI, agents CANNOT self-
   assert.equal(selfApprove.result.isError, true, 'MCP decide MUST be rejected');
   assert.equal(JSON.parse(selfApprove.result.content[0].text).code, 'UNKNOWN_TOOL');
 
-  assert.throws(() => localDelivery(db, 'merge_worktree', { targetId: 'fake', payload: {}, expectedHash: deliveryHash('merge_worktree','fake',{}) }), { code: 'UNTRUSTED_OPERATOR' });
+  assert.throws(() => recordDelivery(db, 'merge_worktree', { targetId: 'fake', payload: {}, expectedHash: deliveryHash('merge_worktree','fake',{}) }), { code: 'DELIVERY_SCOPE' });
   const { server } = createHttpServer(db, cfg, { startLoop: false });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;

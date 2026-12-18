@@ -12,7 +12,7 @@ import { acquireMailFileLease, releaseMailFileLease } from '../adapters/mail.mjs
 import { runDbCommand } from '../bin/cli-commands.mjs';
 import { commitWorktreeChanges } from '../adapters/vcs.mjs';
 import { DEFAULT_CODYNC_ROLE_BOTS, kvGet, listAgents, openDb, setCooldown } from '../core/db.mjs';
-import { deliveryHash, expireStaleApprovals, requireApproval } from '../core/gates.mjs';
+import { deliveryHash, requireApproval } from '../core/gates.mjs';
 import { runProcess } from '../core/proc.mjs';
 import { reconcileOnce } from '../core/reconcile.mjs';
 import { attachTaskWorktree, cancelTask, createTask, executeTask, getTask, listTasks, planExecution, steerTask } from '../core/runtime.mjs';
@@ -4305,12 +4305,12 @@ test('M-08 + M-10 + M-11 + M-13 + M-14 + L-02: Lexer layer gate, Magpie Retry-Af
       const hash = deliveryHash('external_send', args.targetId, args.payload);
       db.prepare("INSERT INTO approvals (id,action,target_id,payload_sha256,status,expires_at,created_at) VALUES (?, 'external_send', ?, ?, 'approved', '2999-01-01', '2020-01-01')")
         .run(args.approvalId, args.targetId, hash);
-      assert.equal(expireStaleApprovals(db), 2);
+      const beforeLegacy = db.prepare('SELECT * FROM approvals ORDER BY id').all();
       for (const validateOnly of [true, false]) {
         assert.throws(() => requireApproval(db, 'external_send', { ...args, validateOnly }), { code: 'APPROVAL_NOT_APPROVED' });
       }
       assert.equal(db.prepare('SELECT consumed_at FROM approvals WHERE id=?').get(args.approvalId).consumed_at, null);
-      assert.equal(db.prepare("SELECT COUNT(*) n FROM approvals WHERE status='expired'").get().n, 2);
+      assert.deepEqual(db.prepare('SELECT * FROM approvals ORDER BY id').all(), beforeLegacy);
     } finally { db.close(); }
   }
 
