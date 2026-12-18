@@ -1,6 +1,6 @@
 # Contributing to CollabHub
 
-CollabHub v10 stays small on purpose. Before proposing a new feature or helper, check whether a maintained MIT / Apache-2.0 CLI or upstream tool already solves it and can be wired cleanly through `tools.json`.
+CollabHub stays small on purpose. Before proposing a new feature or helper, check whether a maintained MIT / Apache-2.0 CLI or upstream tool already solves it and can be wired cleanly through `tools.json`.
 
 ## Hard Engineering Gates (Enforced in CI)
 

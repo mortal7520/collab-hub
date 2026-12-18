@@ -2,11 +2,11 @@
 
 ## Supported Versions
 
-Only the current v10 thin-shell line on `main` receives security fixes. Legacy tag `legacy/v7-monolith` is archived for rollback only and is no longer maintained.
+Only the current version on `main` receives security fixes. Legacy tag `legacy/v7-monolith` is archived for rollback only and is no longer maintained.
 
 ## Security Model & Threat Boundaries
 
-CollabHub v10 runs strictly on loopback (`127.0.0.1` / `localhost` / `[::1]`) and assumes local coding agents may run under the same OS user account. Its controls are designed around that reality:
+CollabHub runs strictly on loopback (`127.0.0.1` / `localhost` / `[::1]`) and assumes local coding agents may run under the same OS user account. Its controls are designed around that reality:
 
 1. **Loopback & Browser CSRF Defense (`surface/http.mjs`)**:
    - Every HTTP request validates exact-port `Host` (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`) to block DNS rebinding.
@@ -21,7 +21,7 @@ CollabHub v10 runs strictly on loopback (`127.0.0.1` / `localhost` / `[::1]`) an
 3. **Cross-Family Blind Review Integrity (`adapters/review.mjs`)**:
    - Commit authors are derived exclusively from server/git state (`task_id` matched against `tasks.branch_name^{commit}` SHA, `collab/<member>/...` branch, or unambiguous git author/trailer fields). Caller declarations cannot override server provenance.
    - `git diff` runs with `--no-ext-diff --no-textconv` so untrusted repository `.gitattributes` diff drivers cannot execute during review.
-4. **No Consumer OAuth Proxying (`core/tools.mjs`, `core/engines.mjs`)**:
+4. **No Consumer OAuth Proxying (`core/tools.mjs`, `drivers/index.mjs`)**:
    - Official CLIs (`claude`, `codex`, `agy`) execute via native process supervision with `shell: false`.
    - `magpie-cli` refuses startup if consumer OAuth token fields are present in its configuration and only connects to loopback URLs.
 5. **Supply-Chain & License Firewall (`tools.json`, `scripts/check-budget.mjs`)**:
