@@ -335,3 +335,20 @@ test('direct status lookup returns only the bound task ID and status without dis
   assert.equal((await read(request_id+'b')).task,null);
   assert.equal(calls(),1);
 });
+
+test('a definite plan refusal stays visible without status lookup or repeated startup',async()=>{
+  const calls=[];
+  const ui=loadUiHarness(async url=>{
+    calls.push(url);
+    if(url==='/api/runs')return {ok:true,status:201,json:async()=>({
+      ok:true,task:{id:'t_refused'},plan:{mode:'single_agent'},plan_handle:'stale'})};
+    return {ok:false,status:409,json:async()=>({ok:false,code:'PLAN_NOT_AVAILABLE',error:'Expired plan'})};
+  });
+  ui.el('runPrompt').value='private';
+  await ui.click('btnPlan');
+  for(let i=0;i<2;i++){
+    await ui.click('btnExec');
+    assert.equal(ui.el('toast').textContent,'Expired plan');
+  }
+  assert.deepEqual(calls,['/api/runs','/api/runs/t_refused/start']);
+});

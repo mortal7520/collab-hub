@@ -219,7 +219,7 @@ function observeStart(pending, task) {
   if (!task?.id || savedPlan !== pending || (pending.lookup && task.id !== pending.lookup)) return;
   pending.lookup = task.id;
   if (!task.status || task.status === 'created') return;
-  savedPlan = { onlyForm: pending.onlyForm, block: `已有任务 ${task.id}，未重复提交。` };
+  savedPlan = { onlyForm: pending.originalForm ?? pending.onlyForm, block: `已有任务 ${task.id}，未重复提交。` };
   toast(`已找回任务 ${task.id}，状态为 ${taskStatus(task)}。`);
 }
 
@@ -241,13 +241,17 @@ async function runSavedPlan(form, formJson) {
   if (savedPlan.block) return inspectStart(savedPlan);
   if (formJson !== savedPlan.formJson) return toast('任务要求已更改，请重新生成计划。', true);
   const { taskId, handle } = savedPlan;
-  const pending = savedPlan = { lookup: taskId, block: `尚未收到 ${taskId} 的启动回执，未重复提交。` };
+  const pending = savedPlan = { originalForm: formJson, lookup: taskId, block: `尚未收到 ${taskId} 的启动回执，未重复提交。` };
   try {
     const res = await api(`/api/runs/${encodeURIComponent(taskId)}/start`, {
       method: 'POST', body: JSON.stringify({ plan_handle: handle, form }),
     }, 202);
     if (res.accepted !== true || res.task_id !== taskId) return inspectStart(pending);
-  } catch { return inspectStart(pending); }
+  } catch (err) {
+    if (!err?.code) return inspectStart(pending);
+    savedPlan = { onlyForm: formJson, block: err.message };
+    throw err;
+  }
   refresh();
   savedPlan = { onlyForm: formJson, block: `计划 ${taskId} 已启动，未重复提交。` };
   toast(`已受理 ${taskId}`);
