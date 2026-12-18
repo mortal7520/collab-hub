@@ -18,6 +18,7 @@ export function connect(cwd, target = endpoint()) {
   const stop = () => {
     if (ended) return;
     ended = true;
+    lines.close();
     for (const p of pending.values()) p.reject(Error('CollabHub 连接中断。请查原回执，勿重派。'));
     pending.clear();
     proc.stdin.end();
@@ -26,6 +27,7 @@ export function connect(cwd, target = endpoint()) {
   proc.stdin.on('error', stop);
   proc.once('close', stop);
   lines.on('line', line => {
+    if (!line.trim()) return;
     let msg;
     try { msg = JSON.parse(line); } catch { stop(); return; }
     const slot = pending.get(msg.id);
@@ -47,7 +49,8 @@ export function connect(cwd, target = endpoint()) {
     });
   }
   const ready = request('initialize', {protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'paseo-collabhub',version:'1'}})
-    .then(() => proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n'));
+    .then(() => !ended && proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n'));
+  ready.catch(stop);
   return {
     async call(name, args) {
       await ready;

@@ -63,7 +63,7 @@ export function connection(request, open = connect, member) {
       else {
         const r = job.request;
         if (r.execute && member) {
-          delete s.data.task;
+          s.data.waiting=r.request_id;
           save();
           item('assistant_message','正在联系 '+member+' · '+r.request_id);
         }
@@ -88,8 +88,12 @@ export function connection(request, open = connect, member) {
         if (member) {
           const task = response.task;
           if (task && task.member!==member) throw Error('成员不匹配');
-          s.data.task=task?.id || response.task_id;
-          if (s.data.task) save();
+          const taskId=task?.id || response.task_id;
+          if (taskId) {
+            s.data.task=taskId;
+            delete s.data.waiting;
+            save();
+          }
           if (s.busy!==turnId) return;
           if (response.replayed) throw Error('已存在相同委托，请用 /progress 查看原任务');
           if (!task) throw Error('缺少成员回执');
@@ -100,7 +104,7 @@ export function connection(request, open = connect, member) {
           finish('completed'); return;
         }
         if (s.busy!==turnId) return;
-        if (r.execute) {
+        if (r.execute && (response.status==='candidate' || response.status==='capability_gap')) {
           if (response.evidence_request_id) s.data.gap={parent:r.from_team,id:response.evidence_request_id};
           else delete s.data.gap;
           s.data.parent = r.request_id;

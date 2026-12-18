@@ -11,7 +11,7 @@ export const commands = [
 function parse(prompt) {
   const {input} = prompt;
   if (prompt.delivery === 'steer' || prompt.outputSchema) throw Error('当前仅支持新目标与查询');
-  if (input.type === 'command') return [input.name, input.arguments.trim()];
+  if (input.type === 'command') return [input.name, (input.arguments??'').trim()];
   if (input.type !== 'message' || input.content.some(p=>p.type!=='text')) throw Error('请只发送文本目标');
   const text = input.content.map(p=>p.text).join('\n').trim();
   const m = /^\/(\S+)\s*([\s\S]*)$/.exec(text);
@@ -39,6 +39,10 @@ export function prepare(prompt, cwd, memory, member) {
       '\n\n可执行成员 · '+(ready.join('、') || '尚未确认')+'\n\n在线，执行能力待验证 · '+online.join('、');
   }};
   if (member && name==='progress') {
+    if (!text && memory.waiting) return {display, async query(call) {
+      const {counts}=await call('collab_status',project);
+      return '同一项目 · 执行中 '+counts.active+' · 送达待核 '+counts.uncertain+'\n\n成员请求 · '+memory.waiting+'\n\n尚未收到任务编号。请查原回执，勿重复发送。';
+    }};
     if (text || !memory.task) throw Error('当前会话尚无成员回执');
     return {display, async query(call) {
       const {task} = await call('collab_poll',{task_id:memory.task});
