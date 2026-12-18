@@ -383,7 +383,7 @@ scripts/    Structural quality gate (check-budget.mjs) and single-source host ma
 
 ### 3. Core Invariants (Six Hard Laws)
 
-1. **Scoped local operators** bind exact delivery objects to the installed host and record each attempt once. See [SECURITY.md](../SECURITY.md).
+1. **Local delivery** follows operating system and repository access. The team resolves both reviewed commits and calls `collab-hub merge --repo ABSOLUTE_ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA`. A dry run is optional. A local fast-forward needs no per-release registration or interactive step. The command records the attempt before Git runs. Inspect the result after interruption. External maintenance programs remain separate deployments. See [SECURITY.md](../SECURITY.md).
 2. **Single-Agent Default, Real Parallelism on Disjoint `file_sets`:** Parallel execution creates isolated git worktrees and acquires/releases `mcp-agent-mail` file leases in `try/finally`.
 3. **Bounded CI (`MAX_CI_ROUNDS = 2`):** Round 3 always stops in `needs_human`.
 4. **Cross-Family Blind Review:** Author is derived server-side (`task_id` / branch / git metadata) and pinned members never silently fail over across model families.

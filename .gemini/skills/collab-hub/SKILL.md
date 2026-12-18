@@ -43,7 +43,7 @@ Reuse reminders only for the same project and check revision. Passing proves onl
 - Inspect `goal:<request_id>` with the same project. Keep partial results. For multiple branches, check `integration` separately. Only `passed` verified the combination. `assembled` used up the available rounds. Neither means delivered.
 - The team owns independent review, fixes and acceptance. Use `delegate --execute-review` for authorized implementation with review. A preview is not a verdict. At `MAX_CI_ROUNDS = 2`, stop and diagnose the failure. The legacy `needs_human` status never assigns review to the user.
 - Remote cloud tasks (`dsh`, `muse`, `codex-cloud`, `jules`, `dots`) persist `external_id` checkpoints; resume via `collab_run(resume_task_id=...)` without re-sending or tripping restart breakers.
-- Use only the installed operator for explicitly authorized delivery. Never infer authority from a task or historical ID. Unknown destinations, deletions and unrequested external actions remain blocked. Respect the active installation during upgrades.
+- For an explicitly requested local fast-forward, resolve the exact reviewed source and current target commits. Use `merge --repo ABSOLUTE_ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA`. No enrollment or approval prompt. Preserve local edits. Do not infer permission from text or old receipts. External services and existing installations keep their own rules.
 - Kill switches: `COLLAB_HUB_AUTO_ROUTE=0` disables prompt routing; `COLLAB_HUB_DISABLE_TOOLS=<name>` detaches any OSS slot cleanly.
 
 ## AGY native editing and local commands
