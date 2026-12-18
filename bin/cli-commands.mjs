@@ -126,8 +126,9 @@ const DB_COMMANDS = Object.freeze({
     throw makeError('CLI_APPROVAL_REMOVED', 'CLI callers cannot issue grants. Inspect the local delivery record.', { status_code: 403 });
   },
   merge: (db, sub, f, cfg) => {
-    if (!sub && only(f, ['repo','base','branch','from','to','dry-run']) && f.repo && f.base && f.branch && f.from && f.to) {
-      return mergeExact(db, [f['dry-run'] ? '--check' : '--deliver', f.repo, f.base, f.branch, f.from, f.to]);
+    const exact = ['repo','base','branch','from','to'];
+    if (!sub && only(f, [...exact,'dry-run']) && exact.every(key => nonempty(f[key]))) {
+      return mergeExact(db, [Object.hasOwn(f,'dry-run') ? '--check' : '--deliver', f.repo, f.base, f.branch, f.from, f.to]);
     }
     return mergeWorktree(db, { repoDir: f.repo || cfg.workspaceRoot, branchName: f.branch || sub,
       baseRef: f.base || 'main', actor: 'cli', surface: 'cli', cfg });

@@ -253,12 +253,16 @@ async function runSavedPlan(form, formJson) {
   toast(`已受理 ${taskId}`);
 }
 
+function directRequestId(execute, form) {
+  if (!execute || form.file_sets.length > 1 || !window.crypto?.randomUUID) return undefined;
+  return 'ui-' + window.crypto.randomUUID();
+}
+
 async function postNewRun(execute, form, formJson) {
   const mode = RUN_MODES[execute];
   setPlanPreview(null);
   savedPlan = mode.guard(formJson);
-  const request = execute && form.file_sets.length <= 1 && window.crypto?.randomUUID
-    ? 'ui-' + window.crypto.randomUUID() : undefined;
+  const request = directRequestId(execute,form);
   if (request) savedPlan.request = request;
   let parsed;
   try {

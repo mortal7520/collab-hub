@@ -36,6 +36,16 @@ function parseOption(token, next, cmd) {
   return {key, value:true, consumed:1};
 }
 
+function validateMergeArgs(flags, pos, repeated, passthrough) {
+  if (repeated || passthrough.length || pos.length > 2) throw Error('Ambiguous merge target');
+  if (!Object.hasOwn(flags,'dry-run')) return;
+  const keys = ['repo','base','branch','from','to'];
+  if (flags['dry-run'] !== true || pos.length !== 1 || Object.keys(flags).length !== keys.length + 1 ||
+      keys.some(k => typeof flags[k] !== 'string' || !flags[k].trim())) {
+    throw makeError('INVALID_MERGE_PREVIEW', 'Use merge --repo ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA --dry-run');
+  }
+}
+
 function parseArgs(argv) {
   const pos = [];
   const flags = Object.create(null);
@@ -51,14 +61,7 @@ function parseArgs(argv) {
     i += consumed;
   }
   const [cmd, sub] = pos;
-  if (cmd === 'merge' && flags['dry-run']) {
-    const keys = ['repo','base','branch','from','to'];
-    if (pos.length !== 1 || Object.keys(flags).length !== keys.length + 1 ||
-        keys.some(k => typeof flags[k] !== 'string' || !flags[k].trim())) {
-      throw makeError('INVALID_MERGE_PREVIEW', 'Use merge --repo ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA --dry-run');
-    }
-  }
-  if (cmd === 'merge' && (repeated || passthrough.length || pos.length > 2)) throw Error('Ambiguous merge target');
+  if (cmd === 'merge') validateMergeArgs(flags, pos, repeated, passthrough);
   if (cmd === 'collect' && (repeated || pos.length !== 2 || passthrough.length)) {
     throw makeError('INVALID_GOAL', 'Collect takes one goal and one value per option.');
   }
@@ -92,6 +95,11 @@ function readStdinBounded(idleMs = 180, maxMs = 450) {
     process.stdin.on('error', finish);
     process.stdin.resume();
   });
+}
+
+async function commandDatabase(cmd, flags, file, openDb) {
+  if (cmd === 'merge' && flags['dry-run']) return (await import('./merge.mjs')).mergePreviewDb(file);
+  return openDb(file);
 }
 
 async function runFastCommand(cmd, sub, pos, flags, passthrough, cfg) {
@@ -199,8 +207,7 @@ async function main() {
     import('../drivers/dsh.mjs'),
     import('./cli-commands.mjs'),
   ]);
-  const db = cmd === 'merge' && flags['dry-run']
-    ? (await import('./merge.mjs')).mergePreviewDb(cfg.dbPath) : openDb(cfg.dbPath);
+  const db = await commandDatabase(cmd, flags, cfg.dbPath, openDb);
   if (cmd === 'mcp') { startMcpStdio(db, cfg); return; }
   if (cmd === 'serve') {
     const port = Number(flags.port || cfg.port);

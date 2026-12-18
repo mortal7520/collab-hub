@@ -140,6 +140,7 @@ test('one maintenance CLI delivers two versions across a selector change with no
       {env:{...process.env,COLLAB_HUB_APP_ROOT:dir,COLLAB_HUB_DB_PATH:path.join(dir,'data','v10.db')},
         cwd:dir,encoding:'utf8',windowsHide:true,stdio:'pipe'});
     assert.throws(() => command('--to',head),/Ambiguous merge/);
+    assert.throws(() => command('--dry-run='),/INVALID_MERGE_PREVIEW/);
     const before = db.prepare('SELECT COUNT(*) n FROM audit').get().n;
     assert.throws(() => execFileSync(process.execPath, [path.join(REPO_ROOT,'bin','collab-hub.mjs'),
       'merge','next','--repo',repo,'--base','main','--dry-run'],
