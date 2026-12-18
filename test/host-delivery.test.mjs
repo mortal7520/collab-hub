@@ -162,3 +162,14 @@ test('one maintenance CLI delivers two versions across a selector change with no
   assert.equal(db.prepare('SELECT COUNT(*) n FROM approvals').get().n,0);
   assert.equal(verifyAuditChain(db).ok,true);
 });
+
+test('incomplete previews require no existing database and never create one', t => {
+  const {dir} = hostFixture(t);
+  const empty = path.join(dir,'unused');
+  for (const args of [[],['--repo','--base','main','--branch','x','--from','a','--to','b']]) {
+    assert.throws(() => execFileSync(process.execPath,[path.join(REPO_ROOT,'bin','collab-hub.mjs'),'merge','--dry-run',...args],
+      {env:{...process.env,COLLAB_HUB_APP_ROOT:empty,COLLAB_HUB_DB_PATH:path.join(empty,'data','v10.db')},
+       cwd:dir,encoding:'utf8',windowsHide:true,stdio:'pipe'}),/INVALID_MERGE_PREVIEW/);
+    assert.equal(fs.existsSync(empty),false);
+  }
+});

@@ -51,6 +51,13 @@ function parseArgs(argv) {
     i += consumed;
   }
   const [cmd, sub] = pos;
+  if (cmd === 'merge' && flags['dry-run']) {
+    const keys = ['repo','base','branch','from','to'];
+    if (pos.length !== 1 || Object.keys(flags).length !== keys.length + 1 ||
+        keys.some(k => typeof flags[k] !== 'string' || !flags[k].trim())) {
+      throw makeError('INVALID_MERGE_PREVIEW', 'Use merge --repo ROOT --base BASE --branch SOURCE --from BASE_SHA --to HEAD_SHA --dry-run');
+    }
+  }
   if (cmd === 'merge' && (repeated || passthrough.length || pos.length > 2)) throw Error('Ambiguous merge target');
   if (cmd === 'collect' && (repeated || pos.length !== 2 || passthrough.length)) {
     throw makeError('INVALID_GOAL', 'Collect takes one goal and one value per option.');
