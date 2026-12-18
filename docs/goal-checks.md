@@ -4,6 +4,35 @@ The lead chooses the work and retains final responsibility for its quality. Use 
 
 For a checked goal, the first passing artifact ends generation. A rejected first attempt goes to another family once. With an existing draft, the host checks it before selecting a worker and may assign one revision to the chosen member. There is no second reviewer in that mode. A supplied draft does not establish authorship. Independent code review and the installed delivery policy still apply.
 
+## Connect your agents
+
+Install and sign in to the official clients you intend to use, such as Codex, Claude Code or Gemini CLI. Run `node bin/collab-hub.mjs status` from the repository. A preview shows possible routes. Only a real response establishes that an account can handle the task. Use a different model family for an independent second opinion.
+
+For clients that accept a JSON MCP configuration, replace the example path with the absolute path to this checkout. In TOML-based clients use the same command and arguments.
+
+```json
+{
+  "mcpServers": {
+    "collab-hub": {
+      "command": "node",
+      "args": ["/path/to/collab-hub/bin/collab-hub.mjs", "mcp"]
+    }
+  }
+}
+```
+
+[The routing guide](tool-guide.md) covers implementation and review. The examples below use `collab-hub` for the installed command. From a clone, substitute `node bin/collab-hub.mjs`. Start the local dashboard and background worker together with `node bin/collab-hub.mjs serve --port 5290`. Open `http://127.0.0.1:5290`. Use the same local store for [handoffs and background work](#handing-off-a-team-goal).
+
+To preview two file groups, run the following from a clone. It saves task records without dispatching agents.
+
+```sh
+node bin/collab-hub.mjs run --prompt "Check the setup instructions in both languages" --file-sets "README.md;README.zh-CN.md"
+```
+
+Read `plan.mode` first. With file reservations the planner can choose `parallel_disjoint`. If Agent Mail is unavailable, one task covers both files (`single_agent` with reason `mail_leases_unavailable`).
+
+For older installations, `node bin/collab-hub.mjs import-v7` reads the legacy `hub.db` into the separate `v10.db`. Back up existing data first. Historical approvals do not transfer.
+
 ## Finding the original contribution
 
 For a new executed goal, match each `graph.artifacts[].id` to the task ID in `steps`. A supplied draft has the local ID `supplied`. The graph points to existing text and keeps no second copy. Its source fingerprint identifies the request within this goal. The digest checks the text against the stored receipt, without authenticating the author.
