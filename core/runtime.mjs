@@ -734,7 +734,7 @@ function assertTurnOwner(task, cfg) {
 }
 
 export async function executeTask(db, taskId, {
-  intent = null, approvalId = null, dryRun = false, ciRunner = null, ciRunnerFactory = null, testExecutor = null,
+  intent = null, dryRun = false, ciRunner = null, ciRunnerFactory = null, testExecutor = null,
   cfg = resolveRuntimeConfig(), allowFailover = null, sandboxProfile = null,
   constraintPatch = null, expectedSnapshot = null, deferCompletionForSnapshot = false,
   isAlive = isProcessIdentityAliveAsync, beforeEngine = null,
@@ -991,7 +991,7 @@ export async function executeTask(db, taskId, {
         runEngineTurn(db, agent, {
           cwd: task.worktree_path || task.project_dir, prompt: task.prompt, role: task.role, intent: effIntent,
           sessionId: turnSessionId, externalId: turnExternalId, trackKey: taskId, assignedFiles,
-          approvalId, dryRun, sandboxProfile: effSandbox, cfg, testExecutor, codexRequest,
+          dryRun, sandboxProfile: effSandbox, cfg, testExecutor, codexRequest,
           onSpawn: ({ pid, pid_start_time }) => setPid(pid, pid_start_time),
           onExternalRef: (ref) => {
             const extId = ASYNC_REMOTE_DRIVERS.has(agent.driver) ? (ref?.external_id || null) : null;

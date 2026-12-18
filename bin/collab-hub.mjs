@@ -221,6 +221,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(`${JSON.stringify({ ok: false, code: err.code || 'ERROR', error: err.message, ...(err.approval_id ? { approval_id: err.approval_id } : {}) })}\n`);
+  process.stderr.write(`${JSON.stringify({ ok: false, code: err.code || 'ERROR', error: err.message })}\n`);
   process.exit(1);
 });

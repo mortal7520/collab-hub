@@ -3,7 +3,7 @@ import os from 'node:os';
 import { getCallSites } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { REPO_ROOT, assertSafeGitRef, makeError, nowIso, safeJsonParse, sha256Hex } from './config.mjs';
+import { REPO_ROOT, assertSafeGitRef, makeError, safeJsonParse, sha256Hex } from './config.mjs';
 import { appendAuditRow, recordAudit, runInTx } from './db.mjs';
 
 export function deliveryHash(action, targetId, payload = {}) {
@@ -146,9 +146,4 @@ export function listApprovals(db, { status = null, limit = 50 } = {}) {
     ? db.prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, cap)
     : db.prepare('SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?').all(cap);
   return rows.map((r) => ({ ...r, payload: safeJsonParse(r.payload_json, {}) }));
-}
-
-export function expireStaleApprovals(db, now = nowIso()) {
-  const r = db.prepare("UPDATE approvals SET status = 'expired' WHERE status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at <= ?").run(now);
-  return Number(r.changes || 0);
 }

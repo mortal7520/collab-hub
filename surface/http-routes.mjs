@@ -174,7 +174,7 @@ async function handleRunControlPost(ctx, req, res, p) {
     out = { task: cancelTask(db, taskId, body.reason || 'cancelled_via_http') };
   } else if (op === 'resume') {
     resumeOrchestratedTask(db, taskId, {
-      intent: body.intent || null, approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
+      intent: body.intent || null, dryRun: Boolean(body.dry_run),
       allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
       verifyCmd: body.verify_cmd || null, sandboxProfile: body.sandbox_profile || null, cfg, testExecutor,
     })
@@ -207,7 +207,7 @@ async function handleRunStartPost(ctx, req, res, p, url) {
     throw httpErr(409, 'PLAN_STALE', 'Planned run state changed or was cancelled; create a new plan');
   }
   pendingPlans.delete(body.plan_handle);
-  dispatchOrchestratedRun(ctx, entry.created, { approvalId: null, dryRun: false, allowFailover: false });
+  dispatchOrchestratedRun(ctx, entry.created, { dryRun: false, allowFailover: false });
   for (const t of plannedTasks(entry.created)) broadcast('task', { id: t.id, op: 'start', status: t.status });
   sendJson(res, 202, { ok: true, accepted: true, task_id: taskId });
 }
@@ -221,7 +221,7 @@ async function handlePostRoutes(ctx, req, res, p, url) {
       throw httpErr(400, 'REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
     }
     const execution = {
-      approvalId: body.approval_id || null, dryRun: Boolean(body.dry_run),
+      approvalId: body.request_id ? body.approval_id || null : null, dryRun: Boolean(body.dry_run),
       allowFailover: body.allow_failover !== undefined ? Boolean(body.allow_failover) : null,
     };
     const created = await createOrchestratedRun(db, {

@@ -60,7 +60,7 @@ const DB_COMMANDS = Object.freeze({
       sandboxProfile: f.sandbox || null,
       allowFailover: f['allow-failover'] ? true : null,
       execute: f['request-id'] === undefined ? Boolean(f.execute) : f.execute,
-      approvalId: f.approval || null, dryRun: Boolean(f['dry-run']), cfg,
+      approvalId: f['request-id'] ? f.approval || null : null, dryRun: Boolean(f['dry-run']), cfg,
     });
   },
   delegate: (db, sub, f, cfg) => {
@@ -93,7 +93,7 @@ const DB_COMMANDS = Object.freeze({
     return {
       resumed: true,
       task: await resumeOrchestratedTask(db, sub, {
-        intent: f.intent || null, approvalId: f.approval || null,
+        intent: f.intent || null,
         dryRun: Boolean(f['dry-run']), allowFailover: f['allow-failover'] ? true : null,
         verifyCmd: typeof f.verify === 'string' ? f.verify : null,
         sandboxProfile: f.sandbox || null, cfg,

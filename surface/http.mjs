@@ -90,7 +90,7 @@ export function createHttpServer(db, cfg = resolveRuntimeConfig(), {
       }, req, res);
     } catch (err) {
       const status = err.status_code || (err.code === 'DELIVERY_NOT_AUTHORIZED' ? 403 : 400);
-      sendJson(res, status, { ok: false, code: err.code || 'ERROR', error: err.message, ...(err.approval_id ? { approval_id: err.approval_id } : {}) });
+      sendJson(res, status, { ok: false, code: err.code || 'ERROR', error: err.message });
     }
   });
 

@@ -1031,7 +1031,7 @@ function makeCiRunnerFactory(cfg) {
  * persists leases before engine launch (crash-safe H-06), wires verify_cmd CI rounds, and runs single or parallel workers cleanly.
  */
 export async function executeOrchestratedRun(db, created, {
-  approvalId = null, dryRun = false, allowFailover = null, cfg = resolveRuntimeConfig(), testExecutor = null,
+  dryRun = false, allowFailover = null, cfg = resolveRuntimeConfig(), testExecutor = null,
 } = {}) {
   const { plan, _meta } = created;
   const { dir, wantWorktree, sandboxProfile, intent } = _meta;
@@ -1062,7 +1062,7 @@ export async function executeOrchestratedRun(db, created, {
         try {
           const workerAllowFailover = allowFailover !== null ? allowFailover : !Boolean(t.constraints?.pinned);
           const done = await executeTask(db, t.id, {
-            intent, approvalId: null, dryRun, ciRunnerFactory, testExecutor, cfg,
+            intent, dryRun, ciRunnerFactory, testExecutor, cfg,
             allowFailover: workerAllowFailover, sandboxProfile, expectedSnapshot, deferCompletionForSnapshot: true,
             beforeEngine: ({ task: claimed, fence, claimedFiles, claimedFileSetJson }) => prepareClaimedAttempt(db, {
               task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: true, cfg, state,
@@ -1106,7 +1106,7 @@ export async function executeOrchestratedRun(db, created, {
   const state = createAttemptLeaseState();
   try {
     const done = await executeTask(db, task.id, {
-      intent, approvalId, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover, sandboxProfile,
+      intent, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover, sandboxProfile,
       expectedSnapshot, deferCompletionForSnapshot: true,
       beforeEngine: ({ task: claimed, fence, claimedFiles, claimedFileSetJson }) => prepareClaimedAttempt(db, {
         task: claimed, fence, projectDir: dir, paths: claimedFiles, claimedFileSetJson, wantWorktree, strictLease: Boolean(_meta.strictLease), cfg, state, previous: _meta.previous, correction: _meta.correction,
@@ -1187,7 +1187,7 @@ function assertAgyResumePolicy(db, task, { intent, sandboxProfile }) {
  * and missing git worktree (e.g. after `MAIL_LEASE_CONFLICT`) across MCP, HTTP, and CLI.
  */
 export async function resumeOrchestratedTask(db, taskId, {
-  intent = null, approvalId = null, dryRun = false, allowFailover = null,
+  intent = null, dryRun = false, allowFailover = null,
   verifyCmd = null, sandboxProfile = null, cfg = resolveRuntimeConfig(), testExecutor = null,
   isAlive = undefined, allowBackfill = true, requireCreated = false,
 } = {}) {
@@ -1308,7 +1308,7 @@ export async function resumeOrchestratedTask(db, taskId, {
 
   try {
     const done = await executeTask(db, taskId, {
-      intent: effIntent, approvalId, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover,
+      intent: effIntent, dryRun, ciRunnerFactory, testExecutor, cfg, allowFailover,
       sandboxProfile: effSandbox, constraintPatch, expectedSnapshot, deferCompletionForSnapshot: true,
       ...(isAlive ? { isAlive } : {}),
       beforeEngine: ({ task: claimed, fence, claimedFiles, claimedFileSetJson }) => prepareClaimedAttempt(db, {

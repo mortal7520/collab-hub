@@ -185,7 +185,7 @@ async function handleRun(db, args, cfg) {
     throw makeError('REQUEST_ID_UNSUPPORTED', 'request_id is for new runs only.');
   }
   const options = {
-    approvalId: args.approval_id || null,
+    approvalId: args.request_id ? args.approval_id || null : null,
     dryRun: Boolean(args.dry_run),
     verifyCmd: args.verify_cmd || null,
     sandboxProfile: args.sandbox_profile || null,

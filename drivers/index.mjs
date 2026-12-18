@@ -230,7 +230,7 @@ const DRIVER_DISPATCH = Object.freeze({
   'muse-tailnet': (_db, _a, o) => runMuseTailnetTurn(o),
   'codex-cloud': (_db, a, o) => runCodexCloudTurn({ ...o, envId: a.config?.env_id, branch: a.config?.branch }),
   'jules-cli': (_db, a, o) => runJulesCliTurn({ ...o, repoName: a.config?.repo_name }),
-  'dots-github': (db, a, o) => runDotsGithubTurn(db, { ...o, approvalId: o.approvalId ?? a.config?.approval_id ?? null, dryRun: Boolean(o.dryRun || a.config?.dry_run), repoName: a.config?.repo_name }),
+  'dots-github': (db, a, o) => runDotsGithubTurn(db, { ...o, dryRun: Boolean(o.dryRun || a.config?.dry_run), repoName: a.config?.repo_name }),
   'codync-acp': (_db, a, o) => runCodyncTurn({ ...o, botName: o.botName || null, defaultBot: a.config?.bot || null, roleBots: a.config?.role_bots || null }),
   'magpie-api': (_db, a, o) => runMagpieTurn(a, o),
   'generic-cli': (_db, a, o) => o.cfg?.teamAnswer ? runWebAnswer(a, o) : runGenericCli(a, o),
@@ -256,7 +256,7 @@ function buildTurnOptions(agent, opts) {
   const isAgyNative = Boolean(agent && agent.driver === 'agy-acp' && intent === 'implement');
   return {
     intent: 'review', sessionId: null, externalId: null, trackKey: null,
-    cfg: resolveRuntimeConfig(), approvalId: null, dryRun: false, pollOnly: false,
+    cfg: resolveRuntimeConfig(), dryRun: false, pollOnly: false,
     onSpawn: null, onExternalRef: null, testExecutor: null,
     ...raw,
     intent,

@@ -2,7 +2,6 @@ import { advanceBackground } from './wake.mjs';
 import { nowIso, resolveRuntimeConfig } from './config.mjs';
 import { clearExpiredCooldowns, kvGet, listAgents, runInTx } from './db.mjs';
 import { probeEngines, runEngineTurn } from '../drivers/index.mjs';
-import { expireStaleApprovals } from './gates.mjs';
 import { isProcessIdentityAliveAsync, killProcessTreeAsync } from './proc.mjs';
 import { hasActiveRemoteExecution, SERVER_BOOT_ID } from './runtime.mjs';
 import {
@@ -181,7 +180,7 @@ export async function reconcileOnce(db, {
     orphaned_tasks: orphanedTasks, killed_survivors: killedSurvivors,
     preserved_remote_tasks: preservedRemoteTasks, preserved_sibling_tasks: preservedSiblingTasks,
     polled_remote_tasks: polledRemoteTasks, orphaned_steps: orphanedSteps,
-    expired_approvals: expireStaleApprovals(db, now), cleared_cooldowns: clearExpiredCooldowns(db, now),
+    expired_approvals: 0, cleared_cooldowns: clearExpiredCooldowns(db, now),
   };
 }
 

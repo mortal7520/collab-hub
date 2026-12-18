@@ -421,3 +421,23 @@ test('Task 3: workingTree blind review works ad-hoc cross-family while preservin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Reconciliation leaves historical approvals read-only and task execution never forwards them', async () => {
+  const db = openDb(':memory:');
+  try {
+    db.prepare("INSERT INTO approvals(id,action,payload_sha256,status,expires_at,created_at) VALUES ('historical','external_send','old','approved','2000-01-01','1999-01-01')").run();
+    const before = db.prepare('SELECT * FROM approvals').all();
+    assert.equal((await reconcileOnce(db)).expired_approvals, 0);
+    const task = createTask(db, { prompt: 'local check', member: 'codex' });
+    let forwarded;
+    const done = await executeTask(db, task.id, {
+      approvalId: 'historical', testExecutor: async (_, options) => {
+        forwarded = Object.hasOwn(options, 'approvalId');
+        return { ok: true, text: 'local' };
+      },
+    });
+    assert.equal(done.status, 'completed');
+    assert.equal(forwarded, false);
+    assert.deepEqual(db.prepare('SELECT * FROM approvals').all(), before);
+  } finally { db.close(); }
+});
